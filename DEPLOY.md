@@ -33,7 +33,7 @@ sudo mkdir -p /var/lib/wormhole
 
 `--public-origin` has no trailing slash. The process prints `listening <host> <port>`.
 
-`--demo` allowlists only `https://fixture.local/page`, with a 256 KiB body, 1 in-flight fetch, token `demo`, and a 1 MiB balance for ten years. That fixture page is synthesized and is not dialed. Real upstream fetch is HTTP only. An https target that is actually dialed returns a short error. There is no payment and no email login. Visitors do not get a Wormhole password. Demo flags still work without Google flags. The dashboard is static HTML, CSS, and JS at `/dashboard/`, served by this process. The public Next.js site shows the same screens with fixture rows and does not write this ledger. Embedders sign in with Google. The client id and secret come from `--google-client-id` and `--google-client-secret`, not from the repo. Admin is a row in the SQLite `admins` table, a Google subject or email, not a process flag. After the file exists, `INSERT INTO admins (entry) VALUES ('operator@example.com');` adds one. Sign-in does not add someone who is not already listed. The signed-in admin page lists that admin list, saved embedder accounts, and end users. That admin can grant or revoke admin, grant or revoke unlimited embed, and set an end user's remaining bytes. Other signed-in embedders do not see the directory. A hosted database for more than one server is later and is not this deploy. An allowlist is required.
+`--demo` allowlists only the built-in fixture (`https://fixture.local/page`, its follow-up `https://fixture.local/next`, and its stylesheet `https://fixture.local/style.css`), with a 256 KiB body, 1 in-flight fetch, token `demo`, and a 1 MiB balance for ten years. Those fixture resources are synthesized and are not dialed. Real upstream fetch is HTTP only. An https target that is actually dialed returns a short error. There is no payment and no email login. Visitors do not get a Wormhole password. Demo flags still work without Google flags. The dashboard is static HTML, CSS, and JS at `/dashboard/`, served by this process. The public Next.js site shows the same screens with fixture rows and does not write this ledger. Embedders sign in with Google. The client id and secret come from `--google-client-id` and `--google-client-secret`, not from the repo. Admin is a row in the SQLite `admins` table, a Google subject or email, not a process flag. After the file exists, `INSERT INTO admins (entry) VALUES ('operator@example.com');` adds one. Sign-in does not add someone who is not already listed. The signed-in admin page lists that admin list, saved embedder accounts, and end users. That admin can grant or revoke admin, grant or revoke unlimited embed, and set an end user's remaining bytes. Other signed-in embedders do not see the directory. A hosted database for more than one server is later and is not this deploy. An allowlist is required.
 
 Listen on `127.0.0.1` only.
 
@@ -94,4 +94,15 @@ Cookies are in `/var/lib/wormhole/wormhole.sqlite.jar`, next to that file. Copy 
 
 GitHub Actions (`.github/workflows/ci.yml`) runs `sh scripts/start.sh test` on Ubuntu for every push and pull request, then the Node tests for the demo URL builder and the React frame.
 
-The Next site is already connected to this GitHub repository in Vercel. The project root directory is `site`, and the production branch is `main`. A push to `main` deploys that site. Actions does not deploy it again. The C++ process is not part of that deploy. It stays on the machine you choose, using the steps above.
+## Auto-redeploy on push
+
+On every push to `main` (and on manual `workflow_dispatch`), once the `test` job in `.github/workflows/ci.yml` passes, the `deploy` job SSHes to the backend host using a dedicated restricted `deploy` account whose `authorized_keys` forces `sudo -n /usr/local/bin/wormhole-deploy`.
+
+That wrapper locks `/var/lock/wormhole-deploy.lock`, fetches and resets `/opt/wormhole` to `origin/main`, and runs `scripts/deploy.sh --apply <prev-head>`:
+
+- Rebuilds `server/src/http/wormhole.next` when `server/` or `scripts/deploy.sh` changed (or on manual re-deploy), swaps it atomically into `server/src/http/wormhole`, and restarts `wormhole.service`.
+- Verifies `wormhole.service` is active and `http://127.0.0.1:8080/backend.js` responds; on build or health-check failure it rolls back the checkout and previous binary so the running service stays up.
+
+Required repository secrets: `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`, and `DEPLOY_KNOWN_HOSTS`.
+
+The Next site is already connected to this GitHub repository in Vercel. The project root directory is `site`, and the production branch is `main`. A push to `main` deploys that site. Actions does not deploy it again. The C++ process stays on the Linux host, updated by the `deploy` job above.
