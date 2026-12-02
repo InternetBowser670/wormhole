@@ -1,3 +1,11 @@
 node_modules/
 *.exe
 server/**/build/
+site/.next/
+site/.vercel/
+server/src/http/wormhole
+*.sqlite
+*.sqlite.jar
+*.sqlite-journal
+site/.next/
+site/.vercel/

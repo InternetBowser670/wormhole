@@ -1,0 +1,23 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the C++ toolchain
+        run: sudo apt-get update && sudo apt-get install -y g++ make libsqlite3-dev python3
+      - name: Boot the proxy binary
+        run: make -C server/src/http test
+      - name: Install the React demo packages
+        working-directory: web/react
+        run: npm ci
+      - name: Demo URL tests
+        run: node --test server/tests/demo/url.test.mjs
+      - name: React frame test
+        working-directory: web/react
+        run: node --test WormholeFrame.test.mjs
