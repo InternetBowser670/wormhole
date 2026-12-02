@@ -1,7 +1,5 @@
 # Wormhole plan
 
-Agreed in the grill. Implementation starts when you say go.
-
 ## Product
 
 Wormhole is a hosted web proxy for the person who runs a site in the shape of CroxyProxy or PeteZah. That operator connects Wormhole to their site. A visitor of the site opens an `http` or `https` URL through it. v1 fetches the target on the C++ server and rewrites the document. v2, the paid product, is a byte tunnel: the operator's page performs TLS to the target, and Wormhole carries the ciphertext.
@@ -14,7 +12,7 @@ The operator pays. Visitors do not pay and do not have a Wormhole password. v1 s
 - v1 does not charge. v2 bills the price in [Pricing](#pricing). A card pays that invoice. x402 can pay the same invoice.
 - The embedder creates end users through the API. Wormhole stores the users, limits, usage, and cookies, and the dashboard is where those are managed.
 - The embedder's server exchanges an end-user id for a short-lived browse session. The React bundle holds that session and never holds the embedder secret or the top-up key.
-- The iframe is served from Wormhole's origin. v1 fetches and rewrites on the C++ server. The embedder ships no proxy files. The proxied site does not share the embedder's origin.
+- By default, the iframe is served from Wormhole's origin, v1 fetches and rewrites on the C++ server, the embedder ships no proxy files, and the proxied site does not share the embedder's origin. Embedders can optionally serve the proxy on their own domain without running custom server code—recommended via a DNS CNAME on a dedicated subdomain (keeping origin isolation), or via a declarative path-rewrite rule on their existing host (which trades away origin isolation). See [Later: custom-domain serving](#later-custom-domain-serving).
 - The rewriter is ours. Scramjet is AGPL-3.0-only and is not part of the product.
 - v1 rewrites HTML, CSS, and URLs, rewrites redirect `Location` headers, and stores cookies. The iframe requests the next hop. The server proxies over ordinary HTTP.
 - The meter counts request bytes plus response bytes. A fetch already in flight can finish. If the user's remaining bytes are 0, the next fetch is refused. If the embedder balance is 0 and unlimited is off, same refusal. If unlimited is on, the embedder balance does not block. A user at 0 is still refused when the embedder is unlimited. Unlimited does not delete usage counters.
@@ -79,12 +77,14 @@ v1 does not implement these. The boundaries below stay stable so the later work 
 - Transport sits behind one interface. v1's implementation is an HTTP fetch. WebSockets and longer-lived streams plug in there.
 - Rewrite sits behind one interface. v1 rewrites documents and CSS. Script instrumentation plugs in there.
 - The cookie jar is per end user and per target site, and the redirect follower re-checks every hop. OAuth redirect chains inside a proxied page, including Google, need that store.
-- `<WormholeFrame sessionUrl>` does not change when the frame gains script rewriting or WebSockets.
+- The rewriter, redirect handler, iframe shell, and `session.iframeUrl` take the public proxy base URL (origin plus path prefix) as an input rather than hardcoding Wormhole's origin, so custom-domain serving swaps the base without changing `<WormholeFrame sessionUrl>`.
+- `<WormholeFrame sessionUrl>` does not change when the frame gains script rewriting, WebSockets, or custom-domain serving.
 
 Google sign-in inside a proxied page is a later project of its own. It needs script rewriting, popup and redirect handling, and a cookie policy Google will accept. Many Google pages also refuse to load inside an iframe (`X-Frame-Options` or `frame-ancestors`). That is not the embedder dashboard's Google OAuth, which signs the embedder into `/dashboard/`. The plan records the in-proxy goal and does not pretend v1 reaches it.
 
 ## Later
 
+- Custom-domain serving in [Later: custom-domain serving](#later-custom-domain-serving), so embedders can serve the proxy under their own domain without running custom backend code.
 - The encrypted byte tunnel in [Encryption](#encryption). This is the v2 transport.
 - Script rewriting in the operator's page, so `fetch`, `location`, and imports stay inside the proxy and the proxied origin stays the operator's domain.
 - WebSockets, then the rest of a normal browser's network surface.
@@ -131,6 +131,23 @@ One machine you already pay for, or a new one in the $4–6/month class (1 share
 
 Payment stays a later step. When it arrives, it is a config change on this same process, not a new service.
 
+## Later: custom-domain serving
+
+Embedders can serve the iframe shell and proxied resources under their own domain instead of Wormhole's domain, without running custom proxy code outside their existing site hosting. This keeps visitor traffic on the embedder's domain even on networks that filter Wormhole's primary host.
+
+Two zero-code setups are supported:
+
+1. **Dedicated subdomain via DNS CNAME (recommended).** The embedder points a subdomain (for example `proxy.embedder.com`) at Wormhole with a `CNAME` record, proves ownership (DNS TXT or challenge), and saves the hostname in the dashboard. No site-hosting config or backend code is required, so this works even with pure static hosts such as GitHub Pages. Wormhole's front reverse proxy (Caddy) provisions certificates with on-demand TLS gated by an internal allow-check against verified hostnames in the ledger, so unverified domains cannot trigger certificate issuance. Because the proxy runs on a separate subdomain, proxied documents stay off `embedder.com`'s origin (embedders should keep their own site cookies host-only, not scoped to `.embedder.com`). Traffic reaches Wormhole directly without static-host proxy timeouts, body caps, or double-counted bandwidth, and supports WebSockets and the v2 encrypted tunnel natively.
+2. **Same-domain path rewrite on existing site hosting (`embedder.com/<prefix>/...`).** On hosts that support declarative reverse-proxy rewrites (such as Vercel `vercel.json` `rewrites`, Netlify `_redirects`/`netlify.toml`, Cloudflare Origin or Transform rules, Nginx, or Caddy), the embedder forwards a chosen prefix (for example `/p/*` or `/browse/*`) to Wormhole and registers that verified public base URL (`https://embedder.com/<prefix>`) in the dashboard. No backend code runs on the embedder's server. Trade-offs: proxied documents share `embedder.com`'s origin—exposing non-`HttpOnly` cookies, `localStorage`, and same-origin APIs on `embedder.com` to scripts in proxied pages unless isolated via iframe sandboxing—and traffic is subject to the host's rewrite timeouts, payload limits, egress billing, and lack of WebSocket/tunnel proxying. Pure static hosts without reverse-proxy rewrites (such as GitHub Pages) cannot use path rewrites. The dashboard warns about these trade-offs and recommends a CNAME subdomain.
+
+Server behavior when custom domains are enabled:
+
+- Each embedder row stores an optional verified custom proxy base (hostname and optional path prefix; default is Wormhole's `--public-origin` and `/p`).
+- On a proxy or iframe-shell request, the server resolves the effective public base from the session's embedder and rejects mismatched `Host` or trusted forwarded-host values so one embedder's domain cannot be spoofed for another session.
+- Rewritten HTML and CSS URLs, redirect `Location` headers, the iframe shell, and `session.iframeUrl` all emit URLs under that resolved base. `<WormholeFrame sessionUrl>` does not change.
+- Custom domains serve only the iframe shell and proxy routes. `/dashboard/`, `/admin`, and Google OAuth callbacks stay strictly on Wormhole's primary origin.
+- Incoming `Cookie` and `Authorization` headers remain stripped before any upstream fetch, so embedder site credentials are never forwarded upstream even under a same-domain path rewrite.
+
 ## Later: hosted ledger
 
 The ledger today is one SQLite file on the machine that runs the process. That file cannot be the ledger for more than one server.
@@ -139,12 +156,11 @@ Before Wormhole runs as more than one process behind a load balancer, move the l
 
 This item is not the current deploy. v1 still ships one process and one local SQLite file. Do not add the hosted database, a second process, or a load balancer until this item starts.
 
-## Build order, once you say go
+## Remaining build order
 
-1. C++ rewriter and URL rules, with tests on fixture HTML and CSS.
-2. C++ proxy handler: session check, budgets, SSRF refusal, cookie jar, rewrite, byte accounting. The listening process is `server/src/http`.
-3. C++ x402 top-up: quote, verify, credit, settle, replay refusal.
-4. Dashboard Google OAuth, SQLite embedder identity, admin unlimited grant, and the admin account directory are in. User create, session mint, and embedder balance editing stay later.
-5. `<WormholeFrame>` and an iframe shell that loads a local fixture through the real C++ server.
-6. Tests that boot that server binary. Two launch runs. A browser pass on the iframe for the fixture page.
-7. Hosted ledger, so more than one process can share one database behind a load balancer. Not started. Until it starts, v1 stays one process and one local SQLite file.
+1. End-user API and balance controls: `POST /v1/users`, `POST /v1/sessions`, and embedder balance editing.
+2. HTTPS upstream fetch, so the proxy can dial real `https` targets beyond the built-in fixture.
+3. Custom-domain serving: verified embedder subdomains (CNAME + on-demand TLS) and declarative host path-rewrite bases.
+4. C++ x402 top-up (`POST /v1/topup`): quote, verify, credit, settle, replay refusal (v2 billing).
+5. Hosted ledger, so more than one process can share one database behind a load balancer. Until it starts, v1 stays one process and one local SQLite file.
+6. v2 encrypted tunnel, script rewriting, WebSockets, and in-proxy OAuth sign-in.

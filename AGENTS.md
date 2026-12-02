@@ -20,32 +20,32 @@ Without `--demo`, pass at least one `--allow` and one `--session token,user,embe
 
 `--google-client-id` and `--google-client-secret` are config only and are not committed. Admin is a row in the SQLite `admins` table, a Google subject or an email, not a process flag. `--oauth-issuer` defaults to `https://accounts.google.com`. `--oauth-token-url` defaults to `https://oauth2.googleapis.com/token`. `--oauth-jwks-url` defaults to `https://www.googleapis.com/oauth2/v3/certs`. `--oauth-jwks-file` is an optional local JWKS. Tests use that file or an http fixture. The `--demo` command above does not need these flags.
 
-## Order of work
+## Remaining order of work
 
-Build in this order. Start a later step only when the earlier step's tests pass against the code that step ships.
+Build remaining milestones in this order. Start a later step only when the earlier step's tests pass against the code that step ships.
 
-1. C++ rewriter and URL rules, tested on fixture HTML and CSS.
-2. C++ proxy: session check, budgets, address refusal, cookie jar, rewrite, byte accounting.
-3. C++ x402 top-up: quote, verify, credit, settle, replay refusal.
-4. Dashboard Google OAuth, SQLite embedder identity, the saved admin list, admin unlimited grant, and the admin account directory are in. User create, session mint, and embedder balance editing stay later.
-5. `<WormholeFrame>` and the iframe shell, loading a local fixture through the real server binary.
-6. Two separate launches of that binary, then a browser pass on the fixture page.
-7. Hosted ledger for more than one process behind a load balancer. Not started. Until it starts, keep one process and one local SQLite file.
+1. End-user API and balance controls: `POST /v1/users`, `POST /v1/sessions`, and embedder balance editing.
+2. HTTPS upstream fetch for real `https` targets beyond the built-in fixture.
+3. Custom-domain serving: verified embedder subdomains (CNAME + on-demand TLS) and declarative host path-rewrite bases.
+4. C++ x402 top-up (`POST /v1/topup`): quote, verify, credit, settle, replay refusal (v2 billing).
+5. Hosted ledger for more than one process behind a load balancer. Until it starts, keep one process and one local SQLite file.
+6. v2 encrypted tunnel, script rewriting, WebSockets, and in-proxy OAuth sign-in.
 
 Keep the hot path in C++20: accept, budget check, upstream fetch, rewrite, byte count. React calls the server. It does not fetch upstream targets.
 
 ## Tree
 
-Create this layout when implementation starts. Put each concern in its own directory so a proxy change does not grow inside the rewriter.
+Repository layout. Put each concern in its own directory so a proxy change does not grow inside the rewriter.
 
 ```
+server/src/auth/        Google OAuth ID-token verify and dashboard auth.
 server/src/rewriter/    HTML, CSS, and URL rules. No sockets.
 server/src/proxy/       Request path, redirects, header policy.
 server/src/meter/       Reserve, reconcile, in-flight cap.
 server/src/jar/         Per-user, per-site cookies.
 server/src/guard/       Scheme and address checks.
-server/src/session/     Browse tokens, users, embedder secrets.
-server/src/x402/        Header codec, exact-scheme verify, nonce store.
+server/src/session/     Browse tokens, users, embedder secrets (planned).
+server/src/x402/        Header codec, exact-scheme verify, nonce store (planned).
 server/src/store/       SQLite ledger and accounts.
 server/src/http/        Accept loop, static files, and the upstream HTTP client.
 server/tests/           Tests linked to those libraries.
@@ -214,6 +214,7 @@ Deployment is one Linux machine, one C++ process, one SQLite file, and systemd, 
 
 v1 leaves these extension points in place. Later work adds implementations behind them and keeps `<WormholeFrame sessionUrl>` stable.
 
+- Custom-domain serving. Allow embedders to serve the iframe shell and proxied resources on their own domain without running custom backend code: either a verified subdomain pointed at Wormhole via DNS CNAME (recommended; Caddy on-demand TLS gated by an internal ledger check, preserving origin isolation) or a declarative path-rewrite prefix on their existing host (such as Vercel, Netlify, Cloudflare, Caddy, or Nginx rewrites, with a dashboard warning about same-origin exposure and host proxy limits). Pass the embedder's resolved public base (origin plus optional path prefix) into the rewriter, redirect handler, iframe shell, and `session.iframeUrl`, reject mismatched request hosts against the session's embedder, and keep `/dashboard/`, `/admin`, and OAuth callbacks strictly on Wormhole's primary origin.
 - Hosted ledger. v1's ledger is one local SQLite file on the machine that runs the process. Before more than one process runs behind a load balancer, move embedders, the admin list, end users, balances, sessions, and cookies to one hosted database. A byte decrement stays one transaction. Do not point a second process at a private SQLite file.
 - Transport. v1's implementation is one HTTP fetch per resource. WebSockets and longer-lived streams are new implementations of that interface.
 - Rewrite. v1 implements document and CSS rewriting. Script instrumentation is a new implementation. It is the milestone that makes `fetch`, `location`, and imports stay inside the proxy.
