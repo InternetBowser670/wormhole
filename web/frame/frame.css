@@ -1,85 +1,140 @@
 :root {
   color-scheme: light dark;
+  --bg: #f3ecdf;
+  --bg-raised: #fffaf3;
+  --ink: #1c1612;
+  --muted: #52473d;
+  --line: #d4c8b6;
+  --line-strong: #b7a68f;
+  --accent-fill: #9a3412;
+  --accent-hover: #7f2a0e;
+  --accent-ink: #fff7ed;
+  --focus: #9a3412;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14110e;
+    --bg-raised: #1c1814;
+    --ink: #f5eee3;
+    --muted: #c5b8a6;
+    --line: #342c25;
+    --line-strong: #53473c;
+    --accent-fill: #e8894f;
+    --accent-hover: #f39d66;
+    --accent-ink: #19100a;
+    --focus: #ffb07a;
+  }
+}
+
+* {
+  box-sizing: border-box;
 }
 
 body {
-  margin: 1rem;
-  font-family: system-ui, sans-serif;
-  line-height: 1.5;
+  margin: 0;
+  padding: 1.5rem;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.55;
+}
+
+main {
+  max-inline-size: 40rem;
+}
+
+h1,
+h2 {
+  font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+h1 {
+  margin: 0 0 0.45rem;
+  font-size: 1.75rem;
+}
+
+p {
+  margin: 0 0 1rem;
+  color: var(--muted);
 }
 
 button {
-  min-block-size: 1.5rem;
-  min-inline-size: 1.5rem;
-  padding: 0.4rem 0.8rem;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-block-size: 2.5rem;
+  padding: 0.45rem 1.15rem;
+  border: 1px solid var(--accent-fill);
+  border-radius: 999px;
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+  font: 600 0.94rem/1.2 inherit;
+  cursor: pointer;
+}
+
+button:hover {
+  border-color: var(--accent-hover);
+  background: var(--accent-hover);
 }
 
 :where(button):focus-visible {
-  outline: 3px solid CanvasText;
-  outline-offset: 3px;
+  outline: 2.5px solid var(--focus);
+  outline-offset: 2px;
 }
 
 #result {
   display: block;
-  margin-block-start: 1rem;
+  margin-block-start: 0.85rem;
+  color: var(--accent-fill);
+  font-size: 0.92rem;
   overflow-wrap: anywhere;
 }
 
 .soon {
   container-type: inline-size;
-  margin-block: 1rem;
-  padding: 0.85rem 1rem;
-  border: 1px solid #2a2118;
-  border-radius: 0.8rem;
-  background: #fffaf3;
+  margin-block: 1rem 1.25rem;
+  padding: 1.15rem 1.25rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 0.75rem;
+  background: var(--bg-raised);
+  color: var(--ink);
 }
 
 .soon header {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: 0.45rem 0.75rem;
 }
 
 .soon h2 {
   margin: 0;
-  font-size: clamp(1.15rem, 0.85rem + 2cqi, 1.45rem);
+  font-size: clamp(1.15rem, 0.9rem + 1.8cqi, 1.45rem);
 }
 
 .soon > p {
-  margin-block: 0.75rem 0;
+  margin-block: 0.65rem 0;
 }
 
 .soon-mark {
   margin: 0;
-  padding: 0.15rem 0.55rem;
+  padding: 0.18rem 0.55rem;
   border-radius: 999px;
-  background: #9a3412;
-  color: #fff7ed;
-  color: contrast-color(#9a3412);
-  font-size: 0.75rem;
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+  font-size: 0.7rem;
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
 
-@media (prefers-color-scheme: dark) {
-  .soon {
-    border-color: #f0e2d0;
-    background: #1e1a16;
-    color: #f6efe4;
-  }
-
-  .soon-mark {
-    background: #ffb07a;
-    color: #1c120c;
-    color: contrast-color(#ffb07a);
-  }
-}
-
 @media (forced-colors: active) {
   .soon,
-  .soon-mark {
+  .soon-mark,
+  button {
     border: 1px solid CanvasText;
   }
 }

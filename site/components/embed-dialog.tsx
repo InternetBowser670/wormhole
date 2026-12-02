@@ -10,6 +10,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "@ui-sdk/react/dialog";
+import { CopyIcon } from "@/components/icons";
 import { EMBED_SNIPPET } from "@/lib/release";
 
 export function EmbedDialog() {
@@ -25,50 +26,63 @@ export function EmbedDialog() {
   }
 
   return (
-    <section className="section" aria-labelledby="embed-title">
-      <h2 id="embed-title">Embed</h2>
-      <p className="lede">
-        Shown as text. This site does not load the component as a dependency.
-      </p>
-      <pre>
-        <code>{EMBED_SNIPPET}</code>
-      </pre>
-      <Dialog
-        onOpenChange={(open) => {
-          if (open) {
-            setStatus("");
-          }
-        }}
-      >
-        <DialogTrigger className="button">Copy embed</DialogTrigger>
-        <DialogBackdrop />
-        <DialogContent initialFocus="#copy-embed-button">
-          <DialogTitle render={<h1 className="dialog-title" />}>Embed snippet</DialogTitle>
-          <DialogDescription>
-            The call an embedder puts on their page. Press outside this panel,
-            or Close, to dismiss it.
-          </DialogDescription>
-          <pre>
-            <code>{EMBED_SNIPPET}</code>
-          </pre>
-          <p className="status-line" role="status">
-            {status}
-          </p>
-          <div className="actions">
-            <button
-              id="copy-embed-button"
-              className="button primary"
-              type="button"
-              onClick={() => {
-                void copySnippet();
-              }}
-            >
-              Copy
-            </button>
-            <DialogClose className="button">Close</DialogClose>
-          </div>
-        </DialogContent>
-      </Dialog>
+    <section className="section embed-band" aria-labelledby="embed-title">
+      <div className="embed-copy">
+        <p className="eyebrow">Integration</p>
+        <h2 id="embed-title">Embed</h2>
+        <p className="lede">
+          Shown as text. This site does not load the component as a dependency.
+        </p>
+      </div>
+      <div className="code-card">
+        <div className="code-card-head">
+          <span className="code-card-label">WormholeFrame.tsx</span>
+          <Dialog
+            onOpenChange={(open) => {
+              if (open) {
+                setStatus("");
+              }
+            }}
+          >
+            <DialogTrigger className="button compact">
+              <CopyIcon />
+              <span>Copy embed</span>
+            </DialogTrigger>
+            <DialogBackdrop />
+            <DialogContent initialFocus="#copy-embed-button">
+              <DialogTitle render={<h1 className="dialog-title" />}>
+                Embed snippet
+              </DialogTitle>
+              <DialogDescription>
+                The call an embedder puts on their page. Press outside this panel,
+                or Close, to dismiss it.
+              </DialogDescription>
+              <pre>
+                <code>{EMBED_SNIPPET}</code>
+              </pre>
+              <p className="status-line" role="status">
+                {status}
+              </p>
+              <div className="actions">
+                <button
+                  id="copy-embed-button"
+                  className="button primary"
+                  type="button"
+                  onClick={() => {
+                    void copySnippet();
+                  }}
+                >
+                  Copy
+                </button>
+                <DialogClose className="button">Close</DialogClose>
+              </div>
+            </DialogContent>
+          </Dialog>
+        </div>
+        <pre className="code-card-pre">
+          <code>{EMBED_SNIPPET}</code>
+        </pre>
+      </div>
     </section>
   );
 }

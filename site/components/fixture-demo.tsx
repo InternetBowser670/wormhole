@@ -55,59 +55,70 @@ export function FixtureDemo() {
   }
 
   return (
-    <section className="section" id="demo" aria-labelledby="demo-title">
-      <h2 id="demo-title">Demo</h2>
-      <p className="lede" id="origin-note">
-        {origin
-          ? `Backend origin is ${origin}. Open fixture requests only ${FIXTURE_TARGET}.`
-          : "The fixture is not open yet. Open fixture stays on this page."}
-      </p>
-      <p>The demo is not an open proxy. It only opens {FIXTURE_TARGET}.</p>
-      <div className="demo-controls">
-        <Select
-          items={targets}
-          value={target}
-          onValueChange={(next) => {
-            if (typeof next === "string") {
-              setTarget(next);
-            }
-          }}
-        >
-          <SelectLabel>Target</SelectLabel>
-          <SelectTrigger>
-            <SelectValue />
-            <ChevronIcon />
-          </SelectTrigger>
-          <SelectContent>
-            {targets.map((item) => (
-              <SelectItem
-                key={item.value}
-                value={item.value}
-                label={item.label}
-                disabled={item.disabled}
-              >
-                {item.label}
-                {item.disabled ? <span className="hint">Not in this demo</span> : null}
-                <SelectItemIndicator>
-                  <CheckIcon />
-                </SelectItemIndicator>
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <button
-          id="open-fixture"
-          className="button primary"
-          type="button"
-          aria-describedby="origin-note"
-          onClick={onOpen}
-        >
-          Open fixture
-        </button>
+    <section className="section demo-section" id="demo" aria-labelledby="demo-title">
+      <div className="demo-header">
+        <div>
+          <p className="eyebrow">Fixture preview</p>
+          <h2 id="demo-title">Demo</h2>
+          <p className="lede" id="origin-note">
+            {origin
+              ? `Backend origin is ${origin}. Open fixture requests only ${FIXTURE_TARGET}.`
+              : "The fixture is not open yet. Open fixture stays on this page."}
+          </p>
+          <p className="aside">
+            The demo is not an open proxy. It only opens <code>{FIXTURE_TARGET}</code>.
+          </p>
+        </div>
+        <div className="demo-controls">
+          <div className="select-field">
+            <Select
+              items={targets}
+              value={target}
+              onValueChange={(next) => {
+                if (typeof next === "string") {
+                  setTarget(next);
+                }
+              }}
+            >
+              <SelectLabel>Target</SelectLabel>
+              <SelectTrigger>
+                <SelectValue />
+                <ChevronIcon />
+              </SelectTrigger>
+              <SelectContent>
+                {targets.map((item) => (
+                  <SelectItem
+                    key={item.value}
+                    value={item.value}
+                    label={item.label}
+                    disabled={item.disabled}
+                  >
+                    <span>{item.label}</span>
+                    {item.disabled ? <span className="hint">Not in this demo</span> : null}
+                    <SelectItemIndicator>
+                      <CheckIcon />
+                    </SelectItemIndicator>
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <button
+            id="open-fixture"
+            className="button primary"
+            type="button"
+            aria-describedby="origin-note"
+            onClick={onOpen}
+          >
+            Open fixture
+          </button>
+        </div>
       </div>
+
       <output className="result" id="result" htmlFor="open-fixture">
         {message}
       </output>
+
       <div className="viewport">
         {frameUrl ? (
           <iframe title="Browse" src={frameUrl} />

@@ -1,11 +1,12 @@
 // Storage key matches the boot script in app/layout.tsx.
 export const THEME_KEY = "color-scheme";
 
-type Scheme = "light" | "dark";
+export type ThemePreference = "system" | "light" | "dark";
+export type ResolvedScheme = "light" | "dark";
 
 const listeners = new Set<() => void>();
 
-export function readStored(): Scheme | null {
+export function readStored(): "light" | "dark" | null {
   try {
     const value = localStorage.getItem(THEME_KEY);
     if (value === "light" || value === "dark") {
@@ -17,18 +18,30 @@ export function readStored(): Scheme | null {
   }
 }
 
-export function systemScheme(): Scheme {
+export function readPreference(): ThemePreference {
+  return readStored() ?? "system";
+}
+
+export function systemScheme(): ResolvedScheme {
+  if (typeof window === "undefined") {
+    return "light";
+  }
   return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
 }
 
-export function renderedScheme(): Scheme {
+export function renderedScheme(): ResolvedScheme {
   return readStored() ?? systemScheme();
 }
 
-export function applyMeta(content: Scheme | "light dark") {
+export function applyMeta(content: ResolvedScheme | "light dark") {
   const meta = document.querySelector('meta[name="color-scheme"]');
   if (meta) {
     meta.setAttribute("content", content);
+  }
+  if (content === "light" || content === "dark") {
+    document.documentElement.dataset.theme = content;
+  } else {
+    delete document.documentElement.dataset.theme;
   }
 }
 
@@ -52,10 +65,9 @@ export function subscribeTheme(onChange: () => void) {
   };
 }
 
-export function toggleTheme(next: Scheme) {
-  const system = systemScheme();
+export function setThemePreference(next: ThemePreference) {
   try {
-    if (next === system) {
+    if (next === "system") {
       localStorage.removeItem(THEME_KEY);
       applyMeta("light dark");
     } else {
@@ -63,9 +75,14 @@ export function toggleTheme(next: Scheme) {
       applyMeta(next);
     }
   } catch {
-    applyMeta(next);
+    applyMeta(next === "system" ? "light dark" : next);
   }
   for (const listener of listeners) {
     listener();
   }
+}
+
+export function toggleTheme(next?: ResolvedScheme) {
+  const target: ResolvedScheme = next ?? (renderedScheme() === "dark" ? "light" : "dark");
+  setThemePreference(target);
 }

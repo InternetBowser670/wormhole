@@ -7,8 +7,7 @@ import { VERSION } from "@/lib/release";
 
 const links = [
   { href: "/#demo", label: "Demo", path: "" },
-  { href: "/dashboard", label: "Embedder", path: "/dashboard" },
-  { href: "/admin", label: "Admin", path: "/admin" },
+  { href: "/dashboard", label: "Dashboard", path: "/dashboard" },
   { href: "/changelog", label: "Changelog", path: "/changelog" },
 ] as const;
 
@@ -18,30 +17,36 @@ export function SiteHeader() {
   return (
     <header className="site-header">
       <div className="header-bar">
-        <Link className="brand" href="/">
-          <img src="/icon.svg" width="32" height="32" alt="" />
-          Wormhole
-        </Link>
-        <nav className="header-nav" aria-label="Primary">
-          {links.map((link) => {
-            const current = link.path !== "" && pathname === link.path;
-            return (
-              <Link
-                key={link.href}
-                href={link.href}
-                aria-current={current ? "page" : undefined}
-              >
-                {link.label}
-              </Link>
-            );
-          })}
+        <div className="brand-group">
+          <Link className="brand" href="/">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img src="/icon.svg" width="30" height="30" alt="" />
+            <span>Wormhole</span>
+          </Link>
           <Link
-            className="version"
+            className="version-badge"
             href="/changelog"
-            aria-current={pathname === "/changelog" ? "page" : undefined}
+            aria-label={`Version ${VERSION}, view changelog`}
           >
             {VERSION}
           </Link>
+        </div>
+        <nav className="header-nav" aria-label="Primary">
+          <div className="nav-links">
+            {links.map((link) => {
+              const current = link.path !== "" && pathname === link.path;
+              return (
+                <Link
+                  key={link.href}
+                  href={link.href}
+                  className="nav-link"
+                  aria-current={current ? "page" : undefined}
+                >
+                  {link.label}
+                </Link>
+              );
+            })}
+          </div>
           <ThemeToggle />
         </nav>
       </div>

@@ -41,8 +41,8 @@ export function LimitsAccordion() {
           <AccordionItem key={limit.value} value={limit.value}>
             <AccordionHeader>
               <AccordionTrigger>
-                {limit.title}
                 <ChevronIcon />
+                <span>{limit.title}</span>
               </AccordionTrigger>
             </AccordionHeader>
             <AccordionPanel>

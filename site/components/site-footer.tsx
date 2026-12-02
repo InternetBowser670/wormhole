@@ -6,12 +6,12 @@ export function SiteFooter() {
   return (
     <footer className="site-footer">
       <div className="footer-bar">
-        <p>
-          © 2026 InternetBowser. Wormhole {VERSION}.{" "}
-          <a href="https://internetbowser.com">https://internetbowser.com</a>
+        <p className="footer-primary">
+          © 2026 InternetBowser · Wormhole <span className="nums">{VERSION}</span> ·{" "}
+          <a href="https://internetbowser.com">internetbowser.com</a>
         </p>
-        <p>
-          The project is under{" "}
+        <p className="footer-license">
+          Licensed under{" "}
           <a href={LICENSE_URL}>PolyForm Strict 1.0.0</a>. Noncommercial use is
           allowed. Copies, changes, and forks are not.
         </p>

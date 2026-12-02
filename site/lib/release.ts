@@ -1,4 +1,4 @@
-export const VERSION = "0.2.3";
+export const VERSION = "0.2.4";
 
 export const EMBED_SNIPPET =
   '<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />';
@@ -18,6 +18,25 @@ export type Release = {
 };
 
 export const releases: readonly Release[] = [
+  {
+    version: "0.2.4",
+    date: "2026-12-02",
+    displayDate: "2 December 2026",
+    summary:
+      "Refined web design, animated View Transition theme toggle with D hotkey, and restricted admin dashboard visibility.",
+    notes: [
+      {
+        id: "web-design-polish",
+        title: "Web design and animated theme toggle",
+        body: "Refined the landing layout, framed fixture preview, code card, demo viewport, embedder dashboard, changelog timeline, and static server stylesheets under one warm archival visual system. Replaced the header switch with an icon toggle and D keyboard shortcut using a circular View Transition reveal.",
+      },
+      {
+        id: "admin-access-hiding",
+        title: "Hidden admin dashboard",
+        body: "Removed public navigation links to the admin dashboard and gated /admin behind an access-required notice for visitors who are not authorized admins. On the live Wormhole server, admin controls continue to render only for accounts listed in the SQLite admins table.",
+      },
+    ],
+  },
   {
     version: "0.2.3",
     date: "2026-12-02",

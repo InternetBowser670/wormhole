@@ -24,7 +24,7 @@ export function HowTabs() {
   return (
     <section className="section" aria-labelledby="how-title">
       <h2 id="how-title">How a session works</h2>
-      <Tabs defaultValue="embed">
+      <Tabs defaultValue="embed" className="how-tabs">
         <TabsList aria-label="How Wormhole works">
           {steps.map((step) => (
             <TabsTab key={step.value} value={step.value}>
@@ -34,7 +34,7 @@ export function HowTabs() {
           <TabsIndicator />
         </TabsList>
         {steps.map((step) => (
-          <TabsPanel key={step.value} value={step.value}>
+          <TabsPanel key={step.value} value={step.value} className="surface-panel">
             <p>{step.body}</p>
           </TabsPanel>
         ))}

@@ -2,6 +2,10 @@ export function backendOrigin() {
   return (process.env.NEXT_PUBLIC_BACKEND_ORIGIN ?? "").replace(/\/$/, "");
 }
 
+export function canAccessAdminDashboard() {
+  return process.env.WORMHOLE_ADMIN_PREVIEW === "1";
+}
+
 export type FixtureEmbedder = {
   name: string;
   email: string;

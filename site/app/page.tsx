@@ -6,12 +6,23 @@ import { LimitsAccordion } from "@/components/limits-accordion";
 
 export default function HomePage() {
   return (
-    <div className="stack">
-      <Hero />
-      <HowTabs />
-      <LimitsAccordion />
-      <EmbedDialog />
-      <FixtureDemo />
+    <div className="home-flow">
+      <div className="hero-band">
+        <div className="container">
+          <Hero />
+        </div>
+      </div>
+
+      <div className="container home-body">
+        <div className="two-col-band">
+          <HowTabs />
+          <LimitsAccordion />
+        </div>
+        <hr className="section-rule" />
+        <EmbedDialog />
+        <hr className="section-rule" />
+        <FixtureDemo />
+      </div>
     </div>
   );
 }

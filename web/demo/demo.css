@@ -1,20 +1,87 @@
 :root {
   color-scheme: light dark;
+  --bg: #f3ecdf;
+  --bg-raised: #fffaf3;
+  --ink: #1c1612;
+  --muted: #52473d;
+  --line: #d4c8b6;
+  --line-strong: #b7a68f;
+  --accent-fill: #9a3412;
+  --focus: #9a3412;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14110e;
+    --bg-raised: #1c1814;
+    --ink: #f5eee3;
+    --muted: #c5b8a6;
+    --line: #342c25;
+    --line-strong: #53473c;
+    --accent-fill: #e8894f;
+    --focus: #ffb07a;
+  }
+}
+
+* {
+  box-sizing: border-box;
 }
 
 body {
-  margin: 1.5rem;
-  font-family: system-ui, sans-serif;
-  line-height: 1.5;
+  margin: 0;
+  min-block-size: 100dvh;
+  border-block-start: 2px solid var(--accent-fill);
+  background: var(--bg);
+  color: var(--ink);
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.55;
+}
+
+main {
+  max-inline-size: 56rem;
+  margin: 0 auto;
+  padding: 2.5rem 1.5rem 3.5rem;
+}
+
+h1 {
+  margin: 0 0 0.75rem;
+  font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  font-size: clamp(1.9rem, 4vw, 2.6rem);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+}
+
+p {
+  margin: 0 0 1rem;
+  max-inline-size: 64ch;
+  color: var(--muted);
+}
+
+a {
+  color: var(--accent-fill);
+  text-underline-offset: 0.18em;
+}
+
+#browse {
+  margin-block-start: 1.5rem;
 }
 
 #browse iframe {
-  width: 100%;
-  min-block-size: 16rem;
-  border: 1px solid CanvasText;
+  display: block;
+  inline-size: 100%;
+  min-block-size: 20rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 0.75rem;
+  background: var(--bg-raised);
 }
 
 :where(iframe, a):focus-visible {
-  outline: 3px solid CanvasText;
-  outline-offset: 3px;
+  outline: 2.5px solid var(--focus);
+  outline-offset: 2px;
+}
+
+@media (forced-colors: active) {
+  #browse iframe {
+    border: 1px solid CanvasText;
+  }
 }
