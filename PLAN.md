@@ -4,13 +4,14 @@ Agreed in the grill. Implementation starts when you say go.
 
 ## Product
 
-Wormhole is a hosted web proxy. An embedder drops a React component on their site. The component renders an iframe on Wormhole's origin. Inside that frame, a visitor can open an `http` or `https` URL. Wormhole fetches the target, rewrites the document, and serves subresources through the same session.
+Wormhole is a hosted web proxy for the person who runs a site in the shape of CroxyProxy or PeteZah. That operator connects Wormhole to their site. A visitor of the site opens an `http` or `https` URL through it. v1 fetches the target on the C++ server and rewrites the document. v2, the paid product, is a byte tunnel: the operator's page performs TLS to the target, and Wormhole carries the ciphertext.
 
-The embedder pays. They top up a byte balance with x402, then set their own cap and a cap per end user from a Wormhole dashboard. End users do not pay and do not have a Wormhole password.
+The operator pays. Visitors do not pay and do not have a Wormhole password. v1 sends no invoice. The price is in [Pricing](#pricing) and starts with v2.
 
 ## Locked decisions
 
-- The embedder's account is email. x402 is only how they add credit.
+- The paying customer is the site operator. Their account is email. Visitors are not accounts and do not pay.
+- v1 does not charge. v2 bills the price in [Pricing](#pricing). A card pays that invoice. x402 can pay the same invoice.
 - The embedder creates end users through the API. Wormhole stores the users, limits, usage, and cookies, and the dashboard is where those are managed.
 - The embedder's server exchanges an end-user id for a short-lived browse session. The React bundle holds that session and never holds the embedder secret or the top-up key.
 - The iframe is served from Wormhole's origin. v1 fetches and rewrites on the C++ server. The embedder ships no proxy files. The proxied site does not share the embedder's origin.
@@ -22,7 +23,7 @@ The embedder pays. They top up a byte balance with x402, then set their own cap 
 
 ## v1
 
-The hot path is a C++20 server: Boost.Beast and Asio for streaming HTTP, OpenSSL for upstream TLS and for checking the x402 signature. The React dashboard and `<WormholeFrame>` stay TypeScript and call that server. v1 keeps the ledger in-process with SQLite, so a byte decrement is one transaction. More than one server instance waits on a shared database later.
+The hot path is a C++20 server. It speaks HTTP/1.1, keeps the ledger in SQLite, and leaves visitor TLS to a reverse proxy. This binary does not open TLS to upstream sites. The demo page `https://fixture.local/page` is built in and is not dialed. HTTPS upstream fetch is later work. The React dashboard and `<WormholeFrame>` stay TypeScript and call that server. v1 keeps the ledger in-process with SQLite, so a byte decrement is one transaction. More than one server instance waits on a shared database later.
 
 ### Embed
 
@@ -58,6 +59,8 @@ Concurrency: a fetch starts only when remaining bytes are above 0. Actual size i
 
 ### Top-up
 
+v1 does not mount this route. It is the v2 check for the operator invoice in [Pricing](#pricing).
+
 `POST /v1/topup` uses the x402 v2 HTTP transport.
 
 - Unpaid: HTTP 402 and a base64 `PAYMENT-REQUIRED` header. The payload is an x402 v2 `PaymentRequired` with `x402Version: 2` and an `accepts` entry of scheme `exact`, plus `network`, `amount`, `asset`, and `payTo`.
@@ -81,18 +84,44 @@ Google sign-in is a later project of its own. It needs script rewriting, popup a
 
 ## Later
 
-- Script rewriting so `fetch`, `location`, and imports stay inside the proxy.
+- The encrypted byte tunnel in [Encryption](#encryption). This is the v2 transport.
+- Script rewriting in the operator's page, so `fetch`, `location`, and imports stay inside the proxy and the proxied origin stays the operator's domain.
 - WebSockets, then the rest of a normal browser's network surface.
 - Google sign-in and other OAuth popups and redirect flows.
-- Same-origin service worker on the embedder's site, for embedders who need the proxied origin to be theirs.
 - Live chain settlement through a hosted facilitator.
 - The reliability features you said you would detail.
+
+## Encryption
+
+The visitor's connection to the operator's site is ordinary HTTPS. The school or workplace network sees that host and not the target URL.
+
+v1's C++ process fetches the target and rewrites HTML, so that process reads the page. A process that rewrites a document has to read it. v1 is free, and it does not claim otherwise.
+
+v2 hides the page from Wormhole. The operator's page asks Wormhole to open a TCP connection to the target, then speaks TLS to the target itself through that tunnel. Wormhole forwards bytes. It records the destination and the byte count, because those are what the meter bills. It does not read headers, cookies, or the body. The rewriter runs in the operator's browser, on the operator's origin, which is the same split a PeteZah-style site already uses for Ultraviolet or Scramjet and a bare backend. Cookies stay in the visitor's browser.
+
+## Pricing
+
+v1 does not charge. These prices start when the v2 tunnel is what an operator is billed for.
+
+The buyer is the site operator. Their visitors are not billed. The operator's alternative is a small VPS plus a free rewriting engine, which is about $5 a month, so the price sits near that and not near a datacenter-proxy rate of about $0.50 per GB.
+
+| | Trial | Operator, $12 / month |
+|---|---|---|
+| Who | One new operator account | That same account, after the trial |
+| Allowance | 10 minutes, and stop at 40 MB if that comes first | 200 GB included, then $0.03 per GB |
+| Video and audio streams | Off | Inside the allowance |
+| When it ends | Once per account | The month's included 200 GB resets with the invoice |
+
+The trial exists so an operator can judge speed. It is not a free backend for their visitors. A site with real traffic is on the $12 plan. Included traffic at $12 for 200 GB is $0.06 per GB. Overage at $0.03 per GB stays far above bandwidth cost on the $4–$6 host, which is about $1 per terabyte after the host's included transfer.
+
+`bytesPerUnit` in the top-up config is derived from this table. The $12 invoice credits 200 GB. A later top-up credits bytes at $0.03 per GB. v1 leaves the top-up route unmounted.
 
 ## Own deployment
 
 One machine you already pay for, or a new one in the $4–6/month class (1 shared vCPU, 1 GB RAM, about 20 GB disk). The v1 process is one C++ binary and one SQLite file, so that size is the target. A home box is the same shape.
 
-- systemd runs the binary. It restarts on failure. Nothing else is required to serve.
+- Build on that machine with `g++`, `make`, and `libsqlite3-dev`: `make -C server/src/http`. Run `./server/src/http/wormhole --demo --listen 127.0.0.1:8080 --public-origin https://your.host --db /var/lib/wormhole/wormhole.sqlite --web web`. Do not copy a Windows executable onto the server.
+- systemd runs the binary. It restarts on failure. Nothing else is required to serve. Caddy, or the equivalent, terminates Let's Encrypt on one hostname and proxies to `127.0.0.1:8080`.
 - The ledger is the SQLite file on that disk. A backup is a copy of the file. There is no second database service.
 - TLS is a free Let's Encrypt certificate on one hostname. Caddy or the binary itself can terminate it.
 - The demo is two pages beside the binary: a static page and a React page. The same process serves the files. Node is not installed on the machine. The React page loads React in the browser.
@@ -104,7 +133,7 @@ Payment stays a later step. When it arrives, it is a config change on this same 
 ## Build order, once you say go
 
 1. C++ rewriter and URL rules, with tests on fixture HTML and CSS.
-2. C++ proxy handler: session check, budgets, SSRF refusal, cookie jar, rewrite, byte accounting.
+2. C++ proxy handler: session check, budgets, SSRF refusal, cookie jar, rewrite, byte accounting. The listening process is `server/src/http`.
 3. C++ x402 top-up: quote, verify, credit, settle, replay refusal.
 4. C++ embedder auth, user create, and session mint. React dashboard for caps and balance.
 5. `<WormholeFrame>` and an iframe shell that loads a local fixture through the real C++ server.

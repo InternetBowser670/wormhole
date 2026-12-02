@@ -2,7 +2,19 @@
 
 [PLAN.md](PLAN.md) is the product contract. This file is how to implement it. A behavior change updates both files in the same change. [README.md](README.md) stays a short description of the product.
 
-There is no buildable server yet. Do not add install, build, or run steps to the README or to this file until the first compiling target exists. Add those steps in the same change that makes the target compile.
+v1 does not bill. Do not mount `POST /v1/topup` in v1. The operator price and the v2 encrypted tunnel are in [PLAN.md](PLAN.md).
+
+The listening server is `server/src/http`. From the repo root, `make -C server/src/http` builds `server/src/http/wormhole` (`wormhole.exe` on Windows). `make -C server/src/http test` boots that binary against a local fixture. On Windows, put `C:\msys64\ucrt64\bin` on `PATH` so `g++` and `python` are the UCRT64 tools.
+
+Demo preset, from the repo root:
+
+```
+./server/src/http/wormhole --demo --listen 127.0.0.1:8080 --public-origin http://127.0.0.1:8080 --db wormhole.sqlite --web web
+```
+
+`--demo` allowlists only `https://fixture.local/page`, caps one response at 256 KiB, allows one in-flight fetch, and seeds the token `demo` with a 1 MiB balance for ten years. That fixture page is synthesized in the process and is not dialed. A real upstream fetch is HTTP only. An `https` target that is actually connected returns a short error. Visitor TLS belongs on Caddy or another reverse proxy in front of the process. `--public-origin` is the origin visitors use, with no trailing slash. The process prints `listening <host> <port>`.
+
+Without `--demo`, pass at least one `--allow` and one `--session token,user,embedder,bytes`. Do not start with an empty allowlist. `--fixture-upstream http://127.0.0.1:PORT` dials that origin only for an allowlisted visitor URL. The address guard still refuses a visitor URL that names a private address.
 
 ## Order of work
 
@@ -30,7 +42,7 @@ server/src/guard/       Scheme and address checks.
 server/src/session/     Browse tokens, users, embedder secrets.
 server/src/x402/        Header codec, exact-scheme verify, nonce store.
 server/src/store/       SQLite ledger and accounts.
-server/src/http/        Beast/Asio accept loop and upstream client.
+server/src/http/        Accept loop, static files, and the upstream HTTP client.
 server/tests/           Tests linked to those libraries.
 web/embed/              <WormholeFrame>.
 web/frame/              Document loaded inside the iframe.
