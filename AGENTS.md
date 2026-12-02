@@ -1,0 +1,196 @@
+# Development procedures
+
+[PLAN.md](PLAN.md) is the product contract. This file is how to implement it. A behavior change updates both files in the same change. [README.md](README.md) stays a short description of the product.
+
+There is no buildable server yet. Do not add install, build, or run steps to the README or to this file until the first compiling target exists. Add those steps in the same change that makes the target compile.
+
+## Order of work
+
+Build in this order. Start a later step only when the earlier step's tests pass against the code that step ships.
+
+1. C++ rewriter and URL rules, tested on fixture HTML and CSS.
+2. C++ proxy: session check, budgets, address refusal, cookie jar, rewrite, byte accounting.
+3. C++ x402 top-up: quote, verify, credit, settle, replay refusal.
+4. C++ embedder auth, user create, and session mint. Then the React dashboard for caps and balance.
+5. `<WormholeFrame>` and the iframe shell, loading a local fixture through the real server binary.
+6. Two separate launches of that binary, then a browser pass on the fixture page.
+
+Keep the hot path in C++20: accept, budget check, upstream fetch, rewrite, byte count. React calls the server. It does not fetch upstream targets.
+
+## Tree
+
+Create this layout when implementation starts. Put each concern in its own directory so a proxy change does not grow inside the rewriter.
+
+```
+server/src/rewriter/    HTML, CSS, and URL rules. No sockets.
+server/src/proxy/       Request path, redirects, header policy.
+server/src/meter/       Reserve, reconcile, in-flight cap.
+server/src/jar/         Per-user, per-site cookies.
+server/src/guard/       Scheme and address checks.
+server/src/session/     Browse tokens, users, embedder secrets.
+server/src/x402/        Header codec, exact-scheme verify, nonce store.
+server/src/store/       SQLite ledger and accounts.
+server/src/http/        Beast/Asio accept loop and upstream client.
+server/tests/           Tests linked to those libraries.
+web/embed/              <WormholeFrame>.
+web/frame/              Document loaded inside the iframe.
+web/dashboard/          Email login, users, caps, top-up.
+```
+
+The rewriter, meter, guard, jar, and x402 codec are libraries with no listening socket. The HTTP process is the only place that binds a port. Tests of those libraries call the functions. Tests of the proxy start the server binary.
+
+## Rewriter
+
+Call the rewriter with the response body, the content type, the charset, the browse token, and Wormhole's public origin. It returns a body or a pass-through flag. It does not fetch, and it does not read the ledger.
+
+Rewrite these content types after decoding to Unicode:
+
+- `text/html`
+- `application/xhtml+xml`
+- `text/css`
+
+When the charset is missing, use UTF-8. When decoding fails, pass the raw bytes through and still bill those raw bytes.
+
+HTML:
+
+- Rewrite URL attributes: `href`, `src`, `action`, `poster`, `cite`, `data`, `formaction`, `background`, and the URL-bearing attributes of `link`, `img`, `script`, `source`, `video`, `audio`, `iframe`, `embed`, `object`, `form`, `area`, `base`, and `meta`.
+- Parse `srcset` as comma-separated candidates. Rewrite each URL. Leave the descriptors in place.
+- Rewrite `content` on `meta` when `http-equiv` is `refresh`, and rewrite the URL inside a `url=` section.
+- Replace `<base href>` with the proxied form of that URL so later relative URLs resolve through the proxy.
+- Rewrite `url()` and `@import` inside `<style>` blocks with the CSS rules below.
+- Leave the text of `<script>` elements and inline event handlers unchanged.
+
+CSS:
+
+- Rewrite `url()` tokens, with or without quotes, including whitespace inside the parentheses.
+- Rewrite `@import` strings.
+- Leave `data:` URLs unchanged.
+- A relative URL resolves against the target document's URL, then becomes a proxy URL.
+
+Proxy URL shape:
+
+```
+https://<wormhole-origin>/p/<token>/<absolute-target-url>
+```
+
+The target URL is the absolute `http` or `https` URL, including query. Preserve the fragment on the proxy URL. Protocol-relative URLs (`//host/path`) take the target document's scheme.
+
+Leave these URLs unchanged: `data:`, `blob:`, `javascript:`, `mailto:`, and fragment-only links (`#id`).
+
+## Address guard
+
+Run this before every upstream connection, including every redirect target the server is about to hand back to the iframe.
+
+- Allow scheme `http` and `https` only.
+- Resolve the host and test every returned address.
+- Refuse loopback, link-local, private, and unspecified addresses, including `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `0.0.0.0/8`, `::1`, `fc00::/7`, `fe80::/10`, and `::`.
+- Refuse a literal address in those ranges when the URL has no name to resolve.
+- A failure here returns a short error page and does not open a socket to that address.
+
+## Proxy request
+
+A proxied resource is `GET` or `POST` (and the other ordinary methods) at `/p/<token>/<target-url>`.
+
+Handle it in this order:
+
+1. Decode the token. A missing or expired token returns a session error page. Do not fetch.
+2. Load the end user and the embedder. If either remaining byte budget is 0, return HTTP 403 and a short limit page. Do not fetch. Leave HTTP 402 for `POST /v1/topup` only.
+3. Run the address guard on the target.
+4. If this session already has 16 upstream fetches in flight, wait or refuse with a short busy page. The cap is config, default 16. Count a fetch from the moment the upstream socket opens until the body is fully read.
+5. Attach the cookie jar for this end user and this target site. Send only those cookies upstream.
+6. Fetch the target. Set `Host` to the target host. Forward the visitor's method, `Accept`, `Accept-Language`, `Content-Type`, and body. Do not forward the browse token, Wormhole cookies, or any `Authorization` the iframe added.
+7. On a 3xx with `Location`, run the address guard on the new target, rewrite `Location` to a proxy URL, and return that 3xx to the iframe. Do not open the next hop inside the server. The iframe's next request is a new metered fetch.
+8. Store each upstream `Set-Cookie` in the jar. Strip `Set-Cookie` from the response the iframe sees.
+9. For HTML and CSS types, rewrite the body, then write it to the client. For every other type, stream the upstream bytes through.
+10. Bill the sizes defined under Meter, then release the in-flight slot.
+
+Strip hop-by-hop response headers (`Connection`, `Keep-Alive`, `Transfer-Encoding`, `Proxy-Authenticate`, `Proxy-Authorization`, `TE`, `Trailer`, `Upgrade`). Pass through the status code and `Content-Type`.
+
+Cap one response body at a configured maximum. Past the cap, close the upstream and return an error page. Still bill the bytes already read.
+
+## Cookie jar
+
+Key each stored cookie by end-user id and the target host it belongs to. Honor `Domain`, `Path`, `Expires`, `Max-Age`, and `Secure` when choosing which cookies to attach to an upstream request. `Secure` cookies attach only to `https` targets.
+
+The jar survives across browse sessions for that same end user, because usage and login state on the target site belong to the user, not to one iframe token. Delete expired cookies when they are read.
+
+## Meter
+
+Bill two integers, measured on the upstream exchange, before rewrite:
+
+- The upstream request body size.
+- The upstream response body size, as received.
+
+Exclude request lines and headers, so a longer rewritten URL does not change the price.
+
+Apply the same total to the end user's consumed bytes and to the embedder's balance. Do it in one SQLite transaction that floors at 0. The transaction runs after the response finishes.
+
+A fetch may start only when both remaining budgets are above 0 at the start. Several fetches that pass that check together may finish above 0 and drive the stored balance to 0. The in-flight cap bounds how far that can go. The next fetch then hits step 2 and returns 403.
+
+Top-up credit is `amount * bytesPerUnit`. Both numbers come from config. Credit lands in the embedder balance only after verify succeeds and settle succeeds. A failed settle leaves the balance unchanged.
+
+## x402 top-up
+
+`POST /v1/topup` is the only x402 route. Implement the codec and the exact-scheme checks in `server/src/x402/` with no sockets. The HTTP layer maps results onto status codes.
+
+Unpaid request:
+
+- Status 402.
+- Header `PAYMENT-REQUIRED` whose value is base64 of a JSON `PaymentRequired`.
+- `x402Version` is 2.
+- `accepts` has one entry: `scheme` `exact`, plus `network`, `amount`, `asset`, and `payTo`.
+- The body is a short JSON error. It is not a proxied document.
+
+Paid request, header `PAYMENT-SIGNATURE`, base64 of a JSON `PaymentPayload`:
+
+- Reject malformed JSON or a missing signature with HTTP 400.
+- Check that the signature authorizes this quoted `amount` to this `payTo`, on this `network` and `asset`, and that the nonce has not been used.
+- A failed check, a wrong amount, a wrong payee, or a replayed nonce returns HTTP 402 and credits nothing.
+- On success, credit bytes, then settle. If settle fails, roll the credit back and return HTTP 402.
+- On full success, respond 200 with base64 `PAYMENT-RESPONSE` and `"success": true`.
+
+The dev facilitator lives in-process and performs that signature check. A stub that always returns success is a broken facilitator. The default network is `eip155:84532`. Asset, payee, amount, and `bytesPerUnit` are config. A remote facilitator replaces the in-process one through config and uses the same verify-then-credit-then-settle order.
+
+Store the embedder password and the embedder API secret as hashes. The dashboard top-up screen is the only UI that signs a payment. A dev signer exists for local runs so the check can be exercised without a browser wallet. The embed package never imports that signer.
+
+## Accounts and sessions
+
+- Embedder registration and login use email and a password.
+- `POST /v1/users` requires the embedder secret and creates an end user id.
+- `POST /v1/sessions` requires the embedder secret and a user id. It returns the token, the expiry, and `iframeUrl`.
+- A browse token is at least 128 bits from a cryptographic generator, stored hashed, bound to one embedder and one end user, and expires after one hour.
+- The dashboard edits the embedder byte cap and each user's byte cap. Enforcement uses the smaller of the user's remaining cap and the embedder's remaining balance.
+
+## React
+
+`<WormholeFrame>` takes `sessionUrl` and `title` and renders an iframe whose `src` is `sessionUrl`. It does not create users, mint sessions, or attach payment headers.
+
+The iframe document is a shell that navigates to `/p/<token>/<target>` for the URL the visitor enters. The shell is served from Wormhole's origin. Browser-loaded scripts run with `window` and without Node globals (`module`, `require`).
+
+The dashboard is a separate React app. It logs the embedder in, lists users, edits caps, and performs the x402 top-up handshake against `POST /v1/topup`. It reads `PAYMENT-REQUIRED`, sends `PAYMENT-SIGNATURE`, and reads `PAYMENT-RESPONSE`. That handshake lives in one helper imported by the dashboard. Tests for the handshake call that helper.
+
+## Tests
+
+A passing test drives the shipped function or the shipped server binary.
+
+- Rewriter tests feed fixture HTML and CSS and assert the rewritten URLs, including `srcset`, `<base>`, meta refresh, CSS `url()`, and the schemes that stay unchanged.
+- Guard tests cover public names, literal private addresses, and a redirect target that resolves private.
+- Meter tests cover a zero balance refusing the next fetch, an in-flight response that finishes, and two fetches applying one combined decrement.
+- x402 tests generate a signer in the test, accept a valid payload, and reject a bad signature, a wrong amount, a wrong payee, a replayed nonce, and a settle failure. They credit bytes only on the success path.
+- Proxy tests boot the server binary and a local upstream fixture. They assert the fixture body for a funded session, the absence of that body on 403 and on a refused address, and two concurrent sessions receiving only their own fixture.
+- The launch check starts that same binary twice, separately, against the fixture.
+- The frame check loads the real iframe shell, submits the fixture URL, and expects the fixture text in the result region.
+
+Do not reimplement the rewriter, the meter, or the signature check inside a test. Do not replace the server with a handler written in the test.
+
+## Later milestones
+
+v1 leaves these extension points in place. Later work adds implementations behind them and keeps `<WormholeFrame sessionUrl>` stable.
+
+- Transport. v1's implementation is one HTTP fetch per resource. WebSockets and longer-lived streams are new implementations of that interface.
+- Rewrite. v1 implements document and CSS rewriting. Script instrumentation is a new implementation. It is the milestone that makes `fetch`, `location`, and imports stay inside the proxy.
+- Jar and redirects. The per-user jar and the per-hop address check stay the store OAuth redirects use. Google sign-in is its own milestone after script rewriting. It needs popup and redirect handling. Many Google pages refuse to render inside an iframe, so that milestone includes a documented fallback when the target sends `X-Frame-Options` or `frame-ancestors` that block Wormhole's origin.
+
+Write new proxy code in this repo. Do not vendor Scramjet or other Mercury Workshop proxy code.
+
+When a milestone starts, add its procedure here before writing the code, and add the behavior to [PLAN.md](PLAN.md).
