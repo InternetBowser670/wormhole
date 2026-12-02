@@ -105,3 +105,24 @@ export function CopyIcon() {
     </svg>
   );
 }
+
+export function RefreshIcon({ spinning = false }: { spinning?: boolean }) {
+  return (
+    <svg
+      className={spinning ? "icon icon-spin" : "icon"}
+      viewBox="0 0 16 16"
+      width="15"
+      height="15"
+      aria-hidden="true"
+    >
+      <path
+        d="M13.25 8a5.25 5.25 0 1 1-1.2-3.35M13.25 2.75v2.4h-2.4"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}

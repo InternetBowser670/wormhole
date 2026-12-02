@@ -19,7 +19,7 @@ endif
 
 all: wormhole$(EXE)
 
-wormhole$(EXE): $(SRCS)
+wormhole$(EXE): $(SRCS) version.hpp
 	$(CXX) $(CXXFLAGS) -o $@ $(SRCS) $(LDLIBS)
 
 test: wormhole$(EXE)

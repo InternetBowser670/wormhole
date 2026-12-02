@@ -1,4 +1,4 @@
-export const VERSION = "0.2.5";
+export const VERSION = "0.2.7";
 
 export const EMBED_SNIPPET =
   '<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />';
@@ -18,6 +18,44 @@ export type Release = {
 };
 
 export const releases: readonly Release[] = [
+  {
+    version: "0.2.7",
+    date: "2026-12-02",
+    displayDate: "2 December 2026",
+    summary:
+      "Refined the demo UI and built-in fixture CSS, and fixed the address refused error when following the fixture link or normalized proxy URLs.",
+    notes: [
+      {
+        id: "demo-fixture-next-and-css",
+        title: "Built-in fixture stylesheet and follow-up page",
+        body: "The built-in demo fixture now synthesizes https://fixture.local/page, its follow-up page https://fixture.local/next, and its stylesheet https://fixture.local/style.css in-process so clicking the rewritten next link navigates cleanly instead of returning address refused. Proxy target parsing also restores a reverse-proxy-collapsed scheme slash (https:/ -> https://), and proxy status pages now render with matching light/dark CSS.",
+      },
+      {
+        id: "demo-chrome-polish",
+        title: "Framed demo viewport and controls",
+        body: "Updated the website demo section, static demo, React demo, and iframe shell with a framed browser bezel, live proxy path and status bar, reload/clear controls, and improved responsive styling.",
+      },
+    ],
+  },
+  {
+    version: "0.2.6",
+    date: "2026-12-02",
+    displayDate: "2 December 2026",
+    summary:
+      "Added a live API status page on the website and a /status JSON endpoint on the C++ server.",
+    notes: [
+      {
+        id: "api-status-endpoint",
+        title: "API /status endpoint",
+        body: "The C++ server now responds to GET and HEAD /status with JSON { ok: true, version } plus Cache-Control: no-store and Access-Control-Allow-Origin: *.",
+      },
+      {
+        id: "site-status-page",
+        title: "Website status page",
+        body: "Added /status to the Next.js website and navigation to show live API reachability, response time, and reported server version alongside the website version, with a refresh check and graceful fallback for earlier server builds.",
+      },
+    ],
+  },
   {
     version: "0.2.5",
     date: "2026-12-02",

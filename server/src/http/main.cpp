@@ -1,5 +1,6 @@
 #include "oauth_http.hpp"
 #include "upstream.hpp"
+#include "version.hpp"
 
 #include "auth/auth.hpp"
 #include "jar/jar.hpp"
@@ -237,11 +238,15 @@ Options parse_args(int argc, char** argv) {
   if (options.demo) {
     if (!options.max_body_set) options.max_body = 262144;
     if (!options.inflight_set) options.inflight = 1;
-    bool listed = false;
-    for (const std::string& rule : options.allow) {
-      if (rule == "https://fixture.local/page") listed = true;
-    }
-    if (!listed) options.allow.emplace_back("https://fixture.local/page");
+    auto ensure_allow = [&](const std::string& target) {
+      for (const std::string& rule : options.allow) {
+        if (rule == target) return;
+      }
+      options.allow.push_back(target);
+    };
+    ensure_allow("https://fixture.local/page");
+    ensure_allow("https://fixture.local/next");
+    ensure_allow("https://fixture.local/style.css");
     options.sessions.push_back(Options::Seed{"demo", "demo-user", "demo-embedder", 1048576, 1048576});
   }
   while (!options.public_origin.empty() && options.public_origin.back() == '/') options.public_origin.pop_back();
@@ -1231,6 +1236,14 @@ void serve_client(Socket raw, proxy::Service& service, const std::filesystem::pa
 
   if (!read_method) {
     write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+    return;
+  }
+  if (path == "/status") {
+    proxy::Headers extra;
+    extra.push_back({"Cache-Control", "no-store"});
+    extra.push_back({"Access-Control-Allow-Origin", "*"});
+    const std::string body = "{\"ok\":true,\"version\":" + js_quote(k_version) + "}\n";
+    write_http(client.socket, 200, "application/json; charset=utf-8", extra, body, head);
     return;
   }
   if (path == "/backend.js") {

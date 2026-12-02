@@ -1,6 +1,8 @@
 """Boot the wormhole binary. This file does not reimplement the server."""
 
+import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -50,6 +52,22 @@ def fetch(url):
             return response.status, response.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
+
+
+def fetch_detailed(url, method="GET"):
+    request = urllib.request.Request(url, method=method)
+    try:
+        with OPENER.open(request, timeout=8) as response:
+            return response.status, response.headers, response.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.headers, exc.read()
+
+
+def release_version():
+    release_ts = (ROOT / "site" / "lib" / "release.ts").read_text(encoding="utf-8")
+    match = re.search(r'export const VERSION = "([^"]+)";', release_ts)
+    expect(match is not None, "could not read VERSION from site/lib/release.ts")
+    return match.group(1)
 
 
 def start_fixture():
@@ -121,11 +139,35 @@ def test_builtin(binary):
             expect(status == 200, "builtin status %s" % status)
             expect(b"fixture-ok" in body, "builtin body missing fixture-ok")
             expect(b"/p/demo/https://fixture.local/next" in body, "builtin link was not rewritten")
+            expect(b"/p/demo/https://fixture.local/style.css" in body, "builtin stylesheet was not rewritten")
+            next_status, next_body = fetch("http://%s:%d/p/demo/https://fixture.local/next" % (host, port))
+            expect(next_status == 200, "builtin next status %s" % next_status)
+            expect(b"fixture-next" in next_body, "builtin next body missing fixture-next")
+            expect(b"/p/demo/https://fixture.local/page" in next_body, "builtin back link was not rewritten")
+            css_status, css_headers, css_body = fetch_detailed("http://%s:%d/p/demo/https://fixture.local/style.css" % (host, port))
+            expect(css_status == 200 and "text/css" in css_headers.get("Content-Type", "") and b"--accent" in css_body, "builtin style status %s" % css_status)
+            slash_status, slash_body = fetch("http://%s:%d/p/demo/https:/fixture.local/page" % (host, port))
+            expect(slash_status == 200 and b"fixture-ok" in slash_body, "collapsed slash status %s" % slash_status)
+            other_status, other_body = fetch("http://%s:%d/p/demo/https://fixture.local/other" % (host, port))
+            expect(other_status == 403 and b"fixture-ok" not in other_body, "other fixture path status %s" % other_status)
             js_status, js_body = fetch("http://%s:%d/backend.js" % (host, port))
             expect(js_status == 200, "backend.js status %s" % js_status)
             origin = ("http://%s:%d" % (host, port)).encode("utf-8")
             expect(origin in js_body, "backend.js did not publish the bound origin")
             expect(b":0" not in js_body, "backend.js kept port 0")
+            st_status, st_headers, st_body = fetch_detailed("http://%s:%d/status" % (host, port))
+            expect(st_status == 200, "status endpoint returned %s" % st_status)
+            expect("application/json" in st_headers.get("Content-Type", ""), "status content-type %r" % st_headers.get("Content-Type"))
+            expect(st_headers.get("Cache-Control") == "no-store", "status cache-control %r" % st_headers.get("Cache-Control"))
+            expect(st_headers.get("Access-Control-Allow-Origin") == "*", "status cors %r" % st_headers.get("Access-Control-Allow-Origin"))
+            payload = json.loads(st_body.decode("utf-8"))
+            expected_version = release_version()
+            expect(payload.get("ok") is True, "status ok was %r" % payload)
+            expect(payload.get("version") == expected_version, "status version %r != %r" % (payload.get("version"), expected_version))
+            head_status, _, head_body = fetch_detailed("http://%s:%d/status" % (host, port), method="HEAD")
+            expect(head_status == 200 and head_body == b"", "HEAD /status got %s %r" % (head_status, head_body))
+            post_status, _, _ = fetch_detailed("http://%s:%d/status" % (host, port), method="POST")
+            expect(post_status == 405, "POST /status got %s" % post_status)
         finally:
             stop_process(proc)
         proc, host, port = start_server(binary, base_args(db_path, ["--demo"]))

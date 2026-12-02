@@ -2,7 +2,7 @@
 
 [PLAN.md](PLAN.md) is the product contract. This file is how to implement it. A behavior change updates both files in the same change. [README.md](README.md) stays a short description of the product.
 
-A shipped change increments the version in the changelog. Bump `VERSION` in [site/lib/release.ts](site/lib/release.ts) and add that version at the top of `releases`.
+A shipped change increments the version in the changelog. Bump `VERSION` in [site/lib/release.ts](site/lib/release.ts), add that version at the top of `releases`, and keep `k_version` in [server/src/http/version.hpp](server/src/http/version.hpp) in sync.
 
 v1 does not bill. Do not mount `POST /v1/topup` in v1. The operator price and the v2 encrypted tunnel are in [PLAN.md](PLAN.md).
 
@@ -14,7 +14,7 @@ Demo preset, from the repo root:
 ./server/src/http/wormhole --demo --listen 127.0.0.1:8080 --public-origin http://127.0.0.1:8080 --db wormhole.sqlite --web web
 ```
 
-`--demo` allowlists only `https://fixture.local/page`, caps one response at 256 KiB, allows one in-flight fetch, and seeds the token `demo` with a 1 MiB balance for ten years. That fixture page is synthesized in the process and is not dialed. A real upstream fetch is HTTP only. An `https` target that is actually connected returns a short error. Visitor TLS belongs on Caddy or another reverse proxy in front of the process. `--public-origin` is the origin visitors use, with no trailing slash. The process prints `listening <host> <port>`.
+`--demo` allowlists only the built-in fixture (`https://fixture.local/page`, its follow-up `https://fixture.local/next`, and its stylesheet `https://fixture.local/style.css`), caps one response at 256 KiB, allows one in-flight fetch, and seeds the token `demo` with a 1 MiB balance for ten years. Those fixture resources are synthesized in the process and are not dialed. Proxy target parsing restores a single reverse-proxy-collapsed scheme slash (`https:/` to `https://`, `http:/` to `http://`) before running the scheme and address guard. A real upstream fetch is HTTP only. An `https` target that is actually connected returns a short error. Visitor TLS belongs on Caddy or another reverse proxy in front of the process. `--public-origin` is the origin visitors use, with no trailing slash. The process prints `listening <host> <port>`.
 
 Without `--demo`, pass at least one `--allow` and one `--session token,user,embedder,userBytes[,embedderBytes]`. Four fields keep today's behavior (both balances equal). An optional fifth field is the embedder balance when it must differ from the user's remaining bytes. Do not start with an empty allowlist. `--fixture-upstream http://127.0.0.1:PORT` dials that origin only for an allowlisted visitor URL. The address guard still refuses a visitor URL that names a private address.
 
@@ -54,6 +54,7 @@ web/frame/              Document loaded inside the iframe.
 web/dashboard/          Google sign-in, synced identity, admin account directory.
 site/app/dashboard/     Embedder dashboard fixture on the Next.js site.
 site/app/admin/         Admin dashboard fixture on the Next.js site.
+site/app/status/        Live API reachability and version status page on the Next.js site.
 ```
 
 The rewriter, meter, guard, jar, and x402 codec are libraries with no listening socket. The HTTP process is the only place that binds a port. Tests of those libraries call the functions. Tests of the proxy start the server binary.
@@ -188,7 +189,7 @@ Store the embedder API secret as a hash. There is no embedder password. The dash
 
 The iframe document is a shell that navigates to `/p/<token>/<target>` for the URL the visitor enters. The shell is served from Wormhole's origin. Browser-loaded scripts run with `window` and without Node globals (`module`, `require`).
 
-The dashboard is static HTML, CSS, and JS served by the C++ process at `/dashboard/`. Production does not run Node. It is not a separate React app and not a second database. The Next.js site shows the embedder dashboard at `/dashboard` with fixture rows. Public navigation hides the admin dashboard, and `/admin` renders an access-required notice unless `WORMHOLE_ADMIN_PREVIEW=1` is set on the server; those pages do not write the SQLite ledger. Embedders sign in with Google. A saved admin sees the admin list, every saved embedder, and every end user, can grant or revoke admin, can grant or revoke unlimited embed from that list, and can set a stored end user's remaining bytes. Other embedders do not see the directory. Creating end users, minting browse sessions, editing an embedder's balance, and the x402 top-up handshake against `POST /v1/topup` stay later. That handshake reads `PAYMENT-REQUIRED`, sends `PAYMENT-SIGNATURE`, and reads `PAYMENT-RESPONSE`. It lives in one helper. Tests for the handshake call that helper.
+The dashboard is static HTML, CSS, and JS served by the C++ process at `/dashboard/`. Production does not run Node. It is not a separate React app and not a second database. The C++ server also exposes `GET /status` (and `HEAD /status`) returning `{"ok":true,"version":"<version>"}` with `Cache-Control: no-store` and `Access-Control-Allow-Origin: *`. The Next.js site shows the embedder dashboard at `/dashboard` with fixture rows and a live API status page at `/status` backed by `GET /api/status` (probing `/status`, with a `/backend.js` reachability fallback when an older binary is deployed). Public navigation hides the admin dashboard, and `/admin` renders an access-required notice unless `WORMHOLE_ADMIN_PREVIEW=1` is set on the server; those pages do not write the SQLite ledger. Embedders sign in with Google. A saved admin sees the admin list, every saved embedder, and every end user, can grant or revoke admin, can grant or revoke unlimited embed from that list, and can set a stored end user's remaining bytes. Other embedders do not see the directory. Creating end users, minting browse sessions, editing an embedder's balance, and the x402 top-up handshake against `POST /v1/topup` stay later. That handshake reads `PAYMENT-REQUIRED`, sends `PAYMENT-SIGNATURE`, and reads `PAYMENT-RESPONSE`. It lives in one helper. Tests for the handshake call that helper.
 
 ## Tests
 

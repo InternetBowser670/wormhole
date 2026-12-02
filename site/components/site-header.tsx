@@ -8,6 +8,7 @@ import { VERSION } from "@/lib/release";
 const links = [
   { href: "/#demo", label: "Demo", path: "" },
   { href: "/dashboard", label: "Dashboard", path: "/dashboard" },
+  { href: "/status", label: "Status", path: "/status" },
   { href: "/changelog", label: "Changelog", path: "/changelog" },
 ] as const;
 

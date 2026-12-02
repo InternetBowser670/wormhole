@@ -9,8 +9,9 @@
 </head>
 <body>
   <main>
+    <p class="eyebrow">Demo shell</p>
     <h1>Browse</h1>
-    <p>The fixture is the only target.</p>
+    <p>The fixture is the only target. Opening it loads the rewritten document and stylesheet through Wormhole.</p>
     <article class="soon" id="soon" hidden>
       <header>
         <p class="soon-mark">Coming soon</p>
@@ -18,7 +19,10 @@
       </header>
       <p>This page does not call a server yet. Open fixture stays here until the proxy is public.</p>
     </article>
-    <button type="button" id="open-fixture">Open fixture</button>
+    <div class="actions">
+      <button type="button" id="open-fixture">Open fixture</button>
+      <code>https://fixture.local/page</code>
+    </div>
     <output id="result" for="open-fixture"></output>
   </main>
   <script type="module" src="frame.js"></script>

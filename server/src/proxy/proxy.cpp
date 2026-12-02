@@ -46,9 +46,26 @@ std::string html_escape(std::string_view text) {
 Response page(int status, std::string_view text) {
   Response response;
   response.status = status;
-  response.body = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Wormhole</title></head><body><p>";
+  response.body =
+      "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+      "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+      "<meta name=\"color-scheme\" content=\"light dark\">"
+      "<title>Wormhole</title>"
+      "<style>"
+      ":root{color-scheme:light dark;--bg:#f3ecdf;--card:#fffaf3;--ink:#1c1612;--muted:#52473d;--line:#d4c8b6;--accent:#9a3412;--tint:#f7e6da}"
+      "@media(prefers-color-scheme:dark){:root{--bg:#14110e;--card:#1c1814;--ink:#f5eee3;--muted:#c5b8a6;--line:#342c25;--accent:#e8894f;--tint:#261b14}}"
+      "*{box-sizing:border-box}"
+      "body{margin:0;min-block-size:100dvh;display:grid;place-items:center;padding:1.5rem;background:var(--bg);color:var(--ink);font:1rem/1.55 system-ui,-apple-system,\"Segoe UI\",sans-serif;-webkit-font-smoothing:antialiased}"
+      "main{inline-size:min(100%,30rem);padding:1.5rem 1.75rem;border:1px solid var(--line);border-radius:.75rem;background:var(--card)}"
+      ".code{display:inline-block;margin:0 0 .65rem;padding:.15rem .55rem;border-radius:999px;background:var(--tint);color:var(--accent);font:700 .76rem/1.3 ui-monospace,monospace;letter-spacing:.06em}"
+      "h1{margin:0 0 .45rem;font:600 1.4rem/1.2 \"Iowan Old Style\",Palatino,Georgia,serif;letter-spacing:-.02em}"
+      "p{margin:0;color:var(--muted)}"
+      "</style></head><body><main>"
+      "<span class=\"code\">HTTP " +
+      std::to_string(status) +
+      "</span><h1>Wormhole</h1><p>";
   response.body += html_escape(text);
-  response.body += "</p></body></html>";
+  response.body += "</p></main></body></html>";
   return response;
 }
 
@@ -64,6 +81,15 @@ std::string without_fragment(std::string_view url) {
   const auto hash = url.find('#');
   if (hash == std::string_view::npos) return std::string(url);
   return std::string(url.substr(0, hash));
+}
+
+void restore_scheme_slash(std::string& url) {
+  const std::string lower = lower_copy(url);
+  if (lower.rfind("https:/", 0) == 0 && url.size() > 7 && url[7] != '/') {
+    url.insert(7, 1, '/');
+  } else if (lower.rfind("http:/", 0) == 0 && url.size() > 6 && url[6] != '/') {
+    url.insert(6, 1, '/');
+  }
 }
 
 bool http_scheme(std::string_view url) {
@@ -166,8 +192,59 @@ std::string resolve_location(std::string_view base, std::string_view location) {
 }
 
 const char k_builtin_fixture[] =
-    "<!DOCTYPE html><html lang=\"en\"><head><title>Fixture</title></head>"
-    "<body><p>fixture-ok</p><a href=\"/next\">next</a></body></html>";
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"color-scheme\" content=\"light dark\">"
+    "<title>Fixture</title><link rel=\"stylesheet\" href=\"/style.css\"></head>"
+    "<body><main class=\"c\"><p class=\"k\">fixture-ok</p><h1>Fixture page</h1>"
+    "<p>Served through Wormhole with rewritten links and styles.</p>"
+    "<div class=\"r\"><a class=\"b\" href=\"/next\">Next page &rarr;</a>"
+    "<code>fixture.local/page</code></div></main></body></html>";
+
+const char k_builtin_next[] =
+    "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+    "<meta name=\"color-scheme\" content=\"light dark\">"
+    "<title>Fixture &middot; Next</title><link rel=\"stylesheet\" href=\"/style.css\"></head>"
+    "<body><main class=\"c\"><p class=\"k\">fixture-next</p><h1>Rewritten navigation</h1>"
+    "<p>You followed a relative link rewritten by Wormhole without leaving the proxy.</p>"
+    "<div class=\"r\"><a class=\"b\" href=\"/page\">&larr; Back to fixture</a>"
+    "<code>fixture.local/next</code></div></main></body></html>";
+
+const char k_builtin_style[] =
+    ":root{color-scheme:light dark;--bg:#f3ecdf;--card:#fffaf3;--sunken:#eae1d1;"
+    "--ink:#1c1612;--muted:#52473d;--line:#d4c8b6;--line-s:#b7a68f;--grid:#e6dccb;"
+    "--accent:#9a3412;--accent-h:#7f2a0e;--accent-ink:#fff7ed;--tint:#f7e6da;--focus:#9a3412;"
+    "--shadow:0 14px 32px -18px rgba(42,33,24,.28),0 2px 6px -2px rgba(42,33,24,.08)}"
+    "@media(prefers-color-scheme:dark){:root{--bg:#14110e;--card:#1c1814;--sunken:#0e0c0a;"
+    "--ink:#f5eee3;--muted:#c5b8a6;--line:#342c25;--line-s:#53473c;--grid:#221d18;"
+    "--accent:#e8894f;--accent-h:#f39d66;--accent-ink:#19100a;--tint:#261b14;--focus:#ffb07a;"
+    "--shadow:0 18px 36px -18px rgba(0,0,0,.65),0 2px 8px -2px rgba(0,0,0,.35)}}"
+    "*{box-sizing:border-box}"
+    "body{margin:0;min-block-size:100dvh;display:grid;place-items:center;padding:1.75rem 1.5rem;"
+    "background-color:var(--bg);"
+    "background-image:linear-gradient(to right,var(--grid) 1px,transparent 1px),"
+    "linear-gradient(to bottom,var(--grid) 1px,transparent 1px);"
+    "background-size:2rem 2rem;color:var(--ink);"
+    "font:1rem/1.55 system-ui,-apple-system,\"Segoe UI\",sans-serif;-webkit-font-smoothing:antialiased}"
+    ".c{inline-size:min(100%,34rem);padding:1.65rem 1.85rem;border:1px solid var(--line-s);"
+    "border-radius:.85rem;background:var(--card);box-shadow:var(--shadow)}"
+    ".k{display:inline-flex;align-items:center;margin:0 0 .85rem;padding:.2rem .65rem;"
+    "border:1px solid color-mix(in oklab,var(--accent) 42%,var(--line));border-radius:999px;"
+    "background:var(--tint);color:var(--accent);"
+    "font:700 .74rem/1.2 ui-monospace,\"Cascadia Code\",monospace;letter-spacing:.08em;text-transform:uppercase}"
+    "h1{margin:0 0 .6rem;font:600 clamp(1.45rem,3.5vw,1.9rem)/1.15 \"Iowan Old Style\",Palatino,Georgia,serif;"
+    "letter-spacing:-.02em;color:var(--ink)}"
+    ".c>p:not(.k){margin:0 0 1.25rem;color:var(--muted);max-inline-size:52ch}"
+    ".r{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.75rem 1rem;"
+    "padding-block-start:1rem;border-block-start:1px solid var(--line)}"
+    ".b{display:inline-flex;align-items:center;justify-content:center;min-block-size:2.4rem;"
+    "padding:.4rem 1.05rem;border:1px solid var(--accent);border-radius:999px;"
+    "background:var(--accent);color:var(--accent-ink);font-size:.9rem;font-weight:600;"
+    "text-decoration:none;transition:background-color .14s ease,border-color .14s ease}"
+    ".b:hover{background:var(--accent-h);border-color:var(--accent-h)}"
+    ".b:focus-visible{outline:2.5px solid var(--focus);outline-offset:2px}"
+    "code{padding:.25rem .6rem;border:1px solid var(--line);border-radius:.45rem;"
+    "background:var(--sunken);color:var(--muted);font:.8rem/1.3 ui-monospace,\"Cascadia Code\",monospace}"
+    "@media(forced-colors:active){.c,.k,.b,code{border:1px solid CanvasText}}";
 
 }  // namespace
 
@@ -189,7 +266,8 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     return page(400, "The proxy URL is missing a target.");
   }
   const std::string token(rest.substr(0, slash));
-  const std::string target(rest.substr(slash + 1));
+  std::string target(rest.substr(slash + 1));
+  restore_scheme_slash(target);
   if (!http_scheme(target)) {
     return page(403, "address refused");
   }
@@ -211,11 +289,17 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     if (!meter::may_start(budgets)) return page(403, "byte limit");
   }
 
+  const std::string bare_target = without_fragment(target);
   const bool operator_upstream = allowed(settings_, target) && !settings_.fixture_upstream.empty();
-  const bool builtin = allowed(settings_, target) && settings_.fixture_upstream.empty() &&
-                       without_fragment(target) == "https://fixture.local/page";
+  const bool builtin_page =
+      allowed(settings_, target) && settings_.fixture_upstream.empty() && bare_target == "https://fixture.local/page";
+  const bool builtin_next =
+      allowed(settings_, target) && settings_.fixture_upstream.empty() && bare_target == "https://fixture.local/next";
+  const bool builtin_style = allowed(settings_, target) && settings_.fixture_upstream.empty() &&
+                             bare_target == "https://fixture.local/style.css";
+  const bool builtin = builtin_page || builtin_next || builtin_style;
   if (!operator_upstream && !builtin) {
-    if (guard::check_url(without_fragment(target), resolver_) != guard::Verdict::allow) {
+    if (guard::check_url(bare_target, resolver_) != guard::Verdict::allow) {
       return page(403, "address refused");
     }
     if (!allowed(settings_, target)) return page(403, "not allowed");
@@ -230,15 +314,20 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   std::string cookie;
   {
     std::lock_guard lock(mu_);
-    cookie = jar_.cookie_header(user, without_fragment(target), std::chrono::system_clock::now());
+    cookie = jar_.cookie_header(user, bare_target, std::chrono::system_clock::now());
   }
 
   UpstreamReply upstream;
-  std::string document_url = without_fragment(target);
+  std::string document_url = bare_target;
   if (builtin) {
     upstream.status = 200;
-    upstream.headers.push_back({"Content-Type", "text/html; charset=utf-8"});
-    upstream.body = k_builtin_fixture;
+    if (builtin_style) {
+      upstream.headers.push_back({"Content-Type", "text/css; charset=utf-8"});
+      upstream.body = k_builtin_style;
+    } else {
+      upstream.headers.push_back({"Content-Type", "text/html; charset=utf-8"});
+      upstream.body = builtin_next ? k_builtin_next : k_builtin_fixture;
+    }
     upstream.bytes_read = static_cast<std::int64_t>(upstream.body.size());
   } else {
     UrlParts target_parts;

@@ -9,10 +9,27 @@
 </head>
 <body>
   <main>
-    <h1>Wormhole</h1>
-    <p>The embedder pays, and this demo does not take payment. Opening the fixture calls the deployed server, and only for the local fixture.</p>
-    <p><a href="../react/index.html">React demo</a></p>
-    <div id="browse"></div>
+    <header class="page-head">
+      <div>
+        <p class="eyebrow">Static embed</p>
+        <h1>Wormhole</h1>
+        <p>The embedder pays, and this demo does not take payment. Opening the fixture calls the deployed server, and only for the local fixture.</p>
+      </div>
+      <a class="nav-pill" href="../react/index.html">React demo</a>
+    </header>
+    <div class="frame-mat">
+      <div class="frame-bezel">
+        <div class="frame-bar" aria-hidden="true">
+          <span class="frame-dots">
+            <span class="dot dot-accent"></span>
+            <span class="dot dot-warm"></span>
+            <span class="dot dot-stone"></span>
+          </span>
+          <span class="frame-url">https://fixture.local/page</span>
+        </div>
+        <div id="browse"></div>
+      </div>
+    </div>
   </main>
   <script type="module">
     import { mountFrame } from "../embed/wormhole-frame.js";
