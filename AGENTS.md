@@ -2,6 +2,8 @@
 
 [PLAN.md](PLAN.md) is the product contract. This file is how to implement it. A behavior change updates both files in the same change. [README.md](README.md) stays a short description of the product.
 
+A shipped change increments the version in the changelog. Bump `VERSION` in [site/lib/release.ts](site/lib/release.ts) and add that version at the top of `releases`.
+
 v1 does not bill. Do not mount `POST /v1/topup` in v1. The operator price and the v2 encrypted tunnel are in [PLAN.md](PLAN.md).
 
 The listening server is `server/src/http`. From the repo root, `make -C server/src/http` builds `server/src/http/wormhole` (`wormhole.exe` on Windows). `make -C server/src/http test` boots that binary against a local fixture. On Windows, put `C:\msys64\ucrt64\bin` on `PATH` so `g++` and `python` are the UCRT64 tools.
