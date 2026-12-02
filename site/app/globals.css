@@ -298,6 +298,10 @@
     gap: 0.75rem;
   }
 
+  .hero-copy > .actions {
+    margin-block-start: 1lh;
+  }
+
   .button,
   [data-slot="dialog-trigger"],
   [data-slot="dialog-close"] {
