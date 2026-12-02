@@ -12,8 +12,9 @@ export function Hero() {
         </p>
         <p className="aside">
           The embedder is who pays. End users do not pay and do not get a
-          password. Payment is not in this release. Embedder dashboard
-          sign-in is Google.
+          password. Payment is not in this release.{" "}
+          <Link href="/dashboard">Embedder dashboard</Link> sign-in is Google.
+          A saved admin uses the <Link href="/admin">admin dashboard</Link>.
         </p>
         <div className="actions">
           <Link className="button primary" href="#demo">

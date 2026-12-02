@@ -1,4 +1,4 @@
-export const VERSION = "0.2.2";
+export const VERSION = "0.2.3";
 
 export const EMBED_SNIPPET =
   '<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />';
@@ -18,6 +18,19 @@ export type Release = {
 };
 
 export const releases: readonly Release[] = [
+  {
+    version: "0.2.3",
+    date: "2026-12-02",
+    displayDate: "2 December 2026",
+    summary: "The embedder dashboard and the admin dashboard are on this site.",
+    notes: [
+      {
+        id: "site-dashboards",
+        title: "Dashboards on the site",
+        body: "The site shows the embedder dashboard and the admin dashboard. The embedder page is Google sign-in and the stored identity. The admin page lists admins, embedder accounts, and end users, and includes grant, revoke, and remaining-bytes controls. The rows are a fixture. The live ledger stays the SQLite file on the Wormhole server. This site does not write it.",
+      },
+    ],
+  },
   {
     version: "0.2.2",
     date: "2026-12-02",

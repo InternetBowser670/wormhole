@@ -52,6 +52,8 @@ server/tests/           Tests linked to those libraries.
 web/embed/              <WormholeFrame>.
 web/frame/              Document loaded inside the iframe.
 web/dashboard/          Google sign-in, synced identity, admin account directory.
+site/app/dashboard/     Embedder dashboard fixture on the Next.js site.
+site/app/admin/         Admin dashboard fixture on the Next.js site.
 ```
 
 The rewriter, meter, guard, jar, and x402 codec are libraries with no listening socket. The HTTP process is the only place that binds a port. Tests of those libraries call the functions. Tests of the proxy start the server binary.
@@ -186,7 +188,7 @@ Store the embedder API secret as a hash. There is no embedder password. The dash
 
 The iframe document is a shell that navigates to `/p/<token>/<target>` for the URL the visitor enters. The shell is served from Wormhole's origin. Browser-loaded scripts run with `window` and without Node globals (`module`, `require`).
 
-The dashboard is static HTML, CSS, and JS served by the C++ process at `/dashboard/`. Production does not run Node. It is not a separate React app and not a second database. Embedders sign in with Google. A saved admin sees the admin list, every saved embedder, and every end user, can grant or revoke admin, can grant or revoke unlimited embed from that list, and can set a stored end user's remaining bytes. Other embedders do not see the directory. Creating end users, minting browse sessions, editing an embedder's balance, and the x402 top-up handshake against `POST /v1/topup` stay later. That handshake reads `PAYMENT-REQUIRED`, sends `PAYMENT-SIGNATURE`, and reads `PAYMENT-RESPONSE`. It lives in one helper. Tests for the handshake call that helper.
+The dashboard is static HTML, CSS, and JS served by the C++ process at `/dashboard/`. Production does not run Node. It is not a separate React app and not a second database. The Next.js site shows the embedder dashboard at `/dashboard` and the admin dashboard at `/admin`. Those rows are a fixture and those pages do not write the SQLite ledger. Embedders sign in with Google. A saved admin sees the admin list, every saved embedder, and every end user, can grant or revoke admin, can grant or revoke unlimited embed from that list, and can set a stored end user's remaining bytes. Other embedders do not see the directory. Creating end users, minting browse sessions, editing an embedder's balance, and the x402 top-up handshake against `POST /v1/topup` stay later. That handshake reads `PAYMENT-REQUIRED`, sends `PAYMENT-SIGNATURE`, and reads `PAYMENT-RESPONSE`. It lives in one helper. Tests for the handshake call that helper.
 
 ## Tests
 

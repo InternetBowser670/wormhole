@@ -15,7 +15,7 @@ The paying customer is the person who runs the site. Their visitors do not pay, 
 
 ## v1
 
-The server is C++. It is the proxy, the HTML and CSS rewriter, the cookie jar, the byte meter, sessions, and the x402 top-up check. The embed component is React and calls that server. The dashboard is static HTML, CSS, and JS served by that process at `/dashboard/`. It is not a separate React app and not a second database. Embedders sign in with Google. Admin is a row in that SQLite file, not a process flag. A saved admin sees the admin list, the saved embedder accounts, and end users, and can grant admin, grant unlimited embed, and set an end user's remaining bytes.
+The server is C++. It is the proxy, the HTML and CSS rewriter, the cookie jar, the byte meter, sessions, and the x402 top-up check. The embed component is React and calls that server. The dashboard is static HTML, CSS, and JS served by that process at `/dashboard/`. It is not a separate React app and not a second database. The Next.js site shows the embedder dashboard and the admin dashboard with fixture rows. It does not write the ledger. Embedders sign in with Google. Admin is a row in that SQLite file, not a process flag. A saved admin sees the admin list, the saved embedder accounts, and end users, and can grant admin, grant unlimited embed, and set an end user's remaining bytes.
 
 v1 rewrites documents and stylesheets: URL attributes, `<base>`, meta refresh, CSS `url()` and `@import`, and redirect targets. Cookies stay in a server-side jar per end user and target site. Script source is left as the site sent it. A page that builds URLs in JavaScript leaves the proxy.
 
