@@ -11,9 +11,12 @@ import {
   SelectValue,
 } from "@ui-sdk/react/select";
 import { CheckIcon, ChevronIcon } from "@/components/icons";
+import { DEFAULT_BACKEND_ORIGIN } from "@/lib/dashboard";
 import { FIXTURE_TARGET, proxyCall } from "@/lib/proxy-url";
 
-const BACKEND_ORIGIN = process.env.NEXT_PUBLIC_BACKEND_ORIGIN ?? "";
+const BACKEND_ORIGIN = (
+  process.env.NEXT_PUBLIC_BACKEND_ORIGIN || DEFAULT_BACKEND_ORIGIN
+).trim();
 const TOKEN = "demo";
 
 const targets = [

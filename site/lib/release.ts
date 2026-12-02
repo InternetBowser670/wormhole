@@ -1,4 +1,4 @@
-export const VERSION = "0.2.4";
+export const VERSION = "0.2.5";
 
 export const EMBED_SNIPPET =
   '<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />';
@@ -18,6 +18,20 @@ export type Release = {
 };
 
 export const releases: readonly Release[] = [
+  {
+    version: "0.2.5",
+    date: "2026-12-02",
+    displayDate: "2 December 2026",
+    summary:
+      "Connected the site demo, embedder dashboard links, and static demos to the deployed Wormhole backend.",
+    notes: [
+      {
+        id: "backend-origin",
+        title: "Live backend origin",
+        body: "Configured the default backend origin to https://wormhole-api.internetbowser.com in the Next.js site and static web demos so the fixture demo and dashboard Google sign-in target the live C++ server while keeping NEXT_PUBLIC_BACKEND_ORIGIN overridable.",
+      },
+    ],
+  },
   {
     version: "0.2.4",
     date: "2026-12-02",

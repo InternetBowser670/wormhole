@@ -1,5 +1,9 @@
+export const DEFAULT_BACKEND_ORIGIN = "https://wormhole-api.internetbowser.com";
+
 export function backendOrigin() {
-  return (process.env.NEXT_PUBLIC_BACKEND_ORIGIN ?? "").replace(/\/$/, "");
+  return (process.env.NEXT_PUBLIC_BACKEND_ORIGIN || DEFAULT_BACKEND_ORIGIN)
+    .trim()
+    .replace(/\/$/, "");
 }
 
 export function canAccessAdminDashboard() {
