@@ -85,3 +85,11 @@ Cookies are in `/var/lib/wormhole/wormhole.sqlite.jar`, next to that file. Copy 
 ## After it is up
 
 `/demo/` and `/react/` are served by this process. It generates `/backend.js` with the public origin, so those pages call this server.
+
+## Checks
+
+`scripts/start.sh` and `scripts/start.ps1` start the foreground demo on `127.0.0.1:8080` and keep `wormhole.sqlite` in the current directory. Pass `test` to run the proxy suite, then smoke the same flags against a temporary database. The smoke requests the fixture and `/backend.js`, then stops the process and deletes that database.
+
+GitHub Actions (`.github/workflows/ci.yml`) runs `sh scripts/start.sh test` on Ubuntu for every push and pull request, then the Node tests for the demo URL builder and the React frame.
+
+The Next site is already connected to this GitHub repository in Vercel. The project root directory is `site`, and the production branch is `main`. A push to `main` deploys that site. Actions does not deploy it again. The C++ process is not part of that deploy. It stays on the machine you choose, using the steps above.

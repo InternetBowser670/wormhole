@@ -110,6 +110,7 @@
 
   h1,
   h2,
+  h3,
   .dialog-title {
     font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
     font-weight: 600;
@@ -684,6 +685,57 @@
     text-align: center;
   }
 
+  .viewport:has(.soon) {
+    display: grid;
+    place-items: center;
+    padding: 0.7rem;
+    border: 0;
+    border-radius: 1.4rem;
+    background: var(--accent-fill);
+    box-shadow: none;
+  }
+
+  .soon {
+    box-sizing: border-box;
+    container-type: inline-size;
+    inline-size: min(100%, 36rem);
+    min-inline-size: 0;
+    padding: 1.25rem 1.4rem;
+    border: 1px solid var(--frame);
+    border-radius: 0.8rem;
+    background: var(--bg-raised);
+    color: var(--ink);
+    box-shadow: 0 1.25rem 2.5rem -1.4rem var(--shadow);
+  }
+
+  .soon header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.45rem 0.75rem;
+  }
+
+  .soon h3 {
+    font-size: clamp(1.25rem, 0.9rem + 2.5cqi, 1.85rem);
+  }
+
+  .soon-mark {
+    margin: 0;
+    padding: 0.2rem 0.55rem;
+    border-radius: 999px;
+    background: var(--accent-fill);
+    color: var(--accent-ink);
+    color: contrast-color(var(--accent-fill));
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+  }
+
+  .soon > p {
+    margin-block-start: 0.75rem;
+  }
+
   [data-slot][hidden]:not([hidden="until-found"]) {
     display: none;
   }
@@ -751,6 +803,8 @@
 
   .button,
   .bezel,
+  .soon,
+  .soon-mark,
   .viewport,
   [data-slot="select-trigger"],
   [data-slot="dialog-content"],

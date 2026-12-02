@@ -37,7 +37,7 @@ make -C server/src/http
 
 `--demo` serves the pages in `web/` and allowlists only the built-in fixture. Put Caddy, or another reverse proxy, on the public hostname and proxy it to that port. Build on the server. This binary fetches upstream HTTP only. The fixture page is not a real network fetch.
 
-The full server guide is [DEPLOY.md](DEPLOY.md). Local demo: `scripts/start.sh` or `scripts/start.ps1`.
+The full server guide is [DEPLOY.md](DEPLOY.md). Local demo: `scripts/start.sh` or `scripts/start.ps1`. Add `test` to either script to run the proxy checks. GitHub Actions runs those checks. Vercel deploys the site from `main`.
 
 ## Docs
 

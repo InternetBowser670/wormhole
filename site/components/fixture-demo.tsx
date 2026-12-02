@@ -21,6 +21,19 @@ const targets = [
   { value: "other", label: "Any other URL", disabled: true },
 ];
 
+const comingSoon = (
+  <article className="soon">
+    <header>
+      <p className="soon-mark">Coming soon</p>
+      <h3>The fixture is not open yet</h3>
+    </header>
+    <p>
+      This site does not call a server yet. Open fixture stays on this page
+      until the proxy is public. It will only open the local fixture.
+    </p>
+  </article>
+);
+
 export function FixtureDemo() {
   const origin = BACKEND_ORIGIN.replace(/\/$/, "");
   const [target, setTarget] = useState(FIXTURE_TARGET);
@@ -32,7 +45,7 @@ export function FixtureDemo() {
     if (!call.ok) {
       setMessage(
         call.reason === "not-deployed"
-          ? "No server is configured. This button calls the backend after deploy."
+          ? "Coming soon. This page does not call a server yet."
           : "The fixture is the only target.",
       );
       return;
@@ -47,12 +60,9 @@ export function FixtureDemo() {
       <p className="lede" id="origin-note">
         {origin
           ? `Backend origin is ${origin}. Open fixture requests only ${FIXTURE_TARGET}.`
-          : "NEXT_PUBLIC_BACKEND_ORIGIN is empty, so this site does not call a server. Open fixture does not navigate."}
+          : "The fixture is not open yet. Open fixture stays on this page."}
       </p>
-      <p>
-        The demo is not an open proxy. It only opens {FIXTURE_TARGET} after a
-        C++ server is deployed. Until then the button does not navigate.
-      </p>
+      <p>The demo is not an open proxy. It only opens {FIXTURE_TARGET}.</p>
       <div className="demo-controls">
         <Select
           items={targets}
@@ -101,8 +111,10 @@ export function FixtureDemo() {
       <div className="viewport">
         {frameUrl ? (
           <iframe title="Browse" src={frameUrl} />
-        ) : (
+        ) : origin ? (
           <p className="viewport-idle">Nothing has been requested.</p>
+        ) : (
+          comingSoon
         )}
       </div>
     </section>

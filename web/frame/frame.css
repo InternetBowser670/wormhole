@@ -24,3 +24,62 @@ button {
   margin-block-start: 1rem;
   overflow-wrap: anywhere;
 }
+
+.soon {
+  container-type: inline-size;
+  margin-block: 1rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid #2a2118;
+  border-radius: 0.8rem;
+  background: #fffaf3;
+}
+
+.soon header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.45rem 0.75rem;
+}
+
+.soon h2 {
+  margin: 0;
+  font-size: clamp(1.15rem, 0.85rem + 2cqi, 1.45rem);
+}
+
+.soon > p {
+  margin-block: 0.75rem 0;
+}
+
+.soon-mark {
+  margin: 0;
+  padding: 0.15rem 0.55rem;
+  border-radius: 999px;
+  background: #9a3412;
+  color: #fff7ed;
+  color: contrast-color(#9a3412);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+@media (prefers-color-scheme: dark) {
+  .soon {
+    border-color: #f0e2d0;
+    background: #1e1a16;
+    color: #f6efe4;
+  }
+
+  .soon-mark {
+    background: #ffb07a;
+    color: #1c120c;
+    color: contrast-color(#ffb07a);
+  }
+}
+
+@media (forced-colors: active) {
+  .soon,
+  .soon-mark {
+    border: 1px solid CanvasText;
+  }
+}
