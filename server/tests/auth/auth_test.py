@@ -642,20 +642,27 @@ def main():
     parser.add_argument("auth_test")
     parser.add_argument("--scratch", default="")
     args = parser.parse_args()
+    # A bare name is a PATH lookup. Linux does not search the working directory.
+    binary = str(Path(args.wormhole).resolve())
+    auth_bin = str(Path(args.auth_test).resolve())
+    if not Path(binary).is_file():
+        raise SystemExit("missing binary %s" % binary)
+    if not Path(auth_bin).is_file():
+        raise SystemExit("missing binary %s" % auth_bin)
     scratch = Path(args.scratch) if args.scratch else None
     if scratch is not None:
         scratch.mkdir(parents=True, exist_ok=True)
     lines = []
-    run_cpp(args.auth_test, lines)
+    run_cpp(auth_bin, lines)
     script_load(scratch, lines)
-    launch_once(args.wormhole, 1, scratch)
-    launch_once(args.wormhole, 2, scratch)
-    run_http(args.wormhole, lines, scratch)
+    launch_once(binary, 1, scratch)
+    launch_once(binary, 2, scratch)
+    run_http(binary, lines, scratch)
     text = "\n".join(lines) + "\n"
     if scratch is not None:
         (scratch / "auth-tests.log").write_text(text, encoding="utf-8")
     sys.stdout.write(text)
-    try_playwright(args.wormhole, scratch)
+    try_playwright(binary, scratch)
 
 
 if __name__ == "__main__":

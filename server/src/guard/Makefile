@@ -1,5 +1,11 @@
-# Build and run the address-guard tests with the UCRT64 g++.
+# Build and run the address-guard tests.
+ifeq ($(OS),Windows_NT)
 CXX := C:/msys64/ucrt64/bin/g++.exe
+RUN := $(TARGET)
+else
+CXX := g++
+RUN := ./$(TARGET)
+endif
 CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -pedantic
 CPPFLAGS := -I.
 
@@ -11,7 +17,7 @@ SRCS := guard.cpp ../../tests/guard/guard_test.cpp
 .PHONY: test clean
 
 test: $(TARGET)
->$(TARGET)
+>$(RUN)
 
 $(TARGET): $(SRCS) guard.hpp
 >$(CXX) $(CXXFLAGS) $(CPPFLAGS) -o $(TARGET) $(SRCS)

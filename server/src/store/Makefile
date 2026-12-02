@@ -9,7 +9,11 @@ BUILD := build
 all: $(BUILD)/store_test.exe $(BUILD)/meter_test.exe
 
 $(BUILD):
+ifeq ($(OS),Windows_NT)
 	if not exist $(BUILD) mkdir $(BUILD)
+else
+	mkdir -p $(BUILD)
+endif
 
 $(BUILD)/db.o: db.cpp db.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c db.cpp -o $(BUILD)/db.o
@@ -34,4 +38,8 @@ test: all
 	$(BUILD)/meter_test.exe
 
 clean:
+ifeq ($(OS),Windows_NT)
 	if exist $(BUILD) rmdir /S /Q $(BUILD)
+else
+	rm -rf $(BUILD)
+endif

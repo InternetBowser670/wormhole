@@ -19,7 +19,15 @@ $(TARGET): $(SRCS) rewriter.hpp charset.hpp url.hpp css.hpp html.hpp ascii.hpp $
 	$(CXX) $(CXXFLAGS) -o $(TARGET) $(SRCS) $(TEST_SRC)
 
 test: $(TARGET)
+ifeq ($(OS),Windows_NT)
 	.\$(TARGET)
+else
+	./$(TARGET)
+endif
 
 clean:
+ifeq ($(OS),Windows_NT)
 	-del /Q $(TARGET)
+else
+	rm -f $(TARGET)
+endif
