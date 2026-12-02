@@ -7,8 +7,10 @@ Node is not installed on this machine. The marketing site is separate. This proc
 ## Packages
 
 ```
-sudo apt install g++ make libsqlite3-dev
+sudo apt install g++ make libsqlite3-dev libssl-dev
 ```
+
+The process links OpenSSL for identity-assertion checks and for the outbound token and JWKS fetches.
 
 ## Build
 
@@ -31,7 +33,7 @@ sudo mkdir -p /var/lib/wormhole
 
 `--public-origin` has no trailing slash. The process prints `listening <host> <port>`.
 
-`--demo` allowlists only `https://fixture.local/page`, with a 256 KiB body, 1 in-flight fetch, token `demo`, and a 1 MiB balance for ten years. That fixture page is synthesized and is not dialed. Real upstream fetch is HTTP only. An https target that is actually dialed returns a short error. There is no payment, dashboard, or email login. An allowlist is required.
+`--demo` allowlists only `https://fixture.local/page`, with a 256 KiB body, 1 in-flight fetch, token `demo`, and a 1 MiB balance for ten years. That fixture page is synthesized and is not dialed. Real upstream fetch is HTTP only. An https target that is actually dialed returns a short error. There is no payment and no email login. Visitors do not get a Wormhole password. Demo flags still work without Google flags. The dashboard is static HTML, CSS, and JS at `/dashboard/`, served by this process. Embedders sign in with Google. The client id and secret come from `--google-client-id` and `--google-client-secret`, not from the repo. Admin is a row in the SQLite `admins` table, a Google subject or email, not a process flag. After the file exists, `INSERT INTO admins (entry) VALUES ('operator@example.com');` adds one. Sign-in does not add someone who is not already listed. The signed-in admin page lists that admin list, saved embedder accounts, and end users. That admin can grant or revoke admin, grant or revoke unlimited embed, and set an end user's remaining bytes. Other signed-in embedders do not see the directory. A hosted database for more than one server is later and is not this deploy. An allowlist is required.
 
 Listen on `127.0.0.1` only.
 

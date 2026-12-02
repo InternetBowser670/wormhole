@@ -10,20 +10,20 @@ The operator pays. Visitors do not pay and do not have a Wormhole password. v1 s
 
 ## Locked decisions
 
-- The paying customer is the site operator. Their account is email. Visitors are not accounts and do not pay.
+- The paying customer is the site operator. Their dashboard account is a Google sign-in, not email and a password. Visitors are not accounts, do not pay, and do not get a Wormhole password.
 - v1 does not charge. v2 bills the price in [Pricing](#pricing). A card pays that invoice. x402 can pay the same invoice.
 - The embedder creates end users through the API. Wormhole stores the users, limits, usage, and cookies, and the dashboard is where those are managed.
 - The embedder's server exchanges an end-user id for a short-lived browse session. The React bundle holds that session and never holds the embedder secret or the top-up key.
 - The iframe is served from Wormhole's origin. v1 fetches and rewrites on the C++ server. The embedder ships no proxy files. The proxied site does not share the embedder's origin.
 - The rewriter is ours. Scramjet is AGPL-3.0-only and is not part of the product.
 - v1 rewrites HTML, CSS, and URLs, rewrites redirect `Location` headers, and stores cookies. The iframe requests the next hop. The server proxies over ordinary HTTP.
-- The meter counts request bytes plus response bytes. A fetch already in flight can finish. The next fetch fails when the end-user cap or the embedder balance is exhausted.
-- Later, past Scramjet parity: a full in-proxy browser, including WebSockets and signing in with Google.
+- The meter counts request bytes plus response bytes. A fetch already in flight can finish. If the user's remaining bytes are 0, the next fetch is refused. If the embedder balance is 0 and unlimited is off, same refusal. If unlimited is on, the embedder balance does not block. A user at 0 is still refused when the embedder is unlimited. Unlimited does not delete usage counters.
+- Later, past Scramjet parity: a full in-proxy browser, including WebSockets and signing in with Google inside a proxied page. That sign-in is not the embedder dashboard's Google OAuth.
 - The server is C++. The proxy, rewriter, cookie jar, meter, sessions, and x402 checks run there.
 
 ## v1
 
-The hot path is a C++20 server. It speaks HTTP/1.1, keeps the ledger in SQLite, and leaves visitor TLS to a reverse proxy. This binary does not open TLS to upstream sites. The demo page `https://fixture.local/page` is built in and is not dialed. HTTPS upstream fetch is later work. The React dashboard and `<WormholeFrame>` stay TypeScript and call that server. v1 keeps the ledger in-process with SQLite, so a byte decrement is one transaction. More than one server instance waits on a shared database later.
+The hot path is a C++20 server. It speaks HTTP/1.1, keeps the ledger in SQLite, and leaves visitor TLS to a reverse proxy. This binary does not open TLS to upstream sites. The demo page `https://fixture.local/page` is built in and is not dialed. HTTPS upstream fetch is later work. The dashboard is static HTML, CSS, and JS served by this process at `/dashboard/`. Embedders sign in there with Google. It is not a separate React app and not a second database. `<WormholeFrame>` stays TypeScript and calls that server. v1 keeps the ledger in-process with SQLite, so a byte decrement is one transaction. More than one server instance waits on the hosted ledger in [Later: hosted ledger](#later-hosted-ledger).
 
 ### Embed
 
@@ -35,18 +35,19 @@ The hot path is a C++20 server. It speaks HTTP/1.1, keeps the ledger in SQLite, 
 
 ### Session and users
 
-- `POST /v1/users` with the embedder secret creates an end user and returns an id.
-- `POST /v1/sessions` with that id returns a token, an expiry, and `iframeUrl`.
+- Dashboard sign-in is Google OAuth, not email and a password. A successful login upserts that embedder into the one SQLite ledger: the Google subject is the embedder id, plus email, and the display name when Google sends one. Signing in again updates that row. It does not insert a duplicate subject.
+- Admin is a row in the `admins` table of that same SQLite file, a Google subject or an email, not a process flag and not whoever logged in first. Sign-in does not add someone who is not already listed. When a listed person signs in, their Google subject is saved on that list too. A saved admin can grant or revoke admin for another saved embedder. That write does not insert a missing embedder. Only a saved admin can grant and revoke unlimited embed. The signed-in admin page lists the admin list, every saved embedder, and every end user. Other embedders do not see that directory. Unlimited does not delete usage counters.
+- `POST /v1/users` with the embedder secret creates an end user and returns an id. `POST /v1/sessions` with that id returns a token, an expiry, and `iframeUrl`. User create, session mint, and embedder balance editing stay later. They are not mounted. The admin can set an end user's remaining bytes on the dashboard. That does not create a user.
 - Default session lifetime is 1 hour.
-- The token is bound to one embedder and one end user.
-- The dashboard can set a byte cap on the embedder and a byte cap on each user.
+- The token is bound to one embedder and one end user. Browse tokens are stored hashed. Dashboard sessions are separate hashed cookies, not browse tokens.
+- The admin dashboard sets the remaining bytes on an end user who is already stored. It shows each embedder's balance and does not edit that balance. Creating end users stays on `POST /v1/users`, which stays later.
 
 ### Proxy
 
 A proxied resource is `https://<wormhole>/p/<token>/<target-url>`.
 
 1. Resolve the token. If it is missing or expired, show a session error.
-2. If the user's remaining bytes or the embedder's balance is already 0, fail this fetch with HTTP 403 and a short limit page. HTTP 402 stays reserved for the x402 top-up.
+2. If the user's remaining bytes are 0, HTTP 403 byte limit, no fetch. If the embedder balance is 0 and unlimited is off, same refusal. If unlimited is on, the embedder balance does not block. A user at 0 is still refused when the embedder is unlimited. HTTP 402 stays reserved for the x402 top-up.
 3. Accept only `http` and `https`. Refuse loopback, link-local, and private addresses, including after a redirect.
 4. Attach that user's cookie jar for the target site and fetch upstream.
 5. Rewrite HTML and CSS before the body reaches the iframe. Rewrite redirect `Location` headers the same way.
@@ -55,7 +56,7 @@ A proxied resource is `https://<wormhole>/p/<token>/<target-url>`.
 
 HTML rewrite covers URL attributes (`href`, `src`, `action`, `poster`, `srcset`, and the rest of the URL-bearing set), `<base>`, and `meta` refresh. CSS rewrite covers `url()` and `@import`, including `<style>` blocks. Script source is left unchanged. A page that builds URLs in JavaScript will leave the proxy. That is the v1 limit.
 
-Concurrency: a fetch starts only when remaining bytes are above 0. Actual size is applied when the response ends. Several fetches that pass the check together can finish past the cap. A per-session cap on in-flight upstream fetches (default 16) bounds that overshoot. One response also has a configurable max body size so a single object cannot exhaust memory.
+Concurrency: a fetch starts only when the pre-fetch check above allows it. Actual size is applied when the response ends. Several fetches that pass the check together can finish past the cap. A per-session cap on in-flight upstream fetches (default 16) bounds that overshoot. One response also has a configurable max body size so a single object cannot exhaust memory.
 
 ### Top-up
 
@@ -69,7 +70,7 @@ v1 does not mount this route. It is the v2 check for the operator invoice in [Pr
 - Credit is `amount * bytesPerUnit`, both values from config.
 - Default network for local dev is `eip155:84532`. Asset and payee come from config. The dev facilitator runs in-process and checks the signature. A remote facilitator is a config swap, not a second implementation.
 
-The dashboard account is email and a password. Password hashes and the embedder secret are stored hashed. The top-up screen is the only place a wallet is required. Local dev can use a built-in signer so the flow runs without an extension.
+There is no email-and-password dashboard account. The embedder secret is stored hashed. The top-up screen is the only place a wallet is required. Local dev can use a built-in signer so the flow runs without an extension. `POST /v1/topup` stays unmounted. v1 still does not charge.
 
 ### Seams kept for the full browser
 
@@ -77,17 +78,17 @@ v1 does not implement these. The boundaries below stay stable so the later work 
 
 - Transport sits behind one interface. v1's implementation is an HTTP fetch. WebSockets and longer-lived streams plug in there.
 - Rewrite sits behind one interface. v1 rewrites documents and CSS. Script instrumentation plugs in there.
-- The cookie jar is per end user and per target site, and the redirect follower re-checks every hop. OAuth redirect chains, including Google, need that store.
+- The cookie jar is per end user and per target site, and the redirect follower re-checks every hop. OAuth redirect chains inside a proxied page, including Google, need that store.
 - `<WormholeFrame sessionUrl>` does not change when the frame gains script rewriting or WebSockets.
 
-Google sign-in is a later project of its own. It needs script rewriting, popup and redirect handling, and a cookie policy Google will accept. Many Google pages also refuse to load inside an iframe. The plan records the goal and does not pretend v1 reaches it.
+Google sign-in inside a proxied page is a later project of its own. It needs script rewriting, popup and redirect handling, and a cookie policy Google will accept. Many Google pages also refuse to load inside an iframe (`X-Frame-Options` or `frame-ancestors`). That is not the embedder dashboard's Google OAuth, which signs the embedder into `/dashboard/`. The plan records the in-proxy goal and does not pretend v1 reaches it.
 
 ## Later
 
 - The encrypted byte tunnel in [Encryption](#encryption). This is the v2 transport.
 - Script rewriting in the operator's page, so `fetch`, `location`, and imports stay inside the proxy and the proxied origin stays the operator's domain.
 - WebSockets, then the rest of a normal browser's network surface.
-- Google sign-in and other OAuth popups and redirect flows.
+- Google sign-in inside a proxied page, and other OAuth popups and redirect flows. This is not dashboard Google OAuth.
 - Live chain settlement through a hosted facilitator.
 - The reliability features you said you would detail.
 
@@ -120,9 +121,9 @@ The trial exists so an operator can judge speed. It is not a free backend for th
 
 One machine you already pay for, or a new one in the $4–6/month class (1 shared vCPU, 1 GB RAM, about 20 GB disk). The v1 process is one C++ binary and one SQLite file, so that size is the target. A home box is the same shape.
 
-- Build on that machine with `g++`, `make`, and `libsqlite3-dev`: `make -C server/src/http`. Run `./server/src/http/wormhole --demo --listen 127.0.0.1:8080 --public-origin https://your.host --db /var/lib/wormhole/wormhole.sqlite --web web`. Do not copy a Windows executable onto the server.
+- Build on that machine with `g++`, `make`, `libsqlite3-dev`, and `libssl-dev`: `make -C server/src/http`. The process links OpenSSL for identity-assertion checks and for the outbound token and JWKS fetches. Run `./server/src/http/wormhole --demo --listen 127.0.0.1:8080 --public-origin https://your.host --db /var/lib/wormhole/wormhole.sqlite --web web`. Do not copy a Windows executable onto the server.
 - systemd runs the binary. It restarts on failure. Nothing else is required to serve. Caddy, or the equivalent, terminates Let's Encrypt on one hostname and proxies to `127.0.0.1:8080`.
-- The ledger is the SQLite file on that disk. A backup is a copy of the file. There is no second database service.
+- The ledger is the SQLite file on that disk. A backup is a copy of the file. There is no second database service. A hosted database for more than one server is [Later: hosted ledger](#later-hosted-ledger), and it is not this deploy.
 - TLS is a free Let's Encrypt certificate on one hostname. Caddy or the binary itself can terminate it.
 - The demo is two pages beside the binary: a static page and a React page. The same process serves the files. Node is not installed on the machine. The React page loads React in the browser.
 - The demo is not an open proxy. Its config is a fixture allowlist, one in-flight fetch, a 256 KiB body cap, and a 1 MiB balance. It has no top-up.
@@ -130,11 +131,20 @@ One machine you already pay for, or a new one in the $4–6/month class (1 share
 
 Payment stays a later step. When it arrives, it is a config change on this same process, not a new service.
 
+## Later: hosted ledger
+
+The ledger today is one SQLite file on the machine that runs the process. That file cannot be the ledger for more than one server.
+
+Before Wormhole runs as more than one process behind a load balancer, move the ledger to a hosted database. That database is the shared store for embedders, the admin list, end users, balances, sessions, and cookies. Each server reads and writes it. A byte decrement stays one transaction. The processes do not each keep a private SQLite file.
+
+This item is not the current deploy. v1 still ships one process and one local SQLite file. Do not add the hosted database, a second process, or a load balancer until this item starts.
+
 ## Build order, once you say go
 
 1. C++ rewriter and URL rules, with tests on fixture HTML and CSS.
 2. C++ proxy handler: session check, budgets, SSRF refusal, cookie jar, rewrite, byte accounting. The listening process is `server/src/http`.
 3. C++ x402 top-up: quote, verify, credit, settle, replay refusal.
-4. C++ embedder auth, user create, and session mint. React dashboard for caps and balance.
+4. Dashboard Google OAuth, SQLite embedder identity, admin unlimited grant, and the admin account directory are in. User create, session mint, and embedder balance editing stay later.
 5. `<WormholeFrame>` and an iframe shell that loads a local fixture through the real C++ server.
 6. Tests that boot that server binary. Two launch runs. A browser pass on the iframe for the fixture page.
+7. Hosted ledger, so more than one process can share one database behind a load balancer. Not started. Until it starts, v1 stays one process and one local SQLite file.

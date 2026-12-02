@@ -37,6 +37,10 @@ void test_may_start_zero() {
   CHECK(!may_start(Db::Budgets{-1, 5}));
   CHECK(!may_start(Db::Budgets{5, -1}));
   CHECK(may_start(Db::Budgets{1, 1}));
+  CHECK(may_start(Db::Budgets{5, 0, true}));
+  CHECK(!may_start(Db::Budgets{0, 0, true}));
+  CHECK(!may_start(Db::Budgets{0, 5, true}));
+  CHECK(!may_start(Db::Budgets{-1, 5, true}));
 
   Db user_empty(":memory:");
   user_empty.seed_embedder("emb", 20);

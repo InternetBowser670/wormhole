@@ -16,7 +16,9 @@ Demo preset, from the repo root:
 
 `--demo` allowlists only `https://fixture.local/page`, caps one response at 256 KiB, allows one in-flight fetch, and seeds the token `demo` with a 1 MiB balance for ten years. That fixture page is synthesized in the process and is not dialed. A real upstream fetch is HTTP only. An `https` target that is actually connected returns a short error. Visitor TLS belongs on Caddy or another reverse proxy in front of the process. `--public-origin` is the origin visitors use, with no trailing slash. The process prints `listening <host> <port>`.
 
-Without `--demo`, pass at least one `--allow` and one `--session token,user,embedder,bytes`. Do not start with an empty allowlist. `--fixture-upstream http://127.0.0.1:PORT` dials that origin only for an allowlisted visitor URL. The address guard still refuses a visitor URL that names a private address.
+Without `--demo`, pass at least one `--allow` and one `--session token,user,embedder,userBytes[,embedderBytes]`. Four fields keep today's behavior (both balances equal). An optional fifth field is the embedder balance when it must differ from the user's remaining bytes. Do not start with an empty allowlist. `--fixture-upstream http://127.0.0.1:PORT` dials that origin only for an allowlisted visitor URL. The address guard still refuses a visitor URL that names a private address.
+
+`--google-client-id` and `--google-client-secret` are config only and are not committed. Admin is a row in the SQLite `admins` table, a Google subject or an email, not a process flag. `--oauth-issuer` defaults to `https://accounts.google.com`. `--oauth-token-url` defaults to `https://oauth2.googleapis.com/token`. `--oauth-jwks-url` defaults to `https://www.googleapis.com/oauth2/v3/certs`. `--oauth-jwks-file` is an optional local JWKS. Tests use that file or an http fixture. The `--demo` command above does not need these flags.
 
 ## Order of work
 
@@ -25,9 +27,10 @@ Build in this order. Start a later step only when the earlier step's tests pass 
 1. C++ rewriter and URL rules, tested on fixture HTML and CSS.
 2. C++ proxy: session check, budgets, address refusal, cookie jar, rewrite, byte accounting.
 3. C++ x402 top-up: quote, verify, credit, settle, replay refusal.
-4. C++ embedder auth, user create, and session mint. Then the React dashboard for caps and balance.
+4. Dashboard Google OAuth, SQLite embedder identity, the saved admin list, admin unlimited grant, and the admin account directory are in. User create, session mint, and embedder balance editing stay later.
 5. `<WormholeFrame>` and the iframe shell, loading a local fixture through the real server binary.
 6. Two separate launches of that binary, then a browser pass on the fixture page.
+7. Hosted ledger for more than one process behind a load balancer. Not started. Until it starts, keep one process and one local SQLite file.
 
 Keep the hot path in C++20: accept, budget check, upstream fetch, rewrite, byte count. React calls the server. It does not fetch upstream targets.
 
@@ -48,7 +51,7 @@ server/src/http/        Accept loop, static files, and the upstream HTTP client.
 server/tests/           Tests linked to those libraries.
 web/embed/              <WormholeFrame>.
 web/frame/              Document loaded inside the iframe.
-web/dashboard/          Email login, users, caps, top-up.
+web/dashboard/          Google sign-in, synced identity, admin account directory.
 ```
 
 The rewriter, meter, guard, jar, and x402 codec are libraries with no listening socket. The HTTP process is the only place that binds a port. Tests of those libraries call the functions. Tests of the proxy start the server binary.
@@ -108,7 +111,7 @@ A proxied resource is `GET` or `POST` (and the other ordinary methods) at `/p/<t
 Handle it in this order:
 
 1. Decode the token. A missing or expired token returns a session error page. Do not fetch.
-2. Load the end user and the embedder. If either remaining byte budget is 0, return HTTP 403 and a short limit page. Do not fetch. Leave HTTP 402 for `POST /v1/topup` only.
+2. Load the end user and the embedder. If the user's remaining bytes are 0, HTTP 403 byte limit, no fetch. If the embedder balance is 0 and unlimited is off, same refusal. If unlimited is on, the embedder balance does not block. A user at 0 is still refused when the embedder is unlimited. Leave HTTP 402 for `POST /v1/topup` only.
 3. Run the address guard on the target.
 4. If this session already has 16 upstream fetches in flight, wait or refuse with a short busy page. The cap is config, default 16. Count a fetch from the moment the upstream socket opens until the body is fully read.
 5. Attach the cookie jar for this end user and this target site. Send only those cookies upstream.
@@ -139,7 +142,7 @@ Exclude request lines and headers, so a longer rewritten URL does not change the
 
 Apply the same total to the end user's consumed bytes and to the embedder's balance. Do it in one SQLite transaction that floors at 0. The transaction runs after the response finishes.
 
-A fetch may start only when both remaining budgets are above 0 at the start. Several fetches that pass that check together may finish above 0 and drive the stored balance to 0. The in-flight cap bounds how far that can go. The next fetch then hits step 2 and returns 403.
+A fetch may start only when step 2 allows it. Several fetches that pass that check together may finish above 0 and drive the stored balance to 0. The in-flight cap bounds how far that can go. The next fetch then hits step 2 and returns 403.
 
 Top-up credit is `amount * bytesPerUnit`. Both numbers come from config. Credit lands in the embedder balance only after verify succeeds and settle succeeds. A failed settle leaves the balance unchanged.
 
@@ -165,15 +168,17 @@ Paid request, header `PAYMENT-SIGNATURE`, base64 of a JSON `PaymentPayload`:
 
 The dev facilitator lives in-process and performs that signature check. A stub that always returns success is a broken facilitator. The default network is `eip155:84532`. Asset, payee, amount, and `bytesPerUnit` are config. A remote facilitator replaces the in-process one through config and uses the same verify-then-credit-then-settle order.
 
-Store the embedder password and the embedder API secret as hashes. The dashboard top-up screen is the only UI that signs a payment. A dev signer exists for local runs so the check can be exercised without a browser wallet. The embed package never imports that signer.
+Store the embedder API secret as a hash. There is no embedder password. The dashboard top-up screen is the only UI that signs a payment. A dev signer exists for local runs so the check can be exercised without a browser wallet. The embed package never imports that signer.
 
 ## Accounts and sessions
 
-- Embedder registration and login use email and a password.
-- `POST /v1/users` requires the embedder secret and creates an end user id.
-- `POST /v1/sessions` requires the embedder secret and a user id. It returns the token, the expiry, and `iframeUrl`.
+- Embedder dashboard sign-in is Google OAuth, not email and a password. A successful login upserts that embedder into the existing one-file SQLite ledger: Google subject (the embedder id), email, and display name when Google sends one. Signing in again updates that row. It does not insert a duplicate subject.
+- Admin is a row in the `admins` table of that same SQLite file, a Google subject or an email, not a process flag and not whoever logged in first. Sign-in does not add someone who is not already listed. When a listed person signs in, their Google subject is saved on that list too. A saved admin can grant or revoke admin for another saved embedder. That write does not insert a missing embedder. Only a saved admin can grant and revoke unlimited embed. The signed-in admin page lists the admin list, every saved embedder, and every end user. Other embedders do not see that directory. Unlimited skips only the embedder balance check on the pre-fetch gate. The end user's remaining bytes still refuse the fetch when they are 0. Unlimited does not delete usage counters. `POST /v1/topup` stays unmounted. v1 still does not charge.
+- Visitors are not accounts and do not get a Wormhole password.
+- `POST /v1/users` and `POST /v1/sessions` stay later. They are not this milestone. When they exist, `POST /v1/users` requires the embedder secret and creates an end user id, and `POST /v1/sessions` requires the embedder secret and a user id. It returns the token, the expiry, and `iframeUrl`. `POST /dashboard/users` sets remaining bytes on an end user who is already stored. It does not create a user. A missing user is left uninserted.
 - A browse token is at least 128 bits from a cryptographic generator, stored hashed, bound to one embedder and one end user, and expires after one hour.
-- The dashboard edits the embedder byte cap and each user's byte cap. Enforcement uses the smaller of the user's remaining cap and the embedder's remaining balance.
+- Dashboard sessions are separate hashed cookies, not browse tokens.
+- The admin dashboard sets remaining bytes for a stored end user and shows each embedder's balance. Editing that balance stays later. Enforcement uses the smaller of the user's remaining cap and the embedder's remaining balance, except unlimited skips the embedder balance check.
 
 ## React
 
@@ -181,7 +186,7 @@ Store the embedder password and the embedder API secret as hashes. The dashboard
 
 The iframe document is a shell that navigates to `/p/<token>/<target>` for the URL the visitor enters. The shell is served from Wormhole's origin. Browser-loaded scripts run with `window` and without Node globals (`module`, `require`).
 
-The dashboard is a separate React app. It logs the embedder in, lists users, edits caps, and performs the x402 top-up handshake against `POST /v1/topup`. It reads `PAYMENT-REQUIRED`, sends `PAYMENT-SIGNATURE`, and reads `PAYMENT-RESPONSE`. That handshake lives in one helper imported by the dashboard. Tests for the handshake call that helper.
+The dashboard is static HTML, CSS, and JS served by the C++ process at `/dashboard/`. Production does not run Node. It is not a separate React app and not a second database. Embedders sign in with Google. A saved admin sees the admin list, every saved embedder, and every end user, can grant or revoke admin, can grant or revoke unlimited embed from that list, and can set a stored end user's remaining bytes. Other embedders do not see the directory. Creating end users, minting browse sessions, editing an embedder's balance, and the x402 top-up handshake against `POST /v1/topup` stay later. That handshake reads `PAYMENT-REQUIRED`, sends `PAYMENT-SIGNATURE`, and reads `PAYMENT-RESPONSE`. It lives in one helper. Tests for the handshake call that helper.
 
 ## Tests
 
@@ -201,15 +206,16 @@ Do not reimplement the rewriter, the meter, or the signature check inside a test
 
 The demo is two pages. `web/demo` is static and mounts the frame with `web/embed`. `web/react` renders the same frame through `<WormholeFrame>`. Neither page fetches an arbitrary URL. The frame calls `backendOrigin` in `web/backend.js` and navigates to `/p/<token>/https://fixture.local/page` on that origin. Leave `backendOrigin` empty until the C++ server is deployed. Do not add a bundler, a dev server, or a Node service to serve the pages. The production machine does not run Node.
 
-Deployment is one Linux machine, one C++ process, one SQLite file, and systemd, as [PLAN.md](PLAN.md) records. The demo's server config is a fixture allowlist, one in-flight fetch, a 256 KiB body cap, and a 1 MiB balance, with no top-up. Do not add a second service for the demo.
+Deployment is one Linux machine, one C++ process, one SQLite file, and systemd, as [PLAN.md](PLAN.md) records. The demo's server config is a fixture allowlist, one in-flight fetch, a 256 KiB body cap, and a 1 MiB balance, with no top-up. Do not add a second service for the demo. A hosted database for more than one process is the later hosted-ledger item. Do not add it in the current deploy.
 
 ## Later milestones
 
 v1 leaves these extension points in place. Later work adds implementations behind them and keeps `<WormholeFrame sessionUrl>` stable.
 
+- Hosted ledger. v1's ledger is one local SQLite file on the machine that runs the process. Before more than one process runs behind a load balancer, move embedders, the admin list, end users, balances, sessions, and cookies to one hosted database. A byte decrement stays one transaction. Do not point a second process at a private SQLite file.
 - Transport. v1's implementation is one HTTP fetch per resource. WebSockets and longer-lived streams are new implementations of that interface.
 - Rewrite. v1 implements document and CSS rewriting. Script instrumentation is a new implementation. It is the milestone that makes `fetch`, `location`, and imports stay inside the proxy.
-- Jar and redirects. The per-user jar and the per-hop address check stay the store OAuth redirects use. Google sign-in is its own milestone after script rewriting. It needs popup and redirect handling. Many Google pages refuse to render inside an iframe, so that milestone includes a documented fallback when the target sends `X-Frame-Options` or `frame-ancestors` that block Wormhole's origin.
+- Jar and redirects. The per-user jar and the per-hop address check stay the store OAuth redirects use. Google sign-in inside a proxied page is its own milestone after script rewriting. It needs popup and redirect handling. Many Google pages refuse to render inside an iframe, so that milestone includes a documented fallback when the target sends `X-Frame-Options` or `frame-ancestors` that block Wormhole's origin. That milestone is not the embedder dashboard's Google OAuth.
 
 Write new proxy code in this repo. Do not vendor Scramjet or other Mercury Workshop proxy code.
 

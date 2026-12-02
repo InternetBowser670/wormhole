@@ -1,5 +1,7 @@
+#include "oauth_http.hpp"
 #include "upstream.hpp"
 
+#include "auth/auth.hpp"
 #include "jar/jar.hpp"
 #include "proxy/proxy.hpp"
 #include "store/db.hpp"
@@ -12,6 +14,7 @@
 #include <fstream>
 #include <iostream>
 #include <sstream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -84,7 +87,8 @@ struct Options {
     std::string token;
     std::string user;
     std::string embedder;
-    std::int64_t remaining = 0;
+    std::int64_t user_remaining = 0;
+    std::int64_t embedder_remaining = 0;
   };
   std::vector<Seed> sessions;
   std::int64_t max_body = 256 * 1024;
@@ -92,6 +96,12 @@ struct Options {
   bool demo = false;
   bool max_body_set = false;
   bool inflight_set = false;
+  std::string google_client_id;
+  std::string google_client_secret;
+  std::string oauth_issuer;
+  std::string oauth_token_url = "https://oauth2.googleapis.com/token";
+  std::string oauth_jwks_url = "https://www.googleapis.com/oauth2/v3/certs";
+  std::string oauth_jwks_file;
 };
 
 void fail(const std::string& message) { throw std::runtime_error(message); }
@@ -102,10 +112,17 @@ void usage() {
       << "  --demo                  fixture allowlist, 1 in-flight, 256 KiB, token demo, 1 MiB\n"
       << "  --allow URL             repeatable; required unless --demo adds one\n"
       << "  --session TOK,USER,EMB,BYTES\n"
+      << "  --session TOK,USER,EMB,USERBYTES,EMBEDDERBYTES\n"
       << "  --fixture-upstream URL  dial this http origin instead of an allowlisted target\n"
       << "  --max-body BYTES\n"
       << "  --inflight N\n"
-      << "  --jar FILE              defaults to the database path plus .jar\n";
+      << "  --jar FILE              defaults to the database path plus .jar\n"
+      << "  --google-client-id ID\n"
+      << "  --google-client-secret SECRET\n"
+      << "  --oauth-issuer ISSUER             empty means https://accounts.google.com\n"
+      << "  --oauth-token-url URL             default https://oauth2.googleapis.com/token\n"
+      << "  --oauth-jwks-url URL              default https://www.googleapis.com/oauth2/v3/certs\n"
+      << "  --oauth-jwks-file FILE            optional; skips the JWKS fetch\n";
 }
 
 bool parse_i64(std::string_view text, std::int64_t& out) {
@@ -184,14 +201,33 @@ Options parse_args(int argc, char** argv) {
       std::vector<std::string> parts;
       std::istringstream stream(raw);
       while (std::getline(stream, part, ',')) parts.push_back(part);
-      if (parts.size() != 4 || parts[0].empty() || parts[1].empty() || parts[2].empty()) {
-        fail("--session must be token,user,embedder,bytes");
+      if ((parts.size() != 4 && parts.size() != 5) || parts[0].empty() || parts[1].empty() || parts[2].empty()) {
+        fail("--session must be token,user,embedder,bytes or token,user,embedder,userBytes,embedderBytes");
       }
-      if (!parse_i64(parts[3], seed.remaining)) fail("--session bytes must be a non-negative integer");
+      if (parts.size() == 4) {
+        std::int64_t bytes = 0;
+        if (!parse_i64(parts[3], bytes)) fail("--session bytes must be a non-negative integer");
+        seed.user_remaining = bytes;
+        seed.embedder_remaining = bytes;
+      } else if (!parse_i64(parts[3], seed.user_remaining) || !parse_i64(parts[4], seed.embedder_remaining)) {
+        fail("--session bytes must be a non-negative integer");
+      }
       seed.token = parts[0];
       seed.user = parts[1];
       seed.embedder = parts[2];
       options.sessions.push_back(std::move(seed));
+    } else if (arg == "--google-client-id") {
+      options.google_client_id = need(arg);
+    } else if (arg == "--google-client-secret") {
+      options.google_client_secret = need(arg);
+    } else if (arg == "--oauth-issuer") {
+      options.oauth_issuer = need(arg);
+    } else if (arg == "--oauth-token-url") {
+      options.oauth_token_url = need(arg);
+    } else if (arg == "--oauth-jwks-url") {
+      options.oauth_jwks_url = need(arg);
+    } else if (arg == "--oauth-jwks-file") {
+      options.oauth_jwks_file = need(arg);
     } else if (arg == "--demo") {
       options.demo = true;
     } else {
@@ -206,7 +242,7 @@ Options parse_args(int argc, char** argv) {
       if (rule == "https://fixture.local/page") listed = true;
     }
     if (!listed) options.allow.emplace_back("https://fixture.local/page");
-    options.sessions.push_back(Options::Seed{"demo", "demo-user", "demo-embedder", 1048576});
+    options.sessions.push_back(Options::Seed{"demo", "demo-user", "demo-embedder", 1048576, 1048576});
   }
   while (!options.public_origin.empty() && options.public_origin.back() == '/') options.public_origin.pop_back();
   if (options.public_origin.rfind("http://", 0) != 0 && options.public_origin.rfind("https://", 0) != 0) {
@@ -231,12 +267,12 @@ void seed_sessions(store::Db& db, const std::vector<Options::Seed>& sessions) {
   for (const Options::Seed& seed : sessions) {
     if (db.lookup_session(seed.token, std::chrono::system_clock::now())) continue;
     try {
-      db.seed_embedder(seed.embedder, seed.remaining);
+      db.seed_embedder(seed.embedder, seed.embedder_remaining);
     } catch (const std::exception& ex) {
       if (!constraint_error(ex)) throw;
     }
     try {
-      db.seed_user(seed.user, seed.embedder, seed.remaining);
+      db.seed_user(seed.user, seed.embedder, seed.user_remaining);
     } catch (const std::exception& ex) {
       if (!constraint_error(ex)) throw;
     }
@@ -373,6 +409,34 @@ void write_http(Socket socket, int status, const std::string& content_type, cons
 std::string html_page(std::string_view text) {
   return "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Wormhole</title></head><body><p>" +
          std::string(text) + "</p></body></html>";
+}
+
+std::string html_escape(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (unsigned char ch : text) {
+    switch (ch) {
+      case '&':
+        out += "&amp;";
+        break;
+      case '<':
+        out += "&lt;";
+        break;
+      case '>':
+        out += "&gt;";
+        break;
+      case '"':
+        out += "&quot;";
+        break;
+      case '\'':
+        out += "&#39;";
+        break;
+      default:
+        out.push_back(static_cast<char>(ch));
+        break;
+    }
+  }
+  return out;
 }
 
 std::string js_quote(std::string_view text) {
@@ -524,7 +588,8 @@ StaticHit serve_static(const std::filesystem::path& root, std::string_view url_p
     hit.status = 200;
     hit.body =
         "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Wormhole</title></head><body>"
-        "<p><a href=\"/demo/\">Static demo</a></p><p><a href=\"/react/\">React demo</a></p></body></html>";
+        "<p><a href=\"/demo/\">Static demo</a></p><p><a href=\"/react/\">React demo</a></p>"
+        "<p><a href=\"/dashboard/\">Embedder dashboard</a></p></body></html>";
     return hit;
   }
 
@@ -692,7 +757,396 @@ Bound bind_listen(const std::string& spec) {
   return bound;
 }
 
-void serve_client(Socket raw, proxy::Service& service, const std::filesystem::path& web_root, const std::string& origin) {
+struct AuthContext {
+  store::Db* db = nullptr;
+  auth::Config config;
+  std::string token_url;
+  std::string jwks_url;
+  std::string jwks_file;
+};
+
+bool ascii_iequal(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    unsigned char ca = static_cast<unsigned char>(a[i]);
+    unsigned char cb = static_cast<unsigned char>(b[i]);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+std::string header_value(const proxy::Headers& headers, std::string_view name) {
+  std::string found;
+  for (const auto& header : headers) {
+    if (!ascii_iequal(header.first, name)) continue;
+    if (!found.empty()) found += "; ";
+    found += header.second;
+  }
+  return found;
+}
+
+std::string cookie_value(const proxy::Headers& headers, std::string_view name) {
+  const std::string raw = header_value(headers, "cookie");
+  std::size_t i = 0;
+  while (i < raw.size()) {
+    while (i < raw.size() && (raw[i] == ' ' || raw[i] == ';')) ++i;
+    if (i >= raw.size()) break;
+    const auto eq = raw.find('=', i);
+    const auto semi = raw.find(';', i);
+    if (eq == std::string::npos || (semi != std::string::npos && semi < eq)) {
+      i = semi == std::string::npos ? raw.size() : semi + 1;
+      continue;
+    }
+    std::string key = raw.substr(i, eq - i);
+    while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
+    const std::size_t value_end = semi == std::string::npos ? raw.size() : semi;
+    std::string value = raw.substr(eq + 1, value_end - (eq + 1));
+    if (key == name) return value;
+    i = value_end == raw.size() ? raw.size() : value_end + 1;
+  }
+  return {};
+}
+
+bool form_decode(std::string_view in, std::string& out) {
+  std::string plus(in);
+  for (char& ch : plus) {
+    if (ch == '+') ch = ' ';
+  }
+  return percent_decode(plus, out);
+}
+
+bool parse_form(std::string_view query, std::vector<std::pair<std::string, std::string>>& out) {
+  out.clear();
+  std::size_t i = 0;
+  while (i < query.size()) {
+    std::size_t amp = query.find('&', i);
+    if (amp == std::string_view::npos) amp = query.size();
+    const std::string_view part = query.substr(i, amp - i);
+    if (!part.empty()) {
+      const auto eq = part.find('=');
+      const std::string_view raw_key = eq == std::string_view::npos ? part : part.substr(0, eq);
+      const std::string_view raw_val = eq == std::string_view::npos ? std::string_view{} : part.substr(eq + 1);
+      std::string key;
+      std::string value;
+      if (!form_decode(raw_key, key) || !form_decode(raw_val, value)) return false;
+      out.emplace_back(std::move(key), std::move(value));
+    }
+    if (amp == query.size()) break;
+    i = amp + 1;
+  }
+  return true;
+}
+
+const std::string* form_field(const std::vector<std::pair<std::string, std::string>>& fields, std::string_view key) {
+  const std::string* found = nullptr;
+  for (const auto& item : fields) {
+    if (item.first == key) found = &item.second;
+  }
+  return found;
+}
+
+std::string form_encode(std::string_view text) {
+  static constexpr char hex[] = "0123456789ABCDEF";
+  std::string out;
+  for (unsigned char ch : text) {
+    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' ||
+        ch == '.' || ch == '~') {
+      out.push_back(static_cast<char>(ch));
+    } else if (ch == ' ') {
+      out.push_back('+');
+    } else {
+      out.push_back('%');
+      out.push_back(hex[ch >> 4]);
+      out.push_back(hex[ch & 15]);
+    }
+  }
+  return out;
+}
+
+std::string read_limited(const std::string& path, std::size_t cap) {
+  std::ifstream in(path, std::ios::binary);
+  if (!in) return {};
+  std::string data;
+  char buf[4096];
+  while (in) {
+    in.read(buf, sizeof buf);
+    const auto n = in.gcount();
+    if (n <= 0) break;
+    if (data.size() + static_cast<std::size_t>(n) > cap) return std::string(cap + 1, 'x');
+    data.append(buf, static_cast<std::size_t>(n));
+  }
+  return data;
+}
+
+std::string fetch_id_token(const AuthContext& auth, std::string_view code) {
+  const std::string body = "grant_type=authorization_code&code=" + form_encode(code) +
+                           "&redirect_uri=" + form_encode(auth.config.redirect_uri) +
+                           "&client_id=" + form_encode(auth.config.client_id) +
+                           "&client_secret=" + form_encode(auth.config.client_secret);
+  const HttpResult response = http_request(auth.token_url, "POST", "application/x-www-form-urlencoded", body);
+  if (response.status != 200) return {};
+  const std::optional<std::string> token = auth::id_token_from_json(response.body);
+  return token ? *token : std::string{};
+}
+
+std::string load_jwks(const AuthContext& auth) {
+  constexpr std::size_t cap = 1024 * 1024;
+  if (!auth.jwks_file.empty()) return read_limited(auth.jwks_file, cap);
+  const HttpResult response = http_request(auth.jwks_url, "GET", "", "");
+  if (response.status != 200) return {};
+  if (response.body.size() > cap) return response.body.substr(0, cap + 1);
+  return response.body;
+}
+
+bool dashboard_path(std::string_view path) {
+  return path == "/dashboard" || path == "/dashboard/" || path == "/dashboard/index.html";
+}
+
+void write_logged_out(Socket socket, const std::filesystem::path& web_root, std::string_view path, bool head) {
+  if (path == "/dashboard") {
+    proxy::Headers extra;
+    extra.push_back({"Location", "/dashboard/"});
+    const std::string body =
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Wormhole</title></head><body>"
+        "<p><a href=\"/auth/google\">Sign in with Google</a></p><p>Moved.</p></body></html>";
+    write_http(socket, 302, "text/html; charset=utf-8", extra, body, head);
+    return;
+  }
+  const StaticHit file = serve_static(web_root, "/dashboard/index.html", "");
+  write_http(socket, file.status, file.content_type, {}, file.body, head);
+}
+
+std::optional<store::DashboardSession> dashboard_session(store::Db& db, const proxy::Headers& headers) {
+  const std::string token = cookie_value(headers, "wh_dashboard");
+  if (token.empty()) return std::nullopt;
+  return db.lookup_dashboard_session(token, std::chrono::system_clock::now());
+}
+
+void handle_google_start(Socket socket, AuthContext& auth, bool head) {
+  if (auth.config.client_id.empty()) {
+    write_http(socket, 503, "text/html; charset=utf-8", {}, html_page("Google sign-in is not configured."), head);
+    return;
+  }
+  const auth::BeginResult started = auth::begin_sign_in(*auth.db, auth.config, std::chrono::system_clock::now());
+  proxy::Headers extra;
+  extra.push_back({"Location", started.location});
+  extra.push_back({"Set-Cookie", "wh_oauth_state=" + started.state + "; HttpOnly; Path=/; SameSite=Lax; Max-Age=600"});
+  write_http(socket, 302, "text/html; charset=utf-8", extra, html_page("Redirecting to Google."), head);
+}
+
+void handle_google_callback(Socket socket, AuthContext& auth, const Incoming& incoming, std::string_view query, bool head) {
+  if (auth.config.client_id.empty()) {
+    write_http(socket, 503, "text/html; charset=utf-8", {}, html_page("Google sign-in is not configured."), head);
+    return;
+  }
+  std::vector<std::pair<std::string, std::string>> fields;
+  if (!parse_form(query, fields)) {
+    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("auth_result=malformed"), head);
+    return;
+  }
+  const std::string* query_state = form_field(fields, "state");
+  const std::string* code = form_field(fields, "code");
+  const std::string cookie = cookie_value(incoming.headers, "wh_oauth_state");
+  const std::string query_state_text = query_state == nullptr ? std::string() : *query_state;
+  const bool match = !cookie.empty() && query_state != nullptr && cookie == *query_state;
+  std::string id_token;
+  std::string jwks;
+  if (match) {
+    if (code != nullptr) id_token = fetch_id_token(auth, *code);
+    jwks = load_jwks(auth);
+  }
+  const auth::FinishResult finished =
+      auth::finish_sign_in(*auth.db, auth.config, cookie, query_state_text, id_token, jwks, std::chrono::system_clock::now());
+  if (finished.code != auth::Code::ok) {
+    write_http(socket, 400, "text/html; charset=utf-8", {},
+               html_page(std::string("auth_result=") + auth::code_name(finished.code)), head);
+    return;
+  }
+  proxy::Headers extra;
+  extra.push_back({"Location", "/dashboard/"});
+  extra.push_back({"Set-Cookie", "wh_dashboard=" + finished.session_token +
+                                     "; HttpOnly; Path=/; SameSite=Lax; Max-Age=43200"});
+  extra.push_back({"Set-Cookie", "wh_oauth_state=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0"});
+  write_http(socket, 302, "text/html; charset=utf-8", extra, html_page("Signed in."), head);
+}
+
+std::string signed_in_page(AuthContext& auth, const store::EmbedderIdentity& who, std::string_view csrf, bool admin) {
+  if (!admin) return auth::render_signed_in(who, false, csrf);
+  return auth::render_signed_in(who, true, csrf, auth.db->list_embedders(), auth.db->list_users(),
+                                auth.db->list_admins());
+}
+
+void insert_before_body(std::string& html, const std::string& paragraph) {
+  const auto at = html.rfind("</body>");
+  if (at == std::string::npos) html += paragraph;
+  else html.insert(at, paragraph);
+}
+
+void handle_dashboard(Socket socket, AuthContext& auth, const Incoming& incoming, const std::filesystem::path& web_root,
+                      std::string_view path, bool head) {
+  const std::optional<store::DashboardSession> session = dashboard_session(*auth.db, incoming.headers);
+  if (!session) {
+    write_logged_out(socket, web_root, path, head);
+    return;
+  }
+  const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
+  if (!who) {
+    write_logged_out(socket, web_root, path, head);
+    return;
+  }
+  const bool admin = auth::is_admin(*auth.db, who->subject);
+  const std::string html = signed_in_page(auth, *who, session->csrf, admin);
+  write_http(socket, 200, "text/html; charset=utf-8", {}, html, head);
+}
+
+void handle_grant(Socket socket, AuthContext& auth, const Incoming& incoming, bool head) {
+  const std::optional<store::DashboardSession> session = dashboard_session(*auth.db, incoming.headers);
+  if (!session) {
+    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("Sign in required."), head);
+    return;
+  }
+  const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
+  if (!who) {
+    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("Sign in required."), head);
+    return;
+  }
+  std::vector<std::pair<std::string, std::string>> fields;
+  if (!parse_form(incoming.body, fields)) {
+    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The form was unreadable."), head);
+    return;
+  }
+  const std::string* subject = form_field(fields, "subject");
+  const std::string* unlimited = form_field(fields, "unlimited");
+  const std::string* csrf = form_field(fields, "csrf");
+  if (subject == nullptr || subject->empty() || unlimited == nullptr || csrf == nullptr) {
+    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The form was incomplete."), head);
+    return;
+  }
+  if (*csrf != session->csrf) {
+    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("The form token does not match."), head);
+    return;
+  }
+  if (*unlimited != "0" && *unlimited != "1") {
+    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The access value was unreadable."), head);
+    return;
+  }
+  const bool on = *unlimited == "1";
+  const auth::GrantCode granted = auth::grant_unlimited(*auth.db, who->subject, *subject, on);
+  if (granted == auth::GrantCode::forbidden) {
+    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("You cannot change that access."), head);
+    return;
+  }
+  if (granted == auth::GrantCode::missing) {
+    write_http(socket, 404, "text/html; charset=utf-8", {}, html_page("That embedder is not on file."), head);
+    return;
+  }
+  const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
+  std::string html = signed_in_page(auth, fresh ? *fresh : *who, session->csrf, true);
+  const std::string paragraph = std::string("<p id=\"grant-result\">grant_bit=") + (on ? "1" : "0") + "</p>";
+  insert_before_body(html, paragraph);
+  write_http(socket, 200, "text/html; charset=utf-8", {}, html, head);
+}
+
+void handle_user_remaining(Socket socket, AuthContext& auth, const Incoming& incoming, bool head) {
+  const std::optional<store::DashboardSession> session = dashboard_session(*auth.db, incoming.headers);
+  if (!session) {
+    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("Sign in required."), head);
+    return;
+  }
+  const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
+  if (!who) {
+    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("Sign in required."), head);
+    return;
+  }
+  std::vector<std::pair<std::string, std::string>> fields;
+  if (!parse_form(incoming.body, fields)) {
+    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The form was unreadable."), head);
+    return;
+  }
+  const std::string* user = form_field(fields, "user");
+  const std::string* remaining_text = form_field(fields, "remaining");
+  const std::string* csrf = form_field(fields, "csrf");
+  if (user == nullptr || user->empty() || remaining_text == nullptr || csrf == nullptr) {
+    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The form was incomplete."), head);
+    return;
+  }
+  if (*csrf != session->csrf) {
+    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("The form token does not match."), head);
+    return;
+  }
+  if (!auth::is_admin(*auth.db, who->subject)) {
+    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("You cannot change that access."), head);
+    return;
+  }
+  std::int64_t remaining = 0;
+  if (!parse_i64(*remaining_text, remaining)) {
+    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The remaining value was unreadable."), head);
+    return;
+  }
+  if (!auth.db->set_user_remaining(*user, remaining)) {
+    write_http(socket, 404, "text/html; charset=utf-8", {}, html_page("That user is not on file."), head);
+    return;
+  }
+  const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
+  std::string html = signed_in_page(auth, fresh ? *fresh : *who, session->csrf, true);
+  const std::string paragraph = "<p id=\"user-result\">user=" + html_escape(*user) + " remaining=" + std::to_string(remaining) + "</p>";
+  insert_before_body(html, paragraph);
+  write_http(socket, 200, "text/html; charset=utf-8", {}, html, head);
+}
+
+void handle_admin(Socket socket, AuthContext& auth, const Incoming& incoming, bool head) {
+  const std::optional<store::DashboardSession> session = dashboard_session(*auth.db, incoming.headers);
+  if (!session) {
+    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("Sign in required."), head);
+    return;
+  }
+  const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
+  if (!who) {
+    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("Sign in required."), head);
+    return;
+  }
+  std::vector<std::pair<std::string, std::string>> fields;
+  if (!parse_form(incoming.body, fields)) {
+    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The form was unreadable."), head);
+    return;
+  }
+  const std::string* subject = form_field(fields, "subject");
+  const std::string* admin_text = form_field(fields, "admin");
+  const std::string* csrf = form_field(fields, "csrf");
+  if (subject == nullptr || subject->empty() || admin_text == nullptr || csrf == nullptr) {
+    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The form was incomplete."), head);
+    return;
+  }
+  if (*csrf != session->csrf) {
+    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("The form token does not match."), head);
+    return;
+  }
+  if (*admin_text != "0" && *admin_text != "1") {
+    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The access value was unreadable."), head);
+    return;
+  }
+  const bool on = *admin_text == "1";
+  const auth::GrantCode granted = auth::grant_admin(*auth.db, who->subject, *subject, on);
+  if (granted == auth::GrantCode::forbidden) {
+    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("You cannot change that access."), head);
+    return;
+  }
+  if (granted == auth::GrantCode::missing) {
+    write_http(socket, 404, "text/html; charset=utf-8", {}, html_page("That embedder is not on file."), head);
+    return;
+  }
+  const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
+  const bool still = fresh && fresh->admin;
+  std::string html = signed_in_page(auth, fresh ? *fresh : *who, session->csrf, still);
+  const std::string paragraph = std::string("<p id=\"admin-result\">admin_bit=") + (on ? "1" : "0") + "</p>";
+  insert_before_body(html, paragraph);
+  write_http(socket, 200, "text/html; charset=utf-8", {}, html, head);
+}
+
+void serve_client(Socket raw, proxy::Service& service, const std::filesystem::path& web_root, const std::string& origin,
+                  AuthContext* auth) {
   OwnedSocket client(raw);
   set_timeouts(client.socket);
   Incoming incoming;
@@ -705,6 +1159,7 @@ void serve_client(Socket raw, proxy::Service& service, const std::filesystem::pa
   const auto query_at = incoming.target.find('?');
   const std::string path = query_at == std::string::npos ? incoming.target : incoming.target.substr(0, query_at);
   const std::string query = query_at == std::string::npos ? std::string() : incoming.target.substr(query_at + 1);
+  const bool read_method = incoming.method == "GET" || incoming.method == "HEAD";
 
   if (path.rfind("/p/", 0) == 0) {
     proxy::Request request;
@@ -725,7 +1180,56 @@ void serve_client(Socket raw, proxy::Service& service, const std::filesystem::pa
     return;
   }
 
-  if (incoming.method != "GET" && incoming.method != "HEAD") {
+  if (auth != nullptr && path == "/auth/google") {
+    if (!read_method) {
+      write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+      return;
+    }
+    handle_google_start(client.socket, *auth, head);
+    return;
+  }
+  if (auth != nullptr && path == "/auth/google/callback") {
+    if (!read_method) {
+      write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+      return;
+    }
+    handle_google_callback(client.socket, *auth, incoming, query, head);
+    return;
+  }
+  if (auth != nullptr && path == "/dashboard/grant") {
+    if (incoming.method != "POST") {
+      write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+      return;
+    }
+    handle_grant(client.socket, *auth, incoming, false);
+    return;
+  }
+  if (auth != nullptr && path == "/dashboard/users") {
+    if (incoming.method != "POST") {
+      write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+      return;
+    }
+    handle_user_remaining(client.socket, *auth, incoming, false);
+    return;
+  }
+  if (auth != nullptr && path == "/dashboard/admin") {
+    if (incoming.method != "POST") {
+      write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+      return;
+    }
+    handle_admin(client.socket, *auth, incoming, false);
+    return;
+  }
+  if (auth != nullptr && dashboard_path(path)) {
+    if (!read_method) {
+      write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+      return;
+    }
+    handle_dashboard(client.socket, *auth, incoming, web_root, path, head);
+    return;
+  }
+
+  if (!read_method) {
     write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
     return;
   }
@@ -759,9 +1263,21 @@ int run(int argc, char** argv) {
     (void)listen_host;
     store::Db db(options.db_path);
     seed_sessions(db, options.sessions);
+    // Auth uses its own connection so a token fetch never shares the proxy lock.
+    store::Db auth_db(options.db_path);
     jar::Jar jar = load_jar(options.jar_path);
     Bound bound = bind_listen(options.listen);
     if (requested_port == 0) rewrite_origin_port(options.public_origin, bound.port);
+
+    AuthContext auth_context;
+    auth_context.db = &auth_db;
+    auth_context.config.client_id = options.google_client_id;
+    auth_context.config.client_secret = options.google_client_secret;
+    auth_context.config.redirect_uri = options.public_origin + "/auth/google/callback";
+    auth_context.config.issuer = options.oauth_issuer;
+    auth_context.token_url = options.oauth_token_url;
+    auth_context.jwks_url = options.oauth_jwks_url;
+    auth_context.jwks_file = options.oauth_jwks_file;
 
     const std::string jar_path = options.jar_path;
     auto persist = [&jar, jar_path]() { save_jar(jar, jar_path); };
@@ -781,7 +1297,7 @@ int run(int argc, char** argv) {
       const Socket accepted = ::accept(bound.socket.socket, nullptr, nullptr);
       if (accepted == k_bad) continue;
       try {
-        std::thread(serve_client, accepted, std::ref(service), web_root, origin).detach();
+        std::thread(serve_client, accepted, std::ref(service), web_root, origin, &auth_context).detach();
       } catch (...) {
         close_socket(accepted);
       }

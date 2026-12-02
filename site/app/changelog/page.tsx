@@ -14,8 +14,8 @@ export default function ChangelogPage() {
       <header className="section">
         <h1>Changelog</h1>
         <p className="lede">
-          Versioning starts at {VERSION}. This page is the release history.
-          Payment is not in this release.
+          Versioning starts at 0.1.0. The current version is {VERSION}. This
+          page is the release history. Payment is not in this release.
         </p>
       </header>
       <ChangelogNotes />

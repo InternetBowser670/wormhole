@@ -5,7 +5,13 @@
 namespace wormhole::meter {
 
 bool may_start(store::Db::Budgets b) {
-  return b.user_remaining > 0 && b.embedder_remaining > 0;
+  if (b.user_remaining <= 0) {
+    return false;
+  }
+  if (b.embedder_unlimited) {
+    return true;
+  }
+  return b.embedder_remaining > 0;
 }
 
 Inflight::Inflight(int cap) : cap_(cap), held_(0) {

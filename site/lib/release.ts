@@ -1,4 +1,4 @@
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.2";
 
 export const EMBED_SNIPPET =
   '<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />';
@@ -18,6 +18,53 @@ export type Release = {
 };
 
 export const releases: readonly Release[] = [
+  {
+    version: "0.2.2",
+    date: "2026-12-02",
+    displayDate: "2 December 2026",
+    summary:
+      "Admin is a row in the local SQLite file, not a process flag.",
+    notes: [
+      {
+        id: "admin-list",
+        title: "Admin list",
+        body: "An embedder is an admin only when their Google subject or email is stored in the SQLite admins table. Sign-in does not add someone who is not already listed. When a listed person signs in, their subject is saved on that list too. A saved admin can grant or revoke admin for another saved embedder. That does not insert a missing embedder. There is no admin process flag. A hosted database for more than one server stays later.",
+      },
+    ],
+  },
+  {
+    version: "0.2.1",
+    date: "2026-12-02",
+    displayDate: "2 December 2026",
+    summary:
+      "The admin dashboard lists saved embedders and end users, and can set an end user's remaining bytes.",
+    notes: [
+      {
+        id: "admin-directory",
+        title: "Admin directory",
+        body: "A configured admin sees every saved embedder and every end user. From that list the admin grants or revokes unlimited embed and sets an end user's remaining bytes. Other signed-in embedders do not see the directory. Creating end users, minting browse sessions, and editing an embedder's balance stay later. Payment is not in this release.",
+      },
+    ],
+  },
+  {
+    version: "0.2.0",
+    date: "2026-12-02",
+    displayDate: "2 December 2026",
+    summary:
+      "Embedders sign in to the dashboard with Google; an admin can grant unlimited embed; the visitor byte cap still applies.",
+    notes: [
+      {
+        id: "dashboard",
+        title: "Dashboard",
+        body: "Embedders sign in to the dashboard with Google. A successful sign-in stores the Google subject, the email, and the display name when Google sends one. Signing in again updates that embedder instead of adding a second one. Visitors are not accounts and do not get a Wormhole password. Google sign-in inside a proxied page stays later.",
+      },
+      {
+        id: "unlimited",
+        title: "Unlimited embed",
+        body: "A configured admin can grant or revoke unlimited embed for a chosen embedder. Unlimited skips only the embedder's balance check before a fetch. A visitor whose remaining bytes are 0 is still refused, including when the embedder is unlimited. Usage counters stay. Payment is not in this release.",
+      },
+    ],
+  },
   {
     version: "0.1.0",
     date: "2026-12-02",

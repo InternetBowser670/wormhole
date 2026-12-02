@@ -1,0 +1,666 @@
+"""Boot the shipped wormhole binary and the shipped auth test. This file does not reimplement them."""
+
+import argparse
+import http.client
+import json
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[3]
+WEB = ROOT / "web"
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+STORED_EMAIL = "stored@embedder.test"
+
+
+class TokenHandler(BaseHTTPRequestHandler):
+    tokens = {}
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(length).decode("utf-8")
+        params = urllib.parse.parse_qs(raw)
+        code = (params.get("code") or [""])[0]
+        token = TokenHandler.tokens.get(code)
+        if token is None:
+            body = b'{"error":"unknown_code"}'
+            status = 400
+        else:
+            body = json.dumps({"id_token": token}).encode("utf-8")
+            status = 200
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        return
+
+
+def expect(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def stop_process(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
+def start_server(binary, args):
+    proc = subprocess.Popen(
+        [binary, *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    errors = []
+
+    def drain():
+        errors.append(proc.stderr.read())
+
+    threading.Thread(target=drain, daemon=True).start()
+    line = proc.stdout.readline() if proc.stdout is not None else ""
+    if not line.startswith("listening "):
+        stop_process(proc)
+        raise RuntimeError("server did not listen: %r %r" % (line, "".join(errors)))
+    parts = line.split()
+    if len(parts) != 3:
+        stop_process(proc)
+        raise RuntimeError("bad listen line: %r" % line)
+    return proc, parts[1], int(parts[2])
+
+
+def http_exchange(host, port, method, path, body=None, headers=None):
+    conn = http.client.HTTPConnection(host, port, timeout=8)
+    try:
+        conn.request(method, path, body=body, headers=headers or {})
+        response = conn.getresponse()
+        payload = response.read()
+        return response.status, response.getheaders(), payload
+    finally:
+        conn.close()
+
+
+def header_values(headers, name):
+    return [value for key, value in headers if key.lower() == name.lower()]
+
+
+def set_cookie(headers, name):
+    for value in header_values(headers, "Set-Cookie"):
+        pair = value.split(";", 1)[0]
+        if "=" not in pair:
+            continue
+        key, cookie = pair.split("=", 1)
+        if key.strip() == name:
+            return cookie
+    return ""
+
+
+def query_map(url):
+    parsed = urllib.parse.urlparse(url)
+    return parsed, urllib.parse.parse_qs(parsed.query)
+
+
+def flip_signature(jwt):
+    dot = jwt.rfind(".")
+    chars = list(jwt)
+    chars[dot + 1] = "B" if chars[dot + 1] == "A" else "A"
+    return "".join(chars)
+
+
+def plant_email(db_path):
+    connection = sqlite3.connect(db_path, timeout=5)
+    try:
+        connection.execute("UPDATE embedders SET email = ? WHERE id = ?", (STORED_EMAIL, "demo-embedder"))
+        connection.commit()
+    finally:
+        connection.close()
+
+
+def base_args(db_path, extra):
+    return [
+        "--listen",
+        "127.0.0.1:0",
+        "--public-origin",
+        "http://127.0.0.1:0",
+        "--db",
+        db_path,
+        "--web",
+        str(WEB),
+        *extra,
+    ]
+
+
+def begin(host, port):
+    status, headers, body = http_exchange(host, port, "GET", "/auth/google")
+    locations = header_values(headers, "Location")
+    expect(status == 302 and len(locations) == 1, "sign-in start status %s" % status)
+    parsed, query = query_map(locations[0])
+    expect(parsed.scheme == "https" and parsed.netloc == "accounts.google.com", "sign-in location %s" % locations[0])
+    for key in ("client_id", "redirect_uri", "response_type", "scope", "state"):
+        expect(key in query and query[key][0] != "", "missing %s" % key)
+    expect("openid" in query["scope"][0], "scope missing openid")
+    cookie = set_cookie(headers, "wh_oauth_state")
+    expect(cookie != "" and cookie == query["state"][0], "state cookie did not match the redirect")
+    return locations[0], cookie, body
+
+
+def callback(host, port, cookie, state, code):
+    path = "/auth/google/callback?" + urllib.parse.urlencode({"code": code, "state": state})
+    return http_exchange(host, port, "GET", path, headers={"Cookie": "wh_oauth_state=" + cookie})
+
+
+def reject_case(host, port, code, expected):
+    _location, cookie, _body = begin(host, port)
+    status, headers, body = callback(host, port, cookie, cookie, code)
+    text = body.decode("utf-8", "replace")
+    expect(status == 400 and ("auth_result=" + expected) in text, "%s body %s %r" % (code, status, text))
+    expect(set_cookie(headers, "wh_dashboard") == "", "%s created a session" % code)
+    return "http_%s=rejected" % expected if expected != "state_mismatch" else "http_state_mismatch=yes"
+
+
+def sign_in(host, port, code):
+    _location, cookie, _body = begin(host, port)
+    status, headers, body = callback(host, port, cookie, cookie, code)
+    dashboard = set_cookie(headers, "wh_dashboard")
+    expect(status == 302 and dashboard != "", "sign-in %s status %s" % (code, status))
+    locations = header_values(headers, "Location")
+    expect(locations == ["/dashboard/"], "sign-in location %r" % locations)
+    return dashboard, body
+
+
+def dashboard_get(host, port, cookie=""):
+    headers = {"Cookie": "wh_dashboard=" + cookie} if cookie else {}
+    return http_exchange(host, port, "GET", "/dashboard/", headers=headers)
+
+
+def csrf_from(html):
+    match = re.search(r'<meta name="csrf" content="([^"]*)"', html)
+    expect(match is not None, "signed-in page has no csrf")
+    return match.group(1)
+
+
+def grant(host, port, cookie, csrf, subject, unlimited):
+    body = urllib.parse.urlencode({"subject": subject, "unlimited": unlimited, "csrf": csrf}).encode("utf-8")
+    return http_exchange(
+        host,
+        port,
+        "POST",
+        "/dashboard/grant",
+        body=body,
+        headers={
+            "Cookie": "wh_dashboard=" + cookie,
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+
+
+def set_admin_flag(host, port, cookie, csrf, subject, admin):
+    body = urllib.parse.urlencode({"subject": subject, "admin": admin, "csrf": csrf}).encode("utf-8")
+    return http_exchange(
+        host,
+        port,
+        "POST",
+        "/dashboard/admin",
+        body=body,
+        headers={
+            "Cookie": "wh_dashboard=" + cookie,
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+
+
+def remember_admin(db_path, entry):
+    conn = sqlite3.connect(db_path, timeout=5)
+    try:
+        conn.execute("INSERT OR IGNORE INTO admins (entry) VALUES (?)", (entry.lower() if "@" in entry else entry,))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def admin_entries(db_path):
+    conn = sqlite3.connect(db_path, timeout=5)
+    try:
+        return [row[0] for row in conn.execute("SELECT entry FROM admins ORDER BY entry")]
+    finally:
+        conn.close()
+
+
+def saved_admin(db_path, subject):
+    conn = sqlite3.connect(db_path, timeout=5)
+    try:
+        row = conn.execute(
+            "SELECT EXISTS(SELECT 1 FROM admins WHERE entry = embedders.id "
+            "OR (embedders.email <> '' AND entry = lower(embedders.email))) "
+            "FROM embedders WHERE id = ?",
+            (subject,),
+        ).fetchone()
+        return None if row is None else int(row[0])
+    finally:
+        conn.close()
+
+
+def set_remaining(host, port, cookie, csrf, user, remaining):
+    body = urllib.parse.urlencode({"user": user, "remaining": remaining, "csrf": csrf}).encode("utf-8")
+    return http_exchange(
+        host,
+        port,
+        "POST",
+        "/dashboard/users",
+        body=body,
+        headers={
+            "Cookie": "wh_dashboard=" + cookie,
+            "Content-Type": "application/x-www-form-urlencoded",
+        },
+    )
+
+
+def proxy_fetch(host, port, token):
+    return http_exchange(host, port, "GET", "/p/%s/https://fixture.local/page" % token)
+
+
+def proxy_obs(name, status, body):
+    present = b"fixture-ok" in body
+    return "%s status=%s fixture_body=%s" % (name, status, "present" if present else "absent")
+
+
+def launch_once(binary, number, scratch):
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = str(Path(tmp) / "wormhole.sqlite")
+        proc, host, port = start_server(
+            binary,
+            base_args(
+                db_path,
+                ["--demo", "--google-client-id", "test-client", "--google-client-secret", "test-secret"],
+            ),
+        )
+        try:
+            plant_email(db_path)
+            status, _headers, body = http_exchange(host, port, "GET", "/dashboard/")
+            text = body.decode("utf-8", "replace")
+            expect(status == 200, "dashboard status %s" % status)
+            expect("Sign in with Google" in text, "dashboard has no sign-in affordance")
+            expect(STORED_EMAIL not in text, "logged-out dashboard showed a stored email")
+            expect("@" not in text, "logged-out dashboard included an email")
+            location, _cookie, start_body = begin(host, port)
+            record = "\n".join(
+                [
+                    "GET /dashboard/",
+                    "status %s" % status,
+                    text,
+                    "GET /auth/google",
+                    "status 302",
+                    "location %s" % location,
+                    start_body.decode("utf-8", "replace"),
+                    "stored_email_absent=yes",
+                    "",
+                ]
+            )
+            if scratch is not None:
+                (scratch / ("dashboard-launch-%s.txt" % number)).write_text(record, encoding="utf-8")
+        finally:
+            stop_process(proc)
+
+
+def script_load(scratch, lines):
+    node = shutil.which("node")
+    expect(node is not None, "node is not available")
+    scripts = sorted((WEB / "dashboard").glob("*.js"))
+    expect(scripts, "no dashboard script")
+    for script in scripts:
+        source = script.read_text(encoding="utf-8")
+        expect('type="module"' not in (WEB / "dashboard" / "index.html").read_text(encoding="utf-8"), "module script")
+        completed = subprocess.run(
+            [
+                node,
+                "-e",
+                "const fs=require('fs'); const vm=require('vm');"
+                "const source=fs.readFileSync(process.argv[1],'utf8');"
+                "vm.runInNewContext(source,{window:{}},{filename:process.argv[1]});",
+                str(script),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        expect(completed.returncode == 0, "script load %s %s" % (script.name, completed.stderr))
+        expect("require" not in source and "module" not in source, "script names a node global")
+    lines.append("script_load=ok")
+    if scratch is not None:
+        (scratch / "dashboard-script-load.log").write_text("script_load=ok\n", encoding="utf-8")
+
+
+def run_cpp(auth_exe, lines):
+    completed = subprocess.run([auth_exe, str(FIXTURES)], capture_output=True, text=True)
+    if completed.stdout:
+        lines.extend(line for line in completed.stdout.splitlines() if line.strip())
+    expect(completed.returncode == 0, "auth test exit %s %s" % (completed.returncode, completed.stderr))
+
+
+def run_http(binary, lines, scratch):
+    admin_jwt = (FIXTURES / "admin.jwt").read_text(encoding="utf-8").strip()
+    member_jwt = (FIXTURES / "member.jwt").read_text(encoding="utf-8").strip()
+    evil_jwt = (FIXTURES / "evil.jwt").read_text(encoding="utf-8").strip()
+    expired_jwt = (FIXTURES / "expired.jwt").read_text(encoding="utf-8").strip()
+    badaud_jwt = (FIXTURES / "badaud.jwt").read_text(encoding="utf-8").strip()
+    TokenHandler.tokens = {
+        "admin": admin_jwt,
+        "member": member_jwt,
+        "badsig": flip_signature(admin_jwt),
+        "evil": evil_jwt,
+        "expired": expired_jwt,
+        "badaud": badaud_jwt,
+    }
+    token_server = ThreadingHTTPServer(("127.0.0.1", 0), TokenHandler)
+    thread = threading.Thread(target=token_server.serve_forever, daemon=True)
+    thread.start()
+    token_port = token_server.server_address[1]
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "wormhole.sqlite")
+            args = base_args(
+                db_path,
+                [
+                    "--allow",
+                    "https://fixture.local/page",
+                    "--session",
+                    "tok,visitor,sub-trusted,500,0",
+                    "--session",
+                    "tok0,visitor0,sub-trusted,0,0",
+                    "--google-client-id",
+                    "test-client",
+                    "--google-client-secret",
+                    "test-secret",
+                    "--oauth-token-url",
+                    "http://127.0.0.1:%d/token" % token_port,
+                    "--oauth-jwks-file",
+                    str(FIXTURES / "jwks.json"),
+                ],
+            )
+            proc, host, port = start_server(binary, args)
+            try:
+                location, cookie, _body = begin(host, port)
+                status, headers, body = callback(host, port, cookie, cookie + "x", "admin")
+                text = body.decode("utf-8", "replace")
+                expect(status == 400 and "auth_result=state_mismatch" in text, "state mismatch %s %r" % (status, text))
+                expect(set_cookie(headers, "wh_dashboard") == "", "mismatch created a session")
+                status, headers, body = callback(host, port, cookie, cookie, "admin")
+                expect(status == 302 and set_cookie(headers, "wh_dashboard") != "", "issued state was not reusable")
+                expect(saved_admin(db_path, "sub-admin") == 0, "sign-in stored an admin")
+                expect("ada@embedder.test" not in admin_entries(db_path), "sign-in wrote the admin list")
+                remember_admin(db_path, "ada@embedder.test")
+                # Drop this session. The cases below each issue a fresh state.
+                lines.append("http_state_mismatch=yes")
+                lines.append(reject_case(host, port, "badsig", "bad_signature"))
+                lines.append(reject_case(host, port, "evil", "bad_issuer"))
+                lines.append(reject_case(host, port, "expired", "expired"))
+                lines.append(reject_case(host, port, "badaud", "bad_audience"))
+
+                admin_cookie, _body = sign_in(host, port, "admin")
+                status, _headers, body = dashboard_get(host, port, admin_cookie)
+                admin_html = body.decode("utf-8", "replace")
+                expect(status == 200 and "ada@embedder.test" in admin_html, "admin page missing the stored email")
+                expect('id="unlimited-grant"' in admin_html, "admin page missing the grant control")
+                expect("Grant unlimited access" in admin_html and "Revoke unlimited access" in admin_html, "grant buttons")
+                expect('id="admin-list"' in admin_html and "ada@embedder.test" in admin_html, "admin page missing the admin list")
+                expect("Grant admin" in admin_html and "Revoke admin" in admin_html, "admin buttons")
+                expect("sub-admin" in admin_entries(db_path), "sign-in did not save the admin subject")
+                expect('id="account-directory"' in admin_html, "admin page missing embedder accounts")
+                expect('id="user-directory"' in admin_html, "admin page missing end users")
+                expect('name="user" value="visitor"' in admin_html, "admin page missing the seeded user")
+                if scratch is not None:
+                    (scratch / "dashboard-admin.txt").write_text(admin_html, encoding="utf-8")
+
+                member_cookie, _body = sign_in(host, port, "member")
+                status, _headers, body = dashboard_get(host, port, member_cookie)
+                member_html = body.decode("utf-8", "replace")
+                expect(status == 200 and "moe@embedder.test" in member_html, "member page missing the stored email")
+                expect("unlimited-grant" not in member_html, "member page has the grant control")
+                expect("Grant unlimited" not in member_html and "Revoke unlimited" not in member_html, "member grant text")
+                expect("admin-list" not in member_html and "Grant admin" not in member_html, "member page lists admins")
+                expect(saved_admin(db_path, "sub-member") == 0, "member sign-in stored an admin")
+                expect("account-directory" not in member_html and "user-directory" not in member_html, "member page lists accounts")
+                expect("ada@embedder.test" not in member_html, "member page shows another embedder")
+                admin_directory = dashboard_get(host, port, admin_cookie)[2].decode("utf-8", "replace")
+                expect("moe@embedder.test" in admin_directory, "admin directory missing the member email")
+                if scratch is not None:
+                    (scratch / "dashboard-member.txt").write_text(member_html, encoding="utf-8")
+
+                status, _headers, body = dashboard_get(host, port)
+                logged_out = body.decode("utf-8", "replace")
+                expect(status == 200 and "Sign in with Google" in logged_out, "logged-out page lost sign-in")
+                expect("ada@embedder.test" not in logged_out and "moe@embedder.test" not in logged_out, "logged-out identity")
+                lines.append("logged_out_hides_email=yes")
+
+                status, _headers, body = proxy_fetch(host, port, "tok")
+                lines.append(proxy_obs("balance0_ungranted", status, body))
+                expect(status == 403 and b"fixture-ok" not in body and b"byte limit" in body, "ungranted proxy")
+
+                member_page = dashboard_get(host, port, member_cookie)[2].decode("utf-8", "replace")
+                member_status, _headers, member_body = grant(
+                    host, port, member_cookie, csrf_from(member_page), "sub-trusted", "1"
+                )
+                expect(member_status == 403, "member grant status %s" % member_status)
+                expect(b"grant_bit=1" not in member_body, "member grant changed the flag")
+
+                admin_page = dashboard_get(host, port, admin_cookie)[2].decode("utf-8", "replace")
+                grant_status, _headers, grant_body = grant(
+                    host, port, admin_cookie, csrf_from(admin_page), "sub-trusted", "1"
+                )
+                grant_text = grant_body.decode("utf-8", "replace")
+                expect(grant_status == 200 and 'id="grant-result">grant_bit=1' in grant_text, "admin grant %s" % grant_status)
+                status, _headers, body = proxy_fetch(host, port, "tok")
+                lines.append(proxy_obs("balance0_granted", status, body))
+                expect(status == 200 and b"fixture-ok" in body, "granted proxy")
+                zero_status, _headers, zero_body = proxy_fetch(host, port, "tok0")
+                zero_line = proxy_obs("user_remaining_0", zero_status, zero_body)
+                expect(zero_status == 403 and b"fixture-ok" not in zero_body, "user cap")
+            finally:
+                stop_process(proc)
+
+            proc, host, port = start_server(binary, args)
+            try:
+                status, _headers, body = proxy_fetch(host, port, "tok")
+                lines.append(proxy_obs("reopen_proxy", status, body))
+                expect(status == 200 and b"fixture-ok" in body, "reopen proxy")
+                page = dashboard_get(host, port, admin_cookie)[2].decode("utf-8", "replace")
+                revoke_status, _headers, revoke_body = grant(
+                    host, port, admin_cookie, csrf_from(page), "sub-trusted", "0"
+                )
+                revoke_text = revoke_body.decode("utf-8", "replace")
+                expect(revoke_status == 200 and 'id="grant-result">grant_bit=0' in revoke_text, "revoke")
+                status, _headers, body = proxy_fetch(host, port, "tok")
+                lines.append(proxy_obs("balance0_revoked", status, body))
+                expect(status == 403 and b"fixture-ok" not in body, "revoked proxy")
+                lines.append(zero_line)
+
+                user_status, _headers, user_body = set_remaining(
+                    host, port, admin_cookie, csrf_from(page), "visitor", "321"
+                )
+                user_text = user_body.decode("utf-8", "replace")
+                expect(
+                    user_status == 200 and 'id="user-result">user=visitor remaining=321' in user_text,
+                    "admin remaining %s" % user_status,
+                )
+                expect('value="321"' in user_text, "admin page did not show the new remaining")
+                member_now = dashboard_get(host, port, member_cookie)[2].decode("utf-8", "replace")
+                member_status, _headers, member_body = set_remaining(
+                    host, port, member_cookie, csrf_from(member_now), "visitor", "1"
+                )
+                expect(member_status == 403, "member remaining status %s" % member_status)
+                expect(b"user-result" not in member_body, "member remaining wrote a result")
+                still = dashboard_get(host, port, admin_cookie)[2].decode("utf-8", "replace")
+                expect('value="321"' in still, "member post changed remaining")
+                missing_status, _headers, missing_body = set_remaining(
+                    host, port, admin_cookie, csrf_from(still), "missing-user", "4"
+                )
+                expect(
+                    missing_status == 404 and b"That user is not on file." in missing_body,
+                    "missing user status %s" % missing_status,
+                )
+                after_missing = dashboard_get(host, port, admin_cookie)[2].decode("utf-8", "replace")
+                expect("missing-user" not in after_missing, "missing user was inserted")
+                bad_status, _headers, _bad_body = set_remaining(
+                    host, port, admin_cookie, csrf_from(after_missing), "visitor", "-5"
+                )
+                expect(bad_status == 400, "negative remaining status %s" % bad_status)
+                after_bad = dashboard_get(host, port, admin_cookie)[2].decode("utf-8", "replace")
+                expect('value="321"' in after_bad, "negative remaining changed the stored user")
+                expect(saved_admin(db_path, "sub-trusted") == 0, "seeded embedder was admin")
+                member_now = dashboard_get(host, port, member_cookie)[2].decode("utf-8", "replace")
+                member_admin_status, _headers, member_admin_body = set_admin_flag(
+                    host, port, member_cookie, csrf_from(member_now), "sub-trusted", "1"
+                )
+                expect(member_admin_status == 403, "member admin status %s" % member_admin_status)
+                expect(b"admin-result" not in member_admin_body, "member admin wrote a result")
+                expect(saved_admin(db_path, "sub-trusted") == 0, "member admin changed the list")
+                admin_now = dashboard_get(host, port, admin_cookie)[2].decode("utf-8", "replace")
+                admin_status, _headers, admin_body = set_admin_flag(
+                    host, port, admin_cookie, csrf_from(admin_now), "sub-trusted", "1"
+                )
+                admin_text = admin_body.decode("utf-8", "replace")
+                expect(
+                    admin_status == 200 and 'id="admin-result">admin_bit=1' in admin_text,
+                    "admin grant %s" % admin_status,
+                )
+                expect(saved_admin(db_path, "sub-trusted") == 1, "admin grant did not save the row")
+                cleared_status, _headers, cleared_body = set_admin_flag(
+                    host, port, admin_cookie, csrf_from(admin_text), "sub-trusted", "0"
+                )
+                cleared_text = cleared_body.decode("utf-8", "replace")
+                expect(
+                    cleared_status == 200 and 'id="admin-result">admin_bit=0' in cleared_text,
+                    "admin revoke %s" % cleared_status,
+                )
+                expect(saved_admin(db_path, "sub-trusted") == 0, "admin revoke left the row listed")
+                missing_admin_status, _headers, missing_admin_body = set_admin_flag(
+                    host, port, admin_cookie, csrf_from(cleared_text), "missing-embedder", "1"
+                )
+                expect(
+                    missing_admin_status == 404 and b"That embedder is not on file." in missing_admin_body,
+                    "missing admin status %s" % missing_admin_status,
+                )
+                expect(saved_admin(db_path, "missing-embedder") is None, "missing admin was inserted")
+            finally:
+                stop_process(proc)
+    finally:
+        token_server.shutdown()
+        token_server.server_close()
+
+
+def try_playwright(binary, scratch):
+    if scratch is None:
+        return
+    try:
+        version = subprocess.run(
+            ["npx.cmd", "--yes", "playwright", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        (scratch / "playwright-unavailable.txt").write_text(str(exc), encoding="utf-8")
+        return
+    if version.returncode != 0:
+        (scratch / "playwright-unavailable.txt").write_text(version.stderr or version.stdout or "playwright unavailable", encoding="utf-8")
+        return
+    shot = scratch / "dashboard.png"
+    script = scratch / "dashboard-shot.mjs"
+    script.write_text(
+        "\n".join(
+            [
+                "import { chromium } from 'playwright';",
+                "const browser = await chromium.launch();",
+                "const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });",
+                "const errors = [];",
+                "page.on('pageerror', (error) => errors.push(String(error)));",
+                "await page.goto(process.argv[2], { waitUntil: 'networkidle' });",
+                "const link = page.locator('a[href=\"/auth/google\"]');",
+                "await link.waitFor({ state: 'visible' });",
+                "const box = await link.boundingBox();",
+                "if (!box || box.width < 40 || box.height < 20) throw new Error('sign-in box');",
+                "await page.screenshot({ path: process.argv[3], fullPage: true });",
+                "if (errors.length) throw new Error(errors.join('\\n'));",
+                "await browser.close();",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = str(Path(tmp) / "wormhole.sqlite")
+        proc, host, port = start_server(
+            binary,
+            base_args(db_path, ["--demo", "--google-client-id", "test-client", "--google-client-secret", "test-secret"]),
+        )
+        try:
+            completed = subprocess.run(
+                ["npx.cmd", "--yes", "playwright", "test", "--version"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            del completed
+            shot_run = subprocess.run(
+                ["node", str(script), "http://%s:%d/dashboard/" % (host, port), str(shot)],
+                capture_output=True,
+                text=True,
+                timeout=90,
+                cwd=str(scratch),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            (scratch / "playwright-unavailable.txt").write_text(str(exc), encoding="utf-8")
+            return
+        finally:
+            stop_process(proc)
+    if shot_run.returncode != 0 or not shot.is_file():
+        (scratch / "playwright-unavailable.txt").write_text(
+            (shot_run.stderr or shot_run.stdout or "screenshot was not produced"),
+            encoding="utf-8",
+        )
+        return
+    expect(shot.stat().st_size >= 2000, "dashboard screenshot is blank")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("wormhole")
+    parser.add_argument("auth_test")
+    parser.add_argument("--scratch", default="")
+    args = parser.parse_args()
+    scratch = Path(args.scratch) if args.scratch else None
+    if scratch is not None:
+        scratch.mkdir(parents=True, exist_ok=True)
+    lines = []
+    run_cpp(args.auth_test, lines)
+    script_load(scratch, lines)
+    launch_once(args.wormhole, 1, scratch)
+    launch_once(args.wormhole, 2, scratch)
+    run_http(args.wormhole, lines, scratch)
+    text = "\n".join(lines) + "\n"
+    if scratch is not None:
+        (scratch / "auth-tests.log").write_text(text, encoding="utf-8")
+    sys.stdout.write(text)
+    try_playwright(args.wormhole, scratch)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)

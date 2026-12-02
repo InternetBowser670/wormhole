@@ -12,8 +12,8 @@ export function Hero() {
         </p>
         <p className="aside">
           The embedder is who pays. End users do not pay and do not get a
-          password. x402 is planned and is not in this release. There is no
-          dashboard and no email login.
+          password. Payment is not in this release. Embedder dashboard
+          sign-in is Google.
         </p>
         <div className="actions">
           <Link className="button primary" href="#demo">

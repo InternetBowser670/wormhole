@@ -1,0 +1,218 @@
+html {
+  background: #f4f1ea;
+  color: #1c1915;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  font: 1.05rem/1.5 "Segoe UI", sans-serif;
+}
+
+main {
+  max-width: 36rem;
+  margin: 0 auto;
+  padding: 3rem 1.25rem 4rem;
+}
+
+main:has(#account-directory) {
+  max-width: 56rem;
+}
+
+h1 {
+  margin: 0 0 0.5rem;
+  font-size: 2rem;
+}
+
+p {
+  margin: 0 0 1rem;
+}
+
+a.sign-in {
+  display: inline-block;
+  margin: 0.5rem 0 1.5rem;
+  padding: 0.75rem 1rem;
+  background: #1c1915;
+  color: #f4f1ea;
+  text-decoration: none;
+}
+
+label {
+  display: block;
+  margin: 0 0 0.35rem;
+}
+
+input {
+  display: block;
+  width: 100%;
+  margin: 0 0 1rem;
+  padding: 0.55rem 0.65rem;
+  box-sizing: border-box;
+  font: inherit;
+}
+
+button {
+  margin: 0 0.5rem 0.5rem 0;
+  padding: 0.65rem 0.9rem;
+  font: inherit;
+  background: #1c1915;
+  color: #f4f1ea;
+  border: 0;
+}
+
+h2 {
+  margin: 1.75rem 0 0.75rem;
+  font-size: 1.25rem;
+}
+
+button:focus-visible,
+input:focus-visible,
+a.sign-in:focus-visible,
+.table-wrap:focus-visible {
+  outline: 2px solid #1c1915;
+  outline-offset: 2px;
+}
+
+.table-wrap {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(32rem, 70vh);
+  margin: 0 0 1.5rem;
+  container-type: inline-size;
+}
+
+.table-wrap table {
+  border-collapse: separate;
+  border-spacing: 0;
+  width: 100%;
+}
+
+.table-wrap caption {
+  caption-side: top;
+  text-align: start;
+  font-weight: 600;
+  padding: 0 0 0.5rem;
+}
+
+.table-wrap thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+
+.table-wrap th,
+.table-wrap td {
+  text-align: start;
+  padding: 0.45rem 0.65rem;
+  border-block-end: 1px solid #d9d3c7;
+  vertical-align: top;
+  background: #f4f1ea;
+  white-space: nowrap;
+}
+
+.table-wrap tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 2;
+}
+
+.table-wrap td input {
+  width: 8rem;
+  margin: 0 0 0.35rem;
+}
+
+.table-wrap td label {
+  margin: 0 0 0.25rem;
+}
+
+.row-status {
+  margin: 0.35rem 0 0;
+}
+
+.row-status:empty {
+  display: none;
+}
+
+#admin-list ul {
+  margin: 0 0 1rem;
+  padding-left: 1.25rem;
+}
+
+#account-directory table {
+  --label-2: "Email";
+  --label-3: "Subject";
+  --label-4: "Admin";
+  --label-5: "Unlimited";
+  --label-6: "Balance";
+  --label-7: "Access";
+}
+
+#user-directory table {
+  --label-2: "Embedder";
+  --label-3: "Consumed";
+}
+
+@container (width < 40rem) {
+  .table-wrap table,
+  .table-wrap tbody,
+  .table-wrap tr,
+  .table-wrap th,
+  .table-wrap td {
+    display: block;
+    white-space: normal;
+  }
+
+  .table-wrap thead {
+    display: none;
+  }
+
+  .table-wrap tr {
+    margin-block-end: 1rem;
+    border: 1px solid #d9d3c7;
+  }
+
+  .table-wrap tbody th {
+    position: sticky;
+    inset-block-start: 0;
+  }
+
+  #account-directory td:nth-child(2)::before {
+    content: var(--label-2) ": ";
+    font-weight: 600;
+  }
+
+  #account-directory td:nth-child(3)::before {
+    content: var(--label-3) ": ";
+    font-weight: 600;
+  }
+
+  #account-directory td:nth-child(4)::before {
+    content: var(--label-4) ": ";
+    font-weight: 600;
+  }
+
+  #account-directory td:nth-child(5)::before {
+    content: var(--label-5) ": ";
+    font-weight: 600;
+  }
+
+  #account-directory td:nth-child(6)::before {
+    content: var(--label-6) ": ";
+    font-weight: 600;
+  }
+
+  #account-directory td:nth-child(7)::before {
+    content: var(--label-7) ": ";
+    font-weight: 600;
+  }
+
+  #user-directory td:nth-child(2)::before {
+    content: var(--label-2) ": ";
+    font-weight: 600;
+  }
+
+  #user-directory td:nth-child(3)::before {
+    content: var(--label-3) ": ";
+    font-weight: 600;
+  }
+}
