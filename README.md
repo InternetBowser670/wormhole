@@ -1,6 +1,7 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
 Licensed under the [PolyForm Strict License 1.0.0](LICENSE). Noncommercial use is allowed. Copies, changes, and forks are not.
+InternetBowser, https://internetbowser.com
 
 # Wormhole
 
@@ -35,6 +36,8 @@ make -C server/src/http
 ```
 
 `--demo` serves the pages in `web/` and allowlists only the built-in fixture. Put Caddy, or another reverse proxy, on the public hostname and proxy it to that port. Build on the server. This binary fetches upstream HTTP only. The fixture page is not a real network fetch.
+
+The full server guide is [DEPLOY.md](DEPLOY.md). Local demo: `scripts/start.sh` or `scripts/start.ps1`.
 
 ## Docs
 

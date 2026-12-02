@@ -1,0 +1,87 @@
+# Deploy
+
+Operator guide for a Linux server you already have. One C++ process and one SQLite file. Build on the server. Do not copy `wormhole.exe` from Windows.
+
+Node is not installed on this machine. The marketing site is separate. This process does not use it.
+
+## Packages
+
+```
+sudo apt install g++ make libsqlite3-dev
+```
+
+## Build
+
+From the repository root:
+
+```
+make -C server/src/http
+```
+
+That produces `server/src/http/wormhole`.
+
+## Run
+
+Create the database directory, then start from the repository root:
+
+```
+sudo mkdir -p /var/lib/wormhole
+./server/src/http/wormhole --demo --listen 127.0.0.1:8080 --public-origin https://your.host --db /var/lib/wormhole/wormhole.sqlite --web web
+```
+
+`--public-origin` has no trailing slash. The process prints `listening <host> <port>`.
+
+`--demo` allowlists only `https://fixture.local/page`, with a 256 KiB body, 1 in-flight fetch, token `demo`, and a 1 MiB balance for ten years. That fixture page is synthesized and is not dialed. Real upstream fetch is HTTP only. An https target that is actually dialed returns a short error. There is no payment, dashboard, or email login. An allowlist is required.
+
+Listen on `127.0.0.1` only.
+
+## systemd
+
+Save this as `/etc/systemd/system/wormhole.service`. `WorkingDirectory` is the repository root, the directory that contains `web/`. `ExecStart` uses the same flags as the run command above, and it listens on `127.0.0.1` only.
+
+```
+[Unit]
+Description=Wormhole
+After=network.target
+
+[Service]
+Restart=on-failure
+WorkingDirectory=/opt/wormhole
+ExecStart=/opt/wormhole/server/src/http/wormhole --demo --listen 127.0.0.1:8080 --public-origin https://your.host --db /var/lib/wormhole/wormhole.sqlite --web web
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Replace `/opt/wormhole` with the repository root. Replace `https://your.host` with the public origin, and do not add a trailing slash. The service account must be able to create the SQLite file in `/var/lib/wormhole`.
+
+```
+sudo systemctl daemon-reload
+sudo systemctl enable --now wormhole
+```
+
+## Caddy
+
+Open 80 and 443. Do not expose 8080.
+
+```
+your.host {
+	reverse_proxy 127.0.0.1:8080
+}
+```
+
+## Backup
+
+Copy the SQLite file while the service is stopped:
+
+```
+sudo systemctl stop wormhole
+sudo cp -a /var/lib/wormhole/wormhole.sqlite /var/backups/wormhole.sqlite
+sudo systemctl start wormhole
+```
+
+Cookies are in `/var/lib/wormhole/wormhole.sqlite.jar`, next to that file. Copy it the same way, while the service is stopped.
+
+## After it is up
+
+`/demo/` and `/react/` are served by this process. It generates `/backend.js` with the public origin, so those pages call this server.
