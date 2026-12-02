@@ -88,6 +88,19 @@ Google sign-in is a later project of its own. It needs script rewriting, popup a
 - Live chain settlement through a hosted facilitator.
 - The reliability features you said you would detail.
 
+## Own deployment
+
+One machine you already pay for, or a new one in the $4–6/month class (1 shared vCPU, 1 GB RAM, about 20 GB disk). The v1 process is one C++ binary and one SQLite file, so that size is the target. A home box is the same shape.
+
+- systemd runs the binary. It restarts on failure. Nothing else is required to serve.
+- The ledger is the SQLite file on that disk. A backup is a copy of the file. There is no second database service.
+- TLS is a free Let's Encrypt certificate on one hostname. Caddy or the binary itself can terminate it.
+- The demo is two pages beside the binary: a static page and a React page. The same process serves the files. Node is not installed on the machine. The React page loads React in the browser.
+- The demo is not an open proxy. Its config is a fixture allowlist, one in-flight fetch, a 256 KiB body cap, and a 1 MiB balance. It has no top-up.
+- Not in this deploy: a container cluster, a managed database, Redis, a second region, a separate frontend host, a GPU, or a hosted payment facilitator.
+
+Payment stays a later step. When it arrives, it is a config change on this same process, not a new service.
+
 ## Build order, once you say go
 
 1. C++ rewriter and URL rules, with tests on fixture HTML and CSS.

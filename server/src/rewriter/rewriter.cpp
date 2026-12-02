@@ -1,0 +1,63 @@
+#include "rewriter.hpp"
+
+#include "ascii.hpp"
+#include "charset.hpp"
+#include "css.hpp"
+#include "html.hpp"
+#include "url.hpp"
+
+namespace wormhole::rewriter {
+namespace {
+
+enum class Kind { Html, Xhtml, Css, Other };
+
+Kind classify(std::string_view content_type) {
+  const std::string media = ascii_lower(trim_ws(content_type));
+  if (media == "text/html") return Kind::Html;
+  if (media == "application/xhtml+xml") return Kind::Xhtml;
+  if (media == "text/css") return Kind::Css;
+  return Kind::Other;
+}
+
+Result rewrite_checked(const Input& in) {
+  Result result;
+  const Kind kind = classify(in.content_type);
+  if (kind == Kind::Other) {
+    result.passthrough = true;
+    return result;
+  }
+  const Encoding encoding = parse_encoding(in.charset);
+  if (encoding == Encoding::Unsupported) {
+    result.passthrough = true;
+    return result;
+  }
+  auto decoded = decode_body(in.body, encoding);
+  if (!decoded) {
+    result.passthrough = true;
+    return result;
+  }
+  if (kind == Kind::Css) {
+    const DocumentBase base = parse_document_base(in.document_url);
+    decoded->utf8 = rewrite_css(decoded->utf8, base, in.public_origin, in.browse_token);
+  } else {
+    decoded->utf8 = rewrite_html(decoded->utf8, in.document_url, in.public_origin, in.browse_token,
+                                 kind == Kind::Xhtml);
+  }
+  result.passthrough = false;
+  result.body = encode_body(decoded->utf8, *decoded, kind == Kind::Css ? TextKind::Css : TextKind::Html);
+  return result;
+}
+
+}  // namespace
+
+Result rewrite(const Input& in) {
+  try {
+    return rewrite_checked(in);
+  } catch (...) {
+    Result result;
+    result.passthrough = true;
+    return result;
+  }
+}
+
+}  // namespace wormhole::rewriter

@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Wormhole</title>
+  <link rel="stylesheet" href="demo.css">
+</head>
+<body>
+  <main>
+    <h1>Wormhole</h1>
+    <p>The embedder pays, and this demo does not take payment. Opening the fixture calls the deployed server, and only for the local fixture.</p>
+    <p><a href="../react/index.html">React demo</a></p>
+    <div id="browse"></div>
+  </main>
+  <script type="module">
+    import { mountFrame } from "../embed/wormhole-frame.js";
+
+    const host = document.querySelector("#browse");
+    const sessionUrl = location.protocol === "file:" || location.pathname.includes("/demo/")
+      ? "../frame/index.html?token=demo"
+      : "./frame/index.html?token=demo";
+    mountFrame(host, sessionUrl, "Browse");
+  </script>
+</body>
+</html>

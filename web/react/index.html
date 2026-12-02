@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>React demo | Wormhole</title>
+  <link rel="stylesheet" href="../demo/demo.css">
+  <script type="importmap">
+  {
+    "imports": {
+      "react": "https://esm.sh/react@19",
+      "react-dom/client": "https://esm.sh/react-dom@19/client"
+    }
+  }
+  </script>
+</head>
+<body>
+  <main>
+    <h1>Wormhole</h1>
+    <p>The embedder pays, and this demo does not take payment. Opening the fixture calls the deployed server, and only for the local fixture.</p>
+    <p><a href="../demo/index.html">Static demo</a></p>
+    <div id="browse"></div>
+  </main>
+  <script type="module">
+    import React from "react";
+    import { createRoot } from "react-dom/client";
+    import { WormholeFrame } from "./WormholeFrame.js";
+
+    const host = document.querySelector("#browse");
+    createRoot(host).render(
+      React.createElement(WormholeFrame, {
+        sessionUrl: "../frame/index.html?token=demo",
+        title: "Browse",
+      }),
+    );
+  </script>
+</body>
+</html>

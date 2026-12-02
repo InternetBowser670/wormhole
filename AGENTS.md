@@ -183,6 +183,12 @@ A passing test drives the shipped function or the shipped server binary.
 
 Do not reimplement the rewriter, the meter, or the signature check inside a test. Do not replace the server with a handler written in the test.
 
+## Demo and deploy
+
+The demo is two pages. `web/demo` is static and mounts the frame with `web/embed`. `web/react` renders the same frame through `<WormholeFrame>`. Neither page fetches an arbitrary URL. The frame calls `backendOrigin` in `web/backend.js` and navigates to `/p/<token>/https://fixture.local/page` on that origin. Leave `backendOrigin` empty until the C++ server is deployed. Do not add a bundler, a dev server, or a Node service to serve the pages. The production machine does not run Node.
+
+Deployment is one Linux machine, one C++ process, one SQLite file, and systemd, as [PLAN.md](PLAN.md) records. The demo's server config is a fixture allowlist, one in-flight fetch, a 256 KiB body cap, and a 1 MiB balance, with no top-up. Do not add a second service for the demo.
+
 ## Later milestones
 
 v1 leaves these extension points in place. Later work adds implementations behind them and keeps `<WormholeFrame sessionUrl>` stable.
@@ -194,3 +200,7 @@ v1 leaves these extension points in place. Later work adds implementations behin
 Write new proxy code in this repo. Do not vendor Scramjet or other Mercury Workshop proxy code.
 
 When a milestone starts, add its procedure here before writing the code, and add the behavior to [PLAN.md](PLAN.md).
+
+## License
+
+The project is under the PolyForm Strict License 1.0.0. The text in `LICENSE` is the published license, plus the copyright line. Do not replace it with MIT, Apache, BSD, GPL, AGPL, BSL, or a custom grant. Do not edit the PolyForm text. Do not relicense third-party files.

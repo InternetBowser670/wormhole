@@ -1,0 +1,37 @@
+CXX := g++
+CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -I..
+LDLIBS := -lsqlite3
+
+BUILD := build
+
+.PHONY: all test clean
+
+all: $(BUILD)/store_test.exe $(BUILD)/meter_test.exe
+
+$(BUILD):
+	if not exist $(BUILD) mkdir $(BUILD)
+
+$(BUILD)/db.o: db.cpp db.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c db.cpp -o $(BUILD)/db.o
+
+$(BUILD)/meter.o: ../meter/meter.cpp ../meter/meter.hpp db.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c ../meter/meter.cpp -o $(BUILD)/meter.o
+
+$(BUILD)/store_test.o: ../../tests/store/db_test.cpp db.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c ../../tests/store/db_test.cpp -o $(BUILD)/store_test.o
+
+$(BUILD)/meter_test.o: ../../tests/meter/meter_test.cpp ../meter/meter.hpp db.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c ../../tests/meter/meter_test.cpp -o $(BUILD)/meter_test.o
+
+$(BUILD)/store_test.exe: $(BUILD)/store_test.o $(BUILD)/db.o
+	$(CXX) $(CXXFLAGS) -o $(BUILD)/store_test.exe $(BUILD)/store_test.o $(BUILD)/db.o $(LDLIBS)
+
+$(BUILD)/meter_test.exe: $(BUILD)/meter_test.o $(BUILD)/meter.o $(BUILD)/db.o
+	$(CXX) $(CXXFLAGS) -o $(BUILD)/meter_test.exe $(BUILD)/meter_test.o $(BUILD)/meter.o $(BUILD)/db.o $(LDLIBS)
+
+test: all
+	$(BUILD)/store_test.exe
+	$(BUILD)/meter_test.exe
+
+clean:
+	if exist $(BUILD) rmdir /S /Q $(BUILD)

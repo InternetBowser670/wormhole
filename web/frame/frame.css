@@ -1,0 +1,26 @@
+:root {
+  color-scheme: light dark;
+}
+
+body {
+  margin: 1rem;
+  font-family: system-ui, sans-serif;
+  line-height: 1.5;
+}
+
+button {
+  min-block-size: 1.5rem;
+  min-inline-size: 1.5rem;
+  padding: 0.4rem 0.8rem;
+}
+
+:where(button):focus-visible {
+  outline: 3px solid CanvasText;
+  outline-offset: 3px;
+}
+
+#result {
+  display: block;
+  margin-block-start: 1rem;
+  overflow-wrap: anywhere;
+}
