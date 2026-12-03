@@ -27,6 +27,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -112,24 +113,22 @@ bool wait_writable(Socket socket, std::chrono::steady_clock::time_point deadline
   while (true) {
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) return false;
-    const auto left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
-    timeval tv{};
-    tv.tv_sec = static_cast<long>(left.count() / 1000000);
-    tv.tv_usec = static_cast<long>(left.count() % 1000000);
-    fd_set write_set;
-    FD_ZERO(&write_set);
-    FD_SET(socket, &write_set);
+    const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    const int timeout_ms = left_ms <= 0 ? 1 : (left_ms > 60000 ? 60000 : static_cast<int>(left_ms));
 #ifdef _WIN32
-    fd_set except_set;
-    FD_ZERO(&except_set);
-    FD_SET(socket, &except_set);
-    const int selected = ::select(0, nullptr, &write_set, &except_set, &tv);
-    if (selected > 0) return FD_ISSET(socket, &write_set) != 0;
+    WSAPOLLFD pfd{};
+    pfd.fd = socket;
+    pfd.events = POLLOUT;
+    const int polled = WSAPoll(&pfd, 1, timeout_ms);
+    if (polled > 0) return (pfd.revents & (POLLOUT | POLLERR | POLLHUP)) != 0;
     return false;
 #else
-    const int selected = ::select(static_cast<int>(socket) + 1, nullptr, &write_set, nullptr, &tv);
-    if (selected > 0) return true;
-    if (selected == 0) return false;
+    pollfd pfd{};
+    pfd.fd = socket;
+    pfd.events = POLLOUT;
+    const int polled = ::poll(&pfd, 1, timeout_ms);
+    if (polled > 0) return (pfd.revents & (POLLOUT | POLLERR | POLLHUP)) != 0;
+    if (polled == 0) return false;
     if (errno == EINTR) continue;
     return false;
 #endif
