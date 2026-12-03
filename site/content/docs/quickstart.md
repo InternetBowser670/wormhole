@@ -8,7 +8,7 @@ This guide takes you from zero to a working embedded Wormhole proxy in about fiv
 
 :::info Prerequisites
 - A Google account to sign in to the [Embedder Dashboard](/dashboard).
-- A backend server (Next.js Route Handler, Express, FastAPI, Go, etc.) where you can safely keep your `WORMHOLE_API_SECRET` environment variable.
+- A backend server (Next.js Route Handler, Express, FastAPI, Go, etc.) — or, if you run a pure static site on GitHub Pages / Cloudflare Pages / Netlify, a single free-tier serverless function (see [Static Sites & Serverless Backends](/docs/static-sites)) — where you can safely keep `WORMHOLE_API_SECRET`.
 - A frontend page that can render an `<iframe>` or React `<WormholeFrame />`.
 :::
 

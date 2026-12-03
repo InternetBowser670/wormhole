@@ -92,6 +92,12 @@ export const DOCS_NAV: readonly DocNavSection[] = [
         shortTitle: "React & Iframe Shell",
       },
       {
+        slug: "static-sites",
+        href: "/docs/static-sites",
+        title: "Static Sites & Serverless Backends",
+        shortTitle: "Static Sites",
+      },
+      {
         slug: "agent-prompts",
         href: "/docs/agent-prompts",
         title: "AI Agent Prompts",

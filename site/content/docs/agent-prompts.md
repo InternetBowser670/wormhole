@@ -119,3 +119,25 @@ Generate:
 3. `/etc/caddy/Caddyfile` for my public hostname.
 4. Post-deploy verification commands (`curl /status`, admin SQLite seed, and a `POST /v1/users` + `POST /v1/sessions` smoke test).
 :::
+
+## 6. Static site (GitHub Pages / Cloudflare Pages / Netlify / Vercel) + serverless backend
+
+:::prompt title="Static HTML/JS site + serverless Wormhole session minter" agents="Claude Code · Codex · Cursor · Antigravity"
+Add Wormhole v1 (0.4.0) proxied browsing to this static HTML/CSS/JS site using a single serverless function so `WORMHOLE_API_SECRET` never reaches the browser.
+
+Exact Wormhole v1 contract:
+- Wormhole API origin: `WORMHOLE_API_ORIGIN` (default `https://wormhole-api.internetbowser.com`, strip trailing slash).
+- Embedder secret: `WORMHOLE_API_SECRET` (`whk_...`, stored ONLY in platform secrets — NEVER in static HTML, client JS, `wrangler.toml`, or git).
+- `POST <origin>/v1/users` with `Authorization: Bearer <secret>` and JSON `{"remainingBytes": 10485760}` -> HTTP 201 `{"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}`.
+- `POST <origin>/v1/sessions` with `Authorization: Bearer <secret>` and JSON `{"userId":"usr_...","ttlSeconds":3600}` -> HTTP 201 `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<origin>/frame/?token=<token>"}`.
+- `POST /v1/topup` is NOT mounted in v1.
+
+Tasks:
+1. Detect how this static site is hosted (GitHub Pages -> Cloudflare Worker; Cloudflare Pages -> `functions/api/wormhole-session.js`; Netlify -> `netlify/functions/wormhole-session.mjs`; Vercel -> `api/wormhole-session.js`). If unclear, default to a Cloudflare Worker (`worker.js` + `wrangler.toml`) with strict `ALLOWED_ORIGIN` CORS checking.
+2. Implement the serverless `POST` endpoint that:
+   - Reads the visitor's `usr_...` ID from an `HttpOnly; Secure` cookie (`wh_end_user`), creating a user via `POST /v1/users` only when absent (or on 404 recovery) so cookies and per-user byte caps persist across sessions.
+   - Mints a 1-hour browse session via `POST /v1/sessions`.
+   - Returns ONLY `{ iframeUrl, expiresAt, expiresIn }` with `Cache-Control: no-store`.
+3. Add or update the static HTML page (`index.html` or `browse.html`) to fetch the endpoint with `credentials: "include"`, mount `<iframe src={iframeUrl} title="Browse">` inside a full-height container, and include a "New session" button + error handling.
+4. Print the exact deploy & secret-upload commands (`wrangler secret put WORMHOLE_API_SECRET`, etc.) and verify zero secret values exist in any committed file.
+:::

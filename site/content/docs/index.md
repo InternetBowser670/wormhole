@@ -67,6 +67,7 @@ Visitor Browser                  Your Backend Server                 Wormhole C+
 ## Where to go next
 
 - **Start integrating in 5 minutes:** follow the [Early-Adopter Setup Guide](/docs/quickstart).
+- **Running a static site (GitHub Pages / Cloudflare / Netlify)?** Follow [Static Sites & Serverless Backends](/docs/static-sites).
 - **Copy working code:** browse the [Code Examples](/docs/examples) for Next.js, Express, Python, Go, Vanilla JS, and `cURL`.
 - **Let your coding agent wire it up:** grab a ready-made prompt from [AI Agent Prompts](/docs/agent-prompts) or point your agent at [`/llms-full.txt`](/llms-full.txt).
 - **Inspect exact payloads & status codes:** read the [HTTP API Reference](/docs/api).
