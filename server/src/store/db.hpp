@@ -38,12 +38,14 @@ class Db {
 
   // raw_token is hashed before it is stored. This is the library seam, not an HTTP route.
   void insert_session(std::string_view raw_token, std::string_view embedder_id, std::string_view user_id,
-                      std::chrono::system_clock::time_point expiry);
+                      std::chrono::system_clock::time_point expiry, bool unrestricted = false);
 
   struct Session {
     std::string embedder_id;
     std::string user_id;
     std::chrono::system_clock::time_point expiry;
+    bool unrestricted = false;
+    std::string token_hash;
   };
 
   // nullopt when the token is unknown or expiry is not strictly after now.
@@ -69,6 +71,8 @@ class Db {
     bool unlimited = false;
     bool admin = false;
     std::int64_t balance = 0;
+    bool has_secret = false;
+    std::string secret_prefix;
   };
 
   // id is the Google subject. New row: balance 0, unlimited 0, admin 0.
@@ -83,6 +87,12 @@ class Db {
 
   // false if the subject does not exist. Does not insert.
   bool set_unlimited(std::string_view subject, bool on);
+  // false if negative or the subject does not exist. Does not insert.
+  bool set_embedder_balance(std::string_view subject, std::int64_t balance);
+  // Hashes raw_secret via SHA-256 before storing. false if the subject does not exist or secret is empty.
+  bool set_embedder_secret(std::string_view subject, std::string_view raw_secret, std::string_view prefix);
+  // nullopt if raw_secret is empty or not found.
+  std::optional<EmbedderIdentity> lookup_embedder_by_secret(std::string_view raw_secret) const;
 
   // Admin list. An entry is a Google subject or an email. Emails are matched
   // case-insensitively. This is not a process flag.
@@ -104,7 +114,10 @@ class Db {
     std::int64_t consumed = 0;
   };
 
+  bool create_user(std::string_view user_id, std::string_view embedder_id, std::int64_t remaining);
+  std::optional<UserAccount> get_user(std::string_view user_id) const;
   std::vector<UserAccount> list_users() const;
+  std::vector<UserAccount> list_users_for_embedder(std::string_view embedder_id) const;
   // false if the user does not exist or remaining is negative. Does not insert.
   bool set_user_remaining(std::string_view user_id, std::int64_t remaining);
 
@@ -181,6 +194,7 @@ class Db {
   mutable sqlite3_stmt* stmt_apply_user_upd_ = nullptr;
   mutable sqlite3_stmt* stmt_apply_emb_upd_ = nullptr;
   mutable sqlite3_stmt* stmt_get_embedder_ = nullptr;
+  mutable sqlite3_stmt* stmt_lookup_embedder_secret_ = nullptr;
   mutable sqlite3_stmt* stmt_lookup_dash_session_ = nullptr;
 
   sqlite3_stmt* prepare_cached(sqlite3_stmt*& slot, const char* sql) const;

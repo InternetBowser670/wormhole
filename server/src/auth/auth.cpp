@@ -755,6 +755,7 @@ std::string embedder_directory(const std::vector<store::EmbedderIdentity>& embed
     const std::string email = html_escape(row.email);
     const std::string subject = html_escape(row.subject);
     const std::string row_id = "embedder-row-" + std::to_string(i);
+    const std::string balance_id = "embedder-balance-" + std::to_string(i);
     html += "<tr><th id=\"" + row_id + "\" scope=\"row\">" + name + "</th>";
     html += "<td>" + email + "</td><td>" + subject + "</td><td>";
     html += row.admin ? "On" : "Off";
@@ -765,7 +766,15 @@ std::string embedder_directory(const std::vector<store::EmbedderIdentity>& embed
     html += "<button type=\"submit\" name=\"admin\" value=\"0\">Revoke admin</button>";
     html += "<p class=\"row-status\" aria-live=\"polite\"></p></form></td><td>";
     html += row.unlimited ? "On" : "Off";
-    html += "</td><td>" + std::to_string(row.balance) + "</td><td>";
+    html += "</td><td>";
+    html += "<form method=\"post\" action=\"/dashboard/balance\" aria-labelledby=\"" + row_id + "\">";
+    html += "<label for=\"" + balance_id + "\">Balance bytes</label>";
+    html += "<input id=\"" + balance_id + "\" name=\"balance\" type=\"number\" min=\"0\" step=\"1\" inputmode=\"numeric\" required value=\"";
+    html += std::to_string(row.balance) + "\">";
+    html += "<input type=\"hidden\" name=\"subject\" value=\"" + subject + "\">";
+    html += "<input type=\"hidden\" name=\"csrf\" value=\"" + csrf_esc + "\">";
+    html += "<button type=\"submit\">Save balance</button>";
+    html += "<p class=\"row-status\" aria-live=\"polite\"></p></form></td><td>";
     html += "<form method=\"post\" action=\"/dashboard/grant\" aria-labelledby=\"" + row_id + "\">";
     html += "<input type=\"hidden\" name=\"subject\" value=\"" + subject + "\">";
     html += "<input type=\"hidden\" name=\"csrf\" value=\"" + csrf_esc + "\">";
@@ -823,6 +832,18 @@ std::string render_signed_in(const store::EmbedderIdentity& who, bool admin, std
   html += "<p id=\"embedder-email\">" + email + "</p>";
   html += "<p id=\"embedder-name\">" + name + "</p>";
   html += "<p id=\"embedder-subject\">" + subject + "</p>";
+  html += "<section id=\"api-secret\"><h2 id=\"api-secret-heading\">API secret</h2>";
+  if (who.has_secret) {
+    html += "<p id=\"api-secret-prefix\">Configured: <code>" + html_escape(who.secret_prefix) + "...</code></p>";
+  } else {
+    html += "<p id=\"api-secret-prefix\">Not generated yet.</p>";
+  }
+  html += "<form id=\"secret-rotate\" method=\"post\" action=\"/dashboard/secret\" aria-labelledby=\"api-secret-heading\">";
+  html += "<input type=\"hidden\" name=\"csrf\" value=\"" + csrf_esc + "\">";
+  html += "<button type=\"submit\">";
+  html += who.has_secret ? "Rotate API secret" : "Generate API secret";
+  html += "</button>";
+  html += "<p id=\"secret-status\" aria-live=\"polite\"></p></form></section>";
   if (admin) {
     html += "<form id=\"unlimited-grant\" method=\"post\" action=\"/dashboard/grant\" aria-labelledby=\"unlimited-heading\">";
     html += "<h2 id=\"unlimited-heading\">Unlimited embed</h2>";

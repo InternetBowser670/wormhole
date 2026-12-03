@@ -88,7 +88,7 @@ class Service {
   store::Db& db_;
   jar::Jar& jar_;
   Settings settings_;
-  meter::Inflight inflight_;
+  meter::PerSessionInflight inflight_;
   std::function<void()> persist_jar_;
   guard::Resolver resolver_;
   std::mutex db_mu_;
