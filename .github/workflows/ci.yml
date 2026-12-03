@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install the C++ toolchain
-        run: sudo apt-get update && sudo apt-get install -y g++ make libsqlite3-dev libssl-dev python3
+        run: sudo apt-get update && sudo apt-get install -y g++ make libsqlite3-dev libssl-dev libpq-dev postgresql python3
       - name: Test the libraries
         run: |
           make -C server/src/rewriter test
@@ -21,6 +21,8 @@ jobs:
           make -C server/src/session test
       - name: Test the proxy
         run: sh scripts/start.sh test
+      - name: Test wormhole-lb CLI
+        run: npm --prefix scripts/lb test
       - name: Install the React demo packages
         working-directory: web/react
         run: npm ci

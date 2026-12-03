@@ -1,12 +1,12 @@
 CXX := g++
-CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -I..
-LDLIBS := -lsqlite3
+CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -I.. -I$(shell pg_config --includedir)
+LDLIBS := -lpq -lsqlite3
 
 BUILD := build
 
 .PHONY: all test clean
 
-all: $(BUILD)/store_test.exe $(BUILD)/meter_test.exe
+all: $(BUILD)/store_test.exe $(BUILD)/meter_test.exe $(BUILD)/pg_test.exe
 
 $(BUILD):
 ifeq ($(OS),Windows_NT)
@@ -27,6 +27,12 @@ $(BUILD)/store_test.o: ../../tests/store/db_test.cpp db.hpp | $(BUILD)
 $(BUILD)/meter_test.o: ../../tests/meter/meter_test.cpp ../meter/meter.hpp db.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) -c ../../tests/meter/meter_test.cpp -o $(BUILD)/meter_test.o
 
+$(BUILD)/pg_test.o: ../../tests/store/pg_test.cpp db.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) -c ../../tests/store/pg_test.cpp -o $(BUILD)/pg_test.o
+
+$(BUILD)/pg_test.exe: $(BUILD)/pg_test.o $(BUILD)/db.o
+	$(CXX) $(CXXFLAGS) -o $(BUILD)/pg_test.exe $(BUILD)/pg_test.o $(BUILD)/db.o $(LDLIBS)
+
 $(BUILD)/store_test.exe: $(BUILD)/store_test.o $(BUILD)/db.o
 	$(CXX) $(CXXFLAGS) -o $(BUILD)/store_test.exe $(BUILD)/store_test.o $(BUILD)/db.o $(LDLIBS)
 
@@ -36,6 +42,7 @@ $(BUILD)/meter_test.exe: $(BUILD)/meter_test.o $(BUILD)/meter.o $(BUILD)/db.o
 test: all
 	$(BUILD)/store_test.exe
 	$(BUILD)/meter_test.exe
+	python3 ../../tests/store/pg_test.py $(BUILD)/pg_test.exe
 
 clean:
 ifeq ($(OS),Windows_NT)

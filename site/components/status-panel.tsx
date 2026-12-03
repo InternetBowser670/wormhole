@@ -9,6 +9,8 @@ function healthLabel(status: ApiHealth): string {
   switch (status) {
     case "online":
       return "Online";
+    case "draining":
+      return "Draining";
     case "degraded":
       return "Degraded";
     case "offline":
@@ -22,6 +24,7 @@ function healthTone(status: ApiHealth): "ok" | "warn" | "bad" | "muted" {
   switch (status) {
     case "online":
       return "ok";
+    case "draining":
     case "degraded":
       return "warn";
     case "offline":
@@ -114,11 +117,13 @@ export function StatusPanel({ initial }: { initial: ApiStatusSnapshot }) {
             <h2 id="api-health-heading" className="status-hero-title">
               {snapshot.status === "online"
                 ? "Wormhole API is online"
-                : snapshot.status === "degraded"
-                  ? "Wormhole API is degraded"
-                  : snapshot.status === "offline"
-                    ? "Wormhole API is offline"
-                    : "Wormhole API is not configured"}
+                : snapshot.status === "draining"
+                  ? "Wormhole API is draining"
+                  : snapshot.status === "degraded"
+                    ? "Wormhole API is degraded"
+                    : snapshot.status === "offline"
+                      ? "Wormhole API is offline"
+                      : "Wormhole API is not configured"}
             </h2>
             <p className="aside">{snapshot.detail}</p>
           </div>
@@ -238,6 +243,65 @@ export function StatusPanel({ initial }: { initial: ApiStatusSnapshot }) {
           </dl>
         </section>
       </div>
+
+      {snapshot.nodes.length > 0 ? (
+        <section className="surface-card" aria-labelledby="backend-vms-heading">
+          <div className="card-head">
+            <div>
+              <h2 id="backend-vms-heading">Backend VMs</h2>
+              <p className="aside">
+                Individual server nodes behind the load balancer. Configure{" "}
+                <code>WORMHOLE_BACKENDS</code> to track additional VMs.
+              </p>
+            </div>
+            <span
+              className="status-chip"
+              data-tone={
+                snapshot.nodes.every((n) => n.status === "online")
+                  ? "ok"
+                  : snapshot.nodes.some((n) => n.status === "online")
+                    ? "warn"
+                    : "bad"
+              }
+            >
+              {snapshot.nodes.filter((n) => n.status === "online").length} /{" "}
+              {snapshot.nodes.length} online
+            </span>
+          </div>
+
+          <ul className="status-nodes-list">
+            {snapshot.nodes.map((node) => {
+              const nodeTone = healthTone(node.status);
+              return (
+                <li key={node.id} className="status-node-row" data-tone={nodeTone}>
+                  <div className="status-node-main">
+                    <span className="status-pill" data-tone={nodeTone}>
+                      <span className="status-dot" aria-hidden="true" />
+                      <span>{healthLabel(node.status)}</span>
+                    </span>
+                    <div className="status-node-ident">
+                      <strong className="status-node-name">{node.name}</strong>
+                      <span className="status-node-meta">
+                        <code>{node.host}</code>
+                        {node.region ? <span> · {node.region}</span> : null}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="status-node-stats nums">
+                    <span className="status-node-detail">{node.detail}</span>
+                    {node.apiVersion ? (
+                      <code className="status-chip">{node.apiVersion}</code>
+                    ) : null}
+                    <span className="status-node-latency">
+                      {node.latencyMs !== null ? `${node.latencyMs} ms` : "—"}
+                    </span>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ) : null}
     </div>
   );
 }

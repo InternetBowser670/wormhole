@@ -1514,6 +1514,77 @@
     color: var(--bad-ink);
   }
 
+  .status-nodes-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    inline-size: 100%;
+  }
+
+  .status-node-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem 1.25rem;
+    padding: 0.85rem 1rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-control);
+    background: var(--bg);
+  }
+
+  .status-node-main {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem 1rem;
+    min-inline-size: 0;
+  }
+
+  .status-node-ident {
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    min-inline-size: 0;
+  }
+
+  .status-node-name {
+    font-size: 0.96rem;
+    font-weight: 650;
+    color: var(--ink);
+  }
+
+  .status-node-meta {
+    font-size: 0.82rem;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+
+  .status-node-stats {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6rem 0.9rem;
+    margin-inline-start: auto;
+  }
+
+  .status-node-detail {
+    font-size: 0.84rem;
+    color: var(--muted);
+  }
+
+  .status-node-latency {
+    font-family: var(--font-mono);
+    font-size: 0.85rem;
+    font-weight: 600;
+    color: var(--ink);
+    min-inline-size: 4.5ch;
+    text-align: end;
+  }
+
   @keyframes wormhole-spin {
     to {
       rotate: 360deg;

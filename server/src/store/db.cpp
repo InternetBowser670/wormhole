@@ -1,5 +1,6 @@
 #include "store/db.hpp"
 
+#include <libpq-fe.h>
 #include <sqlite3.h>
 
 #include <cstring>
@@ -7,6 +8,15 @@
 #include <stdexcept>
 
 namespace wormhole::store {
+
+// One database connection: embedded SQLite (a file path) or hosted PostgreSQL (a postgres:// URL).
+struct Conn {
+  sqlite3* lite = nullptr;
+  PGconn* pg = nullptr;
+  std::string pg_error;
+  std::int64_t pg_changes = 0;
+};
+
 namespace {
 
 constexpr std::uint32_t rotr(std::uint32_t x, std::uint32_t n) {
@@ -153,11 +163,81 @@ std::chrono::system_clock::time_point from_ns(std::int64_t ns) {
       std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::nanoseconds(ns)));
 }
 
+bool is_pg(const Conn* c) { return c->pg != nullptr; }
+
+std::string errmsg(const Conn* c) {
+  if (c->pg != nullptr) return c->pg_error;
+  return sqlite3_errmsg(c->lite);
+}
+
+std::int64_t changes(const Conn* c) {
+  if (c->pg != nullptr) return c->pg_changes;
+  return sqlite3_changes(c->lite);
+}
+
+std::string replace_all(std::string text, std::string_view from, std::string_view to) {
+  std::size_t at = 0;
+  while ((at = text.find(from, at)) != std::string::npos) {
+    text.replace(at, from.size(), to);
+    at += to.size();
+  }
+  return text;
+}
+
+// Rewrites the SQLite dialect used by this file into PostgreSQL: ? -> $n, INSERT OR IGNORE,
+// BEGIN IMMEDIATE, and the /*lock*/ marker (row lock for the read-modify-write byte debit).
+std::string to_pg_sql(std::string_view sql) {
+  std::string text(sql);
+  bool ignore = false;
+  if (text.rfind("INSERT OR IGNORE INTO", 0) == 0) {
+    text = "INSERT INTO" + text.substr(std::string_view("INSERT OR IGNORE INTO").size());
+    ignore = true;
+  }
+  if (text == "BEGIN IMMEDIATE") return "BEGIN";
+  text = replace_all(std::move(text), "/*lock*/", "FOR UPDATE");
+  std::string out;
+  out.reserve(text.size() + 16);
+  int n = 0;
+  for (const char ch : text) {
+    if (ch == '?') {
+      out += '$';
+      out += std::to_string(++n);
+    } else {
+      out += ch;
+    }
+  }
+  if (ignore) out += " ON CONFLICT DO NOTHING";
+  return out;
+}
+
+// Runs one or more statements with no parameters. false on error (message kept on the Conn).
+bool pg_run(Conn* c, const std::string& sql) {
+  PGresult* res = PQexec(c->pg, sql.c_str());
+  const ExecStatusType st = PQresultStatus(res);
+  const bool ok = st == PGRES_COMMAND_OK || st == PGRES_TUPLES_OK;
+  if (!ok) c->pg_error = PQerrorMessage(c->pg);
+  PQclear(res);
+  return ok;
+}
+
+sqlite3_stmt* lite_prepare(Conn* c, sqlite3_stmt*& slot, const char* sql) {
+  if (slot == nullptr) {
+    if (sqlite3_prepare_v2(c->lite, sql, -1, &slot, nullptr) != SQLITE_OK) {
+      throw std::runtime_error(std::string("prepare: ") + sqlite3_errmsg(c->lite));
+    }
+  }
+  return slot;
+}
+
 class Transaction {
  public:
-  explicit Transaction(sqlite3* db) : db_(db) {
+  explicit Transaction(Conn* c) : c_(c) {
+    if (is_pg(c_)) {
+      if (!pg_run(c_, "BEGIN")) throw std::runtime_error(c_->pg_error);
+      return;
+    }
     char* err = nullptr;
-    if (sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, &err) != SQLITE_OK) {
+    if (sqlite3_exec(c_->lite, "BEGIN IMMEDIATE", nullptr, nullptr, &err) != SQLITE_OK) {
       const std::string msg = err != nullptr ? err : "BEGIN failed";
       sqlite3_free(err);
       throw std::runtime_error(msg);
@@ -168,14 +248,22 @@ class Transaction {
   Transaction& operator=(const Transaction&) = delete;
 
   ~Transaction() {
-    if (open_) {
-      sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+    if (!open_) return;
+    if (is_pg(c_)) {
+      pg_run(c_, "ROLLBACK");
+    } else {
+      sqlite3_exec(c_->lite, "ROLLBACK", nullptr, nullptr, nullptr);
     }
   }
 
   void commit() {
+    if (is_pg(c_)) {
+      if (!pg_run(c_, "COMMIT")) throw std::runtime_error(c_->pg_error);
+      open_ = false;
+      return;
+    }
     char* err = nullptr;
-    if (sqlite3_exec(db_, "COMMIT", nullptr, nullptr, &err) != SQLITE_OK) {
+    if (sqlite3_exec(c_->lite, "COMMIT", nullptr, nullptr, &err) != SQLITE_OK) {
       const std::string msg = err != nullptr ? err : "COMMIT failed";
       sqlite3_free(err);
       throw std::runtime_error(msg);
@@ -184,92 +272,156 @@ class Transaction {
   }
 
  private:
-  sqlite3* db_;
+  Conn* c_;
   bool open_ = true;
 };
 
-class Statement {
+// One prepared statement plus its bound parameters, for either backend.
+// SQLite: owned (finalized on destruction) or cached in a slot (reset on destruction).
+// PostgreSQL: parameters are collected and sent on the first step().
+class Stmt {
  public:
-  Statement(sqlite3* db, const char* sql) : db_(db) {
-    if (sqlite3_prepare_v2(db_, sql, -1, &stmt_, nullptr) != SQLITE_OK) {
-      throw std::runtime_error(std::string("prepare: ") + sqlite3_errmsg(db_));
+  Stmt(const Stmt&) = delete;
+  Stmt& operator=(const Stmt&) = delete;
+
+  ~Stmt() {
+    if (pg_result_ != nullptr) PQclear(pg_result_);
+    if (lite_ != nullptr) {
+      if (cached_) {
+        sqlite3_reset(lite_);
+        sqlite3_clear_bindings(lite_);
+      } else {
+        sqlite3_finalize(lite_);
+      }
     }
   }
-
-  Statement(const Statement&) = delete;
-  Statement& operator=(const Statement&) = delete;
-
-  ~Statement() { sqlite3_finalize(stmt_); }
 
   void bind_text(int index, std::string_view value) {
     if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
       throw std::invalid_argument("text value too long");
     }
+    if (is_pg(c_)) {
+      set_param(index, std::string(value));
+      return;
+    }
     const char* data = value.data() == nullptr ? "" : value.data();
-    if (sqlite3_bind_text(stmt_, index, data, static_cast<int>(value.size()), SQLITE_TRANSIENT) != SQLITE_OK) {
-      throw std::runtime_error(std::string("bind text: ") + sqlite3_errmsg(db_));
+    if (sqlite3_bind_text(lite_, index, data, static_cast<int>(value.size()),
+                          cached_ ? SQLITE_STATIC : SQLITE_TRANSIENT) != SQLITE_OK) {
+      throw std::runtime_error(std::string("bind text: ") + errmsg(c_));
     }
   }
 
   void bind_int64(int index, std::int64_t value) {
-    if (sqlite3_bind_int64(stmt_, index, value) != SQLITE_OK) {
-      throw std::runtime_error(std::string("bind int: ") + sqlite3_errmsg(db_));
+    if (is_pg(c_)) {
+      set_param(index, std::to_string(value));
+      return;
+    }
+    if (sqlite3_bind_int64(lite_, index, value) != SQLITE_OK) {
+      throw std::runtime_error(std::string("bind int: ") + errmsg(c_));
     }
   }
 
-  int step() { return sqlite3_step(stmt_); }
+  // SQLITE_ROW, SQLITE_DONE, or SQLITE_ERROR (message via errmsg()).
+  int step() {
+    if (!is_pg(c_)) return sqlite3_step(lite_);
+    if (!executed_) {
+      executed_ = true;
+      std::vector<const char*> values;
+      values.reserve(params_.size());
+      for (const auto& p : params_) values.push_back(p.c_str());
+      pg_result_ = PQexecParams(c_->pg, sql_.c_str(), static_cast<int>(values.size()), nullptr,
+                                values.empty() ? nullptr : values.data(), nullptr, nullptr, 0);
+      const ExecStatusType st = PQresultStatus(pg_result_);
+      if (st == PGRES_COMMAND_OK) {
+        c_->pg_changes = std::strtoll(PQcmdTuples(pg_result_), nullptr, 10);
+        return SQLITE_DONE;
+      }
+      if (st != PGRES_TUPLES_OK) {
+        c_->pg_error = PQerrorMessage(c_->pg);
+        return SQLITE_ERROR;
+      }
+      c_->pg_changes = std::strtoll(PQcmdTuples(pg_result_), nullptr, 10);
+    }
+    if (pg_result_ == nullptr || PQresultStatus(pg_result_) != PGRES_TUPLES_OK) return SQLITE_DONE;
+    return ++row_ < PQntuples(pg_result_) ? SQLITE_ROW : SQLITE_DONE;
+  }
 
-  sqlite3_stmt* get() const { return stmt_; }
+  std::int64_t i64(int column) const {
+    if (!is_pg(c_)) return sqlite3_column_int64(lite_, column);
+    const char* v = PQgetvalue(pg_result_, row_, column);
+    if (v[0] == 't' && v[1] == '\0') return 1;  // PostgreSQL boolean
+    if (v[0] == 'f' && v[1] == '\0') return 0;
+    return std::strtoll(v, nullptr, 10);
+  }
+
+  std::string text(int column) const {
+    if (!is_pg(c_)) {
+      const auto* t = sqlite3_column_text(lite_, column);
+      if (t == nullptr) return {};
+      return std::string(reinterpret_cast<const char*>(t), static_cast<std::size_t>(sqlite3_column_bytes(lite_, column)));
+    }
+    return std::string(PQgetvalue(pg_result_, row_, column), static_cast<std::size_t>(PQgetlength(pg_result_, row_, column)));
+  }
+
+  bool is_null(int column) const {
+    if (!is_pg(c_)) return sqlite3_column_type(lite_, column) == SQLITE_NULL;
+    return PQgetisnull(pg_result_, row_, column) != 0;
+  }
+
+ protected:
+  Stmt(Conn* c, const char* sql, sqlite3_stmt** slot) : c_(c), cached_(slot != nullptr) {
+    if (is_pg(c_)) {
+      sql_ = to_pg_sql(sql);
+      return;
+    }
+    if (slot != nullptr) {
+      lite_ = lite_prepare(c_, *slot, sql);
+    } else if (sqlite3_prepare_v2(c_->lite, sql, -1, &lite_, nullptr) != SQLITE_OK) {
+      throw std::runtime_error(std::string("prepare: ") + sqlite3_errmsg(c_->lite));
+    }
+  }
 
  private:
-  sqlite3* db_;
-  sqlite3_stmt* stmt_ = nullptr;
+  void set_param(int index, std::string value) {
+    if (static_cast<std::size_t>(index) > params_.size()) params_.resize(static_cast<std::size_t>(index));
+    params_[static_cast<std::size_t>(index) - 1] = std::move(value);
+  }
+
+  Conn* c_;
+  bool cached_;
+  sqlite3_stmt* lite_ = nullptr;
+  std::string sql_;
+  std::vector<std::string> params_;
+  PGresult* pg_result_ = nullptr;
+  bool executed_ = false;
+  int row_ = -1;
 };
 
-class CachedStmt {
+class Statement : public Stmt {
  public:
-  CachedStmt(sqlite3* db, sqlite3_stmt* stmt) : db_(db), stmt_(stmt) {}
-  CachedStmt(const CachedStmt&) = delete;
-  CachedStmt& operator=(const CachedStmt&) = delete;
-  ~CachedStmt() {
-    if (stmt_ != nullptr) {
-      sqlite3_reset(stmt_);
-      sqlite3_clear_bindings(stmt_);
-    }
-  }
+  Statement(Conn* c, const char* sql) : Stmt(c, sql, nullptr) {}
+};
 
-  void bind_text(int index, std::string_view value) {
-    if (value.size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
-      throw std::invalid_argument("text value too long");
-    }
-    const char* data = value.data() == nullptr ? "" : value.data();
-    if (sqlite3_bind_text(stmt_, index, data, static_cast<int>(value.size()), SQLITE_STATIC) != SQLITE_OK) {
-      throw std::runtime_error(std::string("bind text: ") + sqlite3_errmsg(db_));
-    }
-  }
-
-  void bind_int64(int index, std::int64_t value) {
-    if (sqlite3_bind_int64(stmt_, index, value) != SQLITE_OK) {
-      throw std::runtime_error(std::string("bind int: ") + sqlite3_errmsg(db_));
-    }
-  }
-
-  int step() { return sqlite3_step(stmt_); }
-  sqlite3_stmt* get() const { return stmt_; }
-
- private:
-  sqlite3* db_;
-  sqlite3_stmt* stmt_;
+class CachedStmt : public Stmt {
+ public:
+  CachedStmt(Conn* c, sqlite3_stmt*& slot, const char* sql) : Stmt(c, sql, &slot) {}
 };
 
 class CachedTransaction {
  public:
-  CachedTransaction(sqlite3* db, sqlite3_stmt* begin_stmt, sqlite3_stmt* commit_stmt, sqlite3_stmt* rollback_stmt)
-      : db_(db), commit_stmt_(commit_stmt), rollback_stmt_(rollback_stmt) {
+  CachedTransaction(Conn* c, sqlite3_stmt*& begin_slot, sqlite3_stmt*& commit_slot, sqlite3_stmt*& rollback_slot)
+      : c_(c) {
+    if (is_pg(c_)) {
+      if (!pg_run(c_, "BEGIN")) throw std::runtime_error(std::string("BEGIN failed: ") + c_->pg_error);
+      return;
+    }
+    commit_stmt_ = lite_prepare(c_, commit_slot, "COMMIT");
+    rollback_stmt_ = lite_prepare(c_, rollback_slot, "ROLLBACK");
+    sqlite3_stmt* begin_stmt = lite_prepare(c_, begin_slot, "BEGIN IMMEDIATE");
     const int rc = sqlite3_step(begin_stmt);
     sqlite3_reset(begin_stmt);
     if (rc != SQLITE_DONE) {
-      throw std::runtime_error(std::string("BEGIN failed: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("BEGIN failed: ") + errmsg(c_));
     }
   }
 
@@ -277,36 +429,35 @@ class CachedTransaction {
   CachedTransaction& operator=(const CachedTransaction&) = delete;
 
   ~CachedTransaction() {
-    if (open_) {
+    if (!open_) return;
+    if (is_pg(c_)) {
+      pg_run(c_, "ROLLBACK");
+    } else {
       sqlite3_step(rollback_stmt_);
       sqlite3_reset(rollback_stmt_);
     }
   }
 
   void commit() {
+    if (is_pg(c_)) {
+      if (!pg_run(c_, "COMMIT")) throw std::runtime_error(std::string("COMMIT failed: ") + c_->pg_error);
+      open_ = false;
+      return;
+    }
     const int rc = sqlite3_step(commit_stmt_);
     sqlite3_reset(commit_stmt_);
     if (rc != SQLITE_DONE) {
-      throw std::runtime_error(std::string("COMMIT failed: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("COMMIT failed: ") + errmsg(c_));
     }
     open_ = false;
   }
 
  private:
-  sqlite3* db_;
-  sqlite3_stmt* commit_stmt_;
-  sqlite3_stmt* rollback_stmt_;
+  Conn* c_;
+  sqlite3_stmt* commit_stmt_ = nullptr;
+  sqlite3_stmt* rollback_stmt_ = nullptr;
   bool open_ = true;
 };
-
-std::string column_text(sqlite3_stmt* stmt, int column) {
-  const auto* text = sqlite3_column_text(stmt, column);
-  if (text == nullptr) {
-    return {};
-  }
-  const int n = sqlite3_column_bytes(stmt, column);
-  return std::string(reinterpret_cast<const char*>(text), static_cast<std::size_t>(n));
-}
 
 std::string ascii_lower(std::string_view text) {
   std::string out;
@@ -325,7 +476,7 @@ std::string admin_key(std::string_view entry) {
   return std::string(entry);
 }
 
-bool table_has_column(sqlite3* db, const char* table, std::string_view column) {
+bool table_has_column(Conn* db, const char* table, std::string_view column) {
   const std::string sql = std::string("PRAGMA table_info(") + table + ")";
   Statement stmt(db, sql.c_str());
   for (;;) {
@@ -334,24 +485,24 @@ bool table_has_column(sqlite3* db, const char* table, std::string_view column) {
       return false;
     }
     if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("table_info: ") + sqlite3_errmsg(db));
+      throw std::runtime_error(std::string("table_info: ") + errmsg(db));
     }
-    if (column_text(stmt.get(), 1) == column) {
+    if (stmt.text(1) == column) {
       return true;
     }
   }
 }
 
-Db::EmbedderIdentity read_embedder(sqlite3_stmt* stmt) {
+Db::EmbedderIdentity read_embedder(const Stmt& stmt) {
   Db::EmbedderIdentity out;
-  out.subject = column_text(stmt, 0);
-  out.email = column_text(stmt, 1);
-  out.name = column_text(stmt, 2);
-  out.unlimited = sqlite3_column_int64(stmt, 3) != 0;
-  out.balance = sqlite3_column_int64(stmt, 4);
-  out.admin = sqlite3_column_int64(stmt, 5) != 0;
-  out.has_secret = sqlite3_column_int64(stmt, 6) != 0;
-  out.secret_prefix = column_text(stmt, 7);
+  out.subject = stmt.text(0);
+  out.email = stmt.text(1);
+  out.name = stmt.text(2);
+  out.unlimited = stmt.i64(3) != 0;
+  out.balance = stmt.i64(4);
+  out.admin = stmt.i64(5) != 0;
+  out.has_secret = stmt.i64(6) != 0;
+  out.secret_prefix = stmt.text(7);
   return out;
 }
 
@@ -359,23 +510,39 @@ Db::EmbedderIdentity read_embedder(sqlite3_stmt* stmt) {
 
 Db::Db(std::string_view path) {
   const std::string path_str(path);
-  if (sqlite3_open(path_str.c_str(), &db_) != SQLITE_OK) {
-    const std::string msg = db_ != nullptr ? sqlite3_errmsg(db_) : "sqlite open failed";
-    if (db_ != nullptr) {
-      sqlite3_close(db_);
+  db_ = new Conn;
+  const bool postgres = path_str.rfind("postgres://", 0) == 0 || path_str.rfind("postgresql://", 0) == 0;
+  if (postgres) {
+    db_->pg = PQconnectdb(path_str.c_str());
+    if (PQstatus(db_->pg) != CONNECTION_OK) {
+      const std::string msg = std::string("postgres connect: ") + PQerrorMessage(db_->pg);
+      PQfinish(db_->pg);
+      delete db_;
       db_ = nullptr;
+      throw std::runtime_error(msg);
     }
+  } else if (sqlite3_open(path_str.c_str(), &db_->lite) != SQLITE_OK) {
+    const std::string msg = db_->lite != nullptr ? sqlite3_errmsg(db_->lite) : "sqlite open failed";
+    if (db_->lite != nullptr) sqlite3_close(db_->lite);
+    delete db_;
+    db_ = nullptr;
     throw std::runtime_error(msg);
   }
   try {
-    sqlite3_busy_timeout(db_, 5000);
-    // WAL mode enables concurrent reads/writes and removes per-commit fsync overhead.
-    // On ":memory:" databases journal_mode=WAL is a harmless no-op.
-    exec(
-        "PRAGMA journal_mode = WAL;"
-        "PRAGMA synchronous = NORMAL;"
-        "PRAGMA temp_store = MEMORY;"
-        "PRAGMA cache_size = -8000;");
+    if (postgres) {
+      // Hosts starting together must not race on DDL.
+      exec("SET client_min_messages = warning");
+      exec("SELECT pg_advisory_lock(7770421)");
+    } else {
+      sqlite3_busy_timeout(db_->lite, 5000);
+      // WAL mode enables concurrent reads/writes and removes per-commit fsync overhead.
+      // On ":memory:" databases journal_mode=WAL is a harmless no-op.
+      exec(
+          "PRAGMA journal_mode = WAL;"
+          "PRAGMA synchronous = NORMAL;"
+          "PRAGMA temp_store = MEMORY;"
+          "PRAGMA cache_size = -8000;");
+    }
     exec(
         "CREATE TABLE IF NOT EXISTS embedders ("
         "  id TEXT PRIMARY KEY NOT NULL,"
@@ -418,56 +585,42 @@ Db::Db(std::string_view path) {
         "  expiry_ns INTEGER NOT NULL"
         ");");
     // Older files have only id and balance. Named seed INSERTs rely on defaults.
-    if (!table_has_column(db_, "embedders", "email")) {
-      exec("ALTER TABLE embedders ADD COLUMN email TEXT NOT NULL DEFAULT ''");
-    }
-    if (!table_has_column(db_, "embedders", "name")) {
-      exec("ALTER TABLE embedders ADD COLUMN name TEXT NOT NULL DEFAULT ''");
-    }
-    if (!table_has_column(db_, "embedders", "unlimited")) {
-      exec("ALTER TABLE embedders ADD COLUMN unlimited INTEGER NOT NULL DEFAULT 0");
-    }
-    if (!table_has_column(db_, "embedders", "admin")) {
-      exec("ALTER TABLE embedders ADD COLUMN admin INTEGER NOT NULL DEFAULT 0");
-    }
-    if (!table_has_column(db_, "embedders", "secret_hash")) {
-      exec("ALTER TABLE embedders ADD COLUMN secret_hash TEXT NOT NULL DEFAULT ''");
-    }
-    if (!table_has_column(db_, "embedders", "secret_prefix")) {
-      exec("ALTER TABLE embedders ADD COLUMN secret_prefix TEXT NOT NULL DEFAULT ''");
-    }
-    if (!table_has_column(db_, "sessions", "unrestricted")) {
-      exec("ALTER TABLE sessions ADD COLUMN unrestricted INTEGER NOT NULL DEFAULT 0");
-    }
+    auto ensure_column = [&](const char* table, const char* column, const char* ddl) {
+      if (postgres) {
+        exec((std::string("ALTER TABLE ") + table + " ADD COLUMN IF NOT EXISTS " + column + " " + ddl).c_str());
+      } else if (!table_has_column(db_, table, column)) {
+        exec((std::string("ALTER TABLE ") + table + " ADD COLUMN " + column + " " + ddl).c_str());
+      }
+    };
+    ensure_column("embedders", "email", "TEXT NOT NULL DEFAULT ''");
+    ensure_column("embedders", "name", "TEXT NOT NULL DEFAULT ''");
+    ensure_column("embedders", "unlimited", "INTEGER NOT NULL DEFAULT 0");
+    ensure_column("embedders", "admin", "INTEGER NOT NULL DEFAULT 0");
+    ensure_column("embedders", "secret_hash", "TEXT NOT NULL DEFAULT ''");
+    ensure_column("embedders", "secret_prefix", "TEXT NOT NULL DEFAULT ''");
+    ensure_column("sessions", "unrestricted", "INTEGER NOT NULL DEFAULT 0");
     exec(
         "CREATE INDEX IF NOT EXISTS idx_embedders_secret_hash ON embedders(secret_hash);"
         "CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expiry_ns);"
         "CREATE INDEX IF NOT EXISTS idx_oauth_states_expiry ON oauth_states(expiry_ns);"
         "CREATE INDEX IF NOT EXISTS idx_dashboard_sessions_expiry ON dashboard_sessions(expiry_ns);"
         "CREATE INDEX IF NOT EXISTS idx_free_demo_sessions_expiry ON free_demo_sessions(expiry_ns);");
+    if (postgres) exec("SELECT pg_advisory_unlock(7770421)");
   } catch (...) {
-    finalize_statements();
-    sqlite3_close(db_);
-    db_ = nullptr;
+    close_connection();
     throw;
   }
 }
 
-Db::~Db() {
-  finalize_statements();
-  if (db_ != nullptr) {
-    sqlite3_close_v2(db_);
-    db_ = nullptr;
-  }
-}
+Db::~Db() { close_connection(); }
 
-sqlite3_stmt* Db::prepare_cached(sqlite3_stmt*& slot, const char* sql) const {
-  if (slot == nullptr) {
-    if (sqlite3_prepare_v2(db_, sql, -1, &slot, nullptr) != SQLITE_OK) {
-      throw std::runtime_error(std::string("prepare: ") + sqlite3_errmsg(db_));
-    }
-  }
-  return slot;
+void Db::close_connection() noexcept {
+  if (db_ == nullptr) return;
+  finalize_statements();
+  if (db_->lite != nullptr) sqlite3_close_v2(db_->lite);
+  if (db_->pg != nullptr) PQfinish(db_->pg);
+  delete db_;
+  db_ = nullptr;
 }
 
 void Db::finalize_statements() noexcept {
@@ -486,9 +639,13 @@ void Db::finalize_statements() noexcept {
 }
 
 void Db::exec(const char* sql) {
+  if (db_->pg != nullptr) {
+    if (!pg_run(db_, replace_all(sql, "INTEGER", "BIGINT"))) throw std::runtime_error(db_->pg_error);
+    return;
+  }
   char* err = nullptr;
-  if (sqlite3_exec(db_, sql, nullptr, nullptr, &err) != SQLITE_OK) {
-    const std::string msg = err != nullptr ? err : sqlite3_errmsg(db_);
+  if (sqlite3_exec(db_->lite, sql, nullptr, nullptr, &err) != SQLITE_OK) {
+    const std::string msg = err != nullptr ? err : sqlite3_errmsg(db_->lite);
     sqlite3_free(err);
     throw std::runtime_error(msg);
   }
@@ -499,7 +656,7 @@ void Db::seed_embedder(std::string_view embedder_id, std::int64_t balance) {
   stmt.bind_text(1, embedder_id);
   stmt.bind_int64(2, balance);
   if (stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("seed_embedder: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("seed_embedder: ") + errmsg(db_));
   }
 }
 
@@ -509,37 +666,36 @@ void Db::seed_user(std::string_view user_id, std::string_view embedder_id, std::
   stmt.bind_text(2, embedder_id);
   stmt.bind_int64(3, remaining);
   if (stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("seed_user: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("seed_user: ") + errmsg(db_));
   }
 }
 
 Db::Budgets Db::budgets(std::string_view user_id, std::string_view embedder_id) const {
   Budgets out;
   {
-    CachedStmt stmt(db_, prepare_cached(stmt_budgets_user_, "SELECT remaining FROM users WHERE id = ?"));
+    CachedStmt stmt(db_, stmt_budgets_user_, "SELECT remaining FROM users WHERE id = ?");
     stmt.bind_text(1, user_id);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) {
       throw std::runtime_error("budgets: unknown user");
     }
     if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("budgets: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("budgets: ") + errmsg(db_));
     }
-    out.user_remaining = sqlite3_column_int64(stmt.get(), 0);
+    out.user_remaining = stmt.i64(0);
   }
   {
-    CachedStmt stmt(db_,
-                    prepare_cached(stmt_budgets_embedder_, "SELECT balance, unlimited FROM embedders WHERE id = ?"));
+    CachedStmt stmt(db_, stmt_budgets_embedder_, "SELECT balance, unlimited FROM embedders WHERE id = ?");
     stmt.bind_text(1, embedder_id);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) {
       throw std::runtime_error("budgets: unknown embedder");
     }
     if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("budgets: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("budgets: ") + errmsg(db_));
     }
-    out.embedder_remaining = sqlite3_column_int64(stmt.get(), 0);
-    out.embedder_unlimited = sqlite3_column_int64(stmt.get(), 1) != 0;
+    out.embedder_remaining = stmt.i64(0);
+    out.embedder_unlimited = stmt.i64(1) != 0;
   }
   return out;
 }
@@ -555,38 +711,34 @@ void Db::apply_bytes(std::string_view user_id, std::string_view embedder_id, std
   }
   const std::int64_t total = request_body + response_body;
 
-  sqlite3_stmt* begin_s = prepare_cached(stmt_begin_, "BEGIN IMMEDIATE");
-  sqlite3_stmt* commit_s = prepare_cached(stmt_commit_, "COMMIT");
-  sqlite3_stmt* rollback_s = prepare_cached(stmt_rollback_, "ROLLBACK");
-  CachedTransaction tx(db_, begin_s, commit_s, rollback_s);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   std::int64_t remaining = 0;
   std::int64_t consumed = 0;
   std::int64_t balance = 0;
   {
-    CachedStmt stmt(db_,
-                    prepare_cached(stmt_apply_user_sel_, "SELECT remaining, consumed FROM users WHERE id = ?"));
+    CachedStmt stmt(db_, stmt_apply_user_sel_, "SELECT remaining, consumed FROM users WHERE id = ? /*lock*/");
     stmt.bind_text(1, user_id);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) {
       throw std::runtime_error("apply_bytes: unknown user");
     }
     if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("apply_bytes: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("apply_bytes: ") + errmsg(db_));
     }
-    remaining = sqlite3_column_int64(stmt.get(), 0);
-    consumed = sqlite3_column_int64(stmt.get(), 1);
+    remaining = stmt.i64(0);
+    consumed = stmt.i64(1);
   }
   {
-    CachedStmt stmt(db_, prepare_cached(stmt_apply_emb_sel_, "SELECT balance FROM embedders WHERE id = ?"));
+    CachedStmt stmt(db_, stmt_apply_emb_sel_, "SELECT balance FROM embedders WHERE id = ? /*lock*/");
     stmt.bind_text(1, embedder_id);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) {
       throw std::runtime_error("apply_bytes: unknown embedder");
     }
     if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("apply_bytes: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("apply_bytes: ") + errmsg(db_));
     }
-    balance = sqlite3_column_int64(stmt.get(), 0);
+    balance = stmt.i64(0);
   }
 
   const std::int64_t new_remaining = debit_floor(remaining, total);
@@ -594,21 +746,20 @@ void Db::apply_bytes(std::string_view user_id, std::string_view embedder_id, std
   const std::int64_t new_consumed = add_consumed(consumed, total);
 
   {
-    CachedStmt stmt(db_,
-                    prepare_cached(stmt_apply_user_upd_, "UPDATE users SET remaining = ?, consumed = ? WHERE id = ?"));
+    CachedStmt stmt(db_, stmt_apply_user_upd_, "UPDATE users SET remaining = ?, consumed = ? WHERE id = ?");
     stmt.bind_int64(1, new_remaining);
     stmt.bind_int64(2, new_consumed);
     stmt.bind_text(3, user_id);
-    if (stmt.step() != SQLITE_DONE || sqlite3_changes(db_) != 1) {
-      throw std::runtime_error(std::string("apply_bytes user update: ") + sqlite3_errmsg(db_));
+    if (stmt.step() != SQLITE_DONE || changes(db_) != 1) {
+      throw std::runtime_error(std::string("apply_bytes user update: ") + errmsg(db_));
     }
   }
   {
-    CachedStmt stmt(db_, prepare_cached(stmt_apply_emb_upd_, "UPDATE embedders SET balance = ? WHERE id = ?"));
+    CachedStmt stmt(db_, stmt_apply_emb_upd_, "UPDATE embedders SET balance = ? WHERE id = ?");
     stmt.bind_int64(1, new_balance);
     stmt.bind_text(2, embedder_id);
-    if (stmt.step() != SQLITE_DONE || sqlite3_changes(db_) != 1) {
-      throw std::runtime_error(std::string("apply_bytes embedder update: ") + sqlite3_errmsg(db_));
+    if (stmt.step() != SQLITE_DONE || changes(db_) != 1) {
+      throw std::runtime_error(std::string("apply_bytes embedder update: ") + errmsg(db_));
     }
   }
   tx.commit();
@@ -623,7 +774,7 @@ void Db::insert_session(std::string_view raw_token, std::string_view embedder_id
     Statement prune(db_, "DELETE FROM sessions WHERE expiry_ns <= ?");
     prune.bind_int64(1, to_ns(now));
     if (prune.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("insert_session prune: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("insert_session prune: ") + errmsg(db_));
     }
   }
   {
@@ -636,7 +787,7 @@ void Db::insert_session(std::string_view raw_token, std::string_view embedder_id
     stmt.bind_int64(4, to_ns(expiry));
     stmt.bind_int64(5, unrestricted ? 1 : 0);
     if (stmt.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("insert_session: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("insert_session: ") + errmsg(db_));
     }
   }
   tx.commit();
@@ -645,69 +796,65 @@ void Db::insert_session(std::string_view raw_token, std::string_view embedder_id
 std::optional<Db::Session> Db::lookup_session(std::string_view raw_token,
                                               std::chrono::system_clock::time_point now) const {
   const std::string hash = sha256_hex(raw_token);
-  CachedStmt stmt(db_, prepare_cached(stmt_lookup_session_,
-                                      "SELECT embedder_id, user_id, expiry_ns, unrestricted, token_hash "
-                                      "FROM sessions WHERE token_hash = ?"));
+  CachedStmt stmt(db_, stmt_lookup_session_, "SELECT embedder_id, user_id, expiry_ns, unrestricted, token_hash "
+                                      "FROM sessions WHERE token_hash = ?");
   stmt.bind_text(1, hash);
   const int rc = stmt.step();
   if (rc == SQLITE_DONE) {
     return std::nullopt;
   }
   if (rc != SQLITE_ROW) {
-    throw std::runtime_error(std::string("lookup_session: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("lookup_session: ") + errmsg(db_));
   }
-  const std::int64_t expiry_ns = sqlite3_column_int64(stmt.get(), 2);
+  const std::int64_t expiry_ns = stmt.i64(2);
   // Live only while the stored expiry is strictly after now.
   if (expiry_ns <= to_ns(now)) {
     return std::nullopt;
   }
   Session session;
-  session.embedder_id = column_text(stmt.get(), 0);
-  session.user_id = column_text(stmt.get(), 1);
+  session.embedder_id = stmt.text(0);
+  session.user_id = stmt.text(1);
   session.expiry = from_ns(expiry_ns);
-  session.unrestricted = sqlite3_column_int64(stmt.get(), 3) != 0;
-  session.token_hash = column_text(stmt.get(), 4);
+  session.unrestricted = stmt.i64(3) != 0;
+  session.token_hash = stmt.text(4);
   return session;
 }
 
 std::optional<Db::SessionWithBudgets> Db::lookup_session_with_budgets(
     std::string_view raw_token, std::chrono::system_clock::time_point now) const {
   const std::string hash = sha256_hex(raw_token);
-  CachedStmt stmt(
-      db_,
-      prepare_cached(stmt_lookup_session_budgets_,
-                     "SELECT s.embedder_id, s.user_id, s.expiry_ns, u.remaining, e.balance, e.unlimited, "
+  CachedStmt stmt(db_, stmt_lookup_session_budgets_, "SELECT s.embedder_id, s.user_id, s.expiry_ns, u.remaining, e.balance, e.unlimited, "
                      "EXISTS(SELECT 1 FROM admins WHERE entry = e.id OR (e.email <> '' AND entry = lower(e.email))), "
                      "s.unrestricted, s.token_hash "
                      "FROM sessions s "
                      "LEFT JOIN users u ON u.id = s.user_id "
                      "LEFT JOIN embedders e ON e.id = s.embedder_id "
-                     "WHERE s.token_hash = ?"));
+                     "WHERE s.token_hash = ?");
   stmt.bind_text(1, hash);
   const int rc = stmt.step();
   if (rc == SQLITE_DONE) {
     return std::nullopt;
   }
   if (rc != SQLITE_ROW) {
-    throw std::runtime_error(std::string("lookup_session_with_budgets: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("lookup_session_with_budgets: ") + errmsg(db_));
   }
-  const std::int64_t expiry_ns = sqlite3_column_int64(stmt.get(), 2);
+  const std::int64_t expiry_ns = stmt.i64(2);
   if (expiry_ns <= to_ns(now)) {
     return std::nullopt;
   }
-  if (sqlite3_column_type(stmt.get(), 3) == SQLITE_NULL || sqlite3_column_type(stmt.get(), 4) == SQLITE_NULL) {
+  if (stmt.is_null(3) || stmt.is_null(4)) {
     return std::nullopt;
   }
   SessionWithBudgets out;
-  out.session.embedder_id = column_text(stmt.get(), 0);
-  out.session.user_id = column_text(stmt.get(), 1);
+  out.session.embedder_id = stmt.text(0);
+  out.session.user_id = stmt.text(1);
   out.session.expiry = from_ns(expiry_ns);
-  out.session.unrestricted = sqlite3_column_int64(stmt.get(), 7) != 0;
-  out.session.token_hash = column_text(stmt.get(), 8);
-  out.budgets.user_remaining = sqlite3_column_int64(stmt.get(), 3);
-  out.budgets.embedder_remaining = sqlite3_column_int64(stmt.get(), 4);
-  out.budgets.embedder_unlimited = sqlite3_column_int64(stmt.get(), 5) != 0;
-  out.embedder_admin = sqlite3_column_int64(stmt.get(), 6) != 0;
+  out.session.unrestricted = stmt.i64(7) != 0;
+  out.session.token_hash = stmt.text(8);
+  out.budgets.user_remaining = stmt.i64(3);
+  out.budgets.embedder_remaining = stmt.i64(4);
+  out.budgets.embedder_unlimited = stmt.i64(5) != 0;
+  out.embedder_admin = stmt.i64(6) != 0;
   return out;
 }
 
@@ -724,7 +871,7 @@ Db::EmbedderIdentity Db::upsert_google_embedder(std::string_view subject, std::s
     stmt.bind_text(2, email);
     stmt.bind_text(3, name);
     if (stmt.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("upsert_google_embedder: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("upsert_google_embedder: ") + errmsg(db_));
     }
   }
   const std::optional<EmbedderIdentity> row = get_embedder(subject);
@@ -736,23 +883,20 @@ Db::EmbedderIdentity Db::upsert_google_embedder(std::string_view subject, std::s
 }
 
 std::optional<Db::EmbedderIdentity> Db::get_embedder(std::string_view subject) const {
-  CachedStmt stmt(
-      db_,
-      prepare_cached(stmt_get_embedder_,
-                     "SELECT id, email, name, unlimited, balance, "
+  CachedStmt stmt(db_, stmt_get_embedder_, "SELECT id, email, name, unlimited, balance, "
                      "EXISTS(SELECT 1 FROM admins WHERE entry = embedders.id "
                      "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
                      "(secret_hash <> ''), secret_prefix "
-                     "FROM embedders WHERE id = ?"));
+                     "FROM embedders WHERE id = ?");
   stmt.bind_text(1, subject);
   const int rc = stmt.step();
   if (rc == SQLITE_DONE) {
     return std::nullopt;
   }
   if (rc != SQLITE_ROW) {
-    throw std::runtime_error(std::string("get_embedder: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("get_embedder: ") + errmsg(db_));
   }
-  return read_embedder(stmt.get());
+  return read_embedder(stmt);
 }
 
 std::vector<Db::EmbedderIdentity> Db::list_embedders() const {
@@ -767,9 +911,9 @@ std::vector<Db::EmbedderIdentity> Db::list_embedders() const {
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return rows;
     if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("list_embedders: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("list_embedders: ") + errmsg(db_));
     }
-    rows.push_back(read_embedder(stmt.get()));
+    rows.push_back(read_embedder(stmt));
   }
 }
 
@@ -782,7 +926,7 @@ bool Db::create_user(std::string_view user_id, std::string_view embedder_id, std
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return false;
     if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("create_user embedder check: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("create_user embedder check: ") + errmsg(db_));
     }
   }
   {
@@ -791,9 +935,9 @@ bool Db::create_user(std::string_view user_id, std::string_view embedder_id, std
     stmt.bind_text(2, embedder_id);
     stmt.bind_int64(3, remaining);
     if (stmt.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("create_user: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("create_user: ") + errmsg(db_));
     }
-    if (sqlite3_changes(db_) != 1) {
+    if (changes(db_) != 1) {
       return false;
     }
   }
@@ -808,13 +952,13 @@ std::optional<Db::UserAccount> Db::get_user(std::string_view user_id) const {
   const int rc = stmt.step();
   if (rc == SQLITE_DONE) return std::nullopt;
   if (rc != SQLITE_ROW) {
-    throw std::runtime_error(std::string("get_user: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("get_user: ") + errmsg(db_));
   }
   UserAccount row;
-  row.id = column_text(stmt.get(), 0);
-  row.embedder_id = column_text(stmt.get(), 1);
-  row.remaining = sqlite3_column_int64(stmt.get(), 2);
-  row.consumed = sqlite3_column_int64(stmt.get(), 3);
+  row.id = stmt.text(0);
+  row.embedder_id = stmt.text(1);
+  row.remaining = stmt.i64(2);
+  row.consumed = stmt.i64(3);
   return row;
 }
 
@@ -825,13 +969,13 @@ std::vector<Db::UserAccount> Db::list_users() const {
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return rows;
     if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("list_users: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("list_users: ") + errmsg(db_));
     }
     UserAccount row;
-    row.id = column_text(stmt.get(), 0);
-    row.embedder_id = column_text(stmt.get(), 1);
-    row.remaining = sqlite3_column_int64(stmt.get(), 2);
-    row.consumed = sqlite3_column_int64(stmt.get(), 3);
+    row.id = stmt.text(0);
+    row.embedder_id = stmt.text(1);
+    row.remaining = stmt.i64(2);
+    row.consumed = stmt.i64(3);
     rows.push_back(std::move(row));
   }
 }
@@ -844,13 +988,13 @@ std::vector<Db::UserAccount> Db::list_users_for_embedder(std::string_view embedd
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return rows;
     if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("list_users_for_embedder: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("list_users_for_embedder: ") + errmsg(db_));
     }
     UserAccount row;
-    row.id = column_text(stmt.get(), 0);
-    row.embedder_id = column_text(stmt.get(), 1);
-    row.remaining = sqlite3_column_int64(stmt.get(), 2);
-    row.consumed = sqlite3_column_int64(stmt.get(), 3);
+    row.id = stmt.text(0);
+    row.embedder_id = stmt.text(1);
+    row.remaining = stmt.i64(2);
+    row.consumed = stmt.i64(3);
     rows.push_back(std::move(row));
   }
 }
@@ -864,7 +1008,7 @@ bool Db::set_user_remaining(std::string_view user_id, std::int64_t remaining) {
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return false;
     if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("set_user_remaining: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("set_user_remaining: ") + errmsg(db_));
     }
   }
   {
@@ -872,7 +1016,7 @@ bool Db::set_user_remaining(std::string_view user_id, std::int64_t remaining) {
     stmt.bind_int64(1, remaining);
     stmt.bind_text(2, user_id);
     if (stmt.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("set_user_remaining: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("set_user_remaining: ") + errmsg(db_));
     }
   }
   tx.commit();
@@ -882,9 +1026,9 @@ bool Db::set_user_remaining(std::string_view user_id, std::int64_t remaining) {
 std::int64_t Db::count_embedders() const {
   Statement stmt(db_, "SELECT COUNT(*) FROM embedders");
   if (stmt.step() != SQLITE_ROW) {
-    throw std::runtime_error(std::string("count_embedders: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("count_embedders: ") + errmsg(db_));
   }
-  return sqlite3_column_int64(stmt.get(), 0);
+  return stmt.i64(0);
 }
 
 bool Db::set_unlimited(std::string_view subject, bool on) {
@@ -897,7 +1041,7 @@ bool Db::set_unlimited(std::string_view subject, bool on) {
       return false;
     }
     if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("set_unlimited: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("set_unlimited: ") + errmsg(db_));
     }
   }
   {
@@ -905,7 +1049,7 @@ bool Db::set_unlimited(std::string_view subject, bool on) {
     stmt.bind_int64(1, on ? 1 : 0);
     stmt.bind_text(2, subject);
     if (stmt.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("set_unlimited: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("set_unlimited: ") + errmsg(db_));
     }
   }
   tx.commit();
@@ -921,7 +1065,7 @@ bool Db::set_embedder_balance(std::string_view subject, std::int64_t balance) {
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return false;
     if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("set_embedder_balance: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("set_embedder_balance: ") + errmsg(db_));
     }
   }
   {
@@ -929,7 +1073,7 @@ bool Db::set_embedder_balance(std::string_view subject, std::int64_t balance) {
     stmt.bind_int64(1, balance);
     stmt.bind_text(2, subject);
     if (stmt.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("set_embedder_balance: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("set_embedder_balance: ") + errmsg(db_));
     }
   }
   tx.commit();
@@ -946,7 +1090,7 @@ bool Db::set_embedder_secret(std::string_view subject, std::string_view raw_secr
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return false;
     if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("set_embedder_secret: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("set_embedder_secret: ") + errmsg(db_));
     }
   }
   {
@@ -955,7 +1099,7 @@ bool Db::set_embedder_secret(std::string_view subject, std::string_view raw_secr
     stmt.bind_text(2, prefix);
     stmt.bind_text(3, subject);
     if (stmt.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("set_embedder_secret: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("set_embedder_secret: ") + errmsg(db_));
     }
   }
   tx.commit();
@@ -965,23 +1109,20 @@ bool Db::set_embedder_secret(std::string_view subject, std::string_view raw_secr
 std::optional<Db::EmbedderIdentity> Db::lookup_embedder_by_secret(std::string_view raw_secret) const {
   if (raw_secret.empty()) return std::nullopt;
   const std::string hash = sha256_hex(raw_secret);
-  CachedStmt stmt(
-      db_,
-      prepare_cached(stmt_lookup_embedder_secret_,
-                     "SELECT id, email, name, unlimited, balance, "
+  CachedStmt stmt(db_, stmt_lookup_embedder_secret_, "SELECT id, email, name, unlimited, balance, "
                      "EXISTS(SELECT 1 FROM admins WHERE entry = embedders.id "
                      "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
                      "(secret_hash <> ''), secret_prefix "
-                     "FROM embedders WHERE secret_hash = ? AND secret_hash <> ''"));
+                     "FROM embedders WHERE secret_hash = ? AND secret_hash <> ''");
   stmt.bind_text(1, hash);
   const int rc = stmt.step();
   if (rc == SQLITE_DONE) {
     return std::nullopt;
   }
   if (rc != SQLITE_ROW) {
-    throw std::runtime_error(std::string("lookup_embedder_by_secret: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("lookup_embedder_by_secret: ") + errmsg(db_));
   }
-  return read_embedder(stmt.get());
+  return read_embedder(stmt);
 }
 
 void Db::remember_admin(std::string_view entry) {
@@ -990,7 +1131,7 @@ void Db::remember_admin(std::string_view entry) {
   Statement stmt(db_, "INSERT OR IGNORE INTO admins (entry) VALUES (?)");
   stmt.bind_text(1, key);
   if (stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("remember_admin: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("remember_admin: ") + errmsg(db_));
   }
 }
 
@@ -1000,7 +1141,7 @@ void Db::forget_admin(std::string_view entry) {
   Statement stmt(db_, "DELETE FROM admins WHERE entry = ?");
   stmt.bind_text(1, key);
   if (stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("forget_admin: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("forget_admin: ") + errmsg(db_));
   }
 }
 
@@ -1011,7 +1152,7 @@ bool Db::is_saved_admin(std::string_view subject, std::string_view email) const 
     const int rc = stmt.step();
     if (rc == SQLITE_ROW) return true;
     if (rc != SQLITE_DONE) {
-      throw std::runtime_error(std::string("is_saved_admin: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("is_saved_admin: ") + errmsg(db_));
     }
   }
   const std::string mail = ascii_lower(email);
@@ -1021,7 +1162,7 @@ bool Db::is_saved_admin(std::string_view subject, std::string_view email) const 
   const int rc = stmt.step();
   if (rc == SQLITE_ROW) return true;
   if (rc != SQLITE_DONE) {
-    throw std::runtime_error(std::string("is_saved_admin: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("is_saved_admin: ") + errmsg(db_));
   }
   return false;
 }
@@ -1033,9 +1174,9 @@ std::vector<std::string> Db::list_admins() const {
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return rows;
     if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("list_admins: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("list_admins: ") + errmsg(db_));
     }
-    rows.push_back(column_text(stmt.get(), 0));
+    rows.push_back(stmt.text(0));
   }
 }
 
@@ -1047,7 +1188,7 @@ bool Db::set_admin_bit(std::string_view subject, bool on) {
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return false;
     if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("set_admin_bit: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("set_admin_bit: ") + errmsg(db_));
     }
   }
   {
@@ -1055,7 +1196,7 @@ bool Db::set_admin_bit(std::string_view subject, bool on) {
     stmt.bind_int64(1, on ? 1 : 0);
     stmt.bind_text(2, subject);
     if (stmt.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("set_admin_bit: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("set_admin_bit: ") + errmsg(db_));
     }
   }
   tx.commit();
@@ -1078,7 +1219,7 @@ bool Db::set_admin(std::string_view subject, bool on) {
     stmt.bind_int64(1, on ? 1 : 0);
     stmt.bind_text(2, subject);
     if (stmt.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("set_admin: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("set_admin: ") + errmsg(db_));
     }
   }
   tx.commit();
@@ -1093,7 +1234,7 @@ void Db::insert_oauth_state(std::string_view raw_state, std::chrono::system_cloc
     Statement prune(db_, "DELETE FROM oauth_states WHERE expiry_ns <= ?");
     prune.bind_int64(1, to_ns(now));
     if (prune.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("insert_oauth_state prune: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("insert_oauth_state prune: ") + errmsg(db_));
     }
   }
   {
@@ -1101,7 +1242,7 @@ void Db::insert_oauth_state(std::string_view raw_state, std::chrono::system_cloc
     stmt.bind_text(1, hash);
     stmt.bind_int64(2, to_ns(expiry));
     if (stmt.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("insert_oauth_state: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("insert_oauth_state: ") + errmsg(db_));
     }
   }
   tx.commit();
@@ -1116,9 +1257,9 @@ bool Db::consume_oauth_state(std::string_view raw_state, std::chrono::system_clo
     stmt.bind_text(1, hash);
     const int rc = stmt.step();
     if (rc == SQLITE_ROW) {
-      expiry_ns = sqlite3_column_int64(stmt.get(), 0);
+      expiry_ns = stmt.i64(0);
     } else if (rc != SQLITE_DONE) {
-      throw std::runtime_error(std::string("consume_oauth_state: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("consume_oauth_state: ") + errmsg(db_));
     }
   }
   tx.commit();
@@ -1134,7 +1275,7 @@ void Db::insert_dashboard_session(std::string_view raw_token, std::string_view e
     Statement prune(db_, "DELETE FROM dashboard_sessions WHERE expiry_ns <= ?");
     prune.bind_int64(1, to_ns(now));
     if (prune.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("insert_dashboard_session prune: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("insert_dashboard_session prune: ") + errmsg(db_));
     }
   }
   {
@@ -1146,7 +1287,7 @@ void Db::insert_dashboard_session(std::string_view raw_token, std::string_view e
     stmt.bind_text(3, csrf);
     stmt.bind_int64(4, to_ns(expiry));
     if (stmt.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("insert_dashboard_session: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("insert_dashboard_session: ") + errmsg(db_));
     }
   }
   tx.commit();
@@ -1155,26 +1296,23 @@ void Db::insert_dashboard_session(std::string_view raw_token, std::string_view e
 std::optional<Db::DashboardSession> Db::lookup_dashboard_session(std::string_view raw_token,
                                                                  std::chrono::system_clock::time_point now) const {
   const std::string hash = sha256_hex(raw_token);
-  CachedStmt stmt(
-      db_,
-      prepare_cached(stmt_lookup_dash_session_,
-                     "SELECT embedder_id, csrf_token, expiry_ns FROM dashboard_sessions WHERE token_hash = ?"));
+  CachedStmt stmt(db_, stmt_lookup_dash_session_, "SELECT embedder_id, csrf_token, expiry_ns FROM dashboard_sessions WHERE token_hash = ?");
   stmt.bind_text(1, hash);
   const int rc = stmt.step();
   if (rc == SQLITE_DONE) {
     return std::nullopt;
   }
   if (rc != SQLITE_ROW) {
-    throw std::runtime_error(std::string("lookup_dashboard_session: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("lookup_dashboard_session: ") + errmsg(db_));
   }
-  const std::int64_t expiry_ns = sqlite3_column_int64(stmt.get(), 2);
+  const std::int64_t expiry_ns = stmt.i64(2);
   // Live only while the stored expiry is strictly after now.
   if (expiry_ns <= to_ns(now)) {
     return std::nullopt;
   }
   DashboardSession session;
-  session.embedder_id = column_text(stmt.get(), 0);
-  session.csrf = column_text(stmt.get(), 1);
+  session.embedder_id = stmt.text(0);
+  session.csrf = stmt.text(1);
   session.expiry = from_ns(expiry_ns);
   return session;
 }
@@ -1184,7 +1322,7 @@ void Db::delete_dashboard_session(std::string_view raw_token) {
   Statement stmt(db_, "DELETE FROM dashboard_sessions WHERE token_hash = ?");
   stmt.bind_text(1, hash);
   if (stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("delete_dashboard_session: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("delete_dashboard_session: ") + errmsg(db_));
   }
 }
 
@@ -1200,11 +1338,11 @@ Db::FreeDemoQuota Db::get_free_demo_quota(std::string_view embedder_id,
     return FreeDemoQuota{0, 0, now};
   }
   if (rc != SQLITE_ROW) {
-    throw std::runtime_error(std::string("get_free_demo_quota: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("get_free_demo_quota: ") + errmsg(db_));
   }
-  const std::int64_t window_start_ns = sqlite3_column_int64(stmt.get(), 0);
-  const std::int64_t bytes_used = sqlite3_column_int64(stmt.get(), 1);
-  const std::int64_t requests_used = sqlite3_column_int64(stmt.get(), 2);
+  const std::int64_t window_start_ns = stmt.i64(0);
+  const std::int64_t bytes_used = stmt.i64(1);
+  const std::int64_t requests_used = stmt.i64(2);
   const auto window_start = from_ns(window_start_ns);
   if (window_duration.count() <= 0 || now >= window_start + window_duration) {
     return FreeDemoQuota{0, 0, now};
@@ -1243,9 +1381,9 @@ Db::FreeDemoQuota Db::record_free_demo_usage(std::string_view embedder_id,
     stmt.bind_text(1, embedder_id);
     const int rc = stmt.step();
     if (rc == SQLITE_ROW) {
-      const std::int64_t stored_start_ns = sqlite3_column_int64(stmt.get(), 0);
-      const std::int64_t stored_bytes = sqlite3_column_int64(stmt.get(), 1);
-      const std::int64_t stored_requests = sqlite3_column_int64(stmt.get(), 2);
+      const std::int64_t stored_start_ns = stmt.i64(0);
+      const std::int64_t stored_bytes = stmt.i64(1);
+      const std::int64_t stored_requests = stmt.i64(2);
       const auto stored_start = from_ns(stored_start_ns);
       if (window_duration.count() > 0 && now < stored_start + window_duration) {
         new_window_start_ns = stored_start_ns;
@@ -1253,7 +1391,7 @@ Db::FreeDemoQuota Db::record_free_demo_usage(std::string_view embedder_id,
         new_requests_used = add_consumed(stored_requests, 1);
       }
     } else if (rc != SQLITE_DONE) {
-      throw std::runtime_error(std::string("record_free_demo_usage: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("record_free_demo_usage: ") + errmsg(db_));
     }
   }
 
@@ -1270,7 +1408,7 @@ Db::FreeDemoQuota Db::record_free_demo_usage(std::string_view embedder_id,
     stmt.bind_int64(3, new_bytes_used);
     stmt.bind_int64(4, new_requests_used);
     if (stmt.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("record_free_demo_usage upsert: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("record_free_demo_usage upsert: ") + errmsg(db_));
     }
   }
 
@@ -1293,7 +1431,7 @@ void Db::insert_free_demo_session(std::string_view raw_token,
     prune.bind_text(1, embedder_id);
     prune.bind_int64(2, to_ns(now));
     if (prune.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("insert_free_demo_session prune: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("insert_free_demo_session prune: ") + errmsg(db_));
     }
   }
   {
@@ -1303,7 +1441,7 @@ void Db::insert_free_demo_session(std::string_view raw_token,
     stmt.bind_text(2, embedder_id);
     stmt.bind_int64(3, to_ns(expiry));
     if (stmt.step() != SQLITE_DONE) {
-      throw std::runtime_error(std::string("insert_free_demo_session: ") + sqlite3_errmsg(db_));
+      throw std::runtime_error(std::string("insert_free_demo_session: ") + errmsg(db_));
     }
   }
   tx.commit();
@@ -1319,15 +1457,15 @@ std::optional<Db::FreeDemoSession> Db::lookup_free_demo_session(std::string_view
     return std::nullopt;
   }
   if (rc != SQLITE_ROW) {
-    throw std::runtime_error(std::string("lookup_free_demo_session: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("lookup_free_demo_session: ") + errmsg(db_));
   }
-  const std::int64_t expiry_ns = sqlite3_column_int64(stmt.get(), 1);
+  const std::int64_t expiry_ns = stmt.i64(1);
   // Live only while the stored expiry is strictly after now.
   if (expiry_ns <= to_ns(now)) {
     return std::nullopt;
   }
   FreeDemoSession session;
-  session.embedder_id = column_text(stmt.get(), 0);
+  session.embedder_id = stmt.text(0);
   session.expiry = from_ns(expiry_ns);
   return session;
 }
@@ -1336,7 +1474,7 @@ void Db::revoke_free_demo_sessions(std::string_view embedder_id) {
   Statement stmt(db_, "DELETE FROM free_demo_sessions WHERE embedder_id = ?");
   stmt.bind_text(1, embedder_id);
   if (stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("revoke_free_demo_sessions: ") + sqlite3_errmsg(db_));
+    throw std::runtime_error(std::string("revoke_free_demo_sessions: ") + errmsg(db_));
   }
 }
 

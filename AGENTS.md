@@ -26,7 +26,7 @@ Without `--demo`, pass at least one `--allow` and one `--session token,user,embe
 
 Build remaining milestones in this order. Start a later step only when the earlier step's tests pass against the code that step ships.
 
-1. v1.x load balancing and shared state: `/status` health/drain readiness, graceful shutdown, trusted forwarded-header handling (`--trust-proxy`), and shared cookie/session/ledger storage (SQLite WAL for single-host multi-process and a hosted transactional database behind `store` for multi-host deploys behind Caddy/Nginx/HAProxy/cloud LB).
+1. v1.x load balancing and shared state (`/status` health/drain readiness and graceful shutdown with `--drain-seconds` shipped in 1.1.0, plus `scripts/lb/` Caddy and Oracle LB configs; the PostgreSQL hosted ledger (`--db postgres://...` / `WORMHOLE_DB_URL`), `wormhole-lb` npm CLI, and multi-VM `/status` tracking shipped in 1.2.0; remaining): trusted forwarded-header handling (`--trust-proxy`), and a shared cookie jar (the ledger and sessions already share PostgreSQL; SQLite WAL for single-host multi-process).
 2. Custom-domain serving: declarative host path-rewrite bases with configurable neutral prefixes and encoded target segments, plus verified embedder subdomains (shared-IP edge or Caddy on-demand TLS).
 3. Egress IP rotation: configurable IPv4/IPv6 outbound source-address pools and per-session/per-request rotation in the C++ dialer.
 4. C++ x402 top-up (`POST /v1/topup`): quote, verify, credit, settle, replay refusal (v2 billing).

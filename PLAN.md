@@ -156,16 +156,17 @@ Payment stays a later step. When it arrives, it is a config change on this same 
 
 Single-box deployments continue to run one C++ process with one local SQLite file. When traffic outgrows a single process or requires zero-downtime deploys and failover, v1.x adds support for running multiple Wormhole C++ server instances behind an HTTP load balancer (such as Caddy, Nginx, HAProxy, or a cloud edge load balancer):
 
-- **Health checks and graceful drain**: load balancers probe `GET /status` (or `HEAD /status`). On `SIGTERM`/`SIGINT`, an instance enters draining mode—returning HTTP `503` on `/status` and stopping new listener accepts—while allowing in-flight upstream fetches and meter transactions to finish before exiting.
+- **Health checks and graceful drain**: load balancers probe `GET /status` (or `HEAD /status`). On `SIGTERM`/`SIGINT`, an instance enters draining mode—returning HTTP `503` on `/status` so the load balancer pulls it from the pool—while the listener stays up and in-flight upstream fetches and meter transactions finish. It exits once idle or after `--drain-seconds` (default 10). **Shipped in 1.1.0.**
+- **Reference LB tier (shipped in 1.1.0)**: `scripts/lb/Caddyfile` (health-checked `reverse_proxy`) and `scripts/lb/oci-lb.sh` (Oracle Always Free flexible load balancer) front the backends on port 8080. With private SQLite files only the first backend is active and the others are standby (`lb_policy first` / OCI `backup`). With the hosted PostgreSQL store every backend is active behind `ip_hash` affinity.
 - **Trusted forwarded headers**: an explicit trusted-proxy configuration (`--trust-proxy` CIDRs/addresses) controls when the server honors `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` so client IP checks, public origin derivation, and custom-domain validation remain accurate behind a load balancer without trusting spoofed client headers.
 - **Shared state across instances**:
   - Every instance shares one authoritative store for embedders, the admin list, end users, balances, browse and dashboard sessions, free-demo quotas, and the per-user cookie jar (cookies move out of per-process local `*.jar` files into the shared store). Byte decrements remain a single atomic transaction flooring at `0`.
   - Single-host multi-process deploys share one SQLite database configured with `WAL` mode, a busy timeout, and atomic transactions.
-  - Multi-host deploys across separate machines or regions use a shared hosted transactional database behind the `store` interface; separate hosts never run against private local SQLite files.
+  - Multi-host deploys across separate machines or regions use a shared hosted transactional database behind the `store` interface; separate hosts never run against private local SQLite files. **Shipped in 1.2.0 for PostgreSQL**: `--db postgres://...` (or `WORMHOLE_DB_URL`) selects it. It covers embedders, admins, users, balances, browse and dashboard sessions, OAuth state, and free-demo quotas, with row-locked byte debits. The cookie jar stays a per-host file, so the load balancer uses `ip_hash` affinity until cookies move into the store.
 - **Routing and per-session concurrency**: the load balancer may use session-affinity routing (hashing the browse token or session path) so per-session in-flight caps and burst rate limits stay local with automatic failover when a backend leaves the pool, while all durable session, cookie, and balance state stays consistent across instances.
 - **Stable embed contract**: load balancing lives strictly in the server and edge tier; `<WormholeFrame sessionUrl>` and the HTML/CSS rewriter do not change.
 
-This item is a v1.x milestone, not v1.0. Single-box deployments continue to run one process and one local SQLite file with no extra services.
+Remaining in this milestone: `--trust-proxy` and moving the cookie jar into the shared store. This item is a v1.x milestone, not v1.0. Single-box deployments continue to run one process and one local SQLite file with no extra services.
 
 ## Later: custom-domain serving
 

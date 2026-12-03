@@ -14,6 +14,49 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "1.2.0",
+    date: "2026-12-03",
+    displayDate: "3 December 2026",
+    summary:
+      "Wormhole v1.2.0 adds a hosted PostgreSQL ledger shared across servers, the wormhole-lb npm CLI to hook up new VMs, and per-VM health tracking on /status.",
+    notes: [
+      {
+        id: "v1-2-postgres-store",
+        title: "Hosted PostgreSQL ledger",
+        body: "Pass --db postgres://... or set WORMHOLE_DB_URL to share embedders, admins, users, balances, browse and dashboard sessions, OAuth state, and free-demo quotas across servers. Byte debits lock the user and embedder rows so concurrent hosts add up exactly. SQLite files still work unchanged.",
+      },
+      {
+        id: "v1-2-wormhole-lb-cli",
+        title: "wormhole-lb npm CLI & scripts/lb/add-backend.sh",
+        body: "Install scripts/lb or run npm run vm:add to provision a fresh Ubuntu/Debian VM over SSH, wire it to WORMHOLE_DB_URL, and automatically register it with Caddy or Oracle Cloud Load Balancer.",
+      },
+      {
+        id: "v1-2-multi-vm-status",
+        title: "Per-VM online/offline tracking on /status",
+        body: "The /status page now shows a Backend VMs list probing every node configured in WORMHOLE_BACKENDS (defaulting to the primary API origin) with online, draining, degraded, and offline states, version, and latency.",
+      },
+    ],
+  },
+  {
+    version: "1.1.0",
+    date: "2026-12-03",
+    displayDate: "3 December 2026",
+    summary:
+      "Wormhole v1.1.0 starts the load-balancing milestone: /status now reports draining, the server shuts down gracefully, and reference Caddy and Oracle Always Free load balancer configs ship.",
+    notes: [
+      {
+        id: "v1-1-graceful-drain",
+        title: "Graceful drain on SIGTERM",
+        body: "On SIGTERM or SIGINT, GET and HEAD /status return 503 with a draining body so a load balancer pulls the instance, while in-flight requests finish. The process exits when idle or after --drain-seconds (default 10).",
+      },
+      {
+        id: "v1-1-lb-configs",
+        title: "Reference load balancer configs",
+        body: "scripts/lb/Caddyfile and scripts/lb/oci-lb.sh front multiple backends with /status health checks. Backends run active/standby until shared multi-host storage and --trust-proxy ship.",
+      },
+    ],
+  },
+  {
     version: "1.0.0",
     date: "2026-12-03",
     displayDate: "3 December 2026",
