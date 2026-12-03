@@ -28,7 +28,7 @@ const limits = [
   {
     value: "demo",
     title: "The demo is not an open proxy",
-    body: "It only opens https://fixture.local/page, and only after a C++ server is deployed. Until then the button does not navigate.",
+    body: "It only opens https://fixture.local/page and its linked follow-up page. Arbitrary URLs are blocked.",
   },
 ] as const;
 

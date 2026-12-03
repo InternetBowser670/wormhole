@@ -17,7 +17,7 @@ export function buildProxyUrl(frameOrigin, token, target) {
 export function proxyCall(backendOrigin, token) {
   const origin = (backendOrigin || "").replace(/\/$/, "");
   if (!origin) {
-    return { ok: false, reason: "not-deployed" };
+    return { ok: false, reason: "missing-origin" };
   }
   return buildProxyUrl(origin, token, FIXTURE_TARGET);
 }

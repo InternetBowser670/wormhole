@@ -20,8 +20,8 @@ test("rejects javascript URLs", () => {
   assert.equal(buildProxyUrl(origin, token, "javascript:alert(1)").ok, false);
 });
 
-test("does not call until a backend origin is set", () => {
-  assert.deepEqual(proxyCall("", token), { ok: false, reason: "not-deployed" });
+test("does not navigate when backend origin is empty", () => {
+  assert.deepEqual(proxyCall("", token), { ok: false, reason: "missing-origin" });
 });
 
 test("calls the deployed origin for the fixture", () => {

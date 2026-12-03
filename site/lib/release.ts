@@ -1,4 +1,4 @@
-export const VERSION = "0.2.9";
+export const VERSION = "0.3.0";
 
 export const EMBED_SNIPPET =
   '<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />';
@@ -18,6 +18,39 @@ export type Release = {
 };
 
 export const releases: readonly Release[] = [
+  {
+    version: "0.3.0",
+    date: "2026-12-02",
+    displayDate: "2 December 2026",
+    summary:
+      "Added an account-gated Free-Tier Browser Demo for signed-in embedders with Google Search, multiple tabs, an omnibox search/address bar, HTTPS + chunked upstream fetching, and strict server-enforced free-tier limits.",
+    notes: [
+      {
+        id: "embedder-free-tier-demo",
+        title: "Account-gated Free-Tier Browser Demo",
+        body: "Signed-in embedders can launch /demo (linked from /dashboard and /#demo) to browse via Google Search or URLs across up to 3 tabs with an omnibox search/address bar and the same server-side HTML/CSS rewriter, bounded by strict free-tier caps (5 MiB/24h, 60 requests/24h, 15 requests/minute, 512 KiB max response, 2 concurrent fetches, 10-minute session TTL, GET/HEAD only, audio/video/binary blocked, SSRF guard active). Anonymous visitors stay on the fixture-only demo.",
+      },
+      {
+        id: "https-chunked-upstream",
+        title: "HTTPS and chunked upstream fetching",
+        body: "Upgraded the C++ upstream proxy client to support HTTPS via OpenSSL TLS (SNI + hostname verification + system/distro trust store) and Transfer-Encoding: chunked decoding while enforcing per-response byte caps.",
+      },
+    ],
+  },
+  {
+    version: "0.2.10",
+    date: "2026-12-02",
+    displayDate: "2 December 2026",
+    summary:
+      "Removed remaining coming-soon and server-not-started placeholders from the site demo, frame shell, and docs.",
+    notes: [
+      {
+        id: "remove-unstarted-server-copy",
+        title: "Remove unstarted server references",
+        body: "Removed the Coming soon banner and unstarted-server copy from the fixture demo, v1 limits accordion, static iframe shell, URL helpers, and repository docs so all surfaces reflect the live Wormhole API server.",
+      },
+    ],
+  },
   {
     version: "0.2.9",
     date: "2026-12-02",

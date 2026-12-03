@@ -5,11 +5,14 @@
 #include "meter/meter.hpp"
 #include "store/db.hpp"
 
+#include <chrono>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -38,12 +41,24 @@ struct UpstreamReply {
 
 using Upstream = std::function<UpstreamReply(const UpstreamCall&)>;
 
+struct FreeDemoLimits {
+  std::int64_t daily_bytes = 5 * 1024 * 1024;  // 5 MiB / 24h
+  std::int64_t daily_requests = 60;            // 60 req / 24h
+  int requests_per_minute = 15;                // 15 req / min
+  std::int64_t max_body = 512 * 1024;          // 512 KiB / response
+  int inflight_cap = 2;                        // 2 concurrent upstream fetches per embedder
+  int session_ttl_seconds = 600;               // 10 min session TTL
+  int max_tabs = 3;                            // 3 tabs max (advertised to UI)
+  std::int64_t window_seconds = 86400;         // 24h rolling quota window
+};
+
 struct Settings {
   std::string public_origin;
   std::vector<std::string> allow;
   std::string fixture_upstream;
   std::int64_t max_body = 256 * 1024;
   int inflight_cap = 16;
+  FreeDemoLimits free_demo;
 };
 
 struct Request {
@@ -66,6 +81,9 @@ class Service {
 
   Response handle(const Request& request, const Upstream& fetch);
 
+  const FreeDemoLimits& free_demo_limits() const { return settings_.free_demo; }
+  int free_demo_requests_last_minute(std::string_view embedder_id);
+
  private:
   store::Db& db_;
   jar::Jar& jar_;
@@ -73,7 +91,11 @@ class Service {
   meter::Inflight inflight_;
   std::function<void()> persist_jar_;
   guard::Resolver resolver_;
-  std::mutex mu_;
+  std::mutex db_mu_;
+  std::mutex jar_mu_;
+  std::mutex free_mu_;
+  std::unordered_map<std::string, std::deque<std::chrono::steady_clock::time_point>> free_rpm_;
+  std::unordered_map<std::string, int> free_inflight_;
 };
 
 }  // namespace wormhole::proxy

@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import {
   Select,
@@ -24,19 +25,6 @@ const targets = [
   { value: "other", label: "Any other URL", disabled: true },
 ];
 
-const comingSoon = (
-  <article className="soon">
-    <header>
-      <p className="soon-mark">Coming soon</p>
-      <h3>The fixture is not open yet</h3>
-    </header>
-    <p>
-      This site does not call a server yet. Open fixture stays on this page
-      until the proxy is public. It will only open the local fixture.
-    </p>
-  </article>
-);
-
 export function FixtureDemo() {
   const origin = BACKEND_ORIGIN.replace(/\/$/, "");
   const [target, setTarget] = useState(FIXTURE_TARGET);
@@ -49,8 +37,8 @@ export function FixtureDemo() {
     const call = proxyCall(origin, TOKEN, target);
     if (!call.ok) {
       setMessage(
-        call.reason === "not-deployed"
-          ? "Coming soon. This page does not call a server yet."
+        call.reason === "missing-origin"
+          ? "Backend origin is not configured."
           : "The fixture is the only target.",
       );
       return;
@@ -76,20 +64,16 @@ export function FixtureDemo() {
   const barPath = frameUrl
     ? `/p/${TOKEN}/${FIXTURE_TARGET}`
     : FIXTURE_TARGET;
-  const barTone = !origin
-    ? "offline"
-    : loading
-      ? "loading"
-      : frameUrl
-        ? "live"
-        : "ready";
-  const barLabel = !origin
-    ? "Offline"
-    : loading
-      ? "Loading"
-      : frameUrl
-        ? "Live"
-        : "Ready";
+  const barTone = loading
+    ? "loading"
+    : frameUrl
+      ? "live"
+      : "ready";
+  const barLabel = loading
+    ? "Loading"
+    : frameUrl
+      ? "Live"
+      : "Ready";
 
   return (
     <section className="section demo-section" id="demo" aria-labelledby="demo-title">
@@ -98,17 +82,14 @@ export function FixtureDemo() {
           <p className="eyebrow">Fixture preview</p>
           <h2 id="demo-title">Demo</h2>
           <p className="lede" id="origin-note">
-            {origin
-              ? "Loads the built-in fixture through the live Wormhole proxy with rewritten links and styles."
-              : "The fixture is not open yet. Open fixture stays on this page."}
+            Loads the built-in fixture through the live Wormhole proxy with
+            rewritten links and styles.
           </p>
           <div className="demo-meta">
-            {origin ? (
-              <span className="demo-pill">
-                <span className="demo-pill-label">Backend</span>
-                <code>{origin}</code>
-              </span>
-            ) : null}
+            <span className="demo-pill">
+              <span className="demo-pill-label">Backend</span>
+              <code>{origin}</code>
+            </span>
             <span className="demo-pill">
               <span className="demo-pill-label">Allowlist</span>
               <code>{FIXTURE_TARGET}</code>
@@ -211,9 +192,9 @@ export function FixtureDemo() {
                 src={frameUrl}
                 onLoad={() => setLoading(false)}
               />
-            ) : origin ? (
+            ) : (
               <div className="viewport-ready">
-                <p className="soon-mark">Demo fixture</p>
+                <p className="demo-mark">Demo fixture</p>
                 <h3>Ready to request the built-in fixture</h3>
                 <p>
                   This demo is not an open proxy. Opening the fixture fetches{" "}
@@ -229,11 +210,19 @@ export function FixtureDemo() {
                   Open fixture
                 </button>
               </div>
-            ) : (
-              comingSoon
             )}
           </div>
         </div>
+      </div>
+
+      <div className="demo-callout">
+        <p className="aside">
+          <strong>Have an embed account?</strong> Open the Free-Tier Browser
+          Demo (Google Search, multi-tab, address bar, strict free-tier limits).
+        </p>
+        <Link className="button compact" href="/demo">
+          Open /demo
+        </Link>
       </div>
     </section>
   );

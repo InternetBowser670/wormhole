@@ -6,11 +6,27 @@
 #include <cctype>
 #include <chrono>
 #include <optional>
-#include <sstream>
 #include <utility>
 
 namespace wormhole::proxy {
 namespace {
+
+bool ascii_iequal(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    unsigned char ca = static_cast<unsigned char>(a[i]);
+    unsigned char cb = static_cast<unsigned char>(b[i]);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+bool ascii_istarts_with(std::string_view text, std::string_view prefix) {
+  if (text.size() < prefix.size()) return false;
+  return ascii_iequal(text.substr(0, prefix.size()), prefix);
+}
 
 std::string lower_copy(std::string_view text) {
   std::string out(text);
@@ -19,6 +35,31 @@ std::string lower_copy(std::string_view text) {
     if (c >= 'A' && c <= 'Z') ch = static_cast<char>(c - 'A' + 'a');
   }
   return out;
+}
+
+std::string upper_copy(std::string_view text) {
+  std::string out(text);
+  for (char& ch : out) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (c >= 'a' && c <= 'z') ch = static_cast<char>(c - 'a' + 'A');
+  }
+  return out;
+}
+
+bool is_blocked_free_demo_type(std::string_view type) {
+  if (type.rfind("video/", 0) == 0 || type.rfind("audio/", 0) == 0) return true;
+  if (type.rfind("application/vnd.", 0) == 0) return true;
+  return type == "application/octet-stream" ||
+         type == "application/pdf" ||
+         type == "application/zip" ||
+         type == "application/gzip" ||
+         type == "application/x-gzip" ||
+         type == "application/x-tar" ||
+         type == "application/x-7z-compressed" ||
+         type == "application/x-rar-compressed" ||
+         type == "application/wasm" ||
+         type == "application/x-msdownload" ||
+         type == "application/x-executable";
 }
 
 std::string html_escape(std::string_view text) {
@@ -69,38 +110,33 @@ Response page(int status, std::string_view text) {
   return response;
 }
 
-std::string header_value(const Headers& headers, std::string_view name) {
-  const std::string want = lower_copy(name);
+std::string_view header_value_view(const Headers& headers, std::string_view name) {
   for (const auto& header : headers) {
-    if (lower_copy(header.first) == want) return header.second;
+    if (ascii_iequal(header.first, name)) return header.second;
   }
   return {};
 }
 
-std::string without_fragment(std::string_view url) {
+std::string_view without_fragment_view(std::string_view url) {
   const auto hash = url.find('#');
-  if (hash == std::string_view::npos) return std::string(url);
-  return std::string(url.substr(0, hash));
+  if (hash == std::string_view::npos) return url;
+  return url.substr(0, hash);
 }
 
 void restore_scheme_slash(std::string& url) {
-  const std::string lower = lower_copy(url);
-  if (lower.rfind("https:/", 0) == 0 && url.size() > 7 && url[7] != '/') {
+  if (ascii_istarts_with(url, "https:/") && url.size() > 7 && url[7] != '/') {
     url.insert(7, 1, '/');
-  } else if (lower.rfind("http:/", 0) == 0 && url.size() > 6 && url[6] != '/') {
+  } else if (ascii_istarts_with(url, "http:/") && url.size() > 6 && url[6] != '/') {
     url.insert(6, 1, '/');
   }
 }
 
 bool http_scheme(std::string_view url) {
-  const auto mark = url.find("://");
-  if (mark == std::string_view::npos) return false;
-  const std::string scheme = lower_copy(url.substr(0, mark));
-  return scheme == "http" || scheme == "https";
+  return ascii_istarts_with(url, "http://") || ascii_istarts_with(url, "https://");
 }
 
 bool allowed(const Settings& settings, std::string_view url) {
-  const std::string bare = without_fragment(url);
+  const std::string_view bare = without_fragment_view(url);
   for (const std::string& rule : settings.allow) {
     if (bare == rule || url == rule) return true;
     if (bare.size() > rule.size() && bare.compare(0, rule.size(), rule) == 0) {
@@ -171,24 +207,40 @@ std::string host_of(std::string_view url) {
 }
 
 std::string proxy_url(const Settings& settings, std::string_view token, std::string_view absolute) {
-  const std::string bare = without_fragment(absolute);
-  std::string fragment;
+  const std::string_view bare = without_fragment_view(absolute);
   const auto hash = absolute.find('#');
-  if (hash != std::string_view::npos) fragment = std::string(absolute.substr(hash));
-  return settings.public_origin + "/p/" + std::string(token) + "/" + bare + fragment;
+  const std::string_view fragment = hash == std::string_view::npos ? std::string_view{} : absolute.substr(hash);
+  std::string out;
+  out.reserve(settings.public_origin.size() + 4 + token.size() + bare.size() + fragment.size());
+  out += settings.public_origin;
+  out += "/p/";
+  out += token;
+  out.push_back('/');
+  out += bare;
+  out += fragment;
+  return out;
 }
 
 std::string resolve_location(std::string_view base, std::string_view location) {
-  if (location.find("://") != std::string_view::npos) return std::string(location);
+  const auto scheme_end = location.find("://");
+  const auto delim = location.find_first_of("/?#");
+  if (scheme_end != std::string_view::npos && (delim == std::string_view::npos || scheme_end < delim)) {
+    return std::string(location);
+  }
   UrlParts parts;
   if (!split_url(base, parts)) return std::string(location);
+  if (location.rfind("//", 0) == 0) {
+    return parts.scheme + ":" + std::string(location);
+  }
+  const bool default_port = (parts.scheme == "http" && parts.port == 80) ||
+                            (parts.scheme == "https" && parts.port == 443);
+  const std::string port_suffix = default_port ? std::string() : ":" + std::to_string(parts.port);
   if (!location.empty() && location.front() == '/') {
-    return parts.scheme + "://" + parts.host + (parts.port == 80 || parts.port == 443 ? "" : ":" + std::to_string(parts.port)) +
-           std::string(location);
+    return parts.scheme + "://" + parts.host + port_suffix + std::string(location);
   }
   const auto slash = parts.path.rfind('/');
   const std::string dir = slash == std::string::npos ? "/" : parts.path.substr(0, slash + 1);
-  return parts.scheme + "://" + parts.host + dir + std::string(location);
+  return parts.scheme + "://" + parts.host + port_suffix + dir + std::string(location);
 }
 
 const char k_builtin_fixture[] =
@@ -256,6 +308,19 @@ Service::Service(store::Db& db, jar::Jar& jar, Settings settings, std::function<
       persist_jar_(std::move(persist_jar)),
       resolver_(std::move(resolver)) {}
 
+int Service::free_demo_requests_last_minute(std::string_view embedder_id) {
+  std::lock_guard lock(free_mu_);
+  auto it = free_rpm_.find(std::string(embedder_id));
+  if (it == free_rpm_.end()) return 0;
+  const auto cutoff = std::chrono::steady_clock::now() - std::chrono::seconds(60);
+  while (!it->second.empty() && it->second.front() <= cutoff) {
+    it->second.pop_front();
+  }
+  const int count = static_cast<int>(it->second.size());
+  if (it->second.empty()) free_rpm_.erase(it);
+  return count;
+}
+
 Response Service::handle(const Request& request, const Upstream& fetch) {
   if (request.target.rfind("/p/", 0) != 0) {
     return page(404, "Not found.");
@@ -265,7 +330,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   if (slash == std::string_view::npos || slash == 0) {
     return page(400, "The proxy URL is missing a target.");
   }
-  const std::string token(rest.substr(0, slash));
+  const std::string_view token = rest.substr(0, slash);
   std::string target(rest.substr(slash + 1));
   restore_scheme_slash(target);
   if (!http_scheme(target)) {
@@ -274,51 +339,114 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
 
   std::string embedder;
   std::string user;
+  bool free_demo = false;
+  const auto now = std::chrono::system_clock::now();
   {
-    std::lock_guard lock(mu_);
-    const auto session = db_.lookup_session(token, std::chrono::system_clock::now());
-    if (!session) return page(401, "session");
-    embedder = session->embedder_id;
-    user = session->user_id;
-    store::Db::Budgets budgets;
-    try {
-      budgets = db_.budgets(user, embedder);
-    } catch (const std::exception&) {
-      return page(401, "session");
+    std::lock_guard lock(db_mu_);
+    const auto found = db_.lookup_session_with_budgets(token, now);
+    if (found) {
+      if (!meter::may_start(found->budgets)) return page(403, "byte limit");
+      embedder = found->session.embedder_id;
+      user = found->session.user_id;
+    } else {
+      const auto demo_found = db_.lookup_free_demo_session(token, now);
+      if (!demo_found) return page(401, "session");
+      free_demo = true;
+      embedder = demo_found->embedder_id;
     }
-    if (!meter::may_start(budgets)) return page(403, "byte limit");
   }
 
-  const std::string bare_target = without_fragment(target);
-  const bool operator_upstream = allowed(settings_, target) && !settings_.fixture_upstream.empty();
-  const bool builtin_page =
-      allowed(settings_, target) && settings_.fixture_upstream.empty() && bare_target == "https://fixture.local/page";
-  const bool builtin_next =
-      allowed(settings_, target) && settings_.fixture_upstream.empty() && bare_target == "https://fixture.local/next";
-  const bool builtin_style = allowed(settings_, target) && settings_.fixture_upstream.empty() &&
-                             bare_target == "https://fixture.local/style.css";
+  const std::string method = request.method.empty() ? std::string("GET") : upper_copy(request.method);
+  if (free_demo && method != "GET" && method != "HEAD") {
+    return page(405, "Free tier allows GET and HEAD requests only.");
+  }
+
+  const std::string_view bare_target = without_fragment_view(target);
+  const bool is_allowed = allowed(settings_, target);
+  const bool operator_upstream = is_allowed && !settings_.fixture_upstream.empty();
+  const bool no_custom_upstream = (free_demo || is_allowed) && settings_.fixture_upstream.empty();
+  const bool builtin_page = no_custom_upstream && bare_target == "https://fixture.local/page";
+  const bool builtin_next = no_custom_upstream && bare_target == "https://fixture.local/next";
+  const bool builtin_style = no_custom_upstream && bare_target == "https://fixture.local/style.css";
   const bool builtin = builtin_page || builtin_next || builtin_style;
   if (!operator_upstream && !builtin) {
     if (guard::check_url(bare_target, resolver_) != guard::Verdict::allow) {
       return page(403, "address refused");
     }
-    if (!allowed(settings_, target)) return page(403, "not allowed");
+    if (!free_demo && !is_allowed) return page(403, "not allowed");
   }
 
-  if (!inflight_.try_acquire()) return page(503, "busy");
-  struct Release {
-    meter::Inflight& inflight;
-    ~Release() { inflight.release(); }
-  } release{inflight_};
+  const FreeDemoLimits& limits = settings_.free_demo;
+  const std::chrono::seconds window(limits.window_seconds);
+  if (free_demo) {
+    store::FreeDemoQuota quota;
+    {
+      std::lock_guard lock(db_mu_);
+      quota = db_.get_free_demo_quota(embedder, now, window);
+    }
+    if (quota.bytes_used >= limits.daily_bytes) {
+      return page(403, "Free-tier daily byte limit reached.");
+    }
+    if (quota.requests_used >= limits.daily_requests) {
+      return page(403, "Free-tier daily request limit reached.");
+    }
+  }
 
+  struct Release {
+    meter::Inflight* inflight = nullptr;
+    ~Release() {
+      if (inflight != nullptr) inflight->release();
+    }
+  } release;
+  struct FreeRelease {
+    Service* service = nullptr;
+    std::string embedder;
+    ~FreeRelease() {
+      if (service != nullptr) {
+        std::lock_guard lock(service->free_mu_);
+        auto it = service->free_inflight_.find(embedder);
+        if (it != service->free_inflight_.end()) {
+          if (--it->second <= 0) service->free_inflight_.erase(it);
+        }
+      }
+    }
+  } free_release;
+
+  if (free_demo) {
+    std::lock_guard lock(free_mu_);
+    const auto steady_now = std::chrono::steady_clock::now();
+    auto& dq = free_rpm_[embedder];
+    const auto cutoff = steady_now - std::chrono::seconds(60);
+    while (!dq.empty() && dq.front() <= cutoff) {
+      dq.pop_front();
+    }
+    if (static_cast<int>(dq.size()) >= limits.requests_per_minute) {
+      Response resp = page(429, "Free-tier rate limit reached. Wait a moment and try again.");
+      resp.headers.emplace_back("Retry-After", "60");
+      return resp;
+    }
+    int& cur_inflight = free_inflight_[embedder];
+    if (cur_inflight >= limits.inflight_cap) {
+      return page(503, "Free-tier concurrency limit reached.");
+    }
+    dq.push_back(steady_now);
+    ++cur_inflight;
+    free_release.service = this;
+    free_release.embedder = embedder;
+  } else {
+    if (!inflight_.try_acquire()) return page(503, "busy");
+    release.inflight = &inflight_;
+  }
+
+  const std::string jar_key = free_demo ? ("free-demo:" + embedder) : user;
   std::string cookie;
-  {
-    std::lock_guard lock(mu_);
-    cookie = jar_.cookie_header(user, bare_target, std::chrono::system_clock::now());
+  if (!builtin) {
+    std::lock_guard lock(jar_mu_);
+    cookie = jar_.cookie_header(jar_key, bare_target, std::chrono::system_clock::now());
   }
 
   UpstreamReply upstream;
-  std::string document_url = bare_target;
+  const std::string_view document_url = bare_target;
   if (builtin) {
     upstream.status = 200;
     if (builtin_style) {
@@ -333,37 +461,62 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     UrlParts target_parts;
     if (!split_url(target, target_parts)) return page(400, "The target URL is not usable.");
     UpstreamCall call;
-    call.method = request.method.empty() ? "GET" : request.method;
-    call.host_header = target_parts.host;
+    call.method = method;
+    const bool default_port = (target_parts.scheme == "http" && target_parts.port == 80) ||
+                              (target_parts.scheme == "https" && target_parts.port == 443);
+    call.host_header =
+        default_port ? target_parts.host : target_parts.host + ":" + std::to_string(target_parts.port);
     call.path_and_query = target_parts.path.empty() ? "/" : target_parts.path;
     call.body = request.body;
-    call.max_body = settings_.max_body;
+    call.max_body = free_demo ? limits.max_body : settings_.max_body;
     if (operator_upstream) {
       call.connect_url = settings_.fixture_upstream;
     } else {
       call.connect_url = target_parts.scheme + "://" + target_parts.host + ":" + std::to_string(target_parts.port);
     }
-    const std::string accept = header_value(request.headers, "accept");
-    const std::string language = header_value(request.headers, "accept-language");
-    const std::string type = header_value(request.headers, "content-type");
-    if (!accept.empty()) call.headers.push_back({"Accept", accept});
-    if (!language.empty()) call.headers.push_back({"Accept-Language", language});
-    if (!type.empty()) call.headers.push_back({"Content-Type", type});
-    if (!cookie.empty()) call.headers.push_back({"Cookie", cookie});
+    const std::string_view accept = header_value_view(request.headers, "accept");
+    const std::string_view language = header_value_view(request.headers, "accept-language");
+    const std::string_view type = header_value_view(request.headers, "content-type");
+    if (!accept.empty()) call.headers.emplace_back("Accept", std::string(accept));
+    if (!language.empty()) call.headers.emplace_back("Accept-Language", std::string(language));
+    if (!type.empty()) call.headers.emplace_back("Content-Type", std::string(type));
+    if (!cookie.empty()) call.headers.emplace_back("Cookie", std::move(cookie));
     upstream = fetch(call);
     if (!upstream.error.empty()) return page(502, upstream.error);
   }
 
+  auto record_usage = [&](std::int64_t req_bytes, std::int64_t resp_bytes) {
+    std::lock_guard lock(db_mu_);
+    if (free_demo) {
+      db_.record_free_demo_usage(embedder, req_bytes, resp_bytes, std::chrono::system_clock::now(), window);
+    } else {
+      db_.apply_bytes(user, embedder, req_bytes, resp_bytes);
+    }
+  };
+
   if (upstream.too_big) {
-    std::lock_guard lock(mu_);
-    db_.apply_bytes(user, embedder, static_cast<std::int64_t>(request.body.size()), upstream.bytes_read);
+    record_usage(static_cast<std::int64_t>(request.body.size()), upstream.bytes_read);
+    if (free_demo) return page(413, "Free-tier response size limit exceeded.");
     return page(502, "The response was larger than the cap.");
   }
 
-  for (const auto& header : upstream.headers) {
-    if (lower_copy(header.first) == "set-cookie") {
-      std::lock_guard lock(mu_);
-      jar_.store(user, host_of(target), header.second, std::chrono::system_clock::now());
+  if (!builtin) {
+    bool has_set_cookie = false;
+    for (const auto& header : upstream.headers) {
+      if (ascii_iequal(header.first, "set-cookie")) {
+        has_set_cookie = true;
+        break;
+      }
+    }
+    if (has_set_cookie) {
+      const std::string target_host = host_of(target);
+      const auto jar_now = std::chrono::system_clock::now();
+      std::lock_guard lock(jar_mu_);
+      for (const auto& header : upstream.headers) {
+        if (ascii_iequal(header.first, "set-cookie")) {
+          jar_.store(jar_key, target_host, header.second, jar_now);
+        }
+      }
       if (persist_jar_) persist_jar_();
     }
   }
@@ -371,20 +524,23 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   Response response;
   response.status = upstream.status == 0 ? 502 : upstream.status;
   if (response.status >= 300 && response.status < 400) {
-    const std::string location = header_value(upstream.headers, "location");
+    const std::string_view location = header_value_view(upstream.headers, "location");
     if (!location.empty()) {
       const std::string absolute = resolve_location(document_url, location);
       if (!http_scheme(absolute) ||
-          guard::check_url(without_fragment(absolute), resolver_) != guard::Verdict::allow) {
-        std::lock_guard lock(mu_);
-        db_.apply_bytes(user, embedder, static_cast<std::int64_t>(request.body.size()), upstream.bytes_read);
+          guard::check_url(without_fragment_view(absolute), resolver_) != guard::Verdict::allow) {
+        record_usage(static_cast<std::int64_t>(request.body.size()), upstream.bytes_read);
         return page(403, "address refused");
       }
-      response.headers.push_back({"Location", proxy_url(settings_, token, absolute)});
+      response.headers.emplace_back("Location", proxy_url(settings_, token, absolute));
     }
   } else {
-    const std::string content_type = header_value(upstream.headers, "content-type");
+    const std::string_view content_type = header_value_view(upstream.headers, "content-type");
     const std::string type = media_type(content_type);
+    if (free_demo && is_blocked_free_demo_type(type)) {
+      record_usage(static_cast<std::int64_t>(request.body.size()), upstream.bytes_read);
+      return page(403, "Free tier blocks audio, video, and binary downloads.");
+    }
     const std::string charset = charset_of(content_type);
     rewriter::Input input;
     input.body = upstream.body;
@@ -393,15 +549,12 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     input.browse_token = token;
     input.public_origin = settings_.public_origin;
     input.document_url = document_url;
-    const rewriter::Result rewritten = rewriter::rewrite(input);
-    response.body = rewritten.passthrough ? upstream.body : rewritten.body;
-    if (!content_type.empty()) response.content_type = content_type;
+    rewriter::Result rewritten = rewriter::rewrite(input);
+    response.body = rewritten.passthrough ? std::move(upstream.body) : std::move(rewritten.body);
+    if (!content_type.empty()) response.content_type.assign(content_type);
   }
 
-  {
-    std::lock_guard lock(mu_);
-    db_.apply_bytes(user, embedder, static_cast<std::int64_t>(request.body.size()), upstream.bytes_read);
-  }
+  record_usage(static_cast<std::int64_t>(request.body.size()), upstream.bytes_read);
   return response;
 }
 

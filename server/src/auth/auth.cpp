@@ -849,4 +849,6 @@ std::optional<std::string> id_token_from_json(std::string_view json) {
   return field->text;
 }
 
+std::string generate_token() { return random_token(); }
+
 }  // namespace wormhole::auth

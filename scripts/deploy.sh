@@ -16,6 +16,38 @@ git_repo() {
   git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" "$@"
 }
 
+calc_jobs() {
+  if [ -n "${WORMHOLE_BUILD_JOBS:-}" ]; then
+    echo "$WORMHOLE_BUILD_JOBS"
+    return
+  fi
+  cores=1
+  if command -v nproc >/dev/null 2>&1; then
+    cores="$(nproc)"
+  fi
+  jobs="$cores"
+  if [ -r /proc/meminfo ]; then
+    avail_kb="$(awk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+    if [ -z "$avail_kb" ]; then
+      avail_kb="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo 2>/dev/null || true)"
+    fi
+    if [ -n "$avail_kb" ] && [ "$avail_kb" -gt 0 ] 2>/dev/null; then
+      # Keep ~384 MiB headroom per concurrent g++ job so small-RAM VPS hosts do not swap-thrash.
+      ram_jobs=$((avail_kb / 393216))
+      if [ "$ram_jobs" -lt 1 ]; then
+        ram_jobs=1
+      fi
+      if [ "$ram_jobs" -lt "$jobs" ]; then
+        jobs="$ram_jobs"
+      fi
+    fi
+  fi
+  if [ "$jobs" -lt 1 ]; then
+    jobs=1
+  fi
+  echo "$jobs"
+}
+
 if [ "${1:-}" != "--apply" ]; then
   if [ "${WORMHOLE_DEPLOY_LOCKED:-0}" != "1" ]; then
     export WORMHOLE_DEPLOY_LOCKED=1
@@ -38,7 +70,7 @@ PREV_BIN="$REPO_DIR/server/src/http/wormhole.prev"
 need_build=0
 if [ ! -x "$BIN" ] || [ "${FORCE_REBUILD:-0}" = "1" ] || [ -z "$PREV_HEAD" ] || [ "$PREV_HEAD" = "$NEW_HEAD" ]; then
   need_build=1
-elif ! git_repo diff --quiet "$PREV_HEAD" "$NEW_HEAD" -- server/ scripts/deploy.sh; then
+elif ! git_repo diff --quiet "$PREV_HEAD" "$NEW_HEAD" -- server/src/ scripts/deploy.sh; then
   need_build=1
 fi
 
@@ -51,9 +83,10 @@ rollback_git() {
 
 rebuilt=0
 if [ "$need_build" = "1" ]; then
-  echo "wormhole-deploy: building server/src/http/wormhole.next"
+  JOBS="$(calc_jobs)"
+  echo "wormhole-deploy: building server/src/http/wormhole.next (-j${JOBS})"
   rm -f "$STAGE"
-  if ! make -C "$REPO_DIR/server/src/http" EXE=.next; then
+  if ! make -C "$REPO_DIR/server/src/http" -j"$JOBS" EXE=.next; then
     rm -f "$STAGE"
     rollback_git
     echo "wormhole-deploy: build failed; running service untouched" >&2
@@ -68,7 +101,7 @@ if [ "$need_build" = "1" ]; then
   echo "wormhole-deploy: restarting ${SERVICE}.service"
   systemctl restart "$SERVICE"
 else
-  echo "wormhole-deploy: no server/ changes; skipping C++ rebuild"
+  echo "wormhole-deploy: no server/src/ changes; skipping C++ rebuild"
   if ! systemctl is-active --quiet "$SERVICE"; then
     echo "wormhole-deploy: ${SERVICE}.service was inactive; starting"
     systemctl start "$SERVICE"
@@ -77,13 +110,13 @@ fi
 
 healthy=0
 i=0
-while [ "$i" -lt 20 ]; do
+while [ "$i" -lt 80 ]; do
   if systemctl is-active --quiet "$SERVICE" && curl -fsS --max-time 3 "$HEALTH_URL" >/dev/null 2>&1; then
     healthy=1
     break
   fi
   i=$((i + 1))
-  sleep 1
+  sleep 0.25 2>/dev/null || sleep 1
 done
 
 if [ "$healthy" != "1" ]; then

@@ -80,4 +80,6 @@ std::string render_signed_in(const store::EmbedderIdentity& who, bool admin, std
 
 std::optional<std::string> id_token_from_json(std::string_view json);
 
+std::string generate_token();
+
 }  // namespace wormhole::auth

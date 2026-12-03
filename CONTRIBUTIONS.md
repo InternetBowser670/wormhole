@@ -78,4 +78,4 @@ npm run lint
 npm run build
 ```
 
-`npm run dev` is the local site. Vercel deploys that site from `main`. An empty `NEXT_PUBLIC_BACKEND_ORIGIN` means the demo does not call a server.
+`npm run dev` is the local site. Vercel deploys that site from `main`. `NEXT_PUBLIC_BACKEND_ORIGIN` overrides the default Wormhole API origin (`https://wormhole-api.internetbowser.com`).

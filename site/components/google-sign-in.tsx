@@ -9,7 +9,7 @@ export function GoogleSignIn({
   disabled = false,
 }: {
   origin: string;
-  nextPath?: "/dashboard" | "/admin";
+  nextPath?: "/dashboard" | "/admin" | "/demo";
   disabled?: boolean;
 }) {
   const [note, setNote] = useState("");

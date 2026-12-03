@@ -21,18 +21,21 @@ Inflight::Inflight(int cap) : cap_(cap), held_(0) {
 }
 
 bool Inflight::try_acquire() {
-  std::lock_guard lock(mu_);
-  if (held_ >= cap_) {
-    return false;
+  int cur = held_.load(std::memory_order_relaxed);
+  while (cur < cap_) {
+    if (held_.compare_exchange_weak(cur, cur + 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+      return true;
+    }
   }
-  ++held_;
-  return true;
+  return false;
 }
 
 void Inflight::release() {
-  std::lock_guard lock(mu_);
-  if (held_ > 0) {
-    --held_;
+  int cur = held_.load(std::memory_order_relaxed);
+  while (cur > 0) {
+    if (held_.compare_exchange_weak(cur, cur - 1, std::memory_order_release, std::memory_order_relaxed)) {
+      return;
+    }
   }
 }
 

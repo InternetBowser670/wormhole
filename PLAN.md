@@ -14,14 +14,14 @@ The operator pays. Visitors do not pay and do not have a Wormhole password. v1 s
 - The embedder's server exchanges an end-user id for a short-lived browse session. The React bundle holds that session and never holds the embedder secret or the top-up key.
 - By default, the iframe is served from Wormhole's origin, v1 fetches and rewrites on the C++ server, the embedder ships no proxy files, and the proxied site does not share the embedder's origin. Embedders can optionally serve the proxy on their own domain without running custom server code—either via a declarative path-rewrite rule on their existing site host (keeping all visitor traffic on `embedder.com`'s own host IP with no Wormhole DNS/CNAME exposure, at the cost of same-origin isolation) or via a verified custom subdomain fronted by a shared-IP edge (keeping origin isolation and v2 tunnel/WebSocket support). See [Later: custom-domain serving](#later-custom-domain-serving).
 - The rewriter is ours. Scramjet is AGPL-3.0-only and is not part of the product.
-- v1 rewrites HTML, CSS, and URLs, rewrites redirect `Location` headers, and stores cookies. The iframe requests the next hop. The server proxies over ordinary HTTP.
+- v1 rewrites HTML, CSS, and URLs, rewrites redirect `Location` headers, and stores cookies. The iframe requests the next hop. The server proxies `http` and `https` targets over HTTP/1.1 (using OpenSSL TLS for `https` targets).
 - The meter counts request bytes plus response bytes. A fetch already in flight can finish. If the user's remaining bytes are 0, the next fetch is refused. If the embedder balance is 0 and unlimited is off, same refusal. If unlimited is on, the embedder balance does not block. A user at 0 is still refused when the embedder is unlimited. Unlimited does not delete usage counters.
 - Later, past Scramjet parity: a full in-proxy browser, including WebSockets and signing in with Google inside a proxied page. That sign-in is not the embedder dashboard's Google OAuth.
 - The server is C++. The proxy, rewriter, cookie jar, meter, sessions, and x402 checks run there.
 
 ## v1
 
-The hot path is a C++20 server. It speaks HTTP/1.1, keeps the ledger in SQLite, and leaves visitor TLS to a reverse proxy. This binary does not open TLS to upstream sites. The demo fixture (`https://fixture.local/page`, its linked follow-up `https://fixture.local/next`, and its stylesheet `https://fixture.local/style.css`) is built in and is not dialed. HTTPS upstream fetch is later work. The server exposes `GET /status` (and `HEAD /status`) returning JSON `{ "ok": true, "version": "<version>" }` with `Cache-Control: no-store` so callers and the website's `/status` page can check whether the API is online and which version it is running. On the hosted deployment, the live embedder dashboard runs on the main website at `/dashboard` (showing a conditional link to `/admin` only for saved admins) and all live admin controls live on `/admin`, backed by the C++ server's credentialed session and mutation endpoints (`/dashboard/session`, `/dashboard/logout`, `/dashboard/grant`, `/dashboard/admin`, `/dashboard/users`); requests to `/dashboard/` on the API subdomain redirect to the main domain, and Google OAuth redirects back to the main domain after setting the `HttpOnly` dashboard session cookie on the API server. Single-host self-hosted deployments with no separate main site continue to serve the static HTML, CSS, and JS dashboard directly from the C++ process at `/dashboard/`. There is no second database; all dashboard reads and writes go through the C++ server's SQLite ledger. Public navigation hides `/admin`, and non-admins never receive or see the admin directory. `<WormholeFrame>` stays TypeScript and calls that server. v1 keeps the ledger in-process with SQLite, so a byte decrement is one transaction. More than one server instance waits on the hosted ledger in [Later: hosted ledger](#later-hosted-ledger).
+The hot path is a C++20 server. It speaks HTTP/1.1 (with OpenSSL TLS—SNI, peer/hostname verification against the system/distro trust store—for `https` upstream targets, plus `Transfer-Encoding: chunked` decoding while enforcing per-response body caps), keeps the ledger in SQLite, and leaves visitor TLS to a reverse proxy. The demo fixture (`https://fixture.local/page`, its linked follow-up `https://fixture.local/next`, and its stylesheet `https://fixture.local/style.css`) is built in and is not dialed. The server exposes `GET /status` (and `HEAD /status`) returning JSON `{ "ok": true, "version": "<version>" }` with `Cache-Control: no-store` so callers and the website's `/status` page can check whether the API is online and which version it is running. On the hosted deployment, the live embedder dashboard runs on the main website at `/dashboard` (showing a conditional link to `/admin` only for saved admins, plus a link to `/demo`), the account-gated Free-Tier Browser Demo runs at `/demo` (linked from `/dashboard` and `/#demo`), and all live admin controls live on `/admin`, backed by the C++ server's credentialed session and mutation endpoints (`/dashboard/session`, `/dashboard/logout`, `/dashboard/grant`, `/dashboard/admin`, `/dashboard/users`, `/dashboard/demo/status`, `/dashboard/demo/session`); requests to `/dashboard/` on the API subdomain redirect to the main domain, and Google OAuth redirects back to the main domain (`next=/dashboard`, `next=/admin`, or `next=/demo`) after setting the `HttpOnly` dashboard session cookie on the API server. Single-host self-hosted deployments with no separate main site continue to serve the static HTML, CSS, and JS dashboard directly from the C++ process at `/dashboard/`. There is no second database; all dashboard reads and writes go through the C++ server's SQLite ledger. Public navigation hides `/admin`, and non-admins never receive or see the admin directory. `<WormholeFrame>` stays TypeScript and calls that server. v1 keeps the ledger in-process with SQLite, so a byte decrement is one transaction. More than one server instance waits on the hosted ledger in [Later: hosted ledger](#later-hosted-ledger).
 
 ### Embed
 
@@ -55,6 +55,22 @@ A proxied resource is `https://<wormhole>/p/<token>/<target-url>`.
 HTML rewrite covers URL attributes (`href`, `src`, `action`, `poster`, `srcset`, and the rest of the URL-bearing set), `<base>`, and `meta` refresh. CSS rewrite covers `url()` and `@import`, including `<style>` blocks. Script source is left unchanged. A page that builds URLs in JavaScript will leave the proxy. That is the v1 limit.
 
 Concurrency: a fetch starts only when the pre-fetch check above allows it. Actual size is applied when the response ends. Several fetches that pass the check together can finish past the cap. A per-session cap on in-flight upstream fetches (default 16) bounds that overshoot. One response also has a configurable max body size so a single object cannot exhaust memory.
+
+### Free-Tier Browser Demo
+
+Signed-in embedders can launch an account-gated **Free-Tier Browser Demo** at `/demo` on the Next.js site (linked from `/dashboard` and `/#demo`; Google OAuth accepts `next=/demo`), while anonymous visitors remain strictly locked to the built-in `https://fixture.local/*` fixture on `--demo`.
+
+- Backed by `GET /dashboard/demo/status` and `POST /dashboard/demo/session` (strict CORS + `wh_dashboard` cookie + CSRF on `POST`), minting a hashed 256-bit free-tier browse token stored in SQLite `free_demo_sessions` (revoked on logout), with rolling 24-hour quotas in SQLite `free_demo_quotas`.
+- Supports Google Search and URL navigation across up to 3 tabs with an omnibox search/address bar, using the same HTML/CSS rewriter (scripts unchanged) and full SSRF address guard on targets and redirects.
+- Strict server-enforced free-tier limits (with optional CLI overrides `--free-demo-bytes`, `--free-demo-requests`, `--free-demo-rpm`, `--free-demo-max-body`, `--free-demo-ttl`, `--free-demo-inflight`):
+  - 5 MiB / 24h bytes and 60 requests / 24h.
+  - 15 requests / minute (HTTP 429 + `Retry-After`).
+  - 512 KiB max single response (HTTP 413).
+  - 2 in-flight fetches per embedder (HTTP 503).
+  - 10-minute session TTL.
+  - `GET`/`HEAD` only (HTTP 405).
+  - Audio/video/binary content types blocked (HTTP 403).
+- v1 still does not bill and `POST /v1/topup` remains unmounted.
 
 ### Top-up
 
@@ -121,7 +137,7 @@ The trial exists so an operator can judge speed. It is not a free backend for th
 
 One machine you already pay for, or a new one in the $4–6/month class (1 shared vCPU, 1 GB RAM, about 20 GB disk). The v1 process is one C++ binary and one SQLite file, so that size is the target. A home box is the same shape.
 
-- Build on that machine with `g++`, `make`, `libsqlite3-dev`, and `libssl-dev`: `make -C server/src/http`. The process links OpenSSL for identity-assertion checks and for the outbound token and JWKS fetches. Run `./server/src/http/wormhole --demo --listen 127.0.0.1:8080 --public-origin https://your.host --db /var/lib/wormhole/wormhole.sqlite --web web`. Do not copy a Windows executable onto the server.
+- Build on that machine with `g++`, `make`, `libsqlite3-dev`, and `libssl-dev`: `make -C server/src/http`. The process links OpenSSL for identity-assertion checks, outbound token and JWKS fetches, and outbound `https` upstream proxy fetches. Run `./server/src/http/wormhole --demo --listen 127.0.0.1:8080 --public-origin https://your.host --db /var/lib/wormhole/wormhole.sqlite --web web`. Do not copy a Windows executable onto the server.
 - systemd runs the binary. It restarts on failure. Nothing else is required to serve. Caddy, or the equivalent, terminates Let's Encrypt on one hostname and proxies to `127.0.0.1:8080`.
 - The ledger is the SQLite file on that disk. A backup is a copy of the file. There is no second database service. A hosted database for more than one server is [Later: hosted ledger](#later-hosted-ledger), and it is not this deploy.
 - TLS is a free Let's Encrypt certificate on one hostname. Caddy or the binary itself can terminate it.
@@ -161,8 +177,7 @@ This item is not the current deploy. v1 still ships one process and one local SQ
 ## Remaining build order
 
 1. End-user API and balance controls: `POST /v1/users`, `POST /v1/sessions`, and embedder balance editing.
-2. HTTPS upstream fetch, so the proxy can dial real `https` targets beyond the built-in fixture.
-3. Custom-domain serving: declarative host path-rewrite bases with configurable neutral prefixes and encoded target segments, plus verified embedder subdomains (shared-IP edge or Caddy on-demand TLS).
-4. C++ x402 top-up (`POST /v1/topup`): quote, verify, credit, settle, replay refusal (v2 billing).
-5. Hosted ledger, so more than one process can share one database behind a load balancer. Until it starts, v1 stays one process and one local SQLite file.
-6. v2 encrypted tunnel, script rewriting, WebSockets, and in-proxy OAuth sign-in.
+2. Custom-domain serving: declarative host path-rewrite bases with configurable neutral prefixes and encoded target segments, plus verified embedder subdomains (shared-IP edge or Caddy on-demand TLS).
+3. C++ x402 top-up (`POST /v1/topup`): quote, verify, credit, settle, replay refusal (v2 billing).
+4. Hosted ledger, so more than one process can share one database behind a load balancer. Until it starts, v1 stays one process and one local SQLite file.
+5. v2 encrypted tunnel, script rewriting, WebSockets, and in-proxy OAuth sign-in.

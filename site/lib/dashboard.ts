@@ -110,10 +110,16 @@ export function authErrorMessage(code: string | null): string | null {
   }
 }
 
-export function authStartUrl(origin: string, nextPath: "/dashboard" | "/admin" = "/dashboard"): string {
+export function authStartUrl(
+  origin: string,
+  nextPath: "/dashboard" | "/admin" | "/demo" = "/dashboard",
+): string {
   const clean = origin.replace(/\/$/, "");
   if (nextPath === "/admin") {
     return `${clean}/auth/google?next=%2Fadmin`;
+  }
+  if (nextPath === "/demo") {
+    return `${clean}/auth/google?next=%2Fdemo`;
   }
   return `${clean}/auth/google`;
 }

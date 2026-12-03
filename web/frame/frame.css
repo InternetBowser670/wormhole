@@ -152,49 +152,9 @@ button:hover {
   display: none;
 }
 
-.soon {
-  container-type: inline-size;
-  margin-block: 0 1.25rem;
-  padding: 1.15rem 1.25rem;
-  border: 1px solid var(--line-strong);
-  border-radius: 0.75rem;
-  background: var(--bg-sunken);
-  color: var(--ink);
-}
-
-.soon header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.45rem 0.75rem;
-}
-
-.soon h2 {
-  margin: 0;
-  font-size: clamp(1.15rem, 0.9rem + 1.8cqi, 1.45rem);
-}
-
-.soon > p {
-  margin-block: 0.65rem 0;
-}
-
-.soon-mark {
-  margin: 0;
-  padding: 0.18rem 0.55rem;
-  border-radius: 999px;
-  background: var(--accent-fill);
-  color: var(--accent-ink);
-  font-size: 0.7rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
 @media (forced-colors: active) {
   main,
   .eyebrow,
-  .soon,
-  .soon-mark,
   button,
   code {
     border: 1px solid CanvasText;

@@ -8,6 +8,7 @@
 #include <vector>
 
 struct sqlite3;
+struct sqlite3_stmt;
 
 namespace wormhole::store {
 
@@ -49,6 +50,16 @@ class Db {
   // The raw token is not part of the result.
   std::optional<Session> lookup_session(std::string_view raw_token,
                                         std::chrono::system_clock::time_point now) const;
+
+  struct SessionWithBudgets {
+    Session session;
+    Budgets budgets;
+  };
+
+  // Single-query lookup of a live session joined with its user and embedder budgets.
+  // Returns nullopt if the token is unknown, expired, or its user/embedder row is missing.
+  std::optional<SessionWithBudgets> lookup_session_with_budgets(std::string_view raw_token,
+                                                                std::chrono::system_clock::time_point now) const;
 
   struct EmbedderIdentity {
     std::string subject;
@@ -116,14 +127,70 @@ class Db {
                                                            std::chrono::system_clock::time_point now) const;
   void delete_dashboard_session(std::string_view raw_token);
 
+  struct FreeDemoQuota {
+    std::int64_t bytes_used = 0;
+    std::int64_t requests_used = 0;
+    std::chrono::system_clock::time_point window_start{};
+  };
+
+  struct FreeDemoSession {
+    std::string embedder_id;
+    std::chrono::system_clock::time_point expiry{};
+  };
+
+  // Returns current quota for embedder_id within window_duration.
+  // If no row exists or now >= window_start + window_duration, returns zeroed usage with window_start = now.
+  FreeDemoQuota get_free_demo_quota(std::string_view embedder_id,
+                                    std::chrono::system_clock::time_point now,
+                                    std::chrono::seconds window_duration) const;
+
+  // Atomically increments bytes_used by (request_body + response_body) and requests_used by 1.
+  // If no row exists or now >= stored window_start + window_duration, resets window_start = now first.
+  FreeDemoQuota record_free_demo_usage(std::string_view embedder_id,
+                                       std::int64_t request_body,
+                                       std::int64_t response_body,
+                                       std::chrono::system_clock::time_point now,
+                                       std::chrono::seconds window_duration);
+
+  // Stores SHA-256 hash of raw_token in free_demo_sessions. Also prunes expired sessions for embedder_id (where expiry_ns <= now_ns).
+  void insert_free_demo_session(std::string_view raw_token,
+                                std::string_view embedder_id,
+                                std::chrono::system_clock::time_point expiry,
+                                std::chrono::system_clock::time_point now);
+
+  // Returns nullopt if unknown or expiry_ns <= now.
+  std::optional<FreeDemoSession> lookup_free_demo_session(std::string_view raw_token,
+                                                          std::chrono::system_clock::time_point now) const;
+
+  // Deletes all free_demo_sessions for embedder_id (used on sign-out).
+  void revoke_free_demo_sessions(std::string_view embedder_id);
+
  private:
   sqlite3* db_ = nullptr;
 
+  mutable sqlite3_stmt* stmt_lookup_session_ = nullptr;
+  mutable sqlite3_stmt* stmt_lookup_session_budgets_ = nullptr;
+  mutable sqlite3_stmt* stmt_budgets_user_ = nullptr;
+  mutable sqlite3_stmt* stmt_budgets_embedder_ = nullptr;
+  mutable sqlite3_stmt* stmt_begin_ = nullptr;
+  mutable sqlite3_stmt* stmt_commit_ = nullptr;
+  mutable sqlite3_stmt* stmt_rollback_ = nullptr;
+  mutable sqlite3_stmt* stmt_apply_user_sel_ = nullptr;
+  mutable sqlite3_stmt* stmt_apply_emb_sel_ = nullptr;
+  mutable sqlite3_stmt* stmt_apply_user_upd_ = nullptr;
+  mutable sqlite3_stmt* stmt_apply_emb_upd_ = nullptr;
+  mutable sqlite3_stmt* stmt_get_embedder_ = nullptr;
+  mutable sqlite3_stmt* stmt_lookup_dash_session_ = nullptr;
+
+  sqlite3_stmt* prepare_cached(sqlite3_stmt*& slot, const char* sql) const;
+  void finalize_statements() noexcept;
   void exec(const char* sql);
 };
 
 using EmbedderIdentity = Db::EmbedderIdentity;
 using DashboardSession = Db::DashboardSession;
 using UserAccount = Db::UserAccount;
+using FreeDemoQuota = Db::FreeDemoQuota;
+using FreeDemoSession = Db::FreeDemoSession;
 
 }  // namespace wormhole::store

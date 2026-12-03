@@ -7,4 +7,6 @@ server/src/http/wormhole
 *.sqlite
 *.sqlite.jar
 *.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
 .vercel

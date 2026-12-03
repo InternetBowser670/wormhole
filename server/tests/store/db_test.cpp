@@ -266,6 +266,116 @@ void test_dashboard_session_delete() {
   CHECK(!db.lookup_dashboard_session("dash-tok-1", now).has_value());
 }
 
+void test_free_demo_sessions() {
+  const char* path = "free_demo_session_test.sqlite";
+  std::remove(path);
+  [[maybe_unused]] FileCleanup cleanup{path};
+  const auto now = std::chrono::system_clock::now();
+  const auto expiry = now + std::chrono::minutes(10);
+  {
+    wormhole::store::Db db(path);
+    db.insert_free_demo_session("expired-tok", "emb-a", now - std::chrono::seconds(1), now);
+    db.insert_free_demo_session("edge-tok", "emb-a", now, now);
+    db.insert_free_demo_session("valid-tok-1", "emb-a", expiry, now);
+    db.insert_free_demo_session("valid-tok-2", "emb-a", expiry, now);
+    db.insert_free_demo_session("other-emb-tok", "emb-b", expiry, now);
+
+    // Expired and boundary (expiry == now) are rejected; valid tokens return embedder_id + expiry.
+    CHECK(!db.lookup_free_demo_session("expired-tok", now).has_value());
+    CHECK(!db.lookup_free_demo_session("edge-tok", now).has_value());
+    CHECK(!db.lookup_free_demo_session("missing-tok", now).has_value());
+
+    const auto got1 = db.lookup_free_demo_session("valid-tok-1", now);
+    CHECK(got1.has_value());
+    if (got1) {
+      CHECK(got1->embedder_id == "emb-a");
+      CHECK(got1->expiry == expiry);
+    }
+    CHECK(db.lookup_free_demo_session("valid-tok-1", now + std::chrono::minutes(9)).has_value());
+    CHECK(!db.lookup_free_demo_session("valid-tok-1", expiry).has_value());
+
+    // Inserting a new session for emb-a prunes previously expired sessions for emb-a.
+    db.insert_free_demo_session("future-tok", "emb-a", now + std::chrono::minutes(20), expiry);
+    CHECK(!db.lookup_free_demo_session("valid-tok-1", now).has_value());  // pruned!
+    CHECK(db.lookup_free_demo_session("future-tok", expiry).has_value());
+    // emb-b's session is untouched.
+    CHECK(db.lookup_free_demo_session("other-emb-tok", now).has_value());
+
+    // Revoking all sessions for emb-a removes future-tok while keeping emb-b's session.
+    db.revoke_free_demo_sessions("emb-a");
+    CHECK(!db.lookup_free_demo_session("future-tok", expiry).has_value());
+    CHECK(db.lookup_free_demo_session("other-emb-tok", now).has_value());
+  }
+
+  // Verify raw token is not stored in SQLite (only SHA-256 hex hash).
+  std::string blob;
+  {
+    std::ifstream in(path, std::ios::binary);
+    blob.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  }
+  CHECK(blob.find("other-emb-tok") == std::string::npos);
+}
+
+void test_free_demo_quotas() {
+  wormhole::store::Db db(":memory:");
+  const auto t0 = std::chrono::system_clock::now();
+  const auto window = std::chrono::hours(24);
+
+  // Unknown embedder returns zeroed quota with window_start = now.
+  const auto empty = db.get_free_demo_quota("emb-q", t0, window);
+  CHECK(empty.bytes_used == 0);
+  CHECK(empty.requests_used == 0);
+  CHECK(empty.window_start == t0);
+
+  // First usage sets window_start = t0.
+  const auto q1 = db.record_free_demo_usage("emb-q", 120, 880, t0, window);
+  CHECK(q1.bytes_used == 1000);
+  CHECK(q1.requests_used == 1);
+  CHECK(q1.window_start == t0);
+
+  // Second usage inside window accumulates and preserves window_start = t0.
+  const auto t1 = t0 + std::chrono::hours(3);
+  const auto q2 = db.record_free_demo_usage("emb-q", 0, 512, t1, window);
+  CHECK(q2.bytes_used == 1512);
+  CHECK(q2.requests_used == 2);
+  CHECK(q2.window_start == t0);
+
+  const auto read_mid = db.get_free_demo_quota("emb-q", t1, window);
+  CHECK(read_mid.bytes_used == 1512);
+  CHECK(read_mid.requests_used == 2);
+  CHECK(read_mid.window_start == t0);
+
+  // At or past window_start + window_duration, get returns zeroed quota with window_start = now.
+  const auto t_rollover = t0 + window;
+  const auto read_expired = db.get_free_demo_quota("emb-q", t_rollover, window);
+  CHECK(read_expired.bytes_used == 0);
+  CHECK(read_expired.requests_used == 0);
+  CHECK(read_expired.window_start == t_rollover);
+
+  // Recording usage at or past rollover resets window_start = now and starts fresh.
+  const auto q3 = db.record_free_demo_usage("emb-q", 50, 150, t_rollover, window);
+  CHECK(q3.bytes_used == 200);
+  CHECK(q3.requests_used == 1);
+  CHECK(q3.window_start == t_rollover);
+
+  // Separate embedder has independent quota.
+  const auto other = db.get_free_demo_quota("emb-other", t_rollover, window);
+  CHECK(other.bytes_used == 0);
+  CHECK(other.requests_used == 0);
+
+  // Negative sizes throw invalid_argument without mutating quota.
+  bool saw_invalid = false;
+  try {
+    db.record_free_demo_usage("emb-q", -1, 10, t_rollover, window);
+  } catch (const std::invalid_argument&) {
+    saw_invalid = true;
+  }
+  CHECK(saw_invalid);
+  const auto after_err = db.get_free_demo_quota("emb-q", t_rollover, window);
+  CHECK(after_err.bytes_used == 200);
+  CHECK(after_err.requests_used == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -275,6 +385,8 @@ int main() {
   test_session_lookup();
   test_hash_and_consumed_on_disk();
   test_dashboard_session_delete();
+  test_free_demo_sessions();
+  test_free_demo_quotas();
   if (g_failures != 0) {
     std::cerr << "store_test: " << g_failures << " failed\n";
     return 1;

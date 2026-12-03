@@ -1,26 +1,33 @@
-#include "oauth_http.hpp"
+#include "dashboard_http.hpp"
+#include "http_wire.hpp"
 #include "upstream.hpp"
-#include "version.hpp"
 
-#include "auth/auth.hpp"
 #include "jar/jar.hpp"
 #include "proxy/proxy.hpp"
 #include "store/db.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
+#include <memory>
 #include <mutex>
-#include <sstream>
 #include <optional>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -32,13 +39,315 @@
 #include <ws2tcpip.h>
 #else
 #include <arpa/inet.h>
+#include <cerrno>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 
 namespace wormhole::http {
+
+// --- Shared wire & static-file helpers (declared in http_wire.hpp) ---
+
+bool parse_i64(std::string_view text, std::int64_t& out) {
+  if (text.empty()) return false;
+  try {
+    std::size_t used = 0;
+    const long long value = std::stoll(std::string(text), &used, 10);
+    if (used != text.size() || value < 0) return false;
+    out = static_cast<std::int64_t>(value);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
+bool ascii_iequal(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    unsigned char ca = static_cast<unsigned char>(a[i]);
+    unsigned char cb = static_cast<unsigned char>(b[i]);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+std::string header_value(const proxy::Headers& headers, std::string_view name) {
+  std::string found;
+  for (const auto& header : headers) {
+    if (!ascii_iequal(header.first, name)) continue;
+    if (!found.empty()) found += "; ";
+    found += header.second;
+  }
+  return found;
+}
+
+std::string html_page(std::string_view text) {
+  std::string out;
+  out.reserve(108 + text.size());
+  out += "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Wormhole</title></head><body><p>";
+  out += text;
+  out += "</p></body></html>";
+  return out;
+}
+
+std::string html_escape(std::string_view text) {
+  std::string out;
+  out.reserve(text.size());
+  for (unsigned char ch : text) {
+    switch (ch) {
+      case '&':
+        out += "&amp;";
+        break;
+      case '<':
+        out += "&lt;";
+        break;
+      case '>':
+        out += "&gt;";
+        break;
+      case '"':
+        out += "&quot;";
+        break;
+      case '\'':
+        out += "&#39;";
+        break;
+      default:
+        out.push_back(static_cast<char>(ch));
+        break;
+    }
+  }
+  return out;
+}
+
+std::string js_quote(std::string_view text) {
+  static constexpr char hex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(text.size() + 2);
+  out.push_back('"');
+  for (unsigned char ch : text) {
+    if (ch == '\\' || ch == '"') {
+      out.push_back('\\');
+      out.push_back(static_cast<char>(ch));
+    } else if (ch == '\b') {
+      out += "\\b";
+    } else if (ch == '\f') {
+      out += "\\f";
+    } else if (ch == '\n') {
+      out += "\\n";
+    } else if (ch == '\r') {
+      out += "\\r";
+    } else if (ch == '\t') {
+      out += "\\t";
+    } else if (ch < 0x20) {
+      out += "\\u00";
+      out.push_back(hex[ch >> 4]);
+      out.push_back(hex[ch & 0x0F]);
+    } else {
+      out.push_back(static_cast<char>(ch));
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+namespace {
+
+int hex_value(char ch) {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+  return -1;
+}
+
+bool under_root(const std::filesystem::path& root, const std::filesystem::path& full) {
+  auto root_it = root.begin();
+  auto full_it = full.begin();
+  for (; root_it != root.end(); ++root_it, ++full_it) {
+    if (full_it == full.end()) return false;
+    if (*full_it != *root_it) return false;
+  }
+  return true;
+}
+
+std::string content_type_for(const std::filesystem::path& path) {
+  std::string ext = path.extension().string();
+  for (char& ch : ext) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  if (ext == ".html" || ext == ".htm") return "text/html; charset=utf-8";
+  if (ext == ".css") return "text/css; charset=utf-8";
+  if (ext == ".js" || ext == ".mjs") return "text/javascript; charset=utf-8";
+  if (ext == ".svg") return "image/svg+xml";
+  if (ext == ".json" || ext == ".map") return "application/json";
+  if (ext == ".png") return "image/png";
+  if (ext == ".ico") return "image/x-icon";
+  if (ext == ".txt") return "text/plain; charset=utf-8";
+  if (ext == ".woff2") return "font/woff2";
+  return "application/octet-stream";
+}
+
+bool read_file_fast(const std::filesystem::path& path, std::string& out) {
+  std::ifstream in(path, std::ios::binary | std::ios::ate);
+  if (!in) return false;
+  const std::streampos end = in.tellg();
+  if (end < 0) return false;
+  const std::size_t size = static_cast<std::size_t>(end);
+  out.resize(size);
+  in.seekg(0, std::ios::beg);
+  if (size > 0 && !in.read(out.data(), static_cast<std::streamsize>(size))) {
+    out.clear();
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool percent_decode(std::string_view in, std::string& out) {
+  out.clear();
+  out.reserve(in.size());
+  for (std::size_t i = 0; i < in.size(); ++i) {
+    if (in[i] != '%') {
+      out.push_back(in[i]);
+      continue;
+    }
+    if (i + 2 >= in.size()) return false;
+    const int hi = hex_value(in[i + 1]);
+    const int lo = hex_value(in[i + 2]);
+    if (hi < 0 || lo < 0) return false;
+    const char decoded = static_cast<char>((hi << 4) | lo);
+    if (decoded == '\0') return false;
+    out.push_back(decoded);
+    i += 2;
+  }
+  return true;
+}
+
+StaticCache::StaticCache(const std::filesystem::path& web_root) {
+  std::error_code error;
+  root_canon_ = std::filesystem::weakly_canonical(web_root, error);
+  if (error) root_canon_ = web_root;
+}
+
+std::optional<StaticHit> StaticCache::try_get_cached(std::string_view url_path) const {
+  const auto now = std::chrono::steady_clock::now();
+  std::shared_lock lock(mu_);
+  const auto it = entries_.find(std::string(url_path));
+  if (it == entries_.end() || it->second.expires <= now) return std::nullopt;
+  StaticHit hit;
+  hit.status = 200;
+  hit.content_type = it->second.content_type;
+  hit.body = it->second.body;
+  return hit;
+}
+
+StaticHit StaticCache::serve(std::string_view url_path, std::string_view query) {
+  if (auto cached = try_get_cached(url_path)) {
+    return *cached;
+  }
+
+  StaticHit hit;
+  std::string decoded;
+  if (url_path.empty() || url_path.front() != '/' || !percent_decode(url_path, decoded)) {
+    hit.status = 400;
+    hit.body = html_page("Bad path.");
+    return hit;
+  }
+  if (decoded.find('\\') != std::string::npos || decoded.find(':') != std::string::npos) {
+    hit.status = 403;
+    hit.body = html_page("Bad path.");
+    return hit;
+  }
+  const bool slash = decoded.back() == '/';
+  std::filesystem::path relative;
+  std::size_t cursor = 0;
+  while (cursor < decoded.size()) {
+    if (decoded[cursor] == '/') {
+      ++cursor;
+      continue;
+    }
+    const auto next = decoded.find('/', cursor);
+    const std::string segment = decoded.substr(cursor, next == std::string::npos ? std::string::npos : next - cursor);
+    if (segment.empty() || segment == "." || segment == "..") {
+      hit.status = 403;
+      hit.body = html_page("Bad path.");
+      return hit;
+    }
+    relative /= segment;
+    if (next == std::string::npos) break;
+    cursor = next + 1;
+  }
+
+  std::error_code error;
+  std::filesystem::path candidate = root_canon_ / relative;
+  const std::filesystem::path canon = std::filesystem::weakly_canonical(candidate, error);
+  if (error || !under_root(root_canon_, canon)) {
+    hit.status = 403;
+    hit.body = html_page("Bad path.");
+    return hit;
+  }
+
+  std::error_code dir_error;
+  if (std::filesystem::is_directory(canon, dir_error)) {
+    if (!slash && url_path != "/") {
+      hit.status = 302;
+      hit.location = std::string(url_path) + "/";
+      if (!query.empty()) {
+        hit.location.push_back('?');
+        hit.location.append(query);
+      }
+      hit.body = html_page("Moved.");
+      return hit;
+    }
+    candidate = canon / "index.html";
+  } else {
+    candidate = canon;
+  }
+
+  if (url_path == "/" && !std::filesystem::is_regular_file(candidate, dir_error)) {
+    hit.status = 200;
+    hit.body =
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Wormhole</title></head><body>"
+        "<p><a href=\"/demo/\">Static demo</a></p><p><a href=\"/react/\">React demo</a></p>"
+        "<p><a href=\"/dashboard/\">Embedder dashboard</a></p></body></html>";
+    return hit;
+  }
+
+  std::string body;
+  if (!read_file_fast(candidate, body)) {
+    hit.status = 404;
+    hit.body = html_page("Not found.");
+    return hit;
+  }
+  hit.status = 200;
+  hit.content_type = content_type_for(candidate);
+  hit.body = std::move(body);
+
+  // Cache small static assets for 2 seconds to avoid repeated disk I/O under high load.
+  constexpr std::size_t k_max_cache_entries = 256;
+  constexpr std::size_t k_max_cache_file_bytes = 2 * 1024 * 1024;
+  if (hit.body.size() <= k_max_cache_file_bytes) {
+    std::unique_lock lock(mu_);
+    if (entries_.size() < k_max_cache_entries || entries_.find(std::string(url_path)) != entries_.end()) {
+      entries_[std::string(url_path)] = Entry{
+          hit.content_type,
+          hit.body,
+          std::chrono::steady_clock::now() + std::chrono::seconds(2),
+      };
+    }
+  }
+  return hit;
+}
+
 namespace {
 
 #ifdef _WIN32
@@ -47,13 +356,44 @@ constexpr Socket k_bad = INVALID_SOCKET;
 void close_socket(Socket socket) {
   if (socket != k_bad) closesocket(socket);
 }
+bool set_nonblocking(Socket socket) {
+  u_long mode = 1;
+  return ioctlsocket(socket, FIONBIO, &mode) == 0;
+}
+bool is_would_block() {
+  const int err = WSAGetLastError();
+  return err == WSAEWOULDBLOCK;
+}
 #else
 using Socket = int;
 constexpr Socket k_bad = -1;
 void close_socket(Socket socket) {
   if (socket != k_bad) ::close(socket);
 }
+bool set_nonblocking(Socket socket) {
+  const int flags = fcntl(socket, F_GETFL, 0);
+  if (flags < 0) return false;
+  return fcntl(socket, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+bool is_would_block() { return errno == EAGAIN || errno == EWOULDBLOCK; }
+
+volatile std::sig_atomic_t g_stop = 0;
+int g_signal_wake_fd = -1;
+
+void handle_stop_signal(int) {
+  g_stop = 1;
+  if (g_signal_wake_fd >= 0) {
+    const std::uint64_t one = 1;
+    if (::write(g_signal_wake_fd, &one, sizeof one) < 0) {
+    }
+  }
+}
 #endif
+
+void set_tcp_nodelay(Socket socket) {
+  const int one = 1;
+  setsockopt(socket, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one);
+}
 
 struct OwnedSocket {
   Socket socket = k_bad;
@@ -100,6 +440,12 @@ struct Options {
   bool demo = false;
   bool max_body_set = false;
   bool inflight_set = false;
+  std::int64_t free_demo_bytes = 5 * 1024 * 1024;
+  std::int64_t free_demo_requests = 60;
+  int free_demo_rpm = 15;
+  std::int64_t free_demo_max_body = 512 * 1024;
+  int free_demo_ttl = 600;
+  int free_demo_inflight = 2;
   std::string google_client_id;
   std::string google_client_secret;
   std::string oauth_issuer;
@@ -120,6 +466,12 @@ void usage() {
       << "  --fixture-upstream URL  dial this http origin instead of an allowlisted target\n"
       << "  --max-body BYTES\n"
       << "  --inflight N\n"
+      << "  --free-demo-bytes BYTES           default 5242880 (5 MiB / 24h)\n"
+      << "  --free-demo-requests N            default 60 / 24h\n"
+      << "  --free-demo-rpm N                 default 15 / min\n"
+      << "  --free-demo-max-body BYTES        default 524288 (512 KiB)\n"
+      << "  --free-demo-ttl SECONDS           default 600 (10 min)\n"
+      << "  --free-demo-inflight N            default 2\n"
       << "  --jar FILE              defaults to the database path plus .jar\n"
       << "  --google-client-id ID\n"
       << "  --google-client-secret SECRET\n"
@@ -128,19 +480,6 @@ void usage() {
       << "  --oauth-token-url URL             default https://oauth2.googleapis.com/token\n"
       << "  --oauth-jwks-url URL              default https://www.googleapis.com/oauth2/v3/certs\n"
       << "  --oauth-jwks-file FILE            optional; skips the JWKS fetch\n";
-}
-
-bool parse_i64(std::string_view text, std::int64_t& out) {
-  if (text.empty()) return false;
-  try {
-    std::size_t used = 0;
-    const long long value = std::stoll(std::string(text), &used, 10);
-    if (used != text.size() || value < 0) return false;
-    out = static_cast<std::int64_t>(value);
-    return true;
-  } catch (...) {
-    return false;
-  }
 }
 
 bool parse_host_port(std::string_view spec, std::string& host, int& port) {
@@ -223,13 +562,38 @@ Options parse_args(int argc, char** argv) {
       if (!parse_i64(need(arg), value) || value > 1000000) fail("--inflight must be a non-negative integer");
       options.inflight = static_cast<int>(value);
       options.inflight_set = true;
+    } else if (arg == "--free-demo-bytes") {
+      if (!parse_i64(need(arg), options.free_demo_bytes)) fail("--free-demo-bytes must be a non-negative integer");
+    } else if (arg == "--free-demo-requests") {
+      if (!parse_i64(need(arg), options.free_demo_requests)) fail("--free-demo-requests must be a non-negative integer");
+    } else if (arg == "--free-demo-rpm") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value) || value > 1000000) fail("--free-demo-rpm must be a non-negative integer");
+      options.free_demo_rpm = static_cast<int>(value);
+    } else if (arg == "--free-demo-max-body") {
+      if (!parse_i64(need(arg), options.free_demo_max_body)) fail("--free-demo-max-body must be a non-negative integer");
+    } else if (arg == "--free-demo-ttl") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value) || value > 100000000) fail("--free-demo-ttl must be a non-negative integer");
+      options.free_demo_ttl = static_cast<int>(value);
+    } else if (arg == "--free-demo-inflight") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value) || value > 1000000) fail("--free-demo-inflight must be a non-negative integer");
+      options.free_demo_inflight = static_cast<int>(value);
     } else if (arg == "--session") {
       const std::string raw = need(arg);
       Options::Seed seed;
-      std::string part;
-      std::vector<std::string> parts;
-      std::istringstream stream(raw);
-      while (std::getline(stream, part, ',')) parts.push_back(part);
+      std::vector<std::string_view> parts;
+      std::size_t pos = 0;
+      while (pos <= raw.size()) {
+        const auto comma = raw.find(',', pos);
+        if (comma == std::string::npos) {
+          parts.push_back(std::string_view(raw).substr(pos));
+          break;
+        }
+        parts.push_back(std::string_view(raw).substr(pos, comma - pos));
+        pos = comma + 1;
+      }
       if ((parts.size() != 4 && parts.size() != 5) || parts[0].empty() || parts[1].empty() || parts[2].empty()) {
         fail("--session must be token,user,embedder,bytes or token,user,embedder,userBytes,embedderBytes");
       }
@@ -241,9 +605,9 @@ Options parse_args(int argc, char** argv) {
       } else if (!parse_i64(parts[3], seed.user_remaining) || !parse_i64(parts[4], seed.embedder_remaining)) {
         fail("--session bytes must be a non-negative integer");
       }
-      seed.token = parts[0];
-      seed.user = parts[1];
-      seed.embedder = parts[2];
+      seed.token = std::string(parts[0]);
+      seed.user = std::string(parts[1]);
+      seed.embedder = std::string(parts[2]);
       options.sessions.push_back(std::move(seed));
     } else if (arg == "--google-client-id") {
       options.google_client_id = need(arg);
@@ -336,19 +700,16 @@ void seed_sessions(store::Db& db, const std::vector<Options::Seed>& sessions) {
 }
 
 jar::Jar load_jar(const std::string& path) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return {};
-  std::ostringstream buffer;
-  buffer << in.rdbuf();
-  const std::string blob = buffer.str();
-  if (blob.empty()) return {};
+  std::string blob;
+  if (!read_file_fast(path, blob) || blob.empty()) return {};
   return jar::Jar::import_state(blob);
 }
 
 void save_jar(const jar::Jar& jar, const std::string& path) {
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
   if (!out) return;
-  out << jar.export_state();
+  const std::string blob = jar.export_state();
+  out.write(blob.data(), static_cast<std::streamsize>(blob.size()));
 }
 
 std::vector<guard::Address> resolve_name(std::string_view host) {
@@ -404,384 +765,6 @@ struct Bound {
   int port = 0;
 };
 
-bool send_all(Socket socket, std::string_view data) {
-  while (!data.empty()) {
-    const std::size_t chunk = data.size() > 1048576 ? 1048576 : data.size();
-    const int sent = ::send(socket, data.data(), static_cast<int>(chunk), 0);
-    if (sent <= 0) return false;
-    data.remove_prefix(static_cast<std::size_t>(sent));
-  }
-  return true;
-}
-
-bool recv_some(Socket socket, std::string& buffer) {
-  char chunk[4096];
-  const int got = ::recv(socket, chunk, sizeof chunk, 0);
-  if (got <= 0) return false;
-  buffer.append(chunk, static_cast<std::size_t>(got));
-  return true;
-}
-
-const char* reason_phrase(int status) {
-  switch (status) {
-    case 200: return "OK";
-    case 204: return "No Content";
-    case 301: return "Moved Permanently";
-    case 302: return "Found";
-    case 400: return "Bad Request";
-    case 401: return "Unauthorized";
-    case 403: return "Forbidden";
-    case 404: return "Not Found";
-    case 405: return "Method Not Allowed";
-    case 413: return "Payload Too Large";
-    case 500: return "Internal Server Error";
-    case 502: return "Bad Gateway";
-    case 503: return "Service Unavailable";
-    default: return "Error";
-  }
-}
-
-void write_http(Socket socket, int status, const std::string& content_type, const proxy::Headers& extra,
-                const std::string& body, bool head_only) {
-  std::string wire = "HTTP/1.1 " + std::to_string(status) + " " + reason_phrase(status) + "\r\n";
-  if (status != 204) {
-    wire += "Content-Type: " + content_type + "\r\n";
-    wire += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-  }
-  wire += "Connection: close\r\n";
-  for (const auto& header : extra) {
-    wire += header.first;
-    wire += ": ";
-    wire += header.second;
-    wire += "\r\n";
-  }
-  wire += "\r\n";
-  if (!head_only && status != 204) wire += body;
-  send_all(socket, wire);
-}
-
-std::string html_page(std::string_view text) {
-  return "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Wormhole</title></head><body><p>" +
-         std::string(text) + "</p></body></html>";
-}
-
-std::string html_escape(std::string_view text) {
-  std::string out;
-  out.reserve(text.size());
-  for (unsigned char ch : text) {
-    switch (ch) {
-      case '&':
-        out += "&amp;";
-        break;
-      case '<':
-        out += "&lt;";
-        break;
-      case '>':
-        out += "&gt;";
-        break;
-      case '"':
-        out += "&quot;";
-        break;
-      case '\'':
-        out += "&#39;";
-        break;
-      default:
-        out.push_back(static_cast<char>(ch));
-        break;
-    }
-  }
-  return out;
-}
-
-std::string js_quote(std::string_view text) {
-  static constexpr char hex[] = "0123456789abcdef";
-  std::string out = "\"";
-  for (unsigned char ch : text) {
-    if (ch == '\\' || ch == '"') {
-      out.push_back('\\');
-      out.push_back(static_cast<char>(ch));
-    } else if (ch == '\b') {
-      out += "\\b";
-    } else if (ch == '\f') {
-      out += "\\f";
-    } else if (ch == '\n') {
-      out += "\\n";
-    } else if (ch == '\r') {
-      out += "\\r";
-    } else if (ch == '\t') {
-      out += "\\t";
-    } else if (ch < 0x20) {
-      out += "\\u00";
-      out.push_back(hex[ch >> 4]);
-      out.push_back(hex[ch & 0x0F]);
-    } else {
-      out.push_back(static_cast<char>(ch));
-    }
-  }
-  out.push_back('"');
-  return out;
-}
-
-int hex_value(char ch) {
-  if (ch >= '0' && ch <= '9') return ch - '0';
-  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
-  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
-  return -1;
-}
-
-bool percent_decode(std::string_view in, std::string& out) {
-  out.clear();
-  for (std::size_t i = 0; i < in.size(); ++i) {
-    if (in[i] != '%') {
-      out.push_back(in[i]);
-      continue;
-    }
-    if (i + 2 >= in.size()) return false;
-    const int hi = hex_value(in[i + 1]);
-    const int lo = hex_value(in[i + 2]);
-    if (hi < 0 || lo < 0) return false;
-    const char decoded = static_cast<char>((hi << 4) | lo);
-    if (decoded == '\0') return false;
-    out.push_back(decoded);
-    i += 2;
-  }
-  return true;
-}
-
-bool under_root(const std::filesystem::path& root, const std::filesystem::path& full) {
-  auto root_it = root.begin();
-  auto full_it = full.begin();
-  for (; root_it != root.end(); ++root_it, ++full_it) {
-    if (full_it == full.end()) return false;
-    if (*full_it != *root_it) return false;
-  }
-  return true;
-}
-
-std::string content_type_for(const std::filesystem::path& path) {
-  std::string ext = path.extension().string();
-  for (char& ch : ext) {
-    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-  }
-  if (ext == ".html" || ext == ".htm") return "text/html; charset=utf-8";
-  if (ext == ".css") return "text/css; charset=utf-8";
-  if (ext == ".js" || ext == ".mjs") return "text/javascript; charset=utf-8";
-  if (ext == ".svg") return "image/svg+xml";
-  if (ext == ".json" || ext == ".map") return "application/json";
-  if (ext == ".png") return "image/png";
-  if (ext == ".ico") return "image/x-icon";
-  if (ext == ".txt") return "text/plain; charset=utf-8";
-  if (ext == ".woff2") return "font/woff2";
-  return "application/octet-stream";
-}
-
-struct StaticHit {
-  int status = 404;
-  std::string location;
-  std::string content_type = "text/html; charset=utf-8";
-  std::string body;
-};
-
-StaticHit serve_static(const std::filesystem::path& root, std::string_view url_path, std::string_view query) {
-  StaticHit hit;
-  std::string decoded;
-  if (url_path.empty() || url_path.front() != '/' || !percent_decode(url_path, decoded)) {
-    hit.status = 400;
-    hit.body = html_page("Bad path.");
-    return hit;
-  }
-  if (decoded.find('\\') != std::string::npos || decoded.find(':') != std::string::npos) {
-    hit.status = 403;
-    hit.body = html_page("Bad path.");
-    return hit;
-  }
-  const bool slash = decoded.back() == '/';
-  std::filesystem::path relative;
-  std::size_t cursor = 0;
-  while (cursor < decoded.size()) {
-    if (decoded[cursor] == '/') {
-      ++cursor;
-      continue;
-    }
-    const auto next = decoded.find('/', cursor);
-    const std::string segment = decoded.substr(cursor, next == std::string::npos ? std::string::npos : next - cursor);
-    if (segment.empty() || segment == "." || segment == "..") {
-      hit.status = 403;
-      hit.body = html_page("Bad path.");
-      return hit;
-    }
-    relative /= segment;
-    if (next == std::string::npos) break;
-    cursor = next + 1;
-  }
-
-  std::error_code error;
-  const std::filesystem::path root_canon = std::filesystem::weakly_canonical(root, error);
-  if (error) {
-    hit.status = 500;
-    hit.body = html_page("The web directory is not available.");
-    return hit;
-  }
-  std::filesystem::path candidate = root_canon / relative;
-  const std::filesystem::path canon = std::filesystem::weakly_canonical(candidate, error);
-  if (error || !under_root(root_canon, canon)) {
-    hit.status = 403;
-    hit.body = html_page("Bad path.");
-    return hit;
-  }
-
-  std::error_code dir_error;
-  if (std::filesystem::is_directory(canon, dir_error)) {
-    if (!slash && url_path != "/") {
-      hit.status = 302;
-      hit.location = std::string(url_path) + "/";
-      if (!query.empty()) {
-        hit.location.push_back('?');
-        hit.location.append(query);
-      }
-      hit.body = html_page("Moved.");
-      return hit;
-    }
-    candidate = canon / "index.html";
-  } else {
-    candidate = canon;
-  }
-
-  if (url_path == "/" && !std::filesystem::is_regular_file(candidate)) {
-    hit.status = 200;
-    hit.body =
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Wormhole</title></head><body>"
-        "<p><a href=\"/demo/\">Static demo</a></p><p><a href=\"/react/\">React demo</a></p>"
-        "<p><a href=\"/dashboard/\">Embedder dashboard</a></p></body></html>";
-    return hit;
-  }
-
-  std::ifstream in(candidate, std::ios::binary);
-  if (!in) {
-    hit.status = 404;
-    hit.body = html_page("Not found.");
-    return hit;
-  }
-  std::ostringstream buffer;
-  buffer << in.rdbuf();
-  hit.status = 200;
-  hit.content_type = content_type_for(candidate);
-  hit.body = buffer.str();
-  return hit;
-}
-
-struct Incoming {
-  std::string method;
-  std::string target;
-  proxy::Headers headers;
-  std::string body;
-};
-
-bool read_request(Socket socket, Incoming& incoming, std::string& error_body) {
-  std::string raw;
-  while (raw.find("\r\n\r\n") == std::string::npos) {
-    if (!recv_some(socket, raw)) {
-      error_body = html_page("The request was incomplete.");
-      return false;
-    }
-    if (raw.size() > 64 * 1024) {
-      error_body = html_page("The request headers are too large.");
-      return false;
-    }
-  }
-  const auto header_end = raw.find("\r\n\r\n");
-  const std::string header_block = raw.substr(0, header_end);
-  std::string body = raw.substr(header_end + 4);
-  std::string::size_type line_start = 0;
-  bool first = true;
-  while (line_start < header_block.size()) {
-    auto line_end = header_block.find("\r\n", line_start);
-    if (line_end == std::string::npos) line_end = header_block.size();
-    const std::string line = header_block.substr(line_start, line_end - line_start);
-    if (first) {
-      const auto method_end = line.find(' ');
-      const auto target_end = method_end == std::string::npos ? std::string::npos : line.find(' ', method_end + 1);
-      if (method_end == std::string::npos || target_end == std::string::npos) {
-        error_body = html_page("The request line is unreadable.");
-        return false;
-      }
-      incoming.method = line.substr(0, method_end);
-      incoming.target = line.substr(method_end + 1, target_end - method_end - 1);
-      const std::string version = line.substr(target_end + 1);
-      if (version != "HTTP/1.1" && version != "HTTP/1.0") {
-        error_body = html_page("The request version is not supported.");
-        return false;
-      }
-      first = false;
-    } else if (!line.empty()) {
-      const auto colon = line.find(':');
-      if (colon == std::string::npos) {
-        error_body = html_page("A request header is unreadable.");
-        return false;
-      }
-      std::string name = line.substr(0, colon);
-      std::string value = line.substr(colon + 1);
-      while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.erase(value.begin());
-      incoming.headers.emplace_back(std::move(name), std::move(value));
-    }
-    if (line_end == header_block.size()) break;
-    line_start = line_end + 2;
-  }
-  if (incoming.target.empty() || incoming.target.front() != '/') {
-    error_body = html_page("The request target must be a path.");
-    return false;
-  }
-
-  std::int64_t content_length = 0;
-  bool saw_length = false;
-  for (const auto& header : incoming.headers) {
-    std::string name = header.first;
-    for (char& ch : name) {
-      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-    }
-    if (name == "transfer-encoding") {
-      error_body = html_page("Chunked requests are not accepted.");
-      return false;
-    }
-    if (name == "content-length") {
-      std::int64_t value = 0;
-      if (!parse_i64(header.second, value)) {
-        error_body = html_page("Content-Length is unreadable.");
-        return false;
-      }
-      content_length = value;
-      saw_length = true;
-    }
-  }
-  if (saw_length && content_length > 1024 * 1024) {
-    error_body = html_page("The request body is too large.");
-    return false;
-  }
-  if (!saw_length) content_length = 0;
-  while (static_cast<std::int64_t>(body.size()) < content_length) {
-    if (!recv_some(socket, body)) {
-      error_body = html_page("The request body was incomplete.");
-      return false;
-    }
-  }
-  if (static_cast<std::int64_t>(body.size()) > content_length) body.resize(static_cast<std::size_t>(content_length));
-  incoming.body = std::move(body);
-  return true;
-}
-
-void set_timeouts(Socket socket) {
-#ifdef _WIN32
-  DWORD ms = 15000;
-  setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ms), sizeof ms);
-  setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&ms), sizeof ms);
-#else
-  timeval tv{};
-  tv.tv_sec = 15;
-  setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-  setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
-#endif
-}
-
 Bound bind_listen(const std::string& spec) {
   std::string host;
   int requested = 0;
@@ -801,7 +784,16 @@ Bound bind_listen(const std::string& spec) {
     const int yes = 1;
     setsockopt(owned.socket, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&yes), sizeof yes);
     if (::bind(owned.socket, item->ai_addr, static_cast<int>(item->ai_addrlen)) != 0) continue;
-    if (::listen(owned.socket, 128) != 0) continue;
+#ifdef _WIN32
+#ifdef SOMAXCONN_HINT
+    const int backlog = SOMAXCONN_HINT(4096);
+#else
+    const int backlog = SOMAXCONN;
+#endif
+#else
+    const int backlog = 4096;
+#endif
+    if (::listen(owned.socket, backlog) != 0) continue;
     sockaddr_storage storage{};
     socklen_t length = sizeof storage;
     if (::getsockname(owned.socket, reinterpret_cast<sockaddr*>(&storage), &length) != 0) continue;
@@ -811,6 +803,7 @@ Bound bind_listen(const std::string& spec) {
     } else if (storage.ss_family == AF_INET6) {
       port = ntohs(reinterpret_cast<sockaddr_in6*>(&storage)->sin6_port);
     }
+    if (!set_nonblocking(owned.socket)) continue;
     bound.socket.socket = owned.release();
     bound.port = port;
     break;
@@ -820,852 +813,971 @@ Bound bind_listen(const std::string& spec) {
   return bound;
 }
 
-struct AuthContext {
-  store::Db* db = nullptr;
-  std::mutex db_mutex;
-  auth::Config config;
-  std::string public_origin;
-  std::string dashboard_origin;
-  std::string token_url;
-  std::string jwks_url;
-  std::string jwks_file;
-};
-
-bool ascii_iequal(std::string_view a, std::string_view b) {
-  if (a.size() != b.size()) return false;
-  for (std::size_t i = 0; i < a.size(); ++i) {
-    unsigned char ca = static_cast<unsigned char>(a[i]);
-    unsigned char cb = static_cast<unsigned char>(b[i]);
-    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
-    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
-    if (ca != cb) return false;
+const char* reason_phrase(int status) {
+  switch (status) {
+    case 200: return "OK";
+    case 204: return "No Content";
+    case 301: return "Moved Permanently";
+    case 302: return "Found";
+    case 400: return "Bad Request";
+    case 401: return "Unauthorized";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 413: return "Payload Too Large";
+    case 429: return "Too Many Requests";
+    case 500: return "Internal Server Error";
+    case 502: return "Bad Gateway";
+    case 503: return "Service Unavailable";
+    default: return "Error";
   }
-  return true;
 }
 
-std::string header_value(const proxy::Headers& headers, std::string_view name) {
-  std::string found;
-  for (const auto& header : headers) {
-    if (!ascii_iequal(header.first, name)) continue;
-    if (!found.empty()) found += "; ";
-    found += header.second;
+bool header_has_token(std::string_view value, std::string_view token) {
+  std::size_t pos = 0;
+  while (pos < value.size()) {
+    auto comma = value.find(',', pos);
+    if (comma == std::string_view::npos) comma = value.size();
+    std::string_view part = value.substr(pos, comma - pos);
+    while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) part.remove_prefix(1);
+    while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) part.remove_suffix(1);
+    if (ascii_iequal(part, token)) return true;
+    if (comma == value.size()) break;
+    pos = comma + 1;
   }
-  return found;
-}
-
-std::string cookie_value(const proxy::Headers& headers, std::string_view name) {
-  const std::string raw = header_value(headers, "cookie");
-  std::size_t i = 0;
-  while (i < raw.size()) {
-    while (i < raw.size() && (raw[i] == ' ' || raw[i] == ';')) ++i;
-    if (i >= raw.size()) break;
-    const auto eq = raw.find('=', i);
-    const auto semi = raw.find(';', i);
-    if (eq == std::string::npos || (semi != std::string::npos && semi < eq)) {
-      i = semi == std::string::npos ? raw.size() : semi + 1;
-      continue;
-    }
-    std::string key = raw.substr(i, eq - i);
-    while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.pop_back();
-    const std::size_t value_end = semi == std::string::npos ? raw.size() : semi;
-    std::string value = raw.substr(eq + 1, value_end - (eq + 1));
-    if (key == name) return value;
-    i = value_end == raw.size() ? raw.size() : value_end + 1;
-  }
-  return {};
-}
-
-bool form_decode(std::string_view in, std::string& out) {
-  std::string plus(in);
-  for (char& ch : plus) {
-    if (ch == '+') ch = ' ';
-  }
-  return percent_decode(plus, out);
-}
-
-bool parse_form(std::string_view query, std::vector<std::pair<std::string, std::string>>& out) {
-  out.clear();
-  std::size_t i = 0;
-  while (i < query.size()) {
-    std::size_t amp = query.find('&', i);
-    if (amp == std::string_view::npos) amp = query.size();
-    const std::string_view part = query.substr(i, amp - i);
-    if (!part.empty()) {
-      const auto eq = part.find('=');
-      const std::string_view raw_key = eq == std::string_view::npos ? part : part.substr(0, eq);
-      const std::string_view raw_val = eq == std::string_view::npos ? std::string_view{} : part.substr(eq + 1);
-      std::string key;
-      std::string value;
-      if (!form_decode(raw_key, key) || !form_decode(raw_val, value)) return false;
-      out.emplace_back(std::move(key), std::move(value));
-    }
-    if (amp == query.size()) break;
-    i = amp + 1;
-  }
-  return true;
-}
-
-const std::string* form_field(const std::vector<std::pair<std::string, std::string>>& fields, std::string_view key) {
-  const std::string* found = nullptr;
-  for (const auto& item : fields) {
-    if (item.first == key) found = &item.second;
-  }
-  return found;
-}
-
-std::string form_encode(std::string_view text) {
-  static constexpr char hex[] = "0123456789ABCDEF";
-  std::string out;
-  for (unsigned char ch : text) {
-    if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' ||
-        ch == '.' || ch == '~') {
-      out.push_back(static_cast<char>(ch));
-    } else if (ch == ' ') {
-      out.push_back('+');
-    } else {
-      out.push_back('%');
-      out.push_back(hex[ch >> 4]);
-      out.push_back(hex[ch & 15]);
-    }
-  }
-  return out;
-}
-
-std::string read_limited(const std::string& path, std::size_t cap) {
-  std::ifstream in(path, std::ios::binary);
-  if (!in) return {};
-  std::string data;
-  char buf[4096];
-  while (in) {
-    in.read(buf, sizeof buf);
-    const auto n = in.gcount();
-    if (n <= 0) break;
-    if (data.size() + static_cast<std::size_t>(n) > cap) return std::string(cap + 1, 'x');
-    data.append(buf, static_cast<std::size_t>(n));
-  }
-  return data;
-}
-
-std::string fetch_id_token(const AuthContext& auth, std::string_view code) {
-  const std::string body = "grant_type=authorization_code&code=" + form_encode(code) +
-                           "&redirect_uri=" + form_encode(auth.config.redirect_uri) +
-                           "&client_id=" + form_encode(auth.config.client_id) +
-                           "&client_secret=" + form_encode(auth.config.client_secret);
-  const HttpResult response = http_request(auth.token_url, "POST", "application/x-www-form-urlencoded", body);
-  if (response.status != 200) {
-    std::cerr << "oauth token fetch failed: status=" << response.status << " error=" << response.error << '\n';
-    return {};
-  }
-  const std::optional<std::string> token = auth::id_token_from_json(response.body);
-  return token ? *token : std::string{};
-}
-
-std::string load_jwks(const AuthContext& auth) {
-  constexpr std::size_t cap = 1024 * 1024;
-  if (!auth.jwks_file.empty()) return read_limited(auth.jwks_file, cap);
-  const HttpResult response = http_request(auth.jwks_url, "GET", "", "");
-  if (response.status != 200) {
-    std::cerr << "oauth jwks fetch failed: status=" << response.status << " error=" << response.error << '\n';
-    return {};
-  }
-  if (response.body.size() > cap) return response.body.substr(0, cap + 1);
-  return response.body;
-}
-
-bool dashboard_path(std::string_view path) {
-  return path == "/dashboard" || path == "/dashboard/" || path == "/dashboard/index.html";
-}
-
-bool dashboard_api_path(std::string_view path) {
-  return path == "/dashboard/session" || path == "/dashboard/grant" || path == "/dashboard/users" ||
-         path == "/dashboard/admin" || path == "/dashboard/logout";
-}
-
-bool wants_json(const proxy::Headers& headers) {
-  std::string accept = header_value(headers, "accept");
-  for (char& ch : accept) {
-    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
-  }
-  return accept.find("application/json") != std::string::npos;
-}
-
-bool is_https_origin(std::string_view origin) { return origin.rfind("https://", 0) == 0; }
-
-std::string cookie_attrs(const AuthContext& auth, int max_age) {
-  std::string attrs = "; HttpOnly; Path=/; SameSite=Lax; Max-Age=" + std::to_string(max_age);
-  if (is_https_origin(auth.public_origin)) attrs += "; Secure";
-  return attrs;
-}
-
-std::string safe_next_path(std::string_view next) {
-  if (next == "/admin") return "/admin";
-  return "/dashboard";
-}
-
-std::string dashboard_redirect_url(const AuthContext& auth, std::string_view next_path = "/dashboard") {
-  if (!auth.dashboard_origin.empty()) return auth.dashboard_origin + safe_next_path(next_path);
-  return "/dashboard/";
-}
-
-bool origin_allowed_for_cors(const AuthContext& auth, std::string_view req_origin) {
-  if (req_origin.empty()) return false;
-  if (!auth.dashboard_origin.empty() && req_origin == auth.dashboard_origin) return true;
-  if (!auth.public_origin.empty() && req_origin == auth.public_origin) return true;
   return false;
 }
 
-bool origin_allowed_for_post(const AuthContext& auth, const proxy::Headers& headers) {
-  const std::string req_origin = header_value(headers, "origin");
-  if (req_origin.empty()) return true;
-  return origin_allowed_for_cors(auth, req_origin);
-}
-
-void append_cors_headers(const AuthContext& auth, const proxy::Headers& req_headers, proxy::Headers& out) {
-  const std::string req_origin = header_value(req_headers, "origin");
-  if (origin_allowed_for_cors(auth, req_origin)) {
-    out.push_back({"Access-Control-Allow-Origin", req_origin});
-    out.push_back({"Access-Control-Allow-Credentials", "true"});
-    out.push_back({"Vary", "Origin"});
-  }
-}
-
-std::string embedder_json(const store::EmbedderIdentity& row) {
-  std::string out = "{\"subject\":";
-  out += js_quote(row.subject);
-  out += ",\"email\":";
-  out += js_quote(row.email);
-  out += ",\"name\":";
-  out += js_quote(row.name);
-  out += ",\"admin\":";
-  out += row.admin ? "true" : "false";
-  out += ",\"unlimited\":";
-  out += row.unlimited ? "true" : "false";
-  out += ",\"balance\":";
-  out += std::to_string(row.balance);
-  out += "}";
-  return out;
-}
-
-std::string dashboard_state_json(bool signed_in, bool google_configured, const store::EmbedderIdentity* who,
-                                 std::string_view csrf, bool admin,
-                                 const std::vector<store::EmbedderIdentity>& embedders,
-                                 const std::vector<store::UserAccount>& users,
-                                 const std::vector<std::string>& admins, bool include_ok = false) {
-  std::string out = "{";
-  if (include_ok) out += "\"ok\":true,";
-  out += "\"signedIn\":";
-  out += signed_in ? "true" : "false";
-  out += ",\"googleConfigured\":";
-  out += google_configured ? "true" : "false";
-  if (signed_in && who != nullptr) {
-    out += ",\"csrf\":";
-    out += js_quote(csrf);
-    out += ",\"embedder\":";
-    out += embedder_json(*who);
-    if (admin) {
-      out += ",\"admins\":[";
-      for (std::size_t i = 0; i < admins.size(); ++i) {
-        if (i > 0) out.push_back(',');
-        out += js_quote(admins[i]);
+bool parse_request_headers(std::string_view header_block, Incoming& incoming, std::int64_t& content_length,
+                           std::string& error_body) {
+  incoming = Incoming{};
+  content_length = 0;
+  std::string_view version;
+  std::size_t line_start = 0;
+  bool first = true;
+  while (line_start < header_block.size()) {
+    auto line_end = header_block.find("\r\n", line_start);
+    if (line_end == std::string_view::npos) line_end = header_block.size();
+    const std::string_view line = header_block.substr(line_start, line_end - line_start);
+    if (first) {
+      const auto method_end = line.find(' ');
+      const auto target_end = method_end == std::string_view::npos ? std::string_view::npos : line.find(' ', method_end + 1);
+      if (method_end == std::string_view::npos || target_end == std::string_view::npos) {
+        error_body = html_page("The request line is unreadable.");
+        return false;
       }
-      out += "],\"embedders\":[";
-      for (std::size_t i = 0; i < embedders.size(); ++i) {
-        if (i > 0) out.push_back(',');
-        out += embedder_json(embedders[i]);
+      incoming.method.assign(line.substr(0, method_end));
+      incoming.target.assign(line.substr(method_end + 1, target_end - method_end - 1));
+      version = line.substr(target_end + 1);
+      if (version != "HTTP/1.1" && version != "HTTP/1.0") {
+        error_body = html_page("The request version is not supported.");
+        return false;
       }
-      out += "],\"users\":[";
-      for (std::size_t i = 0; i < users.size(); ++i) {
-        if (i > 0) out.push_back(',');
-        out += "{\"id\":";
-        out += js_quote(users[i].id);
-        out += ",\"embedderId\":";
-        out += js_quote(users[i].embedder_id);
-        out += ",\"consumed\":";
-        out += std::to_string(users[i].consumed);
-        out += ",\"remaining\":";
-        out += std::to_string(users[i].remaining);
-        out += "}";
+      first = false;
+    } else if (!line.empty()) {
+      const auto colon = line.find(':');
+      if (colon == std::string_view::npos) {
+        error_body = html_page("A request header is unreadable.");
+        return false;
       }
-      out += "]";
+      std::string_view name = line.substr(0, colon);
+      std::string_view value = line.substr(colon + 1);
+      while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
+      while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
+      incoming.headers.emplace_back(std::string(name), std::string(value));
     }
+    if (line_end == header_block.size()) break;
+    line_start = line_end + 2;
   }
-  out += "}\n";
-  return out;
-}
-
-void write_dashboard_error(Socket socket, const AuthContext& auth, const Incoming& incoming, int status,
-                           std::string_view message, bool head) {
-  if (wants_json(incoming.headers)) {
-    proxy::Headers extra;
-    extra.push_back({"Cache-Control", "no-store"});
-    append_cors_headers(auth, incoming.headers, extra);
-    const std::string body = "{\"ok\":false,\"error\":" + js_quote(message) + "}\n";
-    write_http(socket, status, "application/json; charset=utf-8", extra, body, head);
-    return;
+  if (incoming.target.empty() || incoming.target.front() != '/') {
+    error_body = html_page("The request target must be a path.");
+    return false;
   }
-  write_http(socket, status, "text/html; charset=utf-8", {}, html_page(message), head);
-}
 
-void handle_dashboard_options(Socket socket, const AuthContext& auth, const Incoming& incoming) {
-  const std::string req_origin = header_value(incoming.headers, "origin");
-  if (!origin_allowed_for_cors(auth, req_origin)) {
-    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("Origin not allowed."), false);
-    return;
-  }
-  proxy::Headers extra;
-  append_cors_headers(auth, incoming.headers, extra);
-  extra.push_back({"Access-Control-Allow-Methods", "GET, POST, OPTIONS"});
-  extra.push_back({"Access-Control-Allow-Headers", "Content-Type, Accept"});
-  extra.push_back({"Access-Control-Max-Age", "600"});
-  write_http(socket, 204, "text/plain; charset=utf-8", extra, "", true);
-}
-
-void write_logged_out(Socket socket, const std::filesystem::path& web_root, std::string_view path, bool head) {
-  if (path == "/dashboard") {
-    proxy::Headers extra;
-    extra.push_back({"Location", "/dashboard/"});
-    const std::string body =
-        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Wormhole</title></head><body>"
-        "<p><a href=\"/auth/google\">Sign in with Google</a></p><p>Moved.</p></body></html>";
-    write_http(socket, 302, "text/html; charset=utf-8", extra, body, head);
-    return;
-  }
-  const StaticHit file = serve_static(web_root, "/dashboard/index.html", "");
-  write_http(socket, file.status, file.content_type, {}, file.body, head);
-}
-
-std::optional<store::DashboardSession> dashboard_session_locked(store::Db& db, const proxy::Headers& headers) {
-  const std::string token = cookie_value(headers, "wh_dashboard");
-  if (token.empty()) return std::nullopt;
-  return db.lookup_dashboard_session(token, std::chrono::system_clock::now());
-}
-
-void handle_google_start(Socket socket, AuthContext& auth, std::string_view query, bool head) {
-  if (auth.config.client_id.empty()) {
-    write_http(socket, 503, "text/html; charset=utf-8", {}, html_page("Google sign-in is not configured."), head);
-    return;
-  }
-  std::string next_path = "/dashboard";
-  std::vector<std::pair<std::string, std::string>> fields;
-  if (!query.empty() && parse_form(query, fields)) {
-    if (const std::string* next = form_field(fields, "next")) {
-      next_path = safe_next_path(*next);
+  bool saw_length = false;
+  bool conn_close = false;
+  bool conn_keep_alive = false;
+  for (const auto& header : incoming.headers) {
+    if (ascii_iequal(header.first, "transfer-encoding")) {
+      error_body = html_page("Chunked requests are not accepted.");
+      return false;
     }
-  }
-  auth::BeginResult started;
-  {
-    std::lock_guard<std::mutex> lock(auth.db_mutex);
-    started = auth::begin_sign_in(*auth.db, auth.config, std::chrono::system_clock::now());
-  }
-  proxy::Headers extra;
-  extra.push_back({"Location", started.location});
-  extra.push_back({"Set-Cookie", "wh_oauth_state=" + started.state + cookie_attrs(auth, 600)});
-  if (!auth.dashboard_origin.empty()) {
-    extra.push_back({"Set-Cookie", "wh_oauth_next=" + next_path + cookie_attrs(auth, 600)});
-  }
-  write_http(socket, 302, "text/html; charset=utf-8", extra, html_page("Redirecting to Google."), head);
-}
-
-void handle_google_callback(Socket socket, AuthContext& auth, const Incoming& incoming, std::string_view query, bool head) {
-  if (auth.config.client_id.empty()) {
-    write_http(socket, 503, "text/html; charset=utf-8", {}, html_page("Google sign-in is not configured."), head);
-    return;
-  }
-  std::vector<std::pair<std::string, std::string>> fields;
-  if (!parse_form(query, fields)) {
-    if (!auth.dashboard_origin.empty()) {
-      proxy::Headers extra;
-      extra.push_back({"Location", auth.dashboard_origin + "/dashboard?auth_error=malformed"});
-      extra.push_back({"Set-Cookie", "wh_oauth_state=" + cookie_attrs(auth, 0)});
-      extra.push_back({"Set-Cookie", "wh_oauth_next=" + cookie_attrs(auth, 0)});
-      write_http(socket, 302, "text/html; charset=utf-8", extra, html_page("Sign-in failed."), head);
-      return;
-    }
-    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("auth_result=malformed"), head);
-    return;
-  }
-  const std::string* query_state = form_field(fields, "state");
-  const std::string* code = form_field(fields, "code");
-  const std::string cookie = cookie_value(incoming.headers, "wh_oauth_state");
-  const std::string query_state_text = query_state == nullptr ? std::string() : *query_state;
-  const bool match = !cookie.empty() && query_state != nullptr && cookie == *query_state;
-  std::string id_token;
-  std::string jwks;
-  if (match) {
-    if (code != nullptr && !code->empty()) id_token = fetch_id_token(auth, *code);
-    if (!id_token.empty()) jwks = load_jwks(auth);
-  }
-  auth::FinishResult finished;
-  {
-    std::lock_guard<std::mutex> lock(auth.db_mutex);
-    finished = auth::finish_sign_in(*auth.db, auth.config, cookie, query_state_text, id_token, jwks,
-                                    std::chrono::system_clock::now());
-  }
-  if (finished.code != auth::Code::ok) {
-    std::cerr << "oauth callback rejected: " << auth::code_name(finished.code) << '\n';
-    if (!auth.dashboard_origin.empty()) {
-      proxy::Headers extra;
-      extra.push_back(
-          {"Location", auth.dashboard_origin + "/dashboard?auth_error=" + std::string(auth::code_name(finished.code))});
-      extra.push_back({"Set-Cookie", "wh_oauth_state=" + cookie_attrs(auth, 0)});
-      extra.push_back({"Set-Cookie", "wh_oauth_next=" + cookie_attrs(auth, 0)});
-      write_http(socket, 302, "text/html; charset=utf-8", extra, html_page("Sign-in failed."), head);
-      return;
-    }
-    write_http(socket, 400, "text/html; charset=utf-8", {},
-               html_page(std::string("auth_result=") + auth::code_name(finished.code)), head);
-    return;
-  }
-  const std::string next_path = safe_next_path(cookie_value(incoming.headers, "wh_oauth_next"));
-  proxy::Headers extra;
-  extra.push_back({"Location", dashboard_redirect_url(auth, next_path)});
-  extra.push_back({"Set-Cookie", "wh_dashboard=" + finished.session_token + cookie_attrs(auth, 43200)});
-  extra.push_back({"Set-Cookie", "wh_oauth_state=" + cookie_attrs(auth, 0)});
-  if (!auth.dashboard_origin.empty()) {
-    extra.push_back({"Set-Cookie", "wh_oauth_next=" + cookie_attrs(auth, 0)});
-  }
-  write_http(socket, 302, "text/html; charset=utf-8", extra, html_page("Signed in."), head);
-}
-
-std::string signed_in_page_locked(AuthContext& auth, const store::EmbedderIdentity& who, std::string_view csrf,
-                                  bool admin) {
-  if (!admin) return auth::render_signed_in(who, false, csrf);
-  return auth::render_signed_in(who, true, csrf, auth.db->list_embedders(), auth.db->list_users(),
-                                auth.db->list_admins());
-}
-
-std::string signed_in_json_locked(AuthContext& auth, const store::EmbedderIdentity& who, std::string_view csrf,
-                                  bool admin, bool include_ok) {
-  const bool configured = !auth.config.client_id.empty();
-  if (!admin) return dashboard_state_json(true, configured, &who, csrf, false, {}, {}, {}, include_ok);
-  return dashboard_state_json(true, configured, &who, csrf, true, auth.db->list_embedders(), auth.db->list_users(),
-                              auth.db->list_admins(), include_ok);
-}
-
-void insert_before_body(std::string& html, const std::string& paragraph) {
-  const auto at = html.rfind("</body>");
-  if (at == std::string::npos) html += paragraph;
-  else html.insert(at, paragraph);
-}
-
-void handle_dashboard_session(Socket socket, AuthContext& auth, const Incoming& incoming, bool head) {
-  const bool configured = !auth.config.client_id.empty();
-  std::string body;
-  {
-    std::lock_guard<std::mutex> lock(auth.db_mutex);
-    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
-    if (!session) {
-      body = dashboard_state_json(false, configured, nullptr, "", false, {}, {}, {});
-    } else {
-      const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
-      if (!who) {
-        body = dashboard_state_json(false, configured, nullptr, "", false, {}, {}, {});
-      } else {
-        const bool admin = auth::is_admin(*auth.db, who->subject);
-        body = signed_in_json_locked(auth, *who, session->csrf, admin, false);
+    if (ascii_iequal(header.first, "content-length")) {
+      std::int64_t value = 0;
+      if (!parse_i64(header.second, value)) {
+        error_body = html_page("Content-Length is unreadable.");
+        return false;
       }
+      content_length = value;
+      saw_length = true;
+    } else if (ascii_iequal(header.first, "connection")) {
+      if (header_has_token(header.second, "close")) conn_close = true;
+      if (header_has_token(header.second, "keep-alive")) conn_keep_alive = true;
     }
   }
-  proxy::Headers extra;
-  extra.push_back({"Cache-Control", "no-store"});
-  append_cors_headers(auth, incoming.headers, extra);
-  write_http(socket, 200, "application/json; charset=utf-8", extra, body, head);
+  if (saw_length && content_length > 1024 * 1024) {
+    error_body = html_page("The request body is too large.");
+    return false;
+  }
+  if (!saw_length) content_length = 0;
+  incoming.keep_alive = (version == "HTTP/1.1") ? !conn_close : (!conn_close && conn_keep_alive);
+  return true;
 }
 
-void handle_dashboard_logout(Socket socket, AuthContext& auth, const Incoming& incoming, bool head) {
-  if (!origin_allowed_for_post(auth, incoming.headers)) {
-    write_dashboard_error(socket, auth, incoming, 403, "Origin not allowed.", head);
-    return;
-  }
-  const std::string token = cookie_value(incoming.headers, "wh_dashboard");
-  std::vector<std::pair<std::string, std::string>> fields;
-  if (!parse_form(incoming.body, fields)) {
-    write_dashboard_error(socket, auth, incoming, 400, "The form was unreadable.", head);
-    return;
-  }
-  const std::string* csrf = form_field(fields, "csrf");
-  {
-    std::lock_guard<std::mutex> lock(auth.db_mutex);
-    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
-    if (session) {
-      if (csrf == nullptr || *csrf != session->csrf) {
-        write_dashboard_error(socket, auth, incoming, 403, "The form token does not match.", head);
-        return;
-      }
-      if (!token.empty()) auth.db->delete_dashboard_session(token);
-    }
-  }
-  proxy::Headers extra;
-  extra.push_back({"Cache-Control", "no-store"});
-  extra.push_back({"Set-Cookie", "wh_dashboard=" + cookie_attrs(auth, 0)});
-  append_cors_headers(auth, incoming.headers, extra);
-  if (wants_json(incoming.headers)) {
-    const std::string body =
-        dashboard_state_json(false, !auth.config.client_id.empty(), nullptr, "", false, {}, {}, {}, true);
-    write_http(socket, 200, "application/json; charset=utf-8", extra, body, head);
-    return;
-  }
-  extra.push_back({"Location", dashboard_redirect_url(auth)});
-  write_http(socket, 302, "text/html; charset=utf-8", extra, html_page("Signed out."), head);
+struct ServerResources {
+  proxy::Service& service;
+  StaticCache& static_cache;
+  AuthContext* auth = nullptr;
+  std::string status_body;
+  std::string backend_js_body;
+};
+
+HttpResponse make_simple_response(int status, std::string content_type, proxy::Headers extra, std::string body,
+                                  bool head, bool close_conn = false) {
+  HttpResponse res;
+  res.status = status;
+  res.content_type = std::move(content_type);
+  res.headers = std::move(extra);
+  res.body = std::move(body);
+  res.head_only = head;
+  res.close_connection = close_conn;
+  return res;
 }
 
-void handle_dashboard(Socket socket, AuthContext& auth, const Incoming& incoming, const std::filesystem::path& web_root,
-                      std::string_view path, bool head) {
-  if (!auth.dashboard_origin.empty()) {
+// Handles immutable/cached read-only endpoints directly on the reactor thread with zero context switches.
+std::optional<HttpResponse> try_fast_path(const Incoming& incoming, const ServerResources& res) {
+  const bool head = incoming.method == "HEAD";
+  if (!head && incoming.method != "GET") return std::nullopt;
+  const auto query_at = incoming.target.find('?');
+  const std::string_view path =
+      query_at == std::string::npos ? std::string_view(incoming.target) : std::string_view(incoming.target).substr(0, query_at);
+  if (path == "/status") {
     proxy::Headers extra;
-    extra.push_back({"Location", auth.dashboard_origin + "/dashboard"});
-    write_http(socket, 302, "text/html; charset=utf-8", extra, html_page("Moved to the dashboard."), head);
-    return;
+    extra.reserve(2);
+    extra.emplace_back("Cache-Control", "no-store");
+    extra.emplace_back("Access-Control-Allow-Origin", "*");
+    return make_simple_response(200, "application/json; charset=utf-8", std::move(extra), res.status_body, head);
   }
-  std::string html;
-  {
-    std::lock_guard<std::mutex> lock(auth.db_mutex);
-    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
-    if (!session) {
-      write_logged_out(socket, web_root, path, head);
-      return;
-    }
-    const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
-    if (!who) {
-      write_logged_out(socket, web_root, path, head);
-      return;
-    }
-    const bool admin = auth::is_admin(*auth.db, who->subject);
-    html = signed_in_page_locked(auth, *who, session->csrf, admin);
+  if (path == "/backend.js") {
+    return make_simple_response(200, "text/javascript; charset=utf-8", {}, res.backend_js_body, head);
   }
-  write_http(socket, 200, "text/html; charset=utf-8", {}, html, head);
+  if (path.rfind("/p/", 0) == 0 || path.rfind("/auth/", 0) == 0 || dashboard_path(path) || dashboard_api_path(path)) {
+    return std::nullopt;
+  }
+  if (auto cached = res.static_cache.try_get_cached(path)) {
+    return make_simple_response(cached->status, std::move(cached->content_type), {}, std::move(cached->body), head);
+  }
+  return std::nullopt;
 }
 
-void handle_grant(Socket socket, AuthContext& auth, const Incoming& incoming, bool head) {
-  if (!origin_allowed_for_post(auth, incoming.headers)) {
-    write_dashboard_error(socket, auth, incoming, 403, "Origin not allowed.", head);
-    return;
-  }
-  std::vector<std::pair<std::string, std::string>> fields;
-  if (!parse_form(incoming.body, fields)) {
-    write_dashboard_error(socket, auth, incoming, 400, "The form was unreadable.", head);
-    return;
-  }
-  const std::string* subject = form_field(fields, "subject");
-  const std::string* unlimited = form_field(fields, "unlimited");
-  const std::string* csrf = form_field(fields, "csrf");
-  const bool json = wants_json(incoming.headers);
-  std::string response_body;
-  {
-    std::lock_guard<std::mutex> lock(auth.db_mutex);
-    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
-    if (!session) {
-      write_dashboard_error(socket, auth, incoming, 403, "Sign in required.", head);
-      return;
-    }
-    const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
-    if (!who) {
-      write_dashboard_error(socket, auth, incoming, 403, "Sign in required.", head);
-      return;
-    }
-    if (subject == nullptr || subject->empty() || unlimited == nullptr || csrf == nullptr) {
-      write_dashboard_error(socket, auth, incoming, 400, "The form was incomplete.", head);
-      return;
-    }
-    if (*csrf != session->csrf) {
-      write_dashboard_error(socket, auth, incoming, 403, "The form token does not match.", head);
-      return;
-    }
-    if (*unlimited != "0" && *unlimited != "1") {
-      write_dashboard_error(socket, auth, incoming, 400, "The access value was unreadable.", head);
-      return;
-    }
-    const bool on = *unlimited == "1";
-    const auth::GrantCode granted = auth::grant_unlimited(*auth.db, who->subject, *subject, on);
-    if (granted == auth::GrantCode::forbidden) {
-      write_dashboard_error(socket, auth, incoming, 403, "You cannot change that access.", head);
-      return;
-    }
-    if (granted == auth::GrantCode::missing) {
-      write_dashboard_error(socket, auth, incoming, 404, "That embedder is not on file.", head);
-      return;
-    }
-    const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
-    if (json) {
-      response_body = signed_in_json_locked(auth, fresh ? *fresh : *who, session->csrf, true, true);
-    } else {
-      response_body = signed_in_page_locked(auth, fresh ? *fresh : *who, session->csrf, true);
-      const std::string paragraph = std::string("<p id=\"grant-result\">grant_bit=") + (on ? "1" : "0") + "</p>";
-      insert_before_body(response_body, paragraph);
-    }
-  }
-  if (json) {
-    proxy::Headers extra;
-    extra.push_back({"Cache-Control", "no-store"});
-    append_cors_headers(auth, incoming.headers, extra);
-    write_http(socket, 200, "application/json; charset=utf-8", extra, response_body, head);
-    return;
-  }
-  write_http(socket, 200, "text/html; charset=utf-8", {}, response_body, head);
-}
-
-void handle_user_remaining(Socket socket, AuthContext& auth, const Incoming& incoming, bool head) {
-  if (!origin_allowed_for_post(auth, incoming.headers)) {
-    write_dashboard_error(socket, auth, incoming, 403, "Origin not allowed.", head);
-    return;
-  }
-  std::vector<std::pair<std::string, std::string>> fields;
-  if (!parse_form(incoming.body, fields)) {
-    write_dashboard_error(socket, auth, incoming, 400, "The form was unreadable.", head);
-    return;
-  }
-  const std::string* user = form_field(fields, "user");
-  const std::string* remaining_text = form_field(fields, "remaining");
-  const std::string* csrf = form_field(fields, "csrf");
-  const bool json = wants_json(incoming.headers);
-  std::string response_body;
-  {
-    std::lock_guard<std::mutex> lock(auth.db_mutex);
-    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
-    if (!session) {
-      write_dashboard_error(socket, auth, incoming, 403, "Sign in required.", head);
-      return;
-    }
-    const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
-    if (!who) {
-      write_dashboard_error(socket, auth, incoming, 403, "Sign in required.", head);
-      return;
-    }
-    if (user == nullptr || user->empty() || remaining_text == nullptr || csrf == nullptr) {
-      write_dashboard_error(socket, auth, incoming, 400, "The form was incomplete.", head);
-      return;
-    }
-    if (*csrf != session->csrf) {
-      write_dashboard_error(socket, auth, incoming, 403, "The form token does not match.", head);
-      return;
-    }
-    if (!auth::is_admin(*auth.db, who->subject)) {
-      write_dashboard_error(socket, auth, incoming, 403, "You cannot change that access.", head);
-      return;
-    }
-    std::int64_t remaining = 0;
-    if (!parse_i64(*remaining_text, remaining)) {
-      write_dashboard_error(socket, auth, incoming, 400, "The remaining value was unreadable.", head);
-      return;
-    }
-    if (!auth.db->set_user_remaining(*user, remaining)) {
-      write_dashboard_error(socket, auth, incoming, 404, "That user is not on file.", head);
-      return;
-    }
-    const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
-    if (json) {
-      response_body = signed_in_json_locked(auth, fresh ? *fresh : *who, session->csrf, true, true);
-    } else {
-      response_body = signed_in_page_locked(auth, fresh ? *fresh : *who, session->csrf, true);
-      const std::string paragraph =
-          "<p id=\"user-result\">user=" + html_escape(*user) + " remaining=" + std::to_string(remaining) + "</p>";
-      insert_before_body(response_body, paragraph);
-    }
-  }
-  if (json) {
-    proxy::Headers extra;
-    extra.push_back({"Cache-Control", "no-store"});
-    append_cors_headers(auth, incoming.headers, extra);
-    write_http(socket, 200, "application/json; charset=utf-8", extra, response_body, head);
-    return;
-  }
-  write_http(socket, 200, "text/html; charset=utf-8", {}, response_body, head);
-}
-
-void handle_admin(Socket socket, AuthContext& auth, const Incoming& incoming, bool head) {
-  if (!origin_allowed_for_post(auth, incoming.headers)) {
-    write_dashboard_error(socket, auth, incoming, 403, "Origin not allowed.", head);
-    return;
-  }
-  std::vector<std::pair<std::string, std::string>> fields;
-  if (!parse_form(incoming.body, fields)) {
-    write_dashboard_error(socket, auth, incoming, 400, "The form was unreadable.", head);
-    return;
-  }
-  const std::string* subject = form_field(fields, "subject");
-  const std::string* admin_text = form_field(fields, "admin");
-  const std::string* csrf = form_field(fields, "csrf");
-  const bool json = wants_json(incoming.headers);
-  std::string response_body;
-  {
-    std::lock_guard<std::mutex> lock(auth.db_mutex);
-    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
-    if (!session) {
-      write_dashboard_error(socket, auth, incoming, 403, "Sign in required.", head);
-      return;
-    }
-    const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
-    if (!who) {
-      write_dashboard_error(socket, auth, incoming, 403, "Sign in required.", head);
-      return;
-    }
-    if (subject == nullptr || subject->empty() || admin_text == nullptr || csrf == nullptr) {
-      write_dashboard_error(socket, auth, incoming, 400, "The form was incomplete.", head);
-      return;
-    }
-    if (*csrf != session->csrf) {
-      write_dashboard_error(socket, auth, incoming, 403, "The form token does not match.", head);
-      return;
-    }
-    if (*admin_text != "0" && *admin_text != "1") {
-      write_dashboard_error(socket, auth, incoming, 400, "The access value was unreadable.", head);
-      return;
-    }
-    const bool on = *admin_text == "1";
-    const auth::GrantCode granted = auth::grant_admin(*auth.db, who->subject, *subject, on);
-    if (granted == auth::GrantCode::forbidden) {
-      write_dashboard_error(socket, auth, incoming, 403, "You cannot change that access.", head);
-      return;
-    }
-    if (granted == auth::GrantCode::missing) {
-      write_dashboard_error(socket, auth, incoming, 404, "That embedder is not on file.", head);
-      return;
-    }
-    const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
-    const bool still = fresh && fresh->admin;
-    if (json) {
-      response_body = signed_in_json_locked(auth, fresh ? *fresh : *who, session->csrf, still, true);
-    } else {
-      response_body = signed_in_page_locked(auth, fresh ? *fresh : *who, session->csrf, still);
-      const std::string paragraph = std::string("<p id=\"admin-result\">admin_bit=") + (on ? "1" : "0") + "</p>";
-      insert_before_body(response_body, paragraph);
-    }
-  }
-  if (json) {
-    proxy::Headers extra;
-    extra.push_back({"Cache-Control", "no-store"});
-    append_cors_headers(auth, incoming.headers, extra);
-    write_http(socket, 200, "application/json; charset=utf-8", extra, response_body, head);
-    return;
-  }
-  write_http(socket, 200, "text/html; charset=utf-8", {}, response_body, head);
-}
-
-void serve_client(Socket raw, proxy::Service& service, const std::filesystem::path& web_root, const std::string& origin,
-                  AuthContext* auth) {
-  OwnedSocket client(raw);
-  set_timeouts(client.socket);
-  Incoming incoming;
-  std::string error_body;
-  if (!read_request(client.socket, incoming, error_body)) {
-    if (!error_body.empty()) write_http(client.socket, 400, "text/html; charset=utf-8", {}, error_body, false);
-    return;
-  }
+HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
   const bool head = incoming.method == "HEAD";
   const auto query_at = incoming.target.find('?');
-  const std::string path = query_at == std::string::npos ? incoming.target : incoming.target.substr(0, query_at);
-  const std::string query = query_at == std::string::npos ? std::string() : incoming.target.substr(query_at + 1);
-  const bool read_method = incoming.method == "GET" || incoming.method == "HEAD";
+  const std::string_view path =
+      query_at == std::string::npos ? std::string_view(incoming.target) : std::string_view(incoming.target).substr(0, query_at);
+  const std::string_view query =
+      query_at == std::string::npos ? std::string_view{} : std::string_view(incoming.target).substr(query_at + 1);
+  const bool read_method = incoming.method == "GET" || head;
 
   if (path.rfind("/p/", 0) == 0) {
     proxy::Request request;
-    request.method = incoming.method;
-    request.target = incoming.target;
-    request.headers = incoming.headers;
-    request.body = incoming.body;
+    request.method = std::move(incoming.method);
+    request.target = std::move(incoming.target);
+    request.headers = std::move(incoming.headers);
+    request.body = std::move(incoming.body);
     proxy::Response response;
     try {
-      response = service.handle(request, fetch_upstream);
+      response = res.service.handle(request, fetch_upstream);
     } catch (const std::exception& ex) {
       response.status = 500;
       response.content_type = "text/html; charset=utf-8";
       response.headers.clear();
       response.body = html_page(ex.what());
     }
-    write_http(client.socket, response.status, response.content_type, response.headers, response.body, head);
-    return;
+    return make_simple_response(response.status, std::move(response.content_type), std::move(response.headers),
+                                std::move(response.body), head);
   }
 
+  AuthContext* auth = res.auth;
   if (auth != nullptr && incoming.method == "OPTIONS" && dashboard_api_path(path)) {
-    handle_dashboard_options(client.socket, *auth, incoming);
-    return;
+    return handle_dashboard_options(*auth, incoming);
   }
   if (auth != nullptr && path == "/auth/google") {
     if (!read_method) {
-      write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
-      return;
+      return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
     }
-    handle_google_start(client.socket, *auth, query, head);
-    return;
+    return handle_google_start(*auth, query, head);
   }
   if (auth != nullptr && path == "/auth/google/callback") {
     if (!read_method) {
-      write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
-      return;
+      return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
     }
-    handle_google_callback(client.socket, *auth, incoming, query, head);
-    return;
+    return handle_google_callback(*auth, incoming, query, head);
   }
   if (auth != nullptr && path == "/dashboard/session") {
     if (!read_method) {
-      write_dashboard_error(client.socket, *auth, incoming, 405, "Method not allowed.", false);
-      return;
+      return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
     }
-    handle_dashboard_session(client.socket, *auth, incoming, head);
-    return;
+    return handle_dashboard_session(*auth, incoming, head);
   }
   if (auth != nullptr && path == "/dashboard/logout") {
     if (incoming.method != "POST") {
-      write_dashboard_error(client.socket, *auth, incoming, 405, "Method not allowed.", false);
-      return;
+      return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
     }
-    handle_dashboard_logout(client.socket, *auth, incoming, false);
-    return;
+    return handle_dashboard_logout(*auth, incoming, false);
   }
   if (auth != nullptr && path == "/dashboard/grant") {
     if (incoming.method != "POST") {
-      write_dashboard_error(client.socket, *auth, incoming, 405, "Method not allowed.", false);
-      return;
+      return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
     }
-    handle_grant(client.socket, *auth, incoming, false);
-    return;
+    return handle_grant(*auth, incoming, false);
   }
   if (auth != nullptr && path == "/dashboard/users") {
     if (incoming.method != "POST") {
-      write_dashboard_error(client.socket, *auth, incoming, 405, "Method not allowed.", false);
-      return;
+      return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
     }
-    handle_user_remaining(client.socket, *auth, incoming, false);
-    return;
+    return handle_user_remaining(*auth, incoming, false);
   }
   if (auth != nullptr && path == "/dashboard/admin") {
     if (incoming.method != "POST") {
-      write_dashboard_error(client.socket, *auth, incoming, 405, "Method not allowed.", false);
-      return;
+      return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
     }
-    handle_admin(client.socket, *auth, incoming, false);
-    return;
+    return handle_admin(*auth, incoming, false);
+  }
+  if (auth != nullptr && path == "/dashboard/demo/status") {
+    if (!read_method) {
+      return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
+    }
+    return handle_demo_status(*auth, incoming, head);
+  }
+  if (auth != nullptr && path == "/dashboard/demo/session") {
+    if (incoming.method != "POST") {
+      return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
+    }
+    return handle_demo_session(*auth, incoming, false);
   }
   if (auth != nullptr && dashboard_path(path)) {
     if (!read_method) {
-      write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
-      return;
+      return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
     }
-    handle_dashboard(client.socket, *auth, incoming, web_root, path, head);
-    return;
+    return handle_dashboard(*auth, incoming, res.static_cache, path, head);
   }
 
   if (!read_method) {
-    write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
-    return;
+    return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
   }
   if (path == "/status") {
     proxy::Headers extra;
-    extra.push_back({"Cache-Control", "no-store"});
-    extra.push_back({"Access-Control-Allow-Origin", "*"});
-    const std::string body = "{\"ok\":true,\"version\":" + js_quote(k_version) + "}\n";
-    write_http(client.socket, 200, "application/json; charset=utf-8", extra, body, head);
-    return;
+    extra.emplace_back("Cache-Control", "no-store");
+    extra.emplace_back("Access-Control-Allow-Origin", "*");
+    return make_simple_response(200, "application/json; charset=utf-8", std::move(extra), res.status_body, head);
   }
   if (path == "/backend.js") {
-    const std::string body = "export const backendOrigin = " + js_quote(origin) + ";\n";
-    write_http(client.socket, 200, "text/javascript; charset=utf-8", {}, body, head);
-    return;
+    return make_simple_response(200, "text/javascript; charset=utf-8", {}, res.backend_js_body, head);
   }
-  const StaticHit file = serve_static(web_root, path, query);
+  StaticHit file = res.static_cache.serve(path, query);
   proxy::Headers extra;
-  if (!file.location.empty()) extra.push_back({"Location", file.location});
-  write_http(client.socket, file.status, file.content_type, extra, file.body, head);
+  if (!file.location.empty()) extra.emplace_back("Location", std::move(file.location));
+  return make_simple_response(file.status, std::move(file.content_type), std::move(extra), std::move(file.body), head);
+}
+
+class WorkerPool {
+ public:
+  explicit WorkerPool(std::size_t count) {
+    workers_.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+      workers_.emplace_back([this] { run_loop(); });
+    }
+  }
+
+  ~WorkerPool() { shutdown(); }
+
+  WorkerPool(const WorkerPool&) = delete;
+  WorkerPool& operator=(const WorkerPool&) = delete;
+
+  void enqueue(std::function<void()> task) {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (stop_) return;
+      tasks_.push_back(std::move(task));
+    }
+    cv_.notify_one();
+  }
+
+  void shutdown() {
+    {
+      std::lock_guard<std::mutex> lock(mu_);
+      if (stop_) return;
+      stop_ = true;
+    }
+    cv_.notify_all();
+    for (std::thread& worker : workers_) {
+      if (worker.joinable()) worker.join();
+    }
+    workers_.clear();
+  }
+
+ private:
+  void run_loop() {
+    for (;;) {
+      std::function<void()> task;
+      {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [this] { return stop_ || !tasks_.empty(); });
+        if (stop_ && tasks_.empty()) return;
+        task = std::move(tasks_.front());
+        tasks_.pop_front();
+      }
+      task();
+    }
+  }
+
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::deque<std::function<void()>> tasks_;
+  std::vector<std::thread> workers_;
+  bool stop_ = false;
+};
+
+#ifdef _WIN32
+struct WakeChannel {
+  OwnedSocket rx;
+  OwnedSocket tx;
+  std::atomic<bool> pending{false};
+
+  WakeChannel() {
+    OwnedSocket listener(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    if (listener.socket == k_bad) fail("could not create wakeup socket");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(listener.socket, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) != 0) {
+      fail("could not bind wakeup socket");
+    }
+    if (::listen(listener.socket, 1) != 0) fail("could not listen on wakeup socket");
+    socklen_t len = sizeof addr;
+    if (::getsockname(listener.socket, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+      fail("could not inspect wakeup socket");
+    }
+    tx.socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (tx.socket == k_bad) fail("could not create wakeup sender");
+    if (::connect(tx.socket, reinterpret_cast<const sockaddr*>(&addr), sizeof addr) != 0) {
+      fail("could not connect wakeup sender");
+    }
+    rx.socket = ::accept(listener.socket, nullptr, nullptr);
+    if (rx.socket == k_bad) fail("could not accept wakeup receiver");
+    set_tcp_nodelay(tx.socket);
+    set_tcp_nodelay(rx.socket);
+    set_nonblocking(tx.socket);
+    set_nonblocking(rx.socket);
+  }
+
+  Socket wait_fd() const { return rx.socket; }
+
+  void notify() {
+    if (!pending.exchange(true, std::memory_order_acq_rel)) {
+      const char byte = 1;
+      ::send(tx.socket, &byte, 1, 0);
+    }
+  }
+
+  void drain() {
+    char buf[256];
+    while (::recv(rx.socket, buf, sizeof buf, 0) > 0) {
+    }
+    pending.store(false, std::memory_order_seq_cst);
+  }
+};
+#else
+struct WakeChannel {
+  int fd = -1;
+  std::atomic<bool> pending{false};
+
+  WakeChannel() {
+    fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (fd < 0) fail("could not create eventfd");
+  }
+
+  ~WakeChannel() {
+    if (fd >= 0) ::close(fd);
+  }
+
+  WakeChannel(const WakeChannel&) = delete;
+  WakeChannel& operator=(const WakeChannel&) = delete;
+
+  Socket wait_fd() const { return fd; }
+
+  void notify() {
+    if (!pending.exchange(true, std::memory_order_acq_rel)) {
+      const std::uint64_t one = 1;
+      if (::write(fd, &one, sizeof one) < 0) {
+      }
+    }
+  }
+
+  void drain() {
+    std::uint64_t val = 0;
+    while (::read(fd, &val, sizeof val) > 0) {
+    }
+    pending.store(false, std::memory_order_seq_cst);
+  }
+};
+#endif
+
+constexpr std::uint32_t k_max_keepalive_requests = 1000;
+constexpr auto k_idle_timeout = std::chrono::seconds(15);
+
+struct Connection {
+  enum class State { Reading, Processing, Writing };
+
+  Socket fd = k_bad;
+  std::uint64_t id = 0;
+  State state = State::Reading;
+  std::string read_buf;
+  std::size_t header_scan_pos = 0;
+  std::size_t header_end = std::string::npos;
+  bool headers_parsed = false;
+  Incoming incoming;
+  std::int64_t content_length = 0;
+  std::string write_head;
+  std::string write_body;
+  std::size_t write_head_off = 0;
+  std::size_t write_body_off = 0;
+  bool keep_alive = false;
+  bool close_after_write = false;
+  std::uint32_t requests_handled = 0;
+  std::chrono::steady_clock::time_point last_active = std::chrono::steady_clock::now();
+#ifndef _WIN32
+  std::uint32_t epoll_events = 0;
+#endif
+};
+
+struct Completion {
+  Socket fd = k_bad;
+  std::uint64_t id = 0;
+  HttpResponse response;
+};
+
+class Reactor {
+ public:
+  Reactor(Socket listen_fd, const ServerResources& resources, std::size_t worker_count, std::size_t max_connections)
+      : listen_fd_(listen_fd),
+        resources_(resources),
+        pool_(worker_count),
+        max_connections_(max_connections) {
+#ifndef _WIN32
+    epoll_fd_ = epoll_create1(EPOLL_CLOEXEC);
+    if (epoll_fd_ < 0) fail("epoll_create1 failed");
+    add_epoll(listen_fd_, EPOLLIN);
+    add_epoll(wake_.wait_fd(), EPOLLIN);
+    g_signal_wake_fd = wake_.wait_fd();
+#endif
+  }
+
+  ~Reactor() {
+    pool_.shutdown();
+    for (auto& [fd, conn] : conns_) {
+      close_socket(fd);
+    }
+    conns_.clear();
+#ifndef _WIN32
+    g_signal_wake_fd = -1;
+    if (epoll_fd_ >= 0) ::close(epoll_fd_);
+#endif
+  }
+
+  void run() {
+    auto last_sweep = std::chrono::steady_clock::now();
+#ifdef _WIN32
+    std::vector<WSAPOLLFD> pollfds;
+    std::vector<Socket> active_fds;
+    while (true) {
+      pollfds.clear();
+      active_fds.clear();
+      pollfds.reserve(conns_.size() + 2);
+      active_fds.reserve(conns_.size());
+
+      WSAPOLLFD lfd{};
+      lfd.fd = listen_fd_;
+      lfd.events = POLLIN;
+      pollfds.push_back(lfd);
+
+      WSAPOLLFD wfd{};
+      wfd.fd = wake_.wait_fd();
+      wfd.events = POLLIN;
+      pollfds.push_back(wfd);
+
+      for (const auto& [fd, conn] : conns_) {
+        if (conn->state == Connection::State::Processing) continue;
+        WSAPOLLFD pfd{};
+        pfd.fd = fd;
+        pfd.events = (conn->state == Connection::State::Writing) ? POLLOUT : POLLIN;
+        pollfds.push_back(pfd);
+        active_fds.push_back(fd);
+      }
+
+      const int ready = WSAPoll(pollfds.data(), static_cast<ULONG>(pollfds.size()), 500);
+      if (ready > 0) {
+        if (pollfds[0].revents & (POLLIN | POLLERR | POLLHUP)) {
+          accept_available();
+        }
+        if (pollfds[1].revents & POLLIN) {
+          drain_completions();
+        }
+        for (std::size_t i = 0; i < active_fds.size(); ++i) {
+          const SHORT rev = pollfds[i + 2].revents;
+          if (rev == 0) continue;
+          const Socket fd = active_fds[i];
+          auto it = conns_.find(fd);
+          if (it == conns_.end()) continue;
+          handle_socket_event(*it->second, (rev & (POLLIN | POLLHUP | POLLERR)) != 0,
+                              (rev & (POLLOUT | POLLHUP | POLLERR)) != 0);
+        }
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now - last_sweep >= std::chrono::seconds(1)) {
+        sweep_timeouts(now);
+        last_sweep = now;
+      }
+    }
+#else
+    std::vector<epoll_event> events(256);
+    while (!g_stop) {
+      const int n = epoll_wait(epoll_fd_, events.data(), static_cast<int>(events.size()), 500);
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        break;
+      }
+      for (int i = 0; i < n; ++i) {
+        const Socket fd = events[i].data.fd;
+        const std::uint32_t ev = events[i].events;
+        if (fd == listen_fd_) {
+          accept_available();
+        } else if (fd == wake_.wait_fd()) {
+          drain_completions();
+        } else {
+          auto it = conns_.find(fd);
+          if (it == conns_.end()) continue;
+          handle_socket_event(*it->second, (ev & (EPOLLIN | EPOLLHUP | EPOLLERR | EPOLLRDHUP)) != 0,
+                              (ev & (EPOLLOUT | EPOLLHUP | EPOLLERR)) != 0);
+        }
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (now - last_sweep >= std::chrono::seconds(1)) {
+        sweep_timeouts(now);
+        last_sweep = now;
+      }
+    }
+#endif
+  }
+
+ private:
+#ifndef _WIN32
+  void add_epoll(Socket fd, std::uint32_t events) {
+    epoll_event ev{};
+    ev.events = events;
+    ev.data.fd = fd;
+    epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &ev);
+  }
+
+  void set_epoll(Connection& conn, std::uint32_t events) {
+    if (conn.epoll_events == events) return;
+    epoll_event ev{};
+    ev.events = events;
+    ev.data.fd = conn.fd;
+    if (epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, conn.fd, &ev) == 0) {
+      conn.epoll_events = events;
+    }
+  }
+#endif
+
+  void close_connection(Socket fd) {
+    auto it = conns_.find(fd);
+    if (it == conns_.end()) return;
+#ifndef _WIN32
+    epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+#endif
+    close_socket(fd);
+    conns_.erase(it);
+  }
+
+  bool evict_idle_connection() {
+    Socket victim = k_bad;
+    std::chrono::steady_clock::time_point oldest = std::chrono::steady_clock::time_point::max();
+    for (const auto& [fd, conn] : conns_) {
+      if (conn->state == Connection::State::Reading && conn->read_buf.empty() && conn->requests_handled > 0) {
+        if (conn->last_active < oldest) {
+          oldest = conn->last_active;
+          victim = fd;
+        }
+      }
+    }
+    if (victim == k_bad) return false;
+    close_connection(victim);
+    return true;
+  }
+
+  void accept_available() {
+    for (int batch = 0; batch < 256; ++batch) {
+      const Socket accepted = ::accept(listen_fd_, nullptr, nullptr);
+      if (accepted == k_bad) {
+#ifndef _WIN32
+        if (errno == EINTR) continue;
+        if (errno == EMFILE || errno == ENFILE) {
+          evict_idle_connection();
+        }
+#endif
+        break;
+      }
+      if (conns_.size() >= max_connections_ && !evict_idle_connection()) {
+        close_socket(accepted);
+        continue;
+      }
+      if (!set_nonblocking(accepted)) {
+        close_socket(accepted);
+        continue;
+      }
+      set_tcp_nodelay(accepted);
+      auto conn = std::make_unique<Connection>();
+      conn->fd = accepted;
+      conn->id = ++next_conn_id_;
+      conn->last_active = std::chrono::steady_clock::now();
+#ifndef _WIN32
+      conn->epoll_events = EPOLLIN;
+      add_epoll(accepted, EPOLLIN);
+#endif
+      conns_.emplace(accepted, std::move(conn));
+    }
+  }
+
+  void handle_socket_event(Connection& conn, bool can_read, bool can_write) {
+    if (conn.state == Connection::State::Reading && can_read) {
+      do_read(conn);
+    } else if (conn.state == Connection::State::Writing && can_write) {
+      const Socket fd = conn.fd;
+      do_write(conn);
+      advance_read_buffer(fd);
+    }
+  }
+
+  void begin_write(Connection& conn, HttpResponse res) {
+    const bool keep =
+        conn.keep_alive && !res.close_connection && conn.requests_handled < k_max_keepalive_requests;
+    conn.close_after_write = !keep;
+
+    conn.write_head.clear();
+    conn.write_head.reserve(256 + res.headers.size() * 48);
+    conn.write_head += "HTTP/1.1 ";
+    conn.write_head += std::to_string(res.status);
+    conn.write_head += ' ';
+    conn.write_head += reason_phrase(res.status);
+    conn.write_head += "\r\n";
+    if (res.status != 204) {
+      conn.write_head += "Content-Type: ";
+      conn.write_head += res.content_type;
+      conn.write_head += "\r\nContent-Length: ";
+      conn.write_head += std::to_string(res.body.size());
+      conn.write_head += "\r\n";
+    }
+    if (keep) {
+      conn.write_head += "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=1000\r\n";
+    } else {
+      conn.write_head += "Connection: close\r\n";
+    }
+    for (const auto& header : res.headers) {
+      conn.write_head += header.first;
+      conn.write_head += ": ";
+      conn.write_head += header.second;
+      conn.write_head += "\r\n";
+    }
+    conn.write_head += "\r\n";
+
+    if (!res.head_only && res.status != 204) {
+      conn.write_body = std::move(res.body);
+    } else {
+      conn.write_body.clear();
+    }
+    conn.write_head_off = 0;
+    conn.write_body_off = 0;
+    conn.state = Connection::State::Writing;
+    conn.last_active = std::chrono::steady_clock::now();
+    do_write(conn);
+  }
+
+  void send_error_and_close(Connection& conn, int status, std::string body) {
+    conn.keep_alive = false;
+    begin_write(conn, make_simple_response(status, "text/html; charset=utf-8", {}, std::move(body), false, true));
+  }
+
+  // Advances parsing of buffered bytes iteratively (handles HTTP/1.1 pipelining without recursion).
+  void advance_read_buffer(Socket fd) {
+    for (;;) {
+      auto it = conns_.find(fd);
+      if (it == conns_.end()) return;
+      Connection& conn = *it->second;
+      if (conn.state != Connection::State::Reading || conn.read_buf.empty()) return;
+
+      if (!conn.headers_parsed) {
+        conn.header_end = conn.read_buf.find("\r\n\r\n", conn.header_scan_pos);
+        if (conn.header_end == std::string::npos) {
+          if (conn.read_buf.size() > 64 * 1024) {
+            send_error_and_close(conn, 400, html_page("The request headers are too large."));
+            return;
+          }
+          conn.header_scan_pos = conn.read_buf.size() >= 3 ? conn.read_buf.size() - 3 : 0;
+          return;
+        }
+        if (conn.header_end > 64 * 1024) {
+          send_error_and_close(conn, 400, html_page("The request headers are too large."));
+          return;
+        }
+        std::string error_body;
+        const std::string_view header_block(conn.read_buf.data(), conn.header_end);
+        if (!parse_request_headers(header_block, conn.incoming, conn.content_length, error_body)) {
+          send_error_and_close(conn, 400, std::move(error_body));
+          return;
+        }
+        conn.headers_parsed = true;
+        conn.keep_alive = conn.incoming.keep_alive;
+      }
+
+      const std::size_t total_needed = conn.header_end + 4 + static_cast<std::size_t>(conn.content_length);
+      if (conn.read_buf.size() < total_needed) {
+        return;
+      }
+
+      if (conn.content_length > 0) {
+        conn.incoming.body.assign(conn.read_buf.data() + conn.header_end + 4,
+                                  static_cast<std::size_t>(conn.content_length));
+      } else {
+        conn.incoming.body.clear();
+      }
+      conn.read_buf.erase(0, total_needed);
+      conn.headers_parsed = false;
+      conn.header_scan_pos = 0;
+      conn.header_end = std::string::npos;
+      conn.content_length = 0;
+      ++conn.requests_handled;
+
+      Incoming req = std::move(conn.incoming);
+      conn.incoming = Incoming{};
+
+      if (auto fast = try_fast_path(req, resources_)) {
+        begin_write(conn, std::move(*fast));
+        continue;
+      }
+
+      conn.state = Connection::State::Processing;
+#ifndef _WIN32
+      set_epoll(conn, 0);
+#endif
+      const std::uint64_t id = conn.id;
+      pool_.enqueue([this, fd, id, req = std::move(req)]() mutable {
+        HttpResponse response = handle_request(std::move(req), resources_);
+        {
+          std::lock_guard<std::mutex> lock(comp_mu_);
+          completions_.push_back(Completion{fd, id, std::move(response)});
+        }
+        wake_.notify();
+      });
+      return;
+    }
+  }
+
+  void do_read(Connection& conn) {
+    const Socket fd = conn.fd;
+    char buf[8192];
+    for (;;) {
+      auto it = conns_.find(fd);
+      if (it == conns_.end() || it->second->state != Connection::State::Reading) return;
+      Connection& cur = *it->second;
+      const int got = ::recv(fd, buf, sizeof buf, 0);
+      if (got > 0) {
+        cur.read_buf.append(buf, static_cast<std::size_t>(got));
+        cur.last_active = std::chrono::steady_clock::now();
+        advance_read_buffer(fd);
+        continue;
+      }
+      if (got == 0) {
+        if (cur.read_buf.empty() && !cur.headers_parsed) {
+          close_connection(fd);
+        } else {
+          send_error_and_close(cur, 400,
+                               html_page(cur.headers_parsed ? "The request body was incomplete."
+                                                            : "The request was incomplete."));
+        }
+        return;
+      }
+#ifndef _WIN32
+      if (errno == EINTR) continue;
+#endif
+      if (is_would_block()) return;
+      close_connection(fd);
+      return;
+    }
+  }
+
+  void do_write(Connection& conn) {
+    const Socket fd = conn.fd;
+    for (;;) {
+      const std::size_t head_rem = conn.write_head.size() - conn.write_head_off;
+      const std::size_t body_rem = conn.write_body.size() - conn.write_body_off;
+      if (head_rem == 0 && body_rem == 0) {
+        if (conn.close_after_write) {
+          close_connection(fd);
+          return;
+        }
+        conn.write_head.clear();
+        conn.write_body.clear();
+        conn.write_head_off = 0;
+        conn.write_body_off = 0;
+        conn.state = Connection::State::Reading;
+        conn.last_active = std::chrono::steady_clock::now();
+        if (conn.read_buf.capacity() > 65536 && conn.read_buf.empty()) {
+          conn.read_buf.shrink_to_fit();
+        }
+#ifndef _WIN32
+        set_epoll(conn, EPOLLIN);
+#endif
+        return;
+      }
+
+      std::size_t sent = 0;
+#ifdef _WIN32
+      WSABUF bufs[2];
+      DWORD count = 0;
+      if (head_rem > 0) {
+        bufs[count].buf = const_cast<char*>(conn.write_head.data() + conn.write_head_off);
+        bufs[count].len = static_cast<ULONG>(head_rem > 1048576 ? 1048576 : head_rem);
+        ++count;
+      }
+      if (body_rem > 0) {
+        bufs[count].buf = const_cast<char*>(conn.write_body.data() + conn.write_body_off);
+        bufs[count].len = static_cast<ULONG>(body_rem > 1048576 ? 1048576 : body_rem);
+        ++count;
+      }
+      DWORD bytes_sent = 0;
+      const int rc = WSASend(fd, bufs, count, &bytes_sent, 0, nullptr, nullptr);
+      if (rc == SOCKET_ERROR) {
+        if (is_would_block()) return;
+        close_connection(fd);
+        return;
+      }
+      if (bytes_sent == 0) {
+        close_connection(fd);
+        return;
+      }
+      sent = static_cast<std::size_t>(bytes_sent);
+#else
+      iovec iov[2];
+      std::size_t count = 0;
+      if (head_rem > 0) {
+        iov[count].iov_base = const_cast<char*>(conn.write_head.data() + conn.write_head_off);
+        iov[count].iov_len = head_rem > 1048576 ? 1048576 : head_rem;
+        ++count;
+      }
+      if (body_rem > 0) {
+        iov[count].iov_base = const_cast<char*>(conn.write_body.data() + conn.write_body_off);
+        iov[count].iov_len = body_rem > 1048576 ? 1048576 : body_rem;
+        ++count;
+      }
+      msghdr msg{};
+      msg.msg_iov = iov;
+      msg.msg_iovlen = count;
+      const ssize_t rc = ::sendmsg(fd, &msg, MSG_NOSIGNAL);
+      if (rc < 0) {
+        if (errno == EINTR) continue;
+        if (is_would_block()) {
+          set_epoll(conn, EPOLLOUT);
+          return;
+        }
+        close_connection(fd);
+        return;
+      }
+      if (rc == 0) {
+        close_connection(fd);
+        return;
+      }
+      sent = static_cast<std::size_t>(rc);
+#endif
+      conn.last_active = std::chrono::steady_clock::now();
+      if (sent <= head_rem) {
+        conn.write_head_off += sent;
+      } else {
+        conn.write_head_off = conn.write_head.size();
+        conn.write_body_off += (sent - head_rem);
+      }
+    }
+  }
+
+  void drain_completions() {
+    wake_.drain();
+    std::vector<Completion> ready;
+    {
+      std::lock_guard<std::mutex> lock(comp_mu_);
+      ready.swap(completions_);
+    }
+    for (Completion& item : ready) {
+      auto it = conns_.find(item.fd);
+      if (it == conns_.end() || it->second->id != item.id) continue;
+      const Socket fd = item.fd;
+      begin_write(*it->second, std::move(item.response));
+      // If the response flushed synchronously on a keep-alive connection with pipelined bytes,
+      // advance those bytes immediately instead of waiting for another POLLIN/EPOLLIN.
+      advance_read_buffer(fd);
+    }
+  }
+
+  void sweep_timeouts(std::chrono::steady_clock::time_point now) {
+    std::vector<Socket> expired;
+    for (const auto& [fd, conn] : conns_) {
+      if (conn->state == Connection::State::Processing) continue;
+      if (now - conn->last_active >= k_idle_timeout) {
+        expired.push_back(fd);
+      }
+    }
+    for (Socket fd : expired) {
+      close_connection(fd);
+    }
+  }
+
+  Socket listen_fd_ = k_bad;
+  const ServerResources& resources_;
+  WorkerPool pool_;
+  WakeChannel wake_;
+  std::mutex comp_mu_;
+  std::vector<Completion> completions_;
+  std::unordered_map<Socket, std::unique_ptr<Connection>> conns_;
+  std::uint64_t next_conn_id_ = 0;
+  std::size_t max_connections_ = 4096;
+#ifndef _WIN32
+  int epoll_fd_ = -1;
+#endif
+};
+
+std::size_t configure_process_limits() {
+#ifndef _WIN32
+  std::signal(SIGPIPE, SIG_IGN);
+  std::signal(SIGTERM, handle_stop_signal);
+  std::signal(SIGINT, handle_stop_signal);
+  rlimit rl{};
+  if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+    const rlim_t target = 65536;
+    rlim_t desired = rl.rlim_max == RLIM_INFINITY ? target : std::min(rl.rlim_max, target);
+    if (desired > rl.rlim_cur) {
+      rl.rlim_cur = desired;
+      setrlimit(RLIMIT_NOFILE, &rl);
+    }
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 128) {
+      const std::size_t cap = static_cast<std::size_t>(rl.rlim_cur - 128);
+      return std::clamp<std::size_t>(cap, 64, 16384);
+    }
+  }
+  return 4096;
+#else
+  return 4096;
+#endif
 }
 
 }  // namespace
@@ -1679,6 +1791,7 @@ int run(int argc, char** argv) {
   }
 #endif
   try {
+    const std::size_t max_connections = configure_process_limits();
     Options options = parse_args(argc, argv);
     if (!std::filesystem::is_directory(options.web)) fail("web directory does not exist: " + options.web);
     std::string listen_host;
@@ -1713,21 +1826,38 @@ int run(int argc, char** argv) {
     settings.fixture_upstream = options.fixture_upstream;
     settings.max_body = options.max_body;
     settings.inflight_cap = options.inflight;
+    settings.free_demo.daily_bytes = options.free_demo_bytes;
+    settings.free_demo.daily_requests = options.free_demo_requests;
+    settings.free_demo.requests_per_minute = options.free_demo_rpm;
+    settings.free_demo.max_body = options.free_demo_max_body;
+    settings.free_demo.session_ttl_seconds = options.free_demo_ttl;
+    settings.free_demo.inflight_cap = options.free_demo_inflight;
     proxy::Service service(db, jar, std::move(settings), persist, resolve_name);
-    const std::filesystem::path web_root = std::filesystem::path(options.web);
-    const std::string origin = options.public_origin;
+    auth_context.service = &service;
+    StaticCache static_cache(std::filesystem::path(options.web));
+
+    ServerResources resources{
+        service,
+        static_cache,
+        &auth_context,
+        "{\"ok\":true,\"version\":" + js_quote(server_version()) + "}\n",
+        "export const backendOrigin = " + js_quote(options.public_origin) + ";\n",
+    };
+
+    const std::size_t hw = std::thread::hardware_concurrency();
+    const std::size_t desired_workers =
+        std::max<std::size_t>(hw * 2, static_cast<std::size_t>(options.inflight) + 8);
+    const std::size_t worker_count = std::clamp<std::size_t>(desired_workers, 16, 128);
+
+    Reactor reactor(bound.socket.socket, resources, worker_count, max_connections);
 
     std::cout << "listening " << bound.host << " " << bound.port << std::endl;
 
-    while (true) {
-      const Socket accepted = ::accept(bound.socket.socket, nullptr, nullptr);
-      if (accepted == k_bad) continue;
-      try {
-        std::thread(serve_client, accepted, std::ref(service), web_root, origin, &auth_context).detach();
-      } catch (...) {
-        close_socket(accepted);
-      }
-    }
+    reactor.run();
+#ifdef _WIN32
+    WSACleanup();
+#endif
+    return 0;
   } catch (const std::exception& ex) {
     std::cerr << ex.what() << '\n';
     usage();

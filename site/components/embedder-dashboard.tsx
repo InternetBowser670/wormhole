@@ -172,71 +172,96 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
             </div>
           </section>
         ) : session && session.signedIn ? (
-          <section
-            className="surface-card"
-            aria-labelledby="identity-heading"
-          >
-            <div className="card-head">
-              <h2 id="identity-heading">Signed-in embedder</h2>
-              <div className="row-actions">
-                <span className="status-chip" data-tone="ok">
-                  Signed in
-                </span>
-                {session.embedder.admin ? (
-                  <span className="status-chip" data-tone="on">
-                    Admin
+          <>
+            <section
+              className="surface-card"
+              aria-labelledby="identity-heading"
+            >
+              <div className="card-head">
+                <h2 id="identity-heading">Signed-in embedder</h2>
+                <div className="row-actions">
+                  <span className="status-chip" data-tone="ok">
+                    Signed in
                   </span>
-                ) : null}
+                  {session.embedder.admin ? (
+                    <span className="status-chip" data-tone="on">
+                      Admin
+                    </span>
+                  ) : null}
+                </div>
               </div>
-            </div>
-            <dl className="dash-fields">
-              <dt>Email</dt>
-              <dd id="embedder-email">{session.embedder.email || "—"}</dd>
-              <dt>Name</dt>
-              <dd id="embedder-name">{session.embedder.name || "—"}</dd>
-              <dt>Subject</dt>
-              <dd id="embedder-subject">
-                <code>{session.embedder.subject}</code>
-              </dd>
-              <dt>Unlimited embed</dt>
-              <dd>
-                <span
-                  className="status-chip"
-                  data-tone={session.embedder.unlimited ? "on" : "muted"}
+              <dl className="dash-fields">
+                <dt>Email</dt>
+                <dd id="embedder-email">{session.embedder.email || "—"}</dd>
+                <dt>Name</dt>
+                <dd id="embedder-name">{session.embedder.name || "—"}</dd>
+                <dt>Subject</dt>
+                <dd id="embedder-subject">
+                  <code>{session.embedder.subject}</code>
+                </dd>
+                <dt>Unlimited embed</dt>
+                <dd>
+                  <span
+                    className="status-chip"
+                    data-tone={session.embedder.unlimited ? "on" : "muted"}
+                  >
+                    {session.embedder.unlimited ? "On" : "Off"}
+                  </span>
+                </dd>
+                <dt>Balance</dt>
+                <dd className="nums">
+                  {numberFormat.format(session.embedder.balance)} B
+                </dd>
+              </dl>
+              <div className="actions">
+                {session.embedder.admin ? (
+                  <Link className="button primary" href="/admin">
+                    Open admin dashboard
+                  </Link>
+                ) : null}
+                <button
+                  type="button"
+                  className="button"
+                  disabled={refreshing}
+                  onClick={() => void onRefresh()}
                 >
-                  {session.embedder.unlimited ? "On" : "Off"}
+                  <RefreshIcon spinning={refreshing} />
+                  <span>{refreshing ? "Refreshing…" : "Refresh"}</span>
+                </button>
+                <button
+                  type="button"
+                  className="button"
+                  disabled={signingOut}
+                  onClick={() => void onSignOut()}
+                >
+                  {signingOut ? "Signing out…" : "Sign out"}
+                </button>
+              </div>
+            </section>
+
+            <section
+              className="surface-card"
+              aria-labelledby="free-tier-demo-heading"
+            >
+              <div className="card-head">
+                <h2 id="free-tier-demo-heading">Free-Tier Browser Demo</h2>
+                <span className="status-chip" data-tone="on">
+                  Free Tier
                 </span>
-              </dd>
-              <dt>Balance</dt>
-              <dd className="nums">
-                {numberFormat.format(session.embedder.balance)} B
-              </dd>
-            </dl>
-            <div className="actions">
-              {session.embedder.admin ? (
-                <Link className="button primary" href="/admin">
-                  Open admin dashboard
+              </div>
+              <p className="aside">
+                Try Wormhole’s metered multi-tab browser with Google Search, up
+                to 3 concurrent tabs, a unified search &amp; address bar, and
+                the same server-side HTML/CSS rewriting under strict free-tier
+                caps (5 MiB and 60 requests per 24h, 15 req/min, GET/HEAD only).
+              </p>
+              <div className="actions">
+                <Link className="button primary" href="/demo">
+                  Open Free-Tier Browser
                 </Link>
-              ) : null}
-              <button
-                type="button"
-                className="button"
-                disabled={refreshing}
-                onClick={() => void onRefresh()}
-              >
-                <RefreshIcon spinning={refreshing} />
-                <span>{refreshing ? "Refreshing…" : "Refresh"}</span>
-              </button>
-              <button
-                type="button"
-                className="button"
-                disabled={signingOut}
-                onClick={() => void onSignOut()}
-              >
-                {signingOut ? "Signing out…" : "Sign out"}
-              </button>
-            </div>
-          </section>
+              </div>
+            </section>
+          </>
         ) : (
           <section
             className="surface-card restricted-card"

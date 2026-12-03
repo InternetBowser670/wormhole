@@ -2,7 +2,7 @@
 
 #include "store/db.hpp"
 
-#include <mutex>
+#include <atomic>
 
 namespace wormhole::meter {
 
@@ -20,8 +20,7 @@ class Inflight {
 
  private:
   int cap_;
-  int held_;
-  std::mutex mu_;
+  std::atomic<int> held_;
 };
 
 }  // namespace wormhole::meter

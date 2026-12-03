@@ -1,0 +1,400 @@
+import type { EmbedderAccount } from "@/lib/dashboard";
+
+export type DemoLimits = {
+  dailyBytes: number;
+  dailyRequests: number;
+  requestsPerMinute: number;
+  maxBodyBytes: number;
+  inflightCap: number;
+  sessionTtlSeconds: number;
+  maxTabs: number;
+  methods: string[];
+  mediaBlocked: boolean;
+};
+
+export type DemoUsage = {
+  bytesUsed: number;
+  bytesRemaining: number;
+  requestsUsed: number;
+  requestsRemaining: number;
+  requestsLastMinute: number;
+  windowResetEpochSec: number;
+};
+
+export type DemoSessionGrant = {
+  token: string;
+  expiresAtEpochSec: number;
+  ttlSeconds: number;
+  proxyBase: string;
+};
+
+export type SignedOutDemoStatus = {
+  ok: true;
+  signedIn: false;
+  googleConfigured: boolean;
+  limits: DemoLimits;
+};
+
+export type SignedInDemoStatus = {
+  ok: true;
+  signedIn: true;
+  googleConfigured: boolean;
+  csrf: string;
+  embedder: EmbedderAccount;
+  limits: DemoLimits;
+  usage: DemoUsage;
+  session?: DemoSessionGrant;
+};
+
+export type DemoStatusPayload = SignedOutDemoStatus | SignedInDemoStatus;
+
+export type DemoSessionMintResponse = SignedInDemoStatus & {
+  session: DemoSessionGrant;
+};
+
+export type DemoMintResult =
+  | { ok: true; data: DemoSessionMintResponse }
+  | { ok: false; error: string };
+
+export const DEFAULT_DEMO_LIMITS: DemoLimits = {
+  dailyBytes: 5242880,
+  dailyRequests: 60,
+  requestsPerMinute: 15,
+  maxBodyBytes: 524288,
+  inflightCap: 2,
+  sessionTtlSeconds: 600,
+  maxTabs: 3,
+  methods: ["GET", "HEAD"],
+  mediaBlocked: true,
+};
+
+export type OmniboxResolution =
+  | { kind: "url"; url: string; label: string }
+  | { kind: "search"; query: string; url: string; label: string };
+
+const HOST_LABEL_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
+const TLD_RE = /^[a-zA-Z]{2,24}$/;
+
+function looksLikeHostPath(input: string): boolean {
+  if (!input || /\s/.test(input)) return false;
+
+  const authorityEnd = input.search(/[/?#]/);
+  const authority = authorityEnd === -1 ? input : input.slice(0, authorityEnd);
+  if (!authority || authority.includes("@")) return false;
+
+  // Reject non-http(s) schemes such as javascript:, data:, mailto:, ftp:.
+  const colonIdx = authority.indexOf(":");
+  let host = authority;
+  if (colonIdx !== -1) {
+    const maybePort = authority.slice(colonIdx + 1);
+    if (!/^\d{1,5}$/.test(maybePort)) {
+      return false;
+    }
+    const portNum = Number(maybePort);
+    if (portNum < 1 || portNum > 65535) return false;
+    host = authority.slice(0, colonIdx);
+  }
+
+  const lower = host.toLowerCase();
+  if (lower === "fixture.local") return true;
+
+  if (!lower.includes(".")) return false;
+  const labels = lower.split(".");
+  if (labels.length < 2) return false;
+  for (const label of labels) {
+    if (!HOST_LABEL_RE.test(label)) return false;
+  }
+  const tld = labels[labels.length - 1];
+  return TLD_RE.test(tld);
+}
+
+export function resolveOmniboxInput(raw: string): OmniboxResolution | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (/^https?:\/\//i.test(trimmed)) {
+    if (!/\s/.test(trimmed)) {
+      try {
+        const parsed = new URL(trimmed);
+        if (
+          (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+          parsed.hostname.length > 0
+        ) {
+          return {
+            kind: "url",
+            url: parsed.toString(),
+            label: parsed.hostname,
+          };
+        }
+      } catch {
+        return null;
+      }
+    }
+    return {
+      kind: "search",
+      query: trimmed,
+      url: `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`,
+      label: `${trimmed} — Google`,
+    };
+  }
+
+  if (looksLikeHostPath(trimmed)) {
+    try {
+      const parsed = new URL(`https://${trimmed}`);
+      if (parsed.hostname.length > 0) {
+        return {
+          kind: "url",
+          url: parsed.toString(),
+          label: parsed.hostname,
+        };
+      }
+    } catch {
+      // Fall through to Google search if URL construction fails.
+    }
+  }
+
+  return {
+    kind: "search",
+    query: trimmed,
+    url: `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`,
+    label: `${trimmed} — Google`,
+  };
+}
+
+export function buildProxiedTabUrl(proxyBase: string, targetUrl: string): string {
+  const normalizedBase = proxyBase.endsWith("/") ? proxyBase : `${proxyBase}/`;
+  return `${normalizedBase}${targetUrl}`;
+}
+
+export function formatBytes(bytes: number): string {
+  const safe = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
+  if (safe < 1024) {
+    return `${Math.round(safe)} B`;
+  }
+  const kib = safe / 1024;
+  if (kib < 1024) {
+    const rounded = kib >= 100 ? Math.round(kib) : Math.round(kib * 10) / 10;
+    return `${rounded} KiB`;
+  }
+  const mib = kib / 1024;
+  const rounded = mib >= 10 ? Math.round(mib * 10) / 10 : Math.round(mib * 100) / 100;
+  return `${rounded} MiB`;
+}
+
+export function formatCountdown(totalSeconds: number): string {
+  const safe = Math.max(0, Math.floor(totalSeconds));
+  const hours = Math.floor(safe / 3600);
+  const minutes = Math.floor((safe % 3600) / 60);
+  const seconds = safe % 60;
+  if (hours > 0) {
+    return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+  }
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+function parseLimits(raw: unknown): DemoLimits | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.dailyBytes !== "number" ||
+    typeof r.dailyRequests !== "number" ||
+    typeof r.requestsPerMinute !== "number" ||
+    typeof r.maxBodyBytes !== "number" ||
+    typeof r.inflightCap !== "number" ||
+    typeof r.sessionTtlSeconds !== "number" ||
+    typeof r.maxTabs !== "number" ||
+    !Array.isArray(r.methods) ||
+    typeof r.mediaBlocked !== "boolean"
+  ) {
+    return null;
+  }
+  const methods = r.methods.filter((item): item is string => typeof item === "string");
+  return {
+    dailyBytes: r.dailyBytes,
+    dailyRequests: r.dailyRequests,
+    requestsPerMinute: r.requestsPerMinute,
+    maxBodyBytes: r.maxBodyBytes,
+    inflightCap: r.inflightCap,
+    sessionTtlSeconds: r.sessionTtlSeconds,
+    maxTabs: r.maxTabs,
+    methods: methods.length > 0 ? methods : ["GET", "HEAD"],
+    mediaBlocked: r.mediaBlocked,
+  };
+}
+
+function parseUsage(raw: unknown): DemoUsage | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const r = raw as Record<string, unknown>;
+  if (
+    typeof r.bytesUsed !== "number" ||
+    typeof r.bytesRemaining !== "number" ||
+    typeof r.requestsUsed !== "number" ||
+    typeof r.requestsRemaining !== "number" ||
+    typeof r.requestsLastMinute !== "number" ||
+    typeof r.windowResetEpochSec !== "number"
+  ) {
+    return null;
+  }
+  return {
+    bytesUsed: r.bytesUsed,
+    bytesRemaining: r.bytesRemaining,
+    requestsUsed: r.requestsUsed,
+    requestsRemaining: r.requestsRemaining,
+    requestsLastMinute: r.requestsLastMinute,
+    windowResetEpochSec: r.windowResetEpochSec,
+  };
+}
+
+function parseEmbedder(raw: unknown): EmbedderAccount | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const emb = raw as Record<string, unknown>;
+  if (
+    typeof emb.subject !== "string" ||
+    typeof emb.email !== "string" ||
+    typeof emb.name !== "string" ||
+    typeof emb.admin !== "boolean" ||
+    typeof emb.unlimited !== "boolean" ||
+    typeof emb.balance !== "number"
+  ) {
+    return null;
+  }
+  return {
+    subject: emb.subject,
+    email: emb.email,
+    name: emb.name,
+    admin: emb.admin,
+    unlimited: emb.unlimited,
+    balance: emb.balance,
+  };
+}
+
+function parseSessionGrant(raw: unknown): DemoSessionGrant | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const s = raw as Record<string, unknown>;
+  if (
+    typeof s.token !== "string" ||
+    typeof s.expiresAtEpochSec !== "number" ||
+    typeof s.ttlSeconds !== "number" ||
+    typeof s.proxyBase !== "string"
+  ) {
+    return null;
+  }
+  return {
+    token: s.token,
+    expiresAtEpochSec: s.expiresAtEpochSec,
+    ttlSeconds: s.ttlSeconds,
+    proxyBase: s.proxyBase,
+  };
+}
+
+function parseDemoStatus(raw: unknown): DemoStatusPayload | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const r = raw as Record<string, unknown>;
+  if (r.ok !== true) return null;
+  const limits = parseLimits(r.limits);
+  if (!limits) return null;
+
+  if (r.signedIn === false) {
+    return {
+      ok: true,
+      signedIn: false,
+      googleConfigured: r.googleConfigured !== false,
+      limits,
+    };
+  }
+
+  if (r.signedIn === true && typeof r.csrf === "string") {
+    const embedder = parseEmbedder(r.embedder);
+    const usage = parseUsage(r.usage);
+    if (!embedder || !usage) return null;
+
+    const payload: SignedInDemoStatus = {
+      ok: true,
+      signedIn: true,
+      googleConfigured: r.googleConfigured !== false,
+      csrf: r.csrf,
+      embedder,
+      limits,
+      usage,
+    };
+    if (r.session !== undefined) {
+      const session = parseSessionGrant(r.session);
+      if (!session) return null;
+      payload.session = session;
+    }
+    return payload;
+  }
+
+  return null;
+}
+
+export async function fetchDemoStatus(
+  origin: string,
+  signal?: AbortSignal,
+): Promise<DemoStatusPayload> {
+  const clean = origin.replace(/\/$/, "");
+  const response = await fetch(`${clean}/dashboard/demo/status`, {
+    method: "GET",
+    credentials: "include",
+    cache: "no-store",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(`Demo status check failed with HTTP ${response.status}.`);
+  }
+  const parsed = parseDemoStatus(await response.json());
+  if (!parsed) {
+    throw new Error("Demo status response was unreadable.");
+  }
+  return parsed;
+}
+
+export async function mintDemoSession(
+  origin: string,
+  csrf: string,
+): Promise<DemoMintResult> {
+  const clean = origin.replace(/\/$/, "");
+  const body = new URLSearchParams({ csrf });
+  try {
+    const response = await fetch(`${clean}/dashboard/demo/session`, {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: body.toString(),
+    });
+
+    let json: unknown = null;
+    try {
+      json = await response.json();
+    } catch {
+      json = null;
+    }
+
+    if (!response.ok) {
+      const errorText =
+        typeof json === "object" &&
+        json !== null &&
+        typeof (json as Record<string, unknown>).error === "string"
+          ? ((json as Record<string, unknown>).error as string)
+          : `Session request failed with HTTP ${response.status}.`;
+      return { ok: false, error: errorText };
+    }
+
+    const parsed = parseDemoStatus(json);
+    if (!parsed || !parsed.signedIn || !parsed.session) {
+      return { ok: false, error: "Server returned an unreadable demo session response." };
+    }
+
+    return {
+      ok: true,
+      data: parsed as DemoSessionMintResponse,
+    };
+  } catch {
+    return { ok: false, error: "Could not reach the Wormhole API server." };
+  }
+}

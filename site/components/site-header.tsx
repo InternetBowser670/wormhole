@@ -6,7 +6,7 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import { VERSION } from "@/lib/release";
 
 const links = [
-  { href: "/#demo", label: "Demo", path: "" },
+  { href: "/demo", label: "Demo", path: "/demo" },
   { href: "/dashboard", label: "Dashboard", path: "/dashboard" },
   { href: "/status", label: "Status", path: "/status" },
   { href: "/changelog", label: "Changelog", path: "/changelog" },
@@ -35,7 +35,7 @@ export function SiteHeader() {
         <nav className="header-nav" aria-label="Primary">
           <div className="nav-links">
             {links.map((link) => {
-              const current = link.path !== "" && pathname === link.path;
+              const current = pathname === link.path;
               return (
                 <Link
                   key={link.href}

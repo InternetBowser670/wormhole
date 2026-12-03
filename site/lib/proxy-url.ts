@@ -1,4 +1,4 @@
-// Same rule as web/url.js: only the fixture target, and an empty origin does not navigate.
+// Same rule as web/url.js: only the fixture target is allowed, and an empty origin does not navigate.
 export const FIXTURE_TARGET = "https://fixture.local/page";
 
 export function fixtureCheck(target: string) {
@@ -18,7 +18,7 @@ export function buildProxyUrl(frameOrigin: string, token: string, target: string
 export function proxyCall(backendOrigin: string, token: string, target: string = FIXTURE_TARGET) {
   const origin = (backendOrigin || "").replace(/\/$/, "");
   if (!origin) {
-    return { ok: false as const, reason: "not-deployed" as const };
+    return { ok: false as const, reason: "missing-origin" as const };
   }
   return buildProxyUrl(origin, token, target);
 }
