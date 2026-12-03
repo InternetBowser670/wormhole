@@ -49,7 +49,9 @@ jobs:
       - name: Lint site
         run: npm run lint
       - name: Typecheck site
-        run: npx tsc --noEmit
+        run: |
+          npx next typegen
+          npx tsc --noEmit
       - name: Build site
         run: npm run build
 
