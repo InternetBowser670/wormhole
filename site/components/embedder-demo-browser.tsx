@@ -14,6 +14,8 @@ import {
   formatBytes,
   formatCountdown,
   mintDemoSession,
+  parseDemoBridgeMessage,
+  resolveNavigatedUrl,
   resolveOmniboxInput,
   SEARCH_ENGINES,
   type DemoLimits,
@@ -35,7 +37,23 @@ type BrowserTab = {
   renderedSrc: string | null;
   reloadKey: number;
   loading: boolean;
+  initiatedByShell: boolean;
 };
+
+function resolutionToHistoryEntry(resolution: OmniboxResolution): TabHistoryEntry {
+  return resolution.kind === "search"
+    ? {
+        kind: "search",
+        url: resolution.url,
+        label: resolution.label,
+        query: resolution.query,
+      }
+    : {
+        kind: "url",
+        url: resolution.url,
+        label: resolution.label,
+      };
+}
 
 type QuickStarter = {
   label: string;
@@ -62,6 +80,7 @@ function createHomeTab(id: string): BrowserTab {
     renderedSrc: null,
     reloadKey: 0,
     loading: false,
+    initiatedByShell: false,
   };
 }
 
@@ -238,6 +257,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
   const [tabs, setTabs] = useState<BrowserTab[]>(() => [createHomeTab("tab-1")]);
   const [activeTabId, setActiveTabId] = useState("tab-1");
   const nextTabSeqRef = useRef(2);
+  const iframeRefs = useRef<Map<string, HTMLIFrameElement>>(new Map());
 
   const [omniboxInput, setOmniboxInput] = useState("");
   const [homeQuery, setHomeQuery] = useState("");
@@ -413,60 +433,228 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
       ? Math.max(0, usage.windowResetEpochSec - effectiveNowSec)
       : 0;
 
-  function navigateTab(tabId: string, resolution: OmniboxResolution) {
-    if (!sessionGrant) {
-      setBrowserNotice("Start a free-tier browse session before opening pages.");
-      return;
-    }
-    if (sessionExpired) {
-      setBrowserNotice(
-        "Your 10-minute demo session expired. Renew your session to continue browsing.",
-      );
-      return;
-    }
-    if (quotaExhausted) {
-      setBrowserNotice(
-        "Your 24-hour free-tier quota is exhausted. Wait for the window reset to browse again.",
-      );
-      return;
-    }
+  const navigateTab = useCallback(
+    (tabId: string, resolution: OmniboxResolution) => {
+      if (!sessionGrant) {
+        setBrowserNotice("Start a free-tier browse session before opening pages.");
+        return;
+      }
+      if (sessionExpired) {
+        setBrowserNotice(
+          "Your 10-minute demo session expired. Renew your session to continue browsing.",
+        );
+        return;
+      }
+      if (quotaExhausted) {
+        setBrowserNotice(
+          "Your 24-hour free-tier quota is exhausted. Wait for the window reset to browse again.",
+        );
+        return;
+      }
 
-    setBrowserNotice("");
-    const proxiedSrc = buildProxiedTabUrl(sessionGrant.proxyBase, resolution.url);
-    const nextEntry: TabHistoryEntry =
-      resolution.kind === "search"
-        ? {
-            kind: "search",
-            url: resolution.url,
-            label: resolution.label,
-            query: resolution.query,
-          }
-        : {
-            kind: "url",
-            url: resolution.url,
-            label: resolution.label,
+      setBrowserNotice("");
+      const proxiedSrc = buildProxiedTabUrl(sessionGrant.proxyBase, resolution.url);
+      const nextEntry = resolutionToHistoryEntry(resolution);
+
+      setTabs((prev) =>
+        prev.map((tab) => {
+          if (tab.id !== tabId) return tab;
+          const truncated = tab.history.slice(0, tab.historyIndex + 1);
+          const updatedHistory = [...truncated, nextEntry];
+          return {
+            ...tab,
+            history: updatedHistory,
+            historyIndex: updatedHistory.length - 1,
+            renderedSrc: proxiedSrc,
+            reloadKey: tab.reloadKey + 1,
+            loading: true,
+            initiatedByShell: true,
           };
+        }),
+      );
 
-    setTabs((prev) =>
-      prev.map((tab) => {
-        if (tab.id !== tabId) return tab;
-        const truncated = tab.history.slice(0, tab.historyIndex + 1);
-        const updatedHistory = [...truncated, nextEntry];
-        return {
-          ...tab,
-          history: updatedHistory,
-          historyIndex: updatedHistory.length - 1,
-          renderedSrc: proxiedSrc,
-          reloadKey: tab.reloadKey + 1,
-          loading: true,
-        };
-      }),
-    );
+      if (tabId === activeTab.id) {
+        setOmniboxInput(resolution.url);
+      }
+    },
+    [activeTab.id, quotaExhausted, sessionExpired, sessionGrant],
+  );
 
-    if (tabId === activeTab.id) {
-      setOmniboxInput(resolution.url);
+  const openUrlInNewProxyTab = useCallback(
+    (
+      sourceTabId: string,
+      resolution: OmniboxResolution,
+      activate: boolean,
+      fallbackCurrentTab: boolean,
+    ) => {
+      if (!sessionGrant) {
+        setBrowserNotice("Start a free-tier browse session before opening pages.");
+        return;
+      }
+      if (sessionExpired) {
+        setBrowserNotice(
+          "Your 10-minute demo session expired. Renew your session to continue browsing.",
+        );
+        return;
+      }
+      if (quotaExhausted) {
+        setBrowserNotice(
+          "Your 24-hour free-tier quota is exhausted. Wait for the window reset to browse again.",
+        );
+        return;
+      }
+
+      if (!isAdminUnlimited && tabs.length >= maxTabs) {
+        if (fallbackCurrentTab) {
+          navigateTab(sourceTabId, resolution);
+        } else {
+          setBrowserNotice(
+            `All ${maxTabs} free-tier tabs are open. Close a tab to open another link in a new tab.`,
+          );
+        }
+        return;
+      }
+
+      const newId = `tab-${nextTabSeqRef.current++}`;
+      const proxiedSrc = buildProxiedTabUrl(sessionGrant.proxyBase, resolution.url);
+      const nextEntry = resolutionToHistoryEntry(resolution);
+      const newTab: BrowserTab = {
+        id: newId,
+        history: [{ kind: "home", url: "", label: "New Tab" }, nextEntry],
+        historyIndex: 1,
+        renderedSrc: proxiedSrc,
+        reloadKey: 1,
+        loading: true,
+        initiatedByShell: true,
+      };
+
+      setBrowserNotice("");
+      setTabs((prev) => {
+        if (!isAdminUnlimited && prev.length >= maxTabs) return prev;
+        const sourceIdx = prev.findIndex((t) => t.id === sourceTabId);
+        if (sourceIdx === -1) return [...prev, newTab];
+        const next = [...prev];
+        next.splice(sourceIdx + 1, 0, newTab);
+        return next;
+      });
+
+      if (activate) {
+        setActiveTabId(newId);
+        setOmniboxInput(resolution.url);
+        setHomeQuery("");
+      }
+    },
+    [
+      isAdminUnlimited,
+      maxTabs,
+      navigateTab,
+      quotaExhausted,
+      sessionExpired,
+      sessionGrant,
+      tabs.length,
+    ],
+  );
+
+  useEffect(() => {
+    const cleanOrigin = origin.replace(/\/$/, "");
+    if (!cleanOrigin) return;
+
+    function onMessage(event: MessageEvent) {
+      if (event.origin !== cleanOrigin) return;
+      const msg = parseDemoBridgeMessage(event.data);
+      if (!msg) return;
+
+      let sourceTabId: string | null = null;
+      for (const [tabId, iframe] of iframeRefs.current.entries()) {
+        if (iframe.contentWindow && iframe.contentWindow === event.source) {
+          sourceTabId = tabId;
+          break;
+        }
+      }
+      if (!sourceTabId) return;
+
+      if (msg.type === "wormhole:open-tab") {
+        const resolution = resolveNavigatedUrl(msg.url, msg.title);
+        if (!resolution) return;
+        openUrlInNewProxyTab(
+          sourceTabId,
+          resolution,
+          msg.activate,
+          msg.fallbackCurrentTab,
+        );
+        return;
+      }
+
+      if (msg.type === "wormhole:loading") {
+        setTabs((prev) =>
+          prev.map((tab) =>
+            tab.id === sourceTabId
+              ? { ...tab, loading: true, initiatedByShell: false }
+              : tab,
+          ),
+        );
+        return;
+      }
+
+      if (msg.type === "wormhole:navigated") {
+        const resolution = resolveNavigatedUrl(msg.url, msg.title);
+        if (!resolution) return;
+        const nextEntry = resolutionToHistoryEntry(resolution);
+
+        setTabs((prev) =>
+          prev.map((tab) => {
+            if (tab.id !== sourceTabId) return tab;
+            const current = currentTabEntry(tab);
+            if (current.kind !== "home" && current.url === nextEntry.url) {
+              const updatedLabel = msg.title ? nextEntry.label : current.label;
+              if (updatedLabel === current.label && !tab.loading && !tab.initiatedByShell) {
+                return tab;
+              }
+              const updatedHistory = tab.history.map((item, index) =>
+                index === tab.historyIndex && item.kind !== "home"
+                  ? { ...item, label: updatedLabel }
+                  : item,
+              );
+              return {
+                ...tab,
+                history: updatedHistory,
+                loading: false,
+                initiatedByShell: false,
+              };
+            }
+            if (tab.initiatedByShell && current.kind !== "home") {
+              const updatedHistory = tab.history.map((item, index) =>
+                index === tab.historyIndex ? nextEntry : item,
+              );
+              return {
+                ...tab,
+                history: updatedHistory,
+                loading: false,
+                initiatedByShell: false,
+              };
+            }
+            const truncated = tab.history.slice(0, tab.historyIndex + 1);
+            const updatedHistory = [...truncated, nextEntry];
+            return {
+              ...tab,
+              history: updatedHistory,
+              historyIndex: updatedHistory.length - 1,
+              loading: false,
+              initiatedByShell: false,
+            };
+          }),
+        );
+
+        if (sourceTabId === activeTab.id) {
+          setOmniboxInput(nextEntry.url);
+        }
+        void refreshStatus();
+      }
     }
-  }
+
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [activeTab.id, openUrlInNewProxyTab, origin, refreshStatus]);
 
   function onSelectTab(tabId: string) {
     const target = tabs.find((tab) => tab.id === tabId);
@@ -528,6 +716,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                 historyIndex: targetIdx,
                 renderedSrc: null,
                 loading: false,
+                initiatedByShell: false,
               }
             : tab,
         ),
@@ -558,6 +747,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
               renderedSrc: proxiedSrc,
               reloadKey: tab.reloadKey + 1,
               loading: true,
+              initiatedByShell: true,
             }
           : tab,
       ),
@@ -581,6 +771,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                 historyIndex: targetIdx,
                 renderedSrc: null,
                 loading: false,
+                initiatedByShell: false,
               }
             : tab,
         ),
@@ -611,6 +802,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
               renderedSrc: proxiedSrc,
               reloadKey: tab.reloadKey + 1,
               loading: true,
+              initiatedByShell: true,
             }
           : tab,
       ),
@@ -642,6 +834,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
               renderedSrc: proxiedSrc,
               reloadKey: tab.reloadKey + 1,
               loading: true,
+              initiatedByShell: true,
             }
           : tab,
       ),
@@ -665,6 +858,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
           historyIndex: updatedHistory.length - 1,
           renderedSrc: null,
           loading: false,
+          initiatedByShell: false,
         };
       }),
     );
@@ -694,7 +888,9 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
 
   function handleTabLoad(tabId: string) {
     setTabs((prev) =>
-      prev.map((tab) => (tab.id === tabId ? { ...tab, loading: false } : tab)),
+      prev.map((tab) =>
+        tab.id === tabId ? { ...tab, loading: false, initiatedByShell: false } : tab,
+      ),
     );
     void refreshStatus();
   }
@@ -1126,6 +1322,15 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                             aria-controls={`demo-panel-${tab.id}`}
                             className="browser-tab-btn"
                             onClick={() => onSelectTab(tab.id)}
+                            onMouseDown={(event) => {
+                              if (event.button === 1) event.preventDefault();
+                            }}
+                            onAuxClick={(event) => {
+                              if (event.button === 1) {
+                                event.preventDefault();
+                                onCloseTab(tab.id);
+                              }
+                            }}
                             title={entry.label}
                           >
                             <span
@@ -1297,9 +1502,14 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                       >
                         {entry.kind !== "home" && tab.renderedSrc ? (
                           <iframe
+                            ref={(el) => {
+                              if (el) iframeRefs.current.set(tab.id, el);
+                              else iframeRefs.current.delete(tab.id);
+                            }}
                             key={`${tab.id}-${tab.reloadKey}`}
                             title={entry.label}
                             src={tab.renderedSrc}
+                            sandbox="allow-same-origin allow-scripts allow-forms"
                             onLoad={() => handleTabLoad(tab.id)}
                           />
                         ) : (

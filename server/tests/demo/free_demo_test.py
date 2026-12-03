@@ -381,10 +381,61 @@ def test_oauth_builtin_and_logout(binary, token_port, lines):
                 "unexpected proxyBase %r" % minted["session"]["proxyBase"],
             )
 
-            # 4. Built-in fixture works via free-demo token
+            # 4. Built-in fixture works via free-demo token and includes the demo navigation bridge
             f_status, _, f_body = http_exchange(host, port, "GET", "/p/%s/https://fixture.local/page" % free_token)
             expect(f_status == 200 and b"fixture-ok" in f_body, "free-demo builtin failed %s" % f_status)
             expect(("/p/%s/https://fixture.local/next" % free_token).encode("utf-8") in f_body, "builtin link not rewritten")
+            expect(b'data-wormhole-bridge="1"' in f_body, "free-demo HTML missing navigation bridge")
+            expect(b"wormhole:open-tab" in f_body and b"auxclick" in f_body, "bridge missing middle-click/new-tab handler")
+            expect(dashboard_origin.encode("utf-8") in f_body, "bridge missing dashboard targetOrigin")
+
+            # Anonymous --demo builtin fixture does NOT inject the free-demo bridge
+            anon_fix_status, _, anon_fix_body = http_exchange(host, port, "GET", "/p/demo/https://fixture.local/page")
+            expect(anon_fix_status == 200 and b"fixture-ok" in anon_fix_body, "anon builtin failed %s" % anon_fix_status)
+            expect(b'data-wormhole-bridge="1"' not in anon_fix_body, "anon --demo should not inject free-demo bridge")
+
+            # Google /url click redirects are unwrapped into proxied 302 redirects (with SSRF guard enforced)
+            g_ok_path = "/p/%s/https://www.google.com/url?q=http%%3A%%2F%%2F93.184.216.34%%2Fwiki%%2FC++&sa=U&ved=1" % free_token
+            g_status, g_headers, _ = http_exchange(host, port, "GET", g_ok_path)
+            expect(
+                g_status == 302
+                and header_values(g_headers, "Location")
+                == ["http://%s:%d/p/%s/http://93.184.216.34/wiki/C++" % (host, port, free_token)],
+                "google /url q unwrap failed: %s %r" % (g_status, header_values(g_headers, "Location")),
+            )
+
+            g_url_path = "/p/%s/https://www.google.co.uk/url?q=&rct=j&url=https%%3A%%2F%%2F93.184.216.34%%2Fpage%%3Fa%%3D1" % free_token
+            g2_status, g2_headers, _ = http_exchange(host, port, "GET", g_url_path)
+            expect(
+                g2_status == 302
+                and header_values(g2_headers, "Location")
+                == ["http://%s:%d/p/%s/https://93.184.216.34/page?a=1" % (host, port, free_token)],
+                "google /url url= unwrap failed: %s %r" % (g2_status, header_values(g2_headers, "Location")),
+            )
+
+            g_ssrf_path = "/p/%s/https://www.google.com/url?q=http%%3A%%2F%%2F127.0.0.1%%2Fsecret&sa=U" % free_token
+            g_ssrf_status, _, g_ssrf_body = http_exchange(host, port, "GET", g_ssrf_path)
+            expect(
+                g_ssrf_status == 403 and b"address refused" in g_ssrf_body,
+                "google /url SSRF bypass not blocked: %s %r" % (g_ssrf_status, g_ssrf_body),
+            )
+
+            # DuckDuckGo /l/?uddg=... click redirects are also unwrapped (with SSRF guard enforced)
+            ddg_ok_path = "/p/%s/https://duckduckgo.com/l/?uddg=https%%3A%%2F%%2F93.184.216.34%%2Fdoc&rut=abc" % free_token
+            ddg_status, ddg_headers, _ = http_exchange(host, port, "GET", ddg_ok_path)
+            expect(
+                ddg_status == 302
+                and header_values(ddg_headers, "Location")
+                == ["http://%s:%d/p/%s/https://93.184.216.34/doc" % (host, port, free_token)],
+                "ddg /l/ uddg unwrap failed: %s %r" % (ddg_status, header_values(ddg_headers, "Location")),
+            )
+
+            ddg_ssrf_path = "/p/%s/https://duckduckgo.com/l/?uddg=http%%3A%%2F%%2F127.0.0.1%%2Fsecret" % free_token
+            ddg_ssrf_status, _, ddg_ssrf_body = http_exchange(host, port, "GET", ddg_ssrf_path)
+            expect(
+                ddg_ssrf_status == 403 and b"address refused" in ddg_ssrf_body,
+                "ddg /l/ SSRF bypass not blocked: %s %r" % (ddg_ssrf_status, ddg_ssrf_body),
+            )
 
             st2_status, _, st2_body = http_exchange(
                 host, port, "GET", "/dashboard/demo/status", headers={"Cookie": "wh_dashboard=" + dash_cookie}
@@ -452,15 +503,18 @@ def test_proxy_policies_and_rewriting(binary, token_port, fixture_port, lines):
             token = minted["session"]["token"]
 
             # 3. Chunked HTML and CSS rewriting + HEAD support
-            ch_status, _, ch_body = http_exchange(host, port, "GET", "/p/%s/http://fixture.test/chunked" % token)
+            ch_status, _, ch_body = http_exchange(host, port, "GET", "/p/%s/http://fixture.test/chunked?x=</script>" % token)
             expect(ch_status == 200, "chunked html status %s %r" % (ch_status, ch_body))
             expect(("/p/%s/http://fixture.test/next" % token).encode("utf-8") in ch_body, "href not rewritten in chunked html")
             expect(("/p/%s/http://fixture.test/submit" % token).encode("utf-8") in ch_body, "form action not rewritten in chunked html")
             expect(b'const keep="/unchanged"' in ch_body, "script text was modified")
+            expect(b'data-wormhole-bridge="1"' in ch_body, "chunked HTML missing navigation bridge")
+            expect(b"\\u003c/script\\u003e" in ch_body, "bridge did not escape </script> in document_url")
 
             css_status, _, css_body = http_exchange(host, port, "GET", "/p/%s/http://fixture.test/style.css" % token)
             expect(css_status == 200, "css status %s" % css_status)
             expect(("/p/%s/http://fixture.test/bg.png" % token).encode("utf-8") in css_body, "css url() not rewritten")
+            expect(b"data-wormhole-bridge" not in css_body, "bridge injected into CSS")
 
             head_status, _, head_body = http_exchange(host, port, "HEAD", "/p/%s/http://fixture.test/chunked" % token)
             expect(head_status == 200 and head_body == b"", "HEAD status %s" % head_status)

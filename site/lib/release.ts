@@ -20,8 +20,8 @@ export type Release = {
 export const releases: readonly Release[] = [
   {
     version: "0.4.0",
-    date: "2026-12-02",
-    displayDate: "2 December 2026",
+    date: "2026-12-03",
+    displayDate: "3 December 2026",
     summary:
       "Core v1 embedder API and controls: POST /v1/users, POST /v1/sessions, hashed embedder API secret rotation, admin embedder-balance editing, per-session in-flight metering, live iframe browse shell, and TypeScript <WormholeFrame> support.",
     notes: [
@@ -44,6 +44,20 @@ export const releases: readonly Release[] = [
         id: "per-session-inflight-and-live-frame",
         title: "Per-session in-flight metering, live iframe browse shell, and TypeScript <WormholeFrame>",
         body: "In-flight concurrency caps are now tracked per browse session instead of globally across unrelated sessions. The iframe shell supports both the built-in fixture demo and live address-bar navigation for minted session tokens, paired with TypeScript declarations and <WormholeFrame> TSX support.",
+      },
+    ],
+  },
+  {
+    version: "0.3.1",
+    date: "2026-12-03",
+    displayDate: "3 December 2026",
+    summary:
+      "Fixed search result links leaving the proxy in the Free-Tier Browser Demo and routed middle-clicks and new-tab links into proxy tabs inside /demo.",
+    notes: [
+      {
+        id: "demo-stay-in-proxy-and-middle-click-tabs",
+        title: "Keep search results inside the proxy and open middle-clicks in proxy tabs",
+        body: "Unwrapped Google /url and DuckDuckGo /l/ click redirects on the C++ server (with full SSRF address-guard checks) and injected a lightweight navigation bridge into free-demo HTML responses paired with sandboxed tab iframes and origin-checked postMessage handling in /demo. Search results with target attributes, JS redirects, or click handlers now stay inside Wormhole, middle-clicking or Ctrl/Cmd-clicking links opens a new proxy tab inside /demo instead of a real browser tab, and in-frame navigations sync back to the omnibox, tab title, and Back/Forward history.",
       },
     ],
   },

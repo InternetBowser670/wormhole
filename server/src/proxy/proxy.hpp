@@ -54,6 +54,7 @@ struct FreeDemoLimits {
 
 struct Settings {
   std::string public_origin;
+  std::string dashboard_origin;
   std::vector<std::string> allow;
   std::string fixture_upstream;
   std::int64_t max_body = 256 * 1024;
