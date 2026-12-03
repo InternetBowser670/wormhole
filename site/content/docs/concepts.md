@@ -1,0 +1,81 @@
+---
+title: Metering, Cookies & Security
+description: How Wormhole v1 bills bytes, bounds concurrency, isolates cookies, rewrites HTML/CSS, and blocks SSRF attacks.
+eyebrow: Reference & Operations
+---
+
+Understanding how the C++ proxy enforces budgets, cookies, rewriting, and SSRF protection helps you size per-user limits and handle edge cases cleanly.
+
+## Byte metering & budgets
+
+Wormhole meters **two integers on the upstream exchange, before rewriting**:
+
+```text
+billed_bytes = upstream_request_body_bytes + upstream_response_body_bytes_received
+```
+
+- Request lines and HTTP headers are **excluded**, so longer rewritten proxy URLs never inflate byte usage.
+- After an upstream response finishes (including if it aborts past `--max-body`), Wormhole applies the total in **one atomic SQLite transaction**:
+  - Adds `billed_bytes` to the end user's `consumed` counter.
+  - Subtracts `billed_bytes` from the end user's `remaining` bytes (floored at `0`).
+  - Subtracts `billed_bytes` from the embedder's `balance` (floored at `0`).
+
+### Pre-fetch gate rules
+
+Before opening an upstream socket, the server evaluates:
+
+| Actor / State | Allowed to start fetch? |
+| --- | --- |
+| Saved admin account (`admins` table) | **Always allowed** (usage counters still record; SSRF guard still runs). |
+| End user `remaining <= 0` | **Refused (`403 byte limit`)** — even if the embedder has `unlimited` enabled. |
+| Embedder `balance <= 0` and `unlimited = false` | **Refused (`403 byte limit`)**. |
+| Embedder `unlimited = true` and user `remaining > 0` | **Allowed** (embedder balance check skipped). |
+
+## Per-session in-flight cap & body cap
+
+Because actual response size is known only as bytes stream in from upstream, several concurrent requests that pass the pre-fetch check can finish past zero and floor the stored balance at `0`.
+
+Two caps bound that overshoot:
+
+1. **Per-session in-flight cap** (`--inflight`, default `16` concurrent upstream fetches per browse token): tracked per `token_hash` in `meter::PerSessionInflight`. Excess concurrent requests for that session receive `503 busy` without blocking unrelated sessions.
+2. **Per-response body cap** (`--max-body`, default `256 KiB` in `--demo`, configurable on self-hosted instances): if an upstream response exceeds the cap (whether `Content-Length` or `Transfer-Encoding: chunked`), Wormhole closes the upstream socket, bills the bytes already read, and returns `502` (`413` on free-tier demo sessions).
+
+## Per-user, per-site cookie jar
+
+- Cookies are stored server-side keyed by `(end_user_id, target_host)` — **not** by browse token — so a visitor stays logged in across 1-hour session renewals as long as your backend reuses their `usr_...` ID.
+- Upstream `Set-Cookie` headers are parsed into the jar and **stripped** from responses sent to the iframe. The visitor's browser never receives target-site cookies.
+- When attaching cookies to an upstream fetch, Wormhole honors `Domain`, `Path`, `Expires`, `Max-Age`, and `Secure` (`Secure` cookies attach only to `https://` targets) and prunes expired entries on read.
+- Incoming browser `Cookie`, `Authorization`, and Wormhole dashboard cookies are **never** forwarded to upstream targets.
+
+## HTML & CSS rewriter
+
+Wormhole uses its own C++20 HTML and CSS rewriter (`server/src/rewriter/`, no AGPL third-party proxy code).
+
+### Rewritten content types
+
+- `text/html`
+- `application/xhtml+xml`
+- `text/css`
+
+Missing charsets default to UTF-8. If charset decoding fails, raw bytes pass through unchanged and are still billed. All other content types (images, fonts, JSON, etc.) pass through without rewriting.
+
+### HTML & CSS rules
+
+- **HTML attributes rewritten:** `href`, `src`, `action`, `poster`, `cite`, `data`, `formaction`, `background`, and URL-bearing attributes on `link`, `img`, `script`, `source`, `video`, `audio`, `iframe`, `embed`, `object`, `form`, `area`, `base`, and `meta`.
+- **`srcset`:** parsed into comma-separated candidates; each URL is rewritten while width/density descriptors stay intact.
+- **`<base href>` & `<meta http-equiv="refresh">`:** rewritten to proxy URLs so relative links and meta redirects stay inside the session.
+- **CSS & `<style>` blocks:** rewrites `url(...)` tokens (quoted or unquoted) and `@import` strings.
+- **Redirects (`3xx`):** Wormhole re-runs the SSRF address guard on the resolved `Location` target, rewrites `Location` to `/p/<token>/<absolute-target>`, and returns the `3xx` to the iframe rather than following hops silently inside the server.
+- **Left unchanged:** `data:`, `blob:`, `javascript:`, `mailto:`, fragment-only `#id` links, and **all `<script>` source code / inline event handlers**.
+
+## SSRF address guard
+
+Every upstream dial — and every `3xx` redirect `Location` before it is returned to the iframe — runs through `server/src/guard/`:
+
+- Only `http://` and `https://` schemes are accepted.
+- Hostnames are resolved and **every returned IP address** is checked (and literal IPs are checked directly).
+- Blocked ranges include:
+  - IPv4: `127.0.0.0/8` (loopback), `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16` (RFC 1918 private), `169.254.0.0/16` (link-local / cloud metadata), `0.0.0.0/8` (unspecified).
+  - IPv6: `::1`, `fc00::/7`, `fe80::/10`, `::`.
+- Blocked targets fail closed with `403 address refused` without opening a socket.
+- Upstream `https://` fetches use OpenSSL TLS with SNI and full peer/hostname certificate verification against the host OS trust store.

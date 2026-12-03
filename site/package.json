@@ -9,11 +9,20 @@
     "lint": "eslint"
   },
   "dependencies": {
+    "@shikijs/rehype": "^4.6.0",
     "@ui-sdk/core": "^0.1.0-beta.23",
     "@ui-sdk/react": "^0.1.0-beta.23",
+    "gray-matter": "^4.0.3",
     "next": "16.4.6",
     "react": "19.3.0",
-    "react-dom": "19.3.0"
+    "react-dom": "19.3.0",
+    "rehype-slug": "^6.0.0",
+    "rehype-stringify": "^10.0.1",
+    "remark-gfm": "^4.0.1",
+    "remark-parse": "^11.0.0",
+    "remark-rehype": "^11.1.2",
+    "shiki": "^4.6.0",
+    "unified": "^11.0.5"
   },
   "devDependencies": {
     "@types/node": "^20",

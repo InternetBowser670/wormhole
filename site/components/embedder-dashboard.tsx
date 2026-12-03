@@ -421,6 +421,17 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                   {snippetCopyStatus}
                 </p>
               ) : null}
+              <div className="actions">
+                <Link className="button" href="/docs/quickstart">
+                  Early-adopter setup guide
+                </Link>
+                <Link className="button" href="/docs/examples">
+                  Code examples
+                </Link>
+                <Link className="button" href="/docs/agent-prompts">
+                  AI agent prompts
+                </Link>
+              </div>
             </section>
 
             <section
