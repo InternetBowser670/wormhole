@@ -1,0 +1,18 @@
+# Wormhole load balancer (Caddy). Replace your.host and the backend addresses.
+#
+# Every backend must pass GET /status (200). A backend that received SIGTERM answers 503
+# and is pulled from the pool while it finishes in-flight fetches (see --drain-seconds).
+#
+# lb_policy first = active/standby: the first healthy backend takes all traffic. Use this
+# while each host still has a private SQLite ledger. Once the shared store ships, switch to
+# `lb_policy round_robin` (or `header X-Wormhole-Session` / `uri_hash` for session affinity).
+your.host {
+	reverse_proxy 10.0.0.10:8080 10.0.0.11:8080 {
+		lb_policy first
+		lb_try_duration 3s
+		health_uri /status
+		health_interval 5s
+		health_timeout 2s
+		health_status 200
+	}
+}

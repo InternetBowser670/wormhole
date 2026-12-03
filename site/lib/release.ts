@@ -14,6 +14,25 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "1.1.0",
+    date: "2026-12-03",
+    displayDate: "3 December 2026",
+    summary:
+      "Wormhole v1.1.0 starts the load-balancing milestone: /status now reports draining, the server shuts down gracefully, and reference Caddy and Oracle Always Free load balancer configs ship.",
+    notes: [
+      {
+        id: "v1-1-graceful-drain",
+        title: "Graceful drain on SIGTERM",
+        body: "On SIGTERM or SIGINT, GET and HEAD /status return 503 with a draining body so a load balancer pulls the instance, while in-flight requests finish. The process exits when idle or after --drain-seconds (default 10).",
+      },
+      {
+        id: "v1-1-lb-configs",
+        title: "Reference load balancer configs",
+        body: "scripts/lb/Caddyfile and scripts/lb/oci-lb.sh front multiple backends with /status health checks. Backends run active/standby until shared multi-host storage and --trust-proxy ship.",
+      },
+    ],
+  },
+  {
     version: "1.0.0",
     date: "2026-12-03",
     displayDate: "3 December 2026",

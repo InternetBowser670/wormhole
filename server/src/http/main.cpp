@@ -365,6 +365,8 @@ bool is_would_block() {
   const int err = WSAGetLastError();
   return err == WSAEWOULDBLOCK;
 }
+bool shutting_down() { return false; }
+int g_drain_seconds = 10;
 #else
 using Socket = int;
 constexpr Socket k_bad = -1;
@@ -389,6 +391,9 @@ void handle_stop_signal(int) {
     }
   }
 }
+// True once SIGTERM/SIGINT arrived: /status reports draining so a load balancer stops sending new work.
+bool shutting_down() { return g_stop != 0; }
+int g_drain_seconds = 10;
 #endif
 
 void set_tcp_nodelay(Socket socket) {
@@ -438,6 +443,7 @@ struct Options {
   std::vector<Seed> sessions;
   std::int64_t max_body = 2 * 1024 * 1024;
   int inflight = 16;
+  int drain_seconds = 10;
   bool demo = false;
   bool max_body_set = false;
   bool inflight_set = false;
@@ -467,6 +473,7 @@ void usage() {
       << "  --fixture-upstream URL  dial this http origin instead of an allowlisted target\n"
       << "  --max-body BYTES\n"
       << "  --inflight N\n"
+      << "  --drain-seconds N       on SIGTERM, /status returns 503 and the process waits up to N s (default 10) for in-flight requests\n"
       << "  --free-demo-bytes BYTES           default 5242880 (5 MiB / 24h)\n"
       << "  --free-demo-requests N            default 60 / 24h\n"
       << "  --free-demo-rpm N                 default 15 / min\n"
@@ -558,6 +565,10 @@ Options parse_args(int argc, char** argv) {
     } else if (arg == "--max-body") {
       if (!parse_i64(need(arg), options.max_body)) fail("--max-body must be a non-negative integer");
       options.max_body_set = true;
+    } else if (arg == "--drain-seconds") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value) || value > 3600) fail("--drain-seconds must be 0..3600");
+      options.drain_seconds = static_cast<int>(value);
     } else if (arg == "--inflight") {
       std::int64_t value = 0;
       if (!parse_i64(need(arg), value) || value > 1000000) fail("--inflight must be a non-negative integer");
@@ -947,6 +958,7 @@ struct ServerResources {
   StaticCache& static_cache;
   AuthContext* auth = nullptr;
   std::string status_body;
+  std::string status_draining_body;
   std::string backend_js_body;
 };
 
@@ -974,6 +986,9 @@ std::optional<HttpResponse> try_fast_path(const Incoming& incoming, const Server
     extra.reserve(2);
     extra.emplace_back("Cache-Control", "no-store");
     extra.emplace_back("Access-Control-Allow-Origin", "*");
+    if (shutting_down()) {
+      return make_simple_response(503, "application/json; charset=utf-8", std::move(extra), res.status_draining_body, head);
+    }
     return make_simple_response(200, "application/json; charset=utf-8", std::move(extra), res.status_body, head);
   }
   if (path == "/backend.js") {
@@ -1104,6 +1119,9 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
     proxy::Headers extra;
     extra.emplace_back("Cache-Control", "no-store");
     extra.emplace_back("Access-Control-Allow-Origin", "*");
+    if (shutting_down()) {
+      return make_simple_response(503, "application/json; charset=utf-8", std::move(extra), res.status_draining_body, head);
+    }
     return make_simple_response(200, "application/json; charset=utf-8", std::move(extra), res.status_body, head);
   }
   if (path == "/backend.js") {
@@ -1377,8 +1395,29 @@ class Reactor {
     }
 #else
     std::vector<epoll_event> events(256);
-    while (!g_stop) {
-      const int n = epoll_wait(epoll_fd_, events.data(), static_cast<int>(events.size()), 500);
+    bool draining = false;
+    std::chrono::steady_clock::time_point drain_deadline{};
+    while (true) {
+      if (g_stop && !draining) {
+        // Graceful shutdown: /status answers 503 so the load balancer pulls this host, while the listener stays up
+        // until in-flight requests finish (or --drain-seconds elapses).
+        draining = true;
+        drain_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(g_drain_seconds);
+      }
+      if (draining) {
+        std::vector<Socket> idle;
+        bool busy = false;
+        for (const auto& [fd, conn] : conns_) {
+          if (conn->state == Connection::State::Reading && conn->read_buf.empty() && conn->requests_handled > 0) {
+            idle.push_back(fd);
+          } else {
+            busy = true;
+          }
+        }
+        for (const Socket fd : idle) close_connection(fd);
+        if (!busy || std::chrono::steady_clock::now() >= drain_deadline) break;
+      }
+      const int n = epoll_wait(epoll_fd_, events.data(), static_cast<int>(events.size()), draining ? 100 : 500);
       if (n < 0) {
         if (errno == EINTR) continue;
         break;
@@ -1880,6 +1919,7 @@ int run(int argc, char** argv) {
         static_cache,
         &auth_context,
         "{\"ok\":true,\"version\":" + js_quote(server_version()) + "}\n",
+        "{\"ok\":false,\"status\":\"draining\",\"version\":" + js_quote(server_version()) + "}\n",
         "export const backendOrigin = " + js_quote(options.public_origin) + ";\n",
     };
 
@@ -1888,6 +1928,7 @@ int run(int argc, char** argv) {
         std::max<std::size_t>(hw * 2, static_cast<std::size_t>(options.inflight) + 8);
     const std::size_t worker_count = std::clamp<std::size_t>(desired_workers, 16, 128);
 
+    g_drain_seconds = options.drain_seconds;
     Reactor reactor(bound.socket.socket, resources, worker_count, max_connections);
 
     std::cout << "listening " << bound.host << " " << bound.port << std::endl;

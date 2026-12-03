@@ -107,3 +107,9 @@ That wrapper locks `/var/lock/wormhole-deploy.lock`, fetches and resets `/opt/wo
 Required repository secrets: `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`, and `DEPLOY_KNOWN_HOSTS`.
 
 The Next site is already connected to this GitHub repository in Vercel. The project root directory is `site`, and the production branch is `main`. A push to `main` deploys that site. Actions does not deploy it again. The C++ process stays on the Linux host, updated by the `deploy` job above.
+
+## Load balancing
+
+Run the same build on each host and put a load balancer in front, probing `GET /status` (200 = ready). On `SIGTERM` the process answers `503` on `/status`, keeps serving in-flight requests, and exits when idle or after `--drain-seconds` (default 10). For systemd, set `TimeoutStopSec` above `--drain-seconds`.
+
+Reference configs: `scripts/lb/Caddyfile` (Caddy `reverse_proxy` with active health checks) and `scripts/lb/oci-lb.sh` (Oracle Cloud Always Free flexible load balancer, 10 Mbps). Each host still owns a private SQLite ledger, so run active/standby (`lb_policy first`, OCI `backup` backends) until the shared store ships. Open backend port 8080 to the load balancer subnet only.

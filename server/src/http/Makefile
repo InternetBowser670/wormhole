@@ -60,6 +60,7 @@ test: wormhole$(EXE)
 	$(PY) ../../tests/auth/auth_test.py wormhole$(EXE) $(AUTH_BIN)
 	$(PY) ../../tests/demo/free_demo_test.py wormhole$(EXE) $(AUTH_BIN)
 	$(PY) ../../tests/v1/v1_api_test.py wormhole$(EXE)
+	$(PY) ../../tests/lb/drain_test.py wormhole$(EXE)
 
 clean:
 ifeq ($(OS),Windows_NT)

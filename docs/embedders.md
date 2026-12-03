@@ -254,7 +254,7 @@ Be aware of these v1 boundaries before deploying to visitors:
 
 ### Upcoming pre-v2 / 1.x milestones
 
-1. **v1 load balancing and shared state:** `/status` graceful drain (`503` on `SIGTERM`/`SIGINT`), trusted forwarded headers (`--trust-proxy`), and shared session/cookie/ledger storage (SQLite WAL for single-host multi-process deploys and a hosted transactional database for multi-host deploys behind Caddy, Nginx, HAProxy, or a cloud LB).
+1. **v1 load balancing and shared state:** `/status` graceful drain (`503` on `SIGTERM`/`SIGINT`, shipped in 1.1.0), remaining: trusted forwarded headers (`--trust-proxy`), and shared session/cookie/ledger storage (SQLite WAL for single-host multi-process deploys and a hosted transactional database for multi-host deploys behind Caddy, Nginx, HAProxy, or a cloud LB).
 2. **Custom-domain serving:** Zero-code proxy serving on your own domain via either a declarative same-domain path rewrite (`embedder.com/<prefix>/...` with neutral prefixes and encoded target segments) or a verified CNAME subdomain behind a shared-IP edge / Caddy on-demand TLS.
 3. **Egress IP rotation:** Configurable IPv4/IPv6 outbound source-address pools with per-session or per-request rotation in the C++ dialer.
 
