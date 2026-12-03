@@ -22,6 +22,8 @@ const adminMessage =
   "Admin access is saved on the Wormhole server. This preview does not write the ledger.";
 const bytesMessage =
   "Remaining bytes are saved on the Wormhole server. This preview does not write the ledger.";
+const balanceMessage =
+  "Embedder balances are saved on the Wormhole server. This preview does not write the ledger.";
 
 const numberFormat = new Intl.NumberFormat("en-US");
 
@@ -60,6 +62,8 @@ function FixtureRowButton({
 
 function FixtureEmbedderRow({ row, index }: { row: FixtureEmbedder; index: number }) {
   const rowId = `embedder-row-${index}`;
+  const balanceInputId = `embedder-balance-${index}`;
+  const balanceLabelId = `embedder-balance-label-${index}`;
   return (
     <tr>
       <th id={rowId} scope="row">
@@ -68,6 +72,21 @@ function FixtureEmbedderRow({ row, index }: { row: FixtureEmbedder; index: numbe
       <td>{row.email}</td>
       <td>
         <code>{row.subject}</code>
+      </td>
+      <td>
+        {row.hasSecret ? (
+          row.secretPrefix ? (
+            <code>{row.secretPrefix}…</code>
+          ) : (
+            <span className="status-chip" data-tone="ok">
+              Configured
+            </span>
+          )
+        ) : (
+          <span className="status-chip" data-tone="muted">
+            None
+          </span>
+        )}
       </td>
       <td>
         <div className="cell-stack">
@@ -104,7 +123,43 @@ function FixtureEmbedderRow({ row, index }: { row: FixtureEmbedder; index: numbe
           {onOff(row.unlimited)}
         </span>
       </td>
-      <td className="nums align-end">{numberFormat.format(row.balance)} B</td>
+      <td>
+        <LedgerForm
+          className="cell-form inline-bytes"
+          labelledBy={rowId}
+          message={balanceMessage}
+        >
+          <label
+            id={balanceLabelId}
+            htmlFor={balanceInputId}
+            className="sr-only-desktop"
+          >
+            Balance (bytes)
+          </label>
+          <div className="inline-input-row">
+            <input
+              id={balanceInputId}
+              name="balance"
+              type="number"
+              min={0}
+              step={1}
+              inputMode="numeric"
+              required
+              defaultValue={row.balance}
+              aria-labelledby={`${balanceLabelId} ${rowId}`}
+            />
+            <input type="hidden" name="subject" value={row.subject} />
+            <button
+              className="button compact"
+              id={`save-balance-${index}`}
+              type="submit"
+              aria-labelledby={`save-balance-${index} ${rowId}`}
+            >
+              Save
+            </button>
+          </div>
+        </LedgerForm>
+      </td>
       <td>
         <LedgerForm className="cell-form" labelledBy={rowId} message={unlimitedMessage}>
           <input type="hidden" name="subject" value={row.subject} />
@@ -257,11 +312,10 @@ function FixtureAdminPreview() {
                   <th scope="col">Name</th>
                   <th scope="col">Email</th>
                   <th scope="col">Subject</th>
+                  <th scope="col">API secret</th>
                   <th scope="col">Admin</th>
                   <th scope="col">Unlimited</th>
-                  <th scope="col" className="align-end">
-                    Balance
-                  </th>
+                  <th scope="col">Balance</th>
                   <th scope="col">Access</th>
                 </tr>
               </thead>

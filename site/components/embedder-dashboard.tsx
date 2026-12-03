@@ -3,21 +3,53 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { GoogleSignIn } from "@/components/google-sign-in";
-import { RefreshIcon } from "@/components/icons";
+import { CopyIcon, RefreshIcon } from "@/components/icons";
 import {
   authErrorMessage,
   fetchDashboardSession,
   postDashboardAction,
+  rotateEmbedderSecret,
   type DashboardSessionPayload,
 } from "@/lib/dashboard";
 
 const numberFormat = new Intl.NumberFormat("en-US");
+
+function buildQuickStartSnippet(origin: string) {
+  const cleanOrigin = origin.replace(/\/$/, "");
+  return `// 1. Create an end user (server-side)
+const user = await fetch("${cleanOrigin}/v1/users", {
+  method: "POST",
+  headers: {
+    Authorization: "Bearer <secret>",
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({ remainingBytes: 1048576 }),
+}).then((r) => r.json());
+
+// 2. Mint a browse session (server-side)
+const session = await fetch("${cleanOrigin}/v1/sessions", {
+  method: "POST",
+  headers: {
+    Authorization: "Bearer <secret>",
+    "Content-Type": "application/json",
+  },
+  body: JSON.stringify({ userId: user.id }),
+}).then((r) => r.json());
+
+// 3. Render in React
+<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />`;
+}
 
 export function EmbedderDashboard({ origin }: { origin: string }) {
   const [session, setSession] = useState<DashboardSessionPayload | null>(null);
   const [loading, setLoading] = useState(Boolean(origin));
   const [refreshing, setRefreshing] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
+  const [rotatingSecret, setRotatingSecret] = useState(false);
+  const [revealedSecret, setRevealedSecret] = useState<string | null>(null);
+  const [secretError, setSecretError] = useState("");
+  const [copyStatus, setCopyStatus] = useState("");
+  const [snippetCopyStatus, setSnippetCopyStatus] = useState("");
   const [error, setError] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -87,7 +119,44 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
     }
     setError("");
     setAuthError(null);
+    setRevealedSecret(null);
+    setSecretError("");
+    setCopyStatus("");
     setSession(result.session);
+  }
+
+  async function onRotateSecret() {
+    if (!session || !session.signedIn || !origin) return;
+    setRotatingSecret(true);
+    setSecretError("");
+    setCopyStatus("");
+    const result = await rotateEmbedderSecret(origin, session.csrf);
+    setRotatingSecret(false);
+    if (!result.ok) {
+      setSecretError(result.error);
+      return;
+    }
+    setRevealedSecret(result.secret);
+    setSession(result.session);
+  }
+
+  async function onCopySecret() {
+    if (!revealedSecret) return;
+    try {
+      await navigator.clipboard.writeText(revealedSecret);
+      setCopyStatus("Copied to clipboard.");
+    } catch {
+      setCopyStatus("Clipboard access failed. Select the secret and copy it.");
+    }
+  }
+
+  async function onCopySnippet() {
+    try {
+      await navigator.clipboard.writeText(buildQuickStartSnippet(origin));
+      setSnippetCopyStatus("Snippet copied.");
+    } catch {
+      setSnippetCopyStatus("Clipboard access failed. Select the snippet and copy it.");
+    }
   }
 
   return (
@@ -237,6 +306,180 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                   {signingOut ? "Signing out…" : "Sign out"}
                 </button>
               </div>
+            </section>
+
+            <section
+              className="surface-card"
+              aria-labelledby="api-secret-heading"
+            >
+              <div className="card-head">
+                <h2 id="api-secret-heading">API secret</h2>
+                <span
+                  className="status-chip"
+                  data-tone={session.embedder.hasSecret ? "ok" : "muted"}
+                >
+                  {session.embedder.hasSecret ? "Configured" : "Not generated yet"}
+                </span>
+              </div>
+              <dl className="dash-fields">
+                <dt>Status</dt>
+                <dd>
+                  {session.embedder.hasSecret ? (
+                    <>
+                      Configured:{" "}
+                      <code>
+                        {session.embedder.secretPrefix
+                          ? `${session.embedder.secretPrefix}…`
+                          : "whk_…"}
+                      </code>
+                    </>
+                  ) : (
+                    "Not generated yet"
+                  )}
+                </dd>
+              </dl>
+              <p className="aside">
+                {session.embedder.hasSecret
+                  ? "Use this Bearer secret from your backend to call POST /v1/users and POST /v1/sessions. Rotating replaces your previous secret immediately."
+                  : "Generate a server-side Bearer secret to create end users via POST /v1/users and mint browse sessions via POST /v1/sessions."}
+              </p>
+              <div className="actions">
+                <button
+                  type="button"
+                  className="button primary"
+                  disabled={rotatingSecret}
+                  onClick={() => void onRotateSecret()}
+                >
+                  {rotatingSecret
+                    ? session.embedder.hasSecret
+                      ? "Rotating secret…"
+                      : "Generating secret…"
+                    : session.embedder.hasSecret
+                      ? "Rotate API secret"
+                      : "Generate API secret"}
+                </button>
+              </div>
+              {secretError ? (
+                <p className="row-status" role="alert">
+                  {secretError}
+                </p>
+              ) : null}
+
+              {revealedSecret ? (
+                <div
+                  className="secret-reveal-box"
+                  role="region"
+                  aria-labelledby="revealed-secret-heading"
+                >
+                  <div className="card-head">
+                    <h3 id="revealed-secret-heading">New API secret</h3>
+                    <span className="status-chip" data-tone="warn">
+                      Shown once
+                    </span>
+                  </div>
+                  <div className="secret-value-row">
+                    <code className="secret-value">{revealedSecret}</code>
+                    <button
+                      type="button"
+                      className="button compact"
+                      onClick={() => void onCopySecret()}
+                    >
+                      <CopyIcon />
+                      <span>Copy secret</span>
+                    </button>
+                  </div>
+                  <p className="aside">
+                    Stored hashed on the Wormhole server. Copy it now—it will not
+                    be shown again after you leave or reload this page.
+                  </p>
+                  {copyStatus ? (
+                    <p className="row-status" role="status">
+                      {copyStatus}
+                    </p>
+                  ) : null}
+                </div>
+              ) : null}
+
+              <div className="code-card dash-code-card">
+                <div className="code-card-head">
+                  <span className="code-card-label">Quick start · v1 API</span>
+                  <button
+                    type="button"
+                    className="button compact"
+                    onClick={() => void onCopySnippet()}
+                  >
+                    <CopyIcon />
+                    <span>Copy snippet</span>
+                  </button>
+                </div>
+                <pre className="code-card-pre">
+                  <code>{buildQuickStartSnippet(origin)}</code>
+                </pre>
+              </div>
+              {snippetCopyStatus ? (
+                <p className="row-status" role="status">
+                  {snippetCopyStatus}
+                </p>
+              ) : null}
+            </section>
+
+            <section
+              className="surface-card"
+              id="own-users"
+              aria-labelledby="own-users-heading"
+            >
+              <div className="card-head">
+                <h2 id="own-users-heading">End users</h2>
+                <span className="status-chip nums" data-tone="muted">
+                  {(session.ownUsers ?? []).length}{" "}
+                  {(session.ownUsers ?? []).length === 1 ? "user" : "users"}
+                </span>
+              </div>
+              {(session.ownUsers ?? []).length === 0 ? (
+                <p className="aside">
+                  No end users yet. Call <code>POST /v1/users</code> with your API
+                  secret to create an end user and set their starting byte budget.
+                </p>
+              ) : (
+                <div
+                  className="table-wrap"
+                  role="region"
+                  tabIndex={0}
+                  aria-labelledby="own-users-caption"
+                >
+                  <table>
+                    <caption id="own-users-caption">
+                      End users created under your embedder account
+                    </caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">User</th>
+                        <th scope="col" className="align-end">
+                          Consumed
+                        </th>
+                        <th scope="col" className="align-end">
+                          Remaining bytes
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(session.ownUsers ?? []).map((user) => (
+                        <tr key={user.id}>
+                          <th scope="row">
+                            <code>{user.id}</code>
+                          </th>
+                          <td className="nums align-end">
+                            {numberFormat.format(user.consumed)} B
+                          </td>
+                          <td className="nums align-end">
+                            {numberFormat.format(user.remaining)} B
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </section>
 
             <section
