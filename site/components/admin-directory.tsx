@@ -31,8 +31,15 @@ function EmbedderRow({
   const [adminBusy, setAdminBusy] = useState(false);
   const [unlimitedStatus, setUnlimitedStatus] = useState("");
   const [unlimitedBusy, setUnlimitedBusy] = useState(false);
+  const [balanceDraft, setBalanceDraft] = useState<string | null>(null);
+  const [balanceStatus, setBalanceStatus] = useState("");
+  const [balanceBusy, setBalanceBusy] = useState(false);
+
+  const effectiveBalance = balanceDraft ?? String(row.balance);
 
   const rowId = `embedder-row-${index}`;
+  const balanceInputId = `embedder-balance-${index}`;
+  const balanceLabelId = `embedder-balance-label-${index}`;
 
   async function onAdminToggle(value: "0" | "1") {
     setAdminBusy(true);
@@ -68,6 +75,25 @@ function EmbedderRow({
     onSessionUpdate(result.session);
   }
 
+  async function onBalanceSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBalanceBusy(true);
+    setBalanceStatus("Saving balance…");
+    const result = await postDashboardAction(origin, "/dashboard/balance", {
+      subject: row.subject,
+      balance: effectiveBalance.trim(),
+      csrf,
+    });
+    setBalanceBusy(false);
+    if (!result.ok) {
+      setBalanceStatus(result.error);
+      return;
+    }
+    setBalanceDraft(null);
+    setBalanceStatus("Balance saved.");
+    onSessionUpdate(result.session);
+  }
+
   return (
     <tr>
       <th id={rowId} scope="row">
@@ -76,6 +102,21 @@ function EmbedderRow({
       <td>{row.email || "—"}</td>
       <td>
         <code>{row.subject}</code>
+      </td>
+      <td>
+        {row.hasSecret ? (
+          row.secretPrefix ? (
+            <code>{row.secretPrefix}…</code>
+          ) : (
+            <span className="status-chip" data-tone="ok">
+              Configured
+            </span>
+          )
+        ) : (
+          <span className="status-chip" data-tone="muted">
+            None
+          </span>
+        )}
       </td>
       <td>
         <div className="cell-stack">
@@ -116,7 +157,47 @@ function EmbedderRow({
           {onOff(row.unlimited)}
         </span>
       </td>
-      <td className="nums align-end">{numberFormat.format(row.balance)} B</td>
+      <td>
+        <form
+          className="cell-form inline-bytes"
+          aria-labelledby={rowId}
+          onSubmit={onBalanceSubmit}
+        >
+          <label
+            id={balanceLabelId}
+            htmlFor={balanceInputId}
+            className="sr-only-desktop"
+          >
+            Balance (bytes)
+          </label>
+          <div className="inline-input-row">
+            <input
+              id={balanceInputId}
+              name="balance"
+              type="number"
+              min={0}
+              step={1}
+              inputMode="numeric"
+              required
+              value={effectiveBalance}
+              onChange={(event) => setBalanceDraft(event.target.value)}
+              aria-labelledby={`${balanceLabelId} ${rowId}`}
+            />
+            <button
+              className="button compact"
+              id={`save-balance-${index}`}
+              type="submit"
+              disabled={balanceBusy}
+              aria-labelledby={`save-balance-${index} ${rowId}`}
+            >
+              Save
+            </button>
+          </div>
+          <p className="row-status" aria-live="polite">
+            {balanceStatus}
+          </p>
+        </form>
+      </td>
       <td>
         <div className="cell-form" aria-labelledby={rowId}>
           <div className="row-actions">
@@ -404,11 +485,10 @@ export function AdminDirectory({
                   <th scope="col">Name</th>
                   <th scope="col">Email</th>
                   <th scope="col">Subject</th>
+                  <th scope="col">API secret</th>
                   <th scope="col">Admin</th>
                   <th scope="col">Unlimited</th>
-                  <th scope="col" className="align-end">
-                    Balance
-                  </th>
+                  <th scope="col">Balance</th>
                   <th scope="col">Access</th>
                 </tr>
               </thead>

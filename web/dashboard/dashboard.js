@@ -24,9 +24,11 @@
   }
 
   onSubmit("unlimited-grant", "grant-status", "Saving the unlimited access change.");
+  onSubmit("secret-rotate", "secret-status", "Generating a new API secret.");
   onDirectory("account-directory", function (form) {
     var action = form.getAttribute ? form.getAttribute("action") || "" : "";
     if (action.indexOf("/dashboard/admin") !== -1) return "Saving the admin change.";
+    if (action.indexOf("/dashboard/balance") !== -1) return "Saving the balance.";
     return "Saving the unlimited access change.";
   });
   onDirectory("user-directory", function () {

@@ -1621,6 +1621,45 @@
     font-size: 0.9rem;
   }
 
+  .secret-reveal-box {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.75rem;
+    inline-size: 100%;
+    padding: 1rem 1.15rem;
+    border: 1.5px solid color-mix(in oklab, var(--accent-fill) 45%, var(--line));
+    border-radius: var(--radius-control);
+    background: var(--accent-tint);
+  }
+
+  .secret-value-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.65rem;
+    inline-size: 100%;
+  }
+
+  .secret-value {
+    flex: 1 1 16rem;
+    min-inline-size: 0;
+    padding: 0.5rem 0.75rem;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-control);
+    background: var(--bg-raised);
+    color: var(--ink);
+    font-family: var(--font-mono);
+    font-size: 0.86rem;
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+
+  .dash-code-card {
+    inline-size: 100%;
+    margin-block-start: 0.35rem;
+  }
+
   /* Tables */
   .table-wrap {
     overflow: auto;
@@ -1736,16 +1775,22 @@
   #account-directory table {
     --label-2: "Email";
     --label-3: "Subject";
-    --label-4: "Admin";
-    --label-5: "Unlimited";
-    --label-6: "Balance";
-    --label-7: "Access";
+    --label-4: "API secret";
+    --label-5: "Admin";
+    --label-6: "Unlimited";
+    --label-7: "Balance";
+    --label-8: "Access";
   }
 
   #user-directory table {
     --label-2: "Embedder";
     --label-3: "Consumed";
     --label-4: "Remaining bytes";
+  }
+
+  #own-users table {
+    --label-2: "Consumed";
+    --label-3: "Remaining bytes";
   }
 
   /* Changelog Timeline */
@@ -2667,6 +2712,17 @@
     color: var(--muted);
   }
 
+  #account-directory td:nth-child(8)::before {
+    content: var(--label-8);
+    display: block;
+    margin-block-end: 0.35rem;
+    font-size: 0.76rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
   #user-directory td:nth-child(2)::before {
     content: var(--label-2);
     display: block;
@@ -2693,6 +2749,28 @@
     content: var(--label-4);
     display: block;
     margin-block-end: 0.35rem;
+    font-size: 0.76rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  #own-users td:nth-child(2)::before {
+    content: var(--label-2);
+    display: block;
+    margin-block-end: 0.15rem;
+    font-size: 0.76rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  #own-users td:nth-child(3)::before {
+    content: var(--label-3);
+    display: block;
+    margin-block-end: 0.15rem;
     font-size: 0.76rem;
     font-weight: 700;
     letter-spacing: 0.04em;
@@ -2882,6 +2960,7 @@ html[data-theme-vt="active"]::view-transition-new(root) {
   .viewport,
   .surface-card,
   .surface-panel,
+  .secret-reveal-box,
   .code-card,
   .table-wrap,
   .status-chip,

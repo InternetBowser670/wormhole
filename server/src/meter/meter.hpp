@@ -3,6 +3,10 @@
 #include "store/db.hpp"
 
 #include <atomic>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 
 namespace wormhole::meter {
 
@@ -21,6 +25,20 @@ class Inflight {
  private:
   int cap_;
   std::atomic<int> held_;
+};
+
+// Thread-safe per-session cap on upstream fetches held concurrently.
+class PerSessionInflight {
+ public:
+  explicit PerSessionInflight(int cap = 16);
+
+  bool try_acquire(std::string_view session_key);
+  void release(std::string_view session_key);
+
+ private:
+  int cap_;
+  std::mutex mu_;
+  std::unordered_map<std::string, int> held_;
 };
 
 }  // namespace wormhole::meter

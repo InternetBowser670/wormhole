@@ -36,6 +36,8 @@ HttpResponse handle_dashboard(AuthContext& auth, const Incoming& incoming, Stati
 HttpResponse handle_grant(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_user_remaining(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_admin(AuthContext& auth, const Incoming& incoming, bool head);
+HttpResponse handle_embedder_balance(AuthContext& auth, const Incoming& incoming, bool head);
+HttpResponse handle_embedder_secret(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_demo_status(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_demo_session(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse make_dashboard_error(const AuthContext& auth, const Incoming& incoming, int status,

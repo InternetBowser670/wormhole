@@ -17,6 +17,8 @@ export type EmbedderAccount = {
   admin: boolean;
   unlimited: boolean;
   balance: number;
+  hasSecret?: boolean;
+  secretPrefix?: string;
 };
 
 export type UserAccount = {
@@ -31,6 +33,7 @@ export type SignedInDashboardSession = {
   googleConfigured: boolean;
   csrf: string;
   embedder: EmbedderAccount;
+  ownUsers?: UserAccount[];
   admins?: string[];
   embedders?: EmbedderAccount[];
   users?: UserAccount[];
@@ -49,6 +52,15 @@ export type DashboardActionResult =
   | { ok: true; session: DashboardSessionPayload }
   | { ok: false; error: string };
 
+export type RotateSecretResult =
+  | {
+      ok: true;
+      secret: string;
+      secretPrefix: string;
+      session: SignedInDashboardSession;
+    }
+  | { ok: false; error: string };
+
 export type FixtureEmbedder = EmbedderAccount;
 export type FixtureUser = UserAccount;
 
@@ -59,6 +71,8 @@ export const fixtureOperator: FixtureEmbedder = {
   admin: true,
   unlimited: false,
   balance: 1048576,
+  hasSecret: true,
+  secretPrefix: "whk_f1a2b3c4",
 };
 
 export const fixtureEmbedders: readonly FixtureEmbedder[] = [
@@ -70,6 +84,8 @@ export const fixtureEmbedders: readonly FixtureEmbedder[] = [
     admin: false,
     unlimited: true,
     balance: 0,
+    hasSecret: false,
+    secretPrefix: "",
   },
 ];
 
@@ -124,6 +140,50 @@ export function authStartUrl(
   return `${clean}/auth/google`;
 }
 
+function parseEmbedderAccount(raw: unknown): EmbedderAccount | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const emb = raw as Record<string, unknown>;
+  if (
+    typeof emb.subject !== "string" ||
+    typeof emb.email !== "string" ||
+    typeof emb.name !== "string" ||
+    typeof emb.admin !== "boolean" ||
+    typeof emb.unlimited !== "boolean" ||
+    typeof emb.balance !== "number"
+  ) {
+    return null;
+  }
+  return {
+    subject: emb.subject,
+    email: emb.email,
+    name: emb.name,
+    admin: emb.admin,
+    unlimited: emb.unlimited,
+    balance: emb.balance,
+    hasSecret: typeof emb.hasSecret === "boolean" ? emb.hasSecret : false,
+    secretPrefix: typeof emb.secretPrefix === "string" ? emb.secretPrefix : "",
+  };
+}
+
+function parseUserAccount(raw: unknown): UserAccount | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const u = raw as Record<string, unknown>;
+  if (
+    typeof u.id !== "string" ||
+    typeof u.embedderId !== "string" ||
+    typeof u.consumed !== "number" ||
+    typeof u.remaining !== "number"
+  ) {
+    return null;
+  }
+  return {
+    id: u.id,
+    embedderId: u.embedderId,
+    consumed: u.consumed,
+    remaining: u.remaining,
+  };
+}
+
 function parseSessionPayload(raw: unknown): DashboardSessionPayload | null {
   if (typeof raw !== "object" || raw === null) return null;
   const record = raw as Record<string, unknown>;
@@ -133,42 +193,34 @@ function parseSessionPayload(raw: unknown): DashboardSessionPayload | null {
       googleConfigured: record.googleConfigured !== false,
     };
   }
-  if (
-    record.signedIn === true &&
-    typeof record.csrf === "string" &&
-    typeof record.embedder === "object" &&
-    record.embedder !== null
-  ) {
-    const emb = record.embedder as Record<string, unknown>;
-    if (
-      typeof emb.subject === "string" &&
-      typeof emb.email === "string" &&
-      typeof emb.name === "string" &&
-      typeof emb.admin === "boolean" &&
-      typeof emb.unlimited === "boolean" &&
-      typeof emb.balance === "number"
-    ) {
+  if (record.signedIn === true && typeof record.csrf === "string") {
+    const embedder = parseEmbedderAccount(record.embedder);
+    if (embedder) {
       const payload: SignedInDashboardSession = {
         signedIn: true,
         googleConfigured: record.googleConfigured !== false,
         csrf: record.csrf,
-        embedder: {
-          subject: emb.subject,
-          email: emb.email,
-          name: emb.name,
-          admin: emb.admin,
-          unlimited: emb.unlimited,
-          balance: emb.balance,
-        },
+        embedder,
       };
+      if (Array.isArray(record.ownUsers)) {
+        payload.ownUsers = record.ownUsers
+          .map(parseUserAccount)
+          .filter((item): item is UserAccount => item !== null);
+      }
       if (Array.isArray(record.admins)) {
-        payload.admins = record.admins.filter((item): item is string => typeof item === "string");
+        payload.admins = record.admins.filter(
+          (item): item is string => typeof item === "string",
+        );
       }
       if (Array.isArray(record.embedders)) {
-        payload.embedders = record.embedders as EmbedderAccount[];
+        payload.embedders = record.embedders
+          .map(parseEmbedderAccount)
+          .filter((item): item is EmbedderAccount => item !== null);
       }
       if (Array.isArray(record.users)) {
-        payload.users = record.users as UserAccount[];
+        payload.users = record.users
+          .map(parseUserAccount)
+          .filter((item): item is UserAccount => item !== null);
       }
       return payload;
     }
@@ -200,7 +252,12 @@ export async function fetchDashboardSession(
 
 export async function postDashboardAction(
   origin: string,
-  path: "/dashboard/grant" | "/dashboard/admin" | "/dashboard/users" | "/dashboard/logout",
+  path:
+    | "/dashboard/grant"
+    | "/dashboard/admin"
+    | "/dashboard/users"
+    | "/dashboard/balance"
+    | "/dashboard/logout",
   fields: Record<string, string>,
 ): Promise<DashboardActionResult> {
   const clean = origin.replace(/\/$/, "");
@@ -236,6 +293,60 @@ export async function postDashboardAction(
       return { ok: false, error: "Server returned an unreadable dashboard response." };
     }
     return { ok: true, session: parsed };
+  } catch {
+    return { ok: false, error: "Could not reach the Wormhole API server." };
+  }
+}
+
+export async function rotateEmbedderSecret(
+  origin: string,
+  csrf: string,
+): Promise<RotateSecretResult> {
+  const clean = origin.replace(/\/$/, "");
+  const body = new URLSearchParams({ csrf });
+  try {
+    const response = await fetch(`${clean}/dashboard/secret`, {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: body.toString(),
+    });
+    let json: unknown = null;
+    try {
+      json = await response.json();
+    } catch {
+      json = null;
+    }
+    if (!response.ok) {
+      const errorText =
+        typeof json === "object" &&
+        json !== null &&
+        typeof (json as Record<string, unknown>).error === "string"
+          ? ((json as Record<string, unknown>).error as string)
+          : `Request failed with HTTP ${response.status}.`;
+      return { ok: false, error: errorText };
+    }
+    if (typeof json !== "object" || json === null) {
+      return { ok: false, error: "Server returned an unreadable secret response." };
+    }
+    const record = json as Record<string, unknown>;
+    const secret = typeof record.secret === "string" ? record.secret : "";
+    const secretPrefix =
+      typeof record.secretPrefix === "string" ? record.secretPrefix : "";
+    const parsedSession = parseSessionPayload(record.session);
+    if (!secret || !parsedSession || !parsedSession.signedIn) {
+      return { ok: false, error: "Server returned an incomplete secret response." };
+    }
+    return {
+      ok: true,
+      secret,
+      secretPrefix: secretPrefix || parsedSession.embedder.secretPrefix || "",
+      session: parsedSession,
+    };
   } catch {
     return { ok: false, error: "Could not reach the Wormhole API server." };
   }

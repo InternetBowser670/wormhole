@@ -676,7 +676,9 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
 
   std::string embedder;
   std::string user;
+  std::string session_key;
   bool free_demo = false;
+  bool unrestricted = false;
   bool is_admin = false;
   const auto now = std::chrono::system_clock::now();
   {
@@ -687,6 +689,8 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
       if (!is_admin && !meter::may_start(found->budgets)) return page(403, "byte limit");
       embedder = found->session.embedder_id;
       user = found->session.user_id;
+      unrestricted = found->session.unrestricted;
+      session_key = found->session.token_hash;
     } else {
       const auto demo_found = db_.lookup_free_demo_session(token, now);
       if (!demo_found) return page(401, "session");
@@ -742,7 +746,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     if (guard::check_url(bare_target, resolver_) != guard::Verdict::allow) {
       return page(403, "address refused");
     }
-    if (!free_demo && !is_allowed) return page(403, "not allowed");
+    if (!free_demo && !unrestricted && !is_allowed) return page(403, "not allowed");
   }
 
   if (free_demo && !is_admin) {
@@ -760,9 +764,10 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   }
 
   struct Release {
-    meter::Inflight* inflight = nullptr;
+    meter::PerSessionInflight* inflight = nullptr;
+    std::string key;
     ~Release() {
-      if (inflight != nullptr) inflight->release();
+      if (inflight != nullptr) inflight->release(key);
     }
   } release;
   struct FreeRelease {
@@ -803,8 +808,9 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
       free_release.embedder = embedder;
     }
   } else if (!is_admin) {
-    if (!inflight_.try_acquire()) return page(503, "busy");
+    if (!inflight_.try_acquire(session_key)) return page(503, "busy");
     release.inflight = &inflight_;
+    release.key = session_key;
   }
 
   const std::string jar_key = free_demo ? ("free-demo:" + embedder) : user;

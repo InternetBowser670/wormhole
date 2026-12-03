@@ -116,6 +116,36 @@ void test_inflight_cap() {
   CHECK(threw);
 }
 
+void test_per_session_inflight() {
+  wormhole::meter::PerSessionInflight slots(1);
+  CHECK(slots.try_acquire("session-a"));
+  CHECK(!slots.try_acquire("session-a"));
+  // Separate session has its own independent cap.
+  CHECK(slots.try_acquire("session-b"));
+  CHECK(!slots.try_acquire("session-b"));
+
+  slots.release("session-a");
+  CHECK(slots.try_acquire("session-a"));
+  CHECK(!slots.try_acquire("session-b"));
+
+  slots.release("session-a");
+  slots.release("session-a");  // extra release is harmless
+  slots.release("missing-session");
+  slots.release("session-b");
+  CHECK(slots.try_acquire("session-b"));
+
+  wormhole::meter::PerSessionInflight none(0);
+  CHECK(!none.try_acquire("s"));
+
+  bool threw = false;
+  try {
+    wormhole::meter::PerSessionInflight bad(-1);
+  } catch (const std::invalid_argument&) {
+    threw = true;
+  }
+  CHECK(threw);
+}
+
 }  // namespace
 
 int main() {
@@ -123,6 +153,7 @@ int main() {
   test_inflight_finishes_then_refused();
   test_two_charges_sum();
   test_inflight_cap();
+  test_per_session_inflight();
   if (g_failures != 0) {
     std::cerr << "meter_test: " << g_failures << " failed\n";
     return 1;

@@ -1,6 +1,8 @@
 #include "dashboard_http.hpp"
 #include "oauth_http.hpp"
 
+#include "session/session.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -206,12 +208,35 @@ std::string embedder_json(const store::EmbedderIdentity& row) {
   out += row.unlimited ? "true" : "false";
   out += ",\"balance\":";
   out += std::to_string(row.balance);
+  out += ",\"hasSecret\":";
+  out += row.has_secret ? "true" : "false";
+  out += ",\"secretPrefix\":";
+  out += js_quote(row.secret_prefix);
   out += "}";
+  return out;
+}
+
+std::string user_list_json(const std::vector<store::UserAccount>& users) {
+  std::string out = "[";
+  for (std::size_t i = 0; i < users.size(); ++i) {
+    if (i > 0) out.push_back(',');
+    out += "{\"id\":";
+    out += js_quote(users[i].id);
+    out += ",\"embedderId\":";
+    out += js_quote(users[i].embedder_id);
+    out += ",\"consumed\":";
+    out += std::to_string(users[i].consumed);
+    out += ",\"remaining\":";
+    out += std::to_string(users[i].remaining);
+    out += "}";
+  }
+  out += "]";
   return out;
 }
 
 std::string dashboard_state_json(bool signed_in, bool google_configured, const store::EmbedderIdentity* who,
                                  std::string_view csrf, bool admin,
+                                 const std::vector<store::UserAccount>& own_users,
                                  const std::vector<store::EmbedderIdentity>& embedders,
                                  const std::vector<store::UserAccount>& users,
                                  const std::vector<std::string>& admins, bool include_ok = false) {
@@ -226,6 +251,8 @@ std::string dashboard_state_json(bool signed_in, bool google_configured, const s
     out += js_quote(csrf);
     out += ",\"embedder\":";
     out += embedder_json(*who);
+    out += ",\"ownUsers\":";
+    out += user_list_json(own_users);
     if (admin) {
       out += ",\"admins\":[";
       for (std::size_t i = 0; i < admins.size(); ++i) {
@@ -237,20 +264,8 @@ std::string dashboard_state_json(bool signed_in, bool google_configured, const s
         if (i > 0) out.push_back(',');
         out += embedder_json(embedders[i]);
       }
-      out += "],\"users\":[";
-      for (std::size_t i = 0; i < users.size(); ++i) {
-        if (i > 0) out.push_back(',');
-        out += "{\"id\":";
-        out += js_quote(users[i].id);
-        out += ",\"embedderId\":";
-        out += js_quote(users[i].embedder_id);
-        out += ",\"consumed\":";
-        out += std::to_string(users[i].consumed);
-        out += ",\"remaining\":";
-        out += std::to_string(users[i].remaining);
-        out += "}";
-      }
-      out += "]";
+      out += "],\"users\":";
+      out += user_list_json(users);
     }
   }
   out += "}\n";
@@ -286,9 +301,10 @@ std::string signed_in_page_locked(AuthContext& auth, const store::EmbedderIdenti
 std::string signed_in_json_locked(AuthContext& auth, const store::EmbedderIdentity& who, std::string_view csrf,
                                   bool admin, bool include_ok) {
   const bool configured = !auth.config.client_id.empty();
-  if (!admin) return dashboard_state_json(true, configured, &who, csrf, false, {}, {}, {}, include_ok);
-  return dashboard_state_json(true, configured, &who, csrf, true, auth.db->list_embedders(), auth.db->list_users(),
-                              auth.db->list_admins(), include_ok);
+  const auto own_users = auth.db->list_users_for_embedder(who.subject);
+  if (!admin) return dashboard_state_json(true, configured, &who, csrf, false, own_users, {}, {}, {}, include_ok);
+  return dashboard_state_json(true, configured, &who, csrf, true, own_users, auth.db->list_embedders(),
+                              auth.db->list_users(), auth.db->list_admins(), include_ok);
 }
 
 void insert_before_body(std::string& html, const std::string& paragraph) {
@@ -383,8 +399,8 @@ bool dashboard_path(std::string_view path) {
 
 bool dashboard_api_path(std::string_view path) {
   return path == "/dashboard/session" || path == "/dashboard/grant" || path == "/dashboard/users" ||
-         path == "/dashboard/admin" || path == "/dashboard/logout" || path == "/dashboard/demo/status" ||
-         path == "/dashboard/demo/session";
+         path == "/dashboard/admin" || path == "/dashboard/balance" || path == "/dashboard/secret" ||
+         path == "/dashboard/logout" || path == "/dashboard/demo/status" || path == "/dashboard/demo/session";
 }
 
 HttpResponse make_dashboard_error(const AuthContext& auth, const Incoming& incoming, int status,
@@ -501,11 +517,11 @@ HttpResponse handle_dashboard_session(AuthContext& auth, const Incoming& incomin
     std::lock_guard<std::mutex> lock(auth.db_mutex);
     const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
     if (!session) {
-      body = dashboard_state_json(false, configured, nullptr, "", false, {}, {}, {});
+      body = dashboard_state_json(false, configured, nullptr, "", false, {}, {}, {}, {});
     } else {
       const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
       if (!who) {
-        body = dashboard_state_json(false, configured, nullptr, "", false, {}, {}, {});
+        body = dashboard_state_json(false, configured, nullptr, "", false, {}, {}, {}, {});
       } else {
         const bool admin = auth::is_admin(*auth.db, who->subject);
         body = signed_in_json_locked(auth, *who, session->csrf, admin, false);
@@ -545,7 +561,7 @@ HttpResponse handle_dashboard_logout(AuthContext& auth, const Incoming& incoming
   append_cors_headers(auth, incoming.headers, extra);
   if (wants_json(incoming.headers)) {
     const std::string body =
-        dashboard_state_json(false, !auth.config.client_id.empty(), nullptr, "", false, {}, {}, {}, true);
+        dashboard_state_json(false, !auth.config.client_id.empty(), nullptr, "", false, {}, {}, {}, {}, true);
     return make_response(200, "application/json; charset=utf-8", std::move(extra), body, head);
   }
   extra.emplace_back("Location", dashboard_redirect_url(auth));
@@ -749,6 +765,129 @@ HttpResponse handle_admin(AuthContext& auth, const Incoming& incoming, bool head
     return make_response(200, "application/json; charset=utf-8", std::move(extra), std::move(response_body), head);
   }
   return make_response(200, "text/html; charset=utf-8", {}, std::move(response_body), head);
+}
+
+HttpResponse handle_embedder_balance(AuthContext& auth, const Incoming& incoming, bool head) {
+  if (!origin_allowed_for_post(auth, incoming.headers)) {
+    return make_dashboard_error(auth, incoming, 403, "Origin not allowed.", head);
+  }
+  std::vector<std::pair<std::string, std::string>> fields;
+  if (!parse_form(incoming.body, fields)) {
+    return make_dashboard_error(auth, incoming, 400, "The form was unreadable.", head);
+  }
+  const std::string* subject = form_field(fields, "subject");
+  const std::string* balance_text = form_field(fields, "balance");
+  const std::string* csrf = form_field(fields, "csrf");
+  const bool json = wants_json(incoming.headers);
+  std::string response_body;
+  {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
+    if (!session) {
+      return make_dashboard_error(auth, incoming, 403, "Sign in required.", head);
+    }
+    const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
+    if (!who) {
+      return make_dashboard_error(auth, incoming, 403, "Sign in required.", head);
+    }
+    if (subject == nullptr || subject->empty() || balance_text == nullptr || csrf == nullptr) {
+      return make_dashboard_error(auth, incoming, 400, "The form was incomplete.", head);
+    }
+    if (*csrf != session->csrf) {
+      return make_dashboard_error(auth, incoming, 403, "The form token does not match.", head);
+    }
+    if (!auth::is_admin(*auth.db, who->subject)) {
+      return make_dashboard_error(auth, incoming, 403, "You cannot change that balance.", head);
+    }
+    std::int64_t balance = 0;
+    if (!parse_i64(*balance_text, balance)) {
+      return make_dashboard_error(auth, incoming, 400, "The balance value was unreadable.", head);
+    }
+    if (!auth.db->set_embedder_balance(*subject, balance)) {
+      return make_dashboard_error(auth, incoming, 404, "That embedder is not on file.", head);
+    }
+    if (json) {
+      const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
+      response_body = signed_in_json_locked(auth, fresh ? *fresh : *who, session->csrf, true, true);
+    }
+  }
+  if (json) {
+    proxy::Headers extra;
+    extra.emplace_back("Cache-Control", "no-store");
+    append_cors_headers(auth, incoming.headers, extra);
+    return make_response(200, "application/json; charset=utf-8", std::move(extra), std::move(response_body), head);
+  }
+  proxy::Headers extra;
+  extra.emplace_back("Cache-Control", "no-store");
+  extra.emplace_back("Location", "/dashboard/");
+  return make_response(302, "text/html; charset=utf-8", std::move(extra), html_page("Balance updated."), head);
+}
+
+HttpResponse handle_embedder_secret(AuthContext& auth, const Incoming& incoming, bool head) {
+  if (!origin_allowed_for_post(auth, incoming.headers)) {
+    return make_dashboard_error(auth, incoming, 403, "Origin not allowed.", head);
+  }
+  std::vector<std::pair<std::string, std::string>> fields;
+  if (!parse_form(incoming.body, fields)) {
+    return make_dashboard_error(auth, incoming, 400, "The form was unreadable.", head);
+  }
+  const std::string* csrf = form_field(fields, "csrf");
+  const bool json = wants_json(incoming.headers);
+  std::string raw_secret;
+  std::string prefix;
+  std::string session_json;
+  {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
+    if (!session) {
+      return make_dashboard_error(auth, incoming, 403, "Sign in required.", head);
+    }
+    const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
+    if (!who) {
+      return make_dashboard_error(auth, incoming, 403, "Sign in required.", head);
+    }
+    if (csrf == nullptr || *csrf != session->csrf) {
+      return make_dashboard_error(auth, incoming, 403, "The form token does not match.", head);
+    }
+    raw_secret = session::generate_embedder_secret();
+    prefix = session::secret_prefix(raw_secret);
+    if (!auth.db->set_embedder_secret(who->subject, raw_secret, prefix)) {
+      return make_dashboard_error(auth, incoming, 500, "Could not save the API secret.", head);
+    }
+    if (json) {
+      const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
+      const bool admin = auth::is_admin(*auth.db, who->subject);
+      session_json = signed_in_json_locked(auth, fresh ? *fresh : *who, session->csrf, admin, false);
+      while (!session_json.empty() && (session_json.back() == '\n' || session_json.back() == '\r')) {
+        session_json.pop_back();
+      }
+    }
+  }
+  proxy::Headers extra;
+  extra.emplace_back("Cache-Control", "no-store");
+  if (json) {
+    append_cors_headers(auth, incoming.headers, extra);
+    std::string body = "{\"secret\":";
+    body += js_quote(raw_secret);
+    body += ",\"secretPrefix\":";
+    body += js_quote(prefix);
+    body += ",\"session\":";
+    body += session_json;
+    body += "}\n";
+    return make_response(200, "application/json; charset=utf-8", std::move(extra), std::move(body), head);
+  }
+  std::string html =
+      "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+      "<title>Wormhole API secret</title>"
+      "<link rel=\"stylesheet\" href=\"/dashboard/dashboard.css\"></head><body><main>"
+      "<h1>API secret generated</h1>"
+      "<p>Copy this secret now. Wormhole stores only its SHA-256 hash and will not show it again.</p>"
+      "<p><code id=\"generated-secret\">" +
+      html_escape(raw_secret) +
+      "</code></p>"
+      "<p><a href=\"/dashboard/\">Back to dashboard</a></p>"
+      "</main></body></html>";
+  return make_response(200, "text/html; charset=utf-8", std::move(extra), std::move(html), head);
 }
 
 HttpResponse handle_demo_status(AuthContext& auth, const Incoming& incoming, bool head) {

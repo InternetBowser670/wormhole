@@ -1,3 +1,4 @@
+#include "api_http.hpp"
 #include "dashboard_http.hpp"
 #include "http_wire.hpp"
 #include "upstream.hpp"
@@ -816,6 +817,7 @@ Bound bind_listen(const std::string& spec) {
 const char* reason_phrase(int status) {
   switch (status) {
     case 200: return "OK";
+    case 201: return "Created";
     case 204: return "No Content";
     case 301: return "Moved Permanently";
     case 302: return "Found";
@@ -961,7 +963,8 @@ std::optional<HttpResponse> try_fast_path(const Incoming& incoming, const Server
   if (path == "/backend.js") {
     return make_simple_response(200, "text/javascript; charset=utf-8", {}, res.backend_js_body, head);
   }
-  if (path.rfind("/p/", 0) == 0 || path.rfind("/auth/", 0) == 0 || dashboard_path(path) || dashboard_api_path(path)) {
+  if (path.rfind("/p/", 0) == 0 || path.rfind("/auth/", 0) == 0 || api_v1_path(path) ||
+      dashboard_path(path) || dashboard_api_path(path)) {
     return std::nullopt;
   }
   if (auto cached = res.static_cache.try_get_cached(path)) {
@@ -999,6 +1002,9 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
   }
 
   AuthContext* auth = res.auth;
+  if (auth != nullptr && api_v1_path(path)) {
+    return handle_api_v1(*auth, incoming, path, head);
+  }
   if (auth != nullptr && incoming.method == "OPTIONS" && dashboard_api_path(path)) {
     return handle_dashboard_options(*auth, incoming);
   }
@@ -1043,6 +1049,18 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
       return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
     }
     return handle_admin(*auth, incoming, false);
+  }
+  if (auth != nullptr && path == "/dashboard/balance") {
+    if (incoming.method != "POST") {
+      return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
+    }
+    return handle_embedder_balance(*auth, incoming, false);
+  }
+  if (auth != nullptr && path == "/dashboard/secret") {
+    if (incoming.method != "POST") {
+      return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
+    }
+    return handle_embedder_secret(*auth, incoming, false);
   }
   if (auth != nullptr && path == "/dashboard/demo/status") {
     if (!read_method) {

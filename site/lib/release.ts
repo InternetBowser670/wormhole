@@ -1,4 +1,4 @@
-export const VERSION = "0.3.1";
+export const VERSION = "0.4.0";
 
 export const EMBED_SNIPPET =
   '<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />';
@@ -18,6 +18,35 @@ export type Release = {
 };
 
 export const releases: readonly Release[] = [
+  {
+    version: "0.4.0",
+    date: "2026-12-03",
+    displayDate: "3 December 2026",
+    summary:
+      "Core v1 embedder API and controls: POST /v1/users, POST /v1/sessions, hashed embedder API secret rotation, admin embedder-balance editing, per-session in-flight metering, live iframe browse shell, and TypeScript <WormholeFrame> support.",
+    notes: [
+      {
+        id: "v1-users-and-sessions-api",
+        title: "End-user and browse-session API (POST /v1/users, POST /v1/sessions)",
+        body: "Authenticated embedders can now create end users with a starting byte budget via POST /v1/users and mint hashed 256-bit browse sessions via POST /v1/sessions returning token, expiresAt, and iframeUrl. Minted sessions browse public http/https targets through the SSRF guard, per-user cookie jar, and HTML/CSS rewriter. Payment is still not in v1 and POST /v1/topup remains unmounted.",
+      },
+      {
+        id: "embedder-api-secret-rotation",
+        title: "Hashed embedder API secret rotation and end-user summary",
+        body: "Signed-in embedders can generate or rotate a Bearer API secret directly from /dashboard (or the self-hosted /dashboard/ view). Secrets are stored SHA-256 hashed in SQLite, shown once on creation, and identified afterward only by a short prefix alongside a live list of the embedder’s own end users.",
+      },
+      {
+        id: "admin-embedder-balance-editing",
+        title: "Admin embedder-balance editing and API secret visibility",
+        body: "Saved admins can edit each embedder’s byte balance inline via POST /dashboard/balance from /admin and see each embedder’s API secret status without exposing any secret material.",
+      },
+      {
+        id: "per-session-inflight-and-live-frame",
+        title: "Per-session in-flight metering, live iframe browse shell, and TypeScript <WormholeFrame>",
+        body: "In-flight concurrency caps are now tracked per browse session instead of globally across unrelated sessions. The iframe shell supports both the built-in fixture demo and live address-bar navigation for minted session tokens, paired with TypeScript declarations and <WormholeFrame> TSX support.",
+      },
+    ],
+  },
   {
     version: "0.3.1",
     date: "2026-12-03",

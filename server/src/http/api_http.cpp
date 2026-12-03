@@ -1,0 +1,444 @@
+#include "api_http.hpp"
+
+#include "session/session.hpp"
+
+#include <chrono>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace wormhole::http {
+namespace {
+
+HttpResponse make_json(int status, std::string body, bool head, proxy::Headers extra = {}) {
+  extra.emplace_back("Cache-Control", "no-store");
+  HttpResponse res;
+  res.status = status;
+  res.content_type = "application/json; charset=utf-8";
+  res.headers = std::move(extra);
+  res.body = std::move(body);
+  res.head_only = head;
+  return res;
+}
+
+HttpResponse make_json_error(int status, std::string_view message, bool head, proxy::Headers extra = {}) {
+  return make_json(status, "{\"error\":" + js_quote(message) + "}\n", head, std::move(extra));
+}
+
+std::string_view trim_ows(std::string_view text) {
+  while (!text.empty() && (text.front() == ' ' || text.front() == '\t' || text.front() == '\r' || text.front() == '\n')) {
+    text.remove_prefix(1);
+  }
+  while (!text.empty() && (text.back() == ' ' || text.back() == '\t' || text.back() == '\r' || text.back() == '\n')) {
+    text.remove_suffix(1);
+  }
+  return text;
+}
+
+bool ascii_istarts_with(std::string_view text, std::string_view prefix) {
+  if (text.size() < prefix.size()) return false;
+  return ascii_iequal(text.substr(0, prefix.size()), prefix);
+}
+
+std::string extract_secret(const proxy::Headers& headers) {
+  for (const auto& header : headers) {
+    if (ascii_iequal(header.first, "authorization")) {
+      const std::string_view val = trim_ows(header.second);
+      if (ascii_istarts_with(val, "bearer ")) {
+        const std::string_view token = trim_ows(val.substr(7));
+        if (!token.empty()) return std::string(token);
+      }
+    }
+  }
+  for (const auto& header : headers) {
+    if (ascii_iequal(header.first, "x-wormhole-secret")) {
+      const std::string_view token = trim_ows(header.second);
+      if (!token.empty()) return std::string(token);
+    }
+  }
+  return {};
+}
+
+struct Json {
+  enum class Type { Null, Bool, Number, String, Array, Object };
+  Type type = Type::Null;
+  bool boolean = false;
+  std::string text;
+  std::vector<Json> array;
+  std::vector<std::pair<std::string, Json>> object;
+
+  const Json* find(std::string_view key) const {
+    const Json* found = nullptr;
+    for (const auto& item : object) {
+      if (item.first == key) found = &item.second;
+    }
+    return found;
+  }
+};
+
+class JsonParser {
+ public:
+  explicit JsonParser(std::string_view input) : in_(input) {}
+
+  bool parse(Json& out) {
+    skip_ws();
+    if (!parse_value(out, 0)) return false;
+    skip_ws();
+    return pos_ == in_.size();
+  }
+
+ private:
+  static constexpr int k_max_depth = 16;
+
+  void skip_ws() {
+    while (pos_ < in_.size()) {
+      const char ch = in_[pos_];
+      if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+        ++pos_;
+      } else {
+        break;
+      }
+    }
+  }
+
+  static int hex_digit(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+  }
+
+  static void append_utf8(std::string& out, std::uint32_t cp) {
+    if (cp <= 0x7F) {
+      out.push_back(static_cast<char>(cp));
+    } else if (cp <= 0x7FF) {
+      out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else if (cp <= 0xFFFF) {
+      out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    } else {
+      out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+    }
+  }
+
+  bool parse_hex4(std::uint32_t& out) {
+    if (pos_ + 4 > in_.size()) return false;
+    std::uint32_t val = 0;
+    for (int i = 0; i < 4; ++i) {
+      const int d = hex_digit(in_[pos_++]);
+      if (d < 0) return false;
+      val = (val << 4) | static_cast<std::uint32_t>(d);
+    }
+    out = val;
+    return true;
+  }
+
+  bool parse_string(std::string& out) {
+    if (pos_ >= in_.size() || in_[pos_] != '"') return false;
+    ++pos_;
+    out.clear();
+    while (pos_ < in_.size()) {
+      const unsigned char ch = static_cast<unsigned char>(in_[pos_++]);
+      if (ch == '"') return true;
+      if (ch < 0x20) return false;
+      if (ch != '\\') {
+        out.push_back(static_cast<char>(ch));
+        continue;
+      }
+      if (pos_ >= in_.size()) return false;
+      const char esc = in_[pos_++];
+      switch (esc) {
+        case '"': out.push_back('"'); break;
+        case '\\': out.push_back('\\'); break;
+        case '/': out.push_back('/'); break;
+        case 'b': out.push_back('\b'); break;
+        case 'f': out.push_back('\f'); break;
+        case 'n': out.push_back('\n'); break;
+        case 'r': out.push_back('\r'); break;
+        case 't': out.push_back('\t'); break;
+        case 'u': {
+          std::uint32_t code = 0;
+          if (!parse_hex4(code)) return false;
+          if (code >= 0xD800 && code <= 0xDBFF) {
+            if (pos_ + 2 > in_.size() || in_[pos_] != '\\' || in_[pos_ + 1] != 'u') return false;
+            pos_ += 2;
+            std::uint32_t low = 0;
+            if (!parse_hex4(low) || low < 0xDC00 || low > 0xDFFF) return false;
+            code = 0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+          } else if (code >= 0xDC00 && code <= 0xDFFF) {
+            return false;
+          }
+          append_utf8(out, code);
+          break;
+        }
+        default:
+          return false;
+      }
+    }
+    return false;
+  }
+
+  bool parse_number(std::string& out) {
+    const std::size_t start = pos_;
+    if (pos_ < in_.size() && in_[pos_] == '-') ++pos_;
+    if (pos_ >= in_.size()) return false;
+    if (in_[pos_] == '0') {
+      ++pos_;
+    } else if (in_[pos_] >= '1' && in_[pos_] <= '9') {
+      while (pos_ < in_.size() && in_[pos_] >= '0' && in_[pos_] <= '9') ++pos_;
+    } else {
+      return false;
+    }
+    if (pos_ < in_.size() && in_[pos_] == '.') {
+      ++pos_;
+      if (pos_ >= in_.size() || in_[pos_] < '0' || in_[pos_] > '9') return false;
+      while (pos_ < in_.size() && in_[pos_] >= '0' && in_[pos_] <= '9') ++pos_;
+    }
+    if (pos_ < in_.size() && (in_[pos_] == 'e' || in_[pos_] == 'E')) {
+      ++pos_;
+      if (pos_ < in_.size() && (in_[pos_] == '+' || in_[pos_] == '-')) ++pos_;
+      if (pos_ >= in_.size() || in_[pos_] < '0' || in_[pos_] > '9') return false;
+      while (pos_ < in_.size() && in_[pos_] >= '0' && in_[pos_] <= '9') ++pos_;
+    }
+    out.assign(in_.substr(start, pos_ - start));
+    return true;
+  }
+
+  bool parse_value(Json& out, int depth) {
+    if (depth > k_max_depth) return false;
+    skip_ws();
+    if (pos_ >= in_.size()) return false;
+    const char ch = in_[pos_];
+    if (ch == '{') {
+      out = Json{};
+      out.type = Json::Type::Object;
+      ++pos_;
+      skip_ws();
+      if (pos_ < in_.size() && in_[pos_] == '}') {
+        ++pos_;
+        return true;
+      }
+      for (;;) {
+        skip_ws();
+        std::string key;
+        if (!parse_string(key)) return false;
+        skip_ws();
+        if (pos_ >= in_.size() || in_[pos_] != ':') return false;
+        ++pos_;
+        Json val;
+        if (!parse_value(val, depth + 1)) return false;
+        out.object.emplace_back(std::move(key), std::move(val));
+        skip_ws();
+        if (pos_ >= in_.size()) return false;
+        if (in_[pos_] == '}') {
+          ++pos_;
+          return true;
+        }
+        if (in_[pos_] != ',') return false;
+        ++pos_;
+      }
+    }
+    if (ch == '[') {
+      out = Json{};
+      out.type = Json::Type::Array;
+      ++pos_;
+      skip_ws();
+      if (pos_ < in_.size() && in_[pos_] == ']') {
+        ++pos_;
+        return true;
+      }
+      for (;;) {
+        Json elem;
+        if (!parse_value(elem, depth + 1)) return false;
+        out.array.push_back(std::move(elem));
+        skip_ws();
+        if (pos_ >= in_.size()) return false;
+        if (in_[pos_] == ']') {
+          ++pos_;
+          return true;
+        }
+        if (in_[pos_] != ',') return false;
+        ++pos_;
+      }
+    }
+    if (ch == '"') {
+      out = Json{};
+      out.type = Json::Type::String;
+      return parse_string(out.text);
+    }
+    if (ch == '-' || (ch >= '0' && ch <= '9')) {
+      out = Json{};
+      out.type = Json::Type::Number;
+      return parse_number(out.text);
+    }
+    if (in_.substr(pos_, 4) == "true") {
+      pos_ += 4;
+      out = Json{};
+      out.type = Json::Type::Bool;
+      out.boolean = true;
+      return true;
+    }
+    if (in_.substr(pos_, 5) == "false") {
+      pos_ += 5;
+      out = Json{};
+      out.type = Json::Type::Bool;
+      out.boolean = false;
+      return true;
+    }
+    if (in_.substr(pos_, 4) == "null") {
+      pos_ += 4;
+      out = Json{};
+      out.type = Json::Type::Null;
+      return true;
+    }
+    return false;
+  }
+
+  std::string_view in_;
+  std::size_t pos_ = 0;
+};
+
+bool parse_json_nonneg_int64(const Json& node, std::int64_t& out) {
+  if (node.type != Json::Type::Number || node.text.empty()) return false;
+  if (node.text.find_first_of("-.eE") != std::string::npos) return false;
+  return parse_i64(node.text, out);
+}
+
+HttpResponse handle_create_user(AuthContext& auth, const store::EmbedderIdentity& embedder,
+                                const Incoming& incoming, bool head) {
+  std::int64_t remaining_bytes = 1048576;  // 1 MiB default
+  const std::string_view trimmed = trim_ows(incoming.body);
+  if (!trimmed.empty()) {
+    Json root;
+    JsonParser parser(trimmed);
+    if (!parser.parse(root) || root.type != Json::Type::Object) {
+      return make_json_error(400, "request body must be a JSON object", head);
+    }
+    if (const Json* rem = root.find("remainingBytes")) {
+      if (!parse_json_nonneg_int64(*rem, remaining_bytes)) {
+        return make_json_error(400, "remainingBytes must be a non-negative integer", head);
+      }
+    }
+  }
+
+  const std::string user_id = session::generate_user_id();
+  bool created = false;
+  {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    created = auth.db->create_user(user_id, embedder.subject, remaining_bytes);
+  }
+  if (!created) {
+    return make_json_error(500, "could not create user", head);
+  }
+
+  std::string body = "{\"id\":";
+  body += js_quote(user_id);
+  body += ",\"embedderId\":";
+  body += js_quote(embedder.subject);
+  body += ",\"remainingBytes\":";
+  body += std::to_string(remaining_bytes);
+  body += ",\"consumedBytes\":0}\n";
+  return make_json(201, std::move(body), head);
+}
+
+HttpResponse handle_create_session(AuthContext& auth, const store::EmbedderIdentity& embedder,
+                                   const Incoming& incoming, bool head) {
+  const std::string_view trimmed = trim_ows(incoming.body);
+  if (trimmed.empty()) {
+    return make_json_error(400, "request body must be a JSON object", head);
+  }
+  Json root;
+  JsonParser parser(trimmed);
+  if (!parser.parse(root) || root.type != Json::Type::Object) {
+    return make_json_error(400, "request body must be a JSON object", head);
+  }
+  const Json* user_field = root.find("userId");
+  if (user_field == nullptr || user_field->type != Json::Type::String || user_field->text.empty()) {
+    return make_json_error(400, "userId must be a non-empty string", head);
+  }
+  std::int64_t ttl_seconds = 3600;
+  if (const Json* ttl_field = root.find("ttlSeconds")) {
+    if (!parse_json_nonneg_int64(*ttl_field, ttl_seconds) || ttl_seconds < 60 || ttl_seconds > 86400) {
+      return make_json_error(400, "ttlSeconds must be an integer between 60 and 86400", head);
+    }
+  }
+
+  std::string raw_token;
+  std::chrono::system_clock::time_point expiry{};
+  {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    const std::optional<store::UserAccount> user = auth.db->get_user(user_field->text);
+    if (!user || user->embedder_id != embedder.subject) {
+      return make_json_error(404, "user not found", head);
+    }
+    raw_token = session::generate_browse_token();
+    const auto now = std::chrono::system_clock::now();
+    expiry = now + std::chrono::seconds(ttl_seconds);
+    auth.db->insert_session(raw_token, embedder.subject, user->id, expiry, true);
+  }
+
+  const std::string expires_at = session::format_iso8601_utc(expiry);
+  const std::string iframe_url = session::build_iframe_url(auth.public_origin, raw_token);
+
+  std::string body = "{\"token\":";
+  body += js_quote(raw_token);
+  body += ",\"userId\":";
+  body += js_quote(user_field->text);
+  body += ",\"expiresAt\":";
+  body += js_quote(expires_at);
+  body += ",\"expiresIn\":";
+  body += std::to_string(ttl_seconds);
+  body += ",\"iframeUrl\":";
+  body += js_quote(iframe_url);
+  body += "}\n";
+  return make_json(201, std::move(body), head);
+}
+
+}  // namespace
+
+bool api_v1_path(std::string_view path) {
+  return path == "/v1" || path.rfind("/v1/", 0) == 0;
+}
+
+HttpResponse handle_api_v1(AuthContext& auth, const Incoming& incoming, std::string_view path, bool head) {
+  const bool is_users = path == "/v1/users";
+  const bool is_sessions = path == "/v1/sessions";
+  if (!is_users && !is_sessions) {
+    // Keep POST /v1/topup and any other unmounted /v1/* routes returning 404.
+    return make_json_error(404, "not found", head);
+  }
+  if (incoming.method != "POST") {
+    proxy::Headers extra;
+    extra.emplace_back("Allow", "POST");
+    return make_json_error(405, "method not allowed", head, std::move(extra));
+  }
+
+  const std::string secret = extract_secret(incoming.headers);
+  if (secret.empty()) {
+    return make_json_error(401, "unauthorized", head);
+  }
+  std::optional<store::EmbedderIdentity> embedder;
+  {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    embedder = auth.db->lookup_embedder_by_secret(secret);
+  }
+  if (!embedder) {
+    return make_json_error(401, "unauthorized", head);
+  }
+
+  if (is_users) {
+    return handle_create_user(auth, *embedder, incoming, head);
+  }
+  return handle_create_session(auth, *embedder, incoming, head);
+}
+
+}  // namespace wormhole::http
