@@ -159,9 +159,15 @@ bool split_url(std::string_view url, UrlParts& out) {
   if (mark == std::string_view::npos || mark == 0) return false;
   out.scheme = lower_copy(url.substr(0, mark));
   std::string_view rest = url.substr(mark + 3);
-  const auto slash = rest.find('/');
-  const std::string_view hostport = slash == std::string_view::npos ? rest : rest.substr(0, slash);
-  out.path = slash == std::string_view::npos ? "/" : std::string(rest.substr(slash));
+  const auto delim = rest.find_first_of("/?#");
+  const std::string_view hostport = delim == std::string_view::npos ? rest : rest.substr(0, delim);
+  if (delim == std::string_view::npos || rest[delim] == '#') {
+    out.path = "/";
+  } else if (rest[delim] == '?') {
+    out.path = "/" + std::string(rest.substr(delim));
+  } else {
+    out.path = std::string(rest.substr(delim));
+  }
   const auto hash = out.path.find('#');
   if (hash != std::string::npos) out.path.resize(hash);
   if (hostport.empty()) return false;
@@ -222,6 +228,8 @@ std::string proxy_url(const Settings& settings, std::string_view token, std::str
 }
 
 std::string resolve_location(std::string_view base, std::string_view location) {
+  while (!location.empty() && std::isspace(static_cast<unsigned char>(location.front()))) location.remove_prefix(1);
+  while (!location.empty() && std::isspace(static_cast<unsigned char>(location.back()))) location.remove_suffix(1);
   const auto scheme_end = location.find("://");
   const auto delim = location.find_first_of("/?#");
   if (scheme_end != std::string_view::npos && (delim == std::string_view::npos || scheme_end < delim)) {
@@ -238,9 +246,338 @@ std::string resolve_location(std::string_view base, std::string_view location) {
   if (!location.empty() && location.front() == '/') {
     return parts.scheme + "://" + parts.host + port_suffix + std::string(location);
   }
-  const auto slash = parts.path.rfind('/');
-  const std::string dir = slash == std::string::npos ? "/" : parts.path.substr(0, slash + 1);
+  const auto qpos = parts.path.find('?');
+  const std::string_view path_only =
+      qpos == std::string::npos ? std::string_view(parts.path) : std::string_view(parts.path).substr(0, qpos);
+  if (!location.empty() && location.front() == '?') {
+    return parts.scheme + "://" + parts.host + port_suffix + std::string(path_only) + std::string(location);
+  }
+  const auto slash = path_only.rfind('/');
+  const std::string dir = slash == std::string_view::npos ? "/" : std::string(path_only.substr(0, slash + 1));
   return parts.scheme + "://" + parts.host + port_suffix + dir + std::string(location);
+}
+
+int hex_nibble(char ch) {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+  return -1;
+}
+
+std::string percent_decode_url_param(std::string_view in) {
+  std::string out;
+  out.reserve(in.size());
+  for (std::size_t i = 0; i < in.size(); ++i) {
+    if (in[i] == '%' && i + 2 < in.size()) {
+      const int hi = hex_nibble(in[i + 1]);
+      const int lo = hex_nibble(in[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        const char ch = static_cast<char>((hi << 4) | lo);
+        if (ch != '\0') out.push_back(ch);
+        i += 2;
+        continue;
+      }
+    }
+    out.push_back(in[i]);
+  }
+  return out;
+}
+
+bool is_alpha_label(std::string_view s) {
+  if (s.size() < 2 || s.size() > 6) return false;
+  for (char ch : s) {
+    if (ch < 'a' || ch > 'z') return false;
+  }
+  return true;
+}
+
+bool is_google_host(std::string_view host) {
+  const std::string lower = lower_copy(host);
+  std::string_view rest;
+  if (lower.rfind("google.", 0) == 0) {
+    rest = std::string_view(lower).substr(7);
+  } else {
+    const auto pos = lower.find(".google.");
+    if (pos == std::string::npos || pos == 0) return false;
+    rest = std::string_view(lower).substr(pos + 8);
+  }
+  const auto dot = rest.find('.');
+  if (dot == std::string_view::npos) return is_alpha_label(rest);
+  if (rest.find('.', dot + 1) != std::string_view::npos) return false;
+  return is_alpha_label(rest.substr(0, dot)) && is_alpha_label(rest.substr(dot + 1));
+}
+
+bool is_duckduckgo_host(std::string_view host) {
+  const std::string lower = lower_copy(host);
+  return lower == "duckduckgo.com" ||
+         (lower.size() > 15 && lower.compare(lower.size() - 15, 15, ".duckduckgo.com") == 0);
+}
+
+std::optional<std::string> extract_search_redirect_target(std::string_view url) {
+  UrlParts parts;
+  if (!split_url(url, parts)) return std::nullopt;
+  const auto qpos = parts.path.find('?');
+  if (qpos == std::string::npos) return std::nullopt;
+  const std::string_view path_only = std::string_view(parts.path).substr(0, qpos);
+  const bool google_url = is_google_host(parts.host) && path_only == "/url";
+  const bool ddg_url = is_duckduckgo_host(parts.host) && (path_only == "/l/" || path_only == "/l");
+  if (!google_url && !ddg_url) return std::nullopt;
+  const std::string_view query = std::string_view(parts.path).substr(qpos + 1);
+  std::string q_val;
+  std::string url_val;
+  std::string uddg_val;
+  std::size_t pos = 0;
+  while (pos <= query.size()) {
+    const auto amp = query.find('&', pos);
+    const std::string_view pair =
+        amp == std::string_view::npos ? query.substr(pos) : query.substr(pos, amp - pos);
+    const auto eq = pair.find('=');
+    if (eq != std::string_view::npos) {
+      const std::string_view key = pair.substr(0, eq);
+      const std::string_view val = pair.substr(eq + 1);
+      if (google_url && key == "q" && q_val.empty()) {
+        q_val = percent_decode_url_param(val);
+      } else if (google_url && key == "url" && url_val.empty()) {
+        url_val = percent_decode_url_param(val);
+      } else if (ddg_url && key == "uddg" && uddg_val.empty()) {
+        uddg_val = percent_decode_url_param(val);
+      }
+    }
+    if (amp == std::string_view::npos) break;
+    pos = amp + 1;
+  }
+  auto check_candidate = [](const std::string& candidate) -> std::optional<std::string> {
+    if (!http_scheme(candidate)) return std::nullopt;
+    UrlParts inner;
+    if (!split_url(candidate, inner)) return std::nullopt;
+    return candidate;
+  };
+  if (ddg_url) return check_candidate(uddg_val);
+  if (auto found = check_candidate(q_val)) return found;
+  if (auto found = check_candidate(url_val)) return found;
+  return std::nullopt;
+}
+
+std::string js_string_literal_safe(std::string_view text) {
+  static constexpr char hex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(text.size() + 8);
+  out.push_back('"');
+  for (unsigned char ch : text) {
+    if (ch == '\\' || ch == '"') {
+      out.push_back('\\');
+      out.push_back(static_cast<char>(ch));
+    } else if (ch == '<') {
+      out += "\\u003c";
+    } else if (ch == '>') {
+      out += "\\u003e";
+    } else if (ch == '&') {
+      out += "\\u0026";
+    } else if (ch == '\'') {
+      out += "\\u0027";
+    } else if (ch == '\n') {
+      out += "\\n";
+    } else if (ch == '\r') {
+      out += "\\r";
+    } else if (ch == '\t') {
+      out += "\\t";
+    } else if (ch < 0x20 || ch == 0x7F) {
+      out += "\\u00";
+      out.push_back(hex[ch >> 4]);
+      out.push_back(hex[ch & 0x0F]);
+    } else {
+      out.push_back(static_cast<char>(ch));
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+std::size_t find_tag_end(std::string_view html, std::size_t lt_pos) {
+  char quote = 0;
+  for (std::size_t i = lt_pos + 1; i < html.size(); ++i) {
+    const char c = html[i];
+    if (quote != 0) {
+      if (c == quote) quote = 0;
+    } else if (c == '"' || c == '\'') {
+      quote = c;
+    } else if (c == '>') {
+      return i + 1;
+    }
+  }
+  return std::string_view::npos;
+}
+
+std::size_t find_bridge_insert_pos(std::string_view html) {
+  std::size_t doctype_end = 0;
+  std::size_t html_end = std::string_view::npos;
+  std::size_t i = 0;
+  while (i < html.size()) {
+    if (html[i] != '<') {
+      ++i;
+      continue;
+    }
+    if (i + 4 <= html.size() && html.substr(i, 4) == "<!--") {
+      const auto end = html.find("-->", i + 4);
+      i = end == std::string_view::npos ? html.size() : end + 3;
+      continue;
+    }
+    if (i + 1 < html.size() && (html[i + 1] == '!' || html[i + 1] == '?')) {
+      const auto end = html.find('>', i + 2);
+      if (end == std::string_view::npos) break;
+      if (ascii_istarts_with(html.substr(i), "<!doctype")) {
+        doctype_end = end + 1;
+      }
+      i = end + 1;
+      continue;
+    }
+    const std::size_t name_start = i + 1;
+    std::size_t name_end = name_start;
+    while (name_end < html.size()) {
+      const unsigned char c = static_cast<unsigned char>(html[name_end]);
+      if (std::isalnum(c) || c == '-' || c == ':' || c == '_') ++name_end;
+      else break;
+    }
+    const std::string_view name = html.substr(name_start, name_end - name_start);
+    const std::size_t tag_end = find_tag_end(html, i);
+    if (tag_end == std::string_view::npos) break;
+    if (ascii_iequal(name, "head")) return tag_end;
+    if (ascii_iequal(name, "html") && html_end == std::string_view::npos) {
+      html_end = tag_end;
+    } else if (ascii_iequal(name, "body")) {
+      return html_end != std::string_view::npos ? html_end : i;
+    }
+    i = tag_end;
+  }
+  if (html_end != std::string_view::npos) return html_end;
+  return doctype_end;
+}
+
+std::string build_free_demo_bridge_script(std::string_view proxy_base, std::string_view document_url,
+                                          std::string_view dashboard_origin, bool xhtml) {
+  const std::string target_origin = dashboard_origin.empty() ? std::string("*") : std::string(dashboard_origin);
+  std::string js;
+  js.reserve(4096);
+  js += "<script data-wormhole-bridge=\"1\">";
+  if (xhtml) js += "//<![CDATA[\n";
+  js += "(function(){if(window.__whBridgeInstalled)return;window.__whBridgeInstalled=true;";
+  js += "var PROXY_BASE=" + js_string_literal_safe(proxy_base) + ";";
+  js += "var DOC_URL=" + js_string_literal_safe(document_url) + ";";
+  js += "var TARGET_ORIGIN=" + js_string_literal_safe(target_origin) + ";";
+  js +=
+      "var SELF_ORIGIN=window.location.origin;"
+      "var inFrame=false;try{inFrame=!!(window.parent&&window.parent!==window);}catch(e){}"
+      "var saved=typeof WeakMap==='function'?new WeakMap():null;"
+      "function post(m){if(!inFrame)return;try{window.parent.postMessage(m,TARGET_ORIGIN);}catch(e){}}"
+      "function restoreSlash(u){if(/^https:\\/[^/]/i.test(u))return 'https://'+u.slice(7);"
+      "if(/^http:\\/[^/]/i.test(u))return 'http://'+u.slice(6);return u;}"
+      "function isGoogleHost(h){h=(h||'').toLowerCase();var r='';"
+      "if(h.indexOf('google.')===0)r=h.slice(7);"
+      "else{var i=h.indexOf('.google.');if(i===-1)return false;r=h.slice(i+8);}"
+      "return /^[a-z]{2,6}(\\.[a-z]{2,6})?$/.test(r);}"
+      "function isDdgHost(h){h=(h||'').toLowerCase();"
+      "return h==='duckduckgo.com'||h.slice(-15)==='.duckduckgo.com';}"
+      "function rawParam(s,k){if(!s||s.charAt(0)!=='?')return '';var ps=s.slice(1).split('&');"
+      "for(var i=0;i<ps.length;i++){var eq=ps[i].indexOf('=');"
+      "var key=eq===-1?ps[i]:ps[i].slice(0,eq);if(key!==k)continue;"
+      "var val=eq===-1?'':ps[i].slice(eq+1);"
+      "try{return decodeURIComponent(val);}catch(e){return val;}}return '';}"
+      "function unwrapSearch(u){try{var p=new URL(u);var c='';"
+      "if(isGoogleHost(p.hostname)&&p.pathname==='/url'){"
+      "c=rawParam(p.search,'q');if(!c||!/^https?:\\/\\//i.test(c))c=rawParam(p.search,'url');}"
+      "else if(isDdgHost(p.hostname)&&(p.pathname==='/l/'||p.pathname==='/l')){"
+      "c=rawParam(p.search,'uddg');}"
+      "else return u;"
+      "if(c&&/^https?:\\/\\//i.test(c)){var inner=new URL(c);"
+      "if((inner.protocol==='http:'||inner.protocol==='https:')&&inner.hostname)return inner.toString();}"
+      "}catch(e){}return u;}"
+      "function resolveUrl(raw){if(typeof raw!=='string')return null;var s=raw.trim();"
+      "if(!s||s.charAt(0)==='#')return null;"
+      "if(/^(javascript|mailto|tel|data|blob|about):/i.test(s))return null;"
+      "var target=null;"
+      "if(s.indexOf(PROXY_BASE)===0){target=restoreSlash(s.slice(PROXY_BASE.length));}"
+      "else if(SELF_ORIGIN&&s.indexOf(SELF_ORIGIN+'/p/')===0){"
+      "var ap=s.slice((SELF_ORIGIN+'/p/').length);var sl=ap.indexOf('/');"
+      "if(sl>0)target=restoreSlash(ap.slice(sl+1));}"
+      "else if(SELF_ORIGIN&&s.indexOf(SELF_ORIGIN+'/')===0){"
+      "try{target=new URL(s.slice(SELF_ORIGIN.length),DOC_URL).toString();}catch(e){return null;}}"
+      "else{try{target=new URL(s,DOC_URL).toString();}catch(e){return null;}}"
+      "if(!target)return null;try{var parsed=new URL(target);"
+      "if(parsed.protocol!=='http:'&&parsed.protocol!=='https:')return null;"
+      "var ft=unwrapSearch(parsed.toString());"
+      "return{targetUrl:ft,proxiedUrl:PROXY_BASE+ft};}catch(e){return null;}}"
+      "function closestLink(n){var el=n&&n.nodeType===1?n:n&&n.parentElement;"
+      "return el&&el.closest?el.closest('a[href],area[href],a[xlink\\\\:href]'):null;}"
+      "function getLinkRes(link){var raw=link.getAttribute('href');"
+      "if(raw==null)raw=link.getAttribute('xlink:href');"
+      "return raw!=null?resolveUrl(raw):null;}"
+      "function effTarget(el){var t=(el.getAttribute('target')||'').trim().toLowerCase();"
+      "if(!t){var b=document.querySelector('base[target]');"
+      "if(b)t=(b.getAttribute('target')||'').trim().toLowerCase();}return t;}"
+      "function linkTitle(el){var t=(el.getAttribute('title')||el.textContent||'').replace(/\\s+/g,' ').trim();"
+      "return t.length>80?t.slice(0,80):t;}"
+      "function stripHash(u){var i=u.indexOf('#');return i===-1?u:u.slice(0,i);}"
+      "function openNewTab(res,title,activate,fallbackCurrent){"
+      "if(inFrame){post({type:'wormhole:open-tab',url:res.targetUrl,title:title||'',"
+      "activate:!!activate,fallbackCurrentTab:!!fallbackCurrent});}"
+      "else{window.location.assign(res.proxiedUrl);}}"
+      "function navigateCurrent(res){var hi=res.targetUrl.indexOf('#');"
+      "if(hi!==-1&&stripHash(res.targetUrl)===stripHash(DOC_URL)){"
+      "window.location.hash=res.targetUrl.slice(hi);return;}"
+      "post({type:'wormhole:loading',url:res.targetUrl});"
+      "window.location.assign(res.proxiedUrl);}"
+      "window.addEventListener('mousedown',function(e){"
+      "var link=closestLink(e.target);if(!link)return;"
+      "var res=getLinkRes(link);if(!res)return;"
+      "if(saved)saved.set(link,res);"
+      "if(e.button===1&&inFrame){e.preventDefault();e.stopImmediatePropagation();}"
+      "},true);"
+      "window.addEventListener('auxclick',function(e){"
+      "if(e.button!==1)return;var link=closestLink(e.target);if(!link)return;"
+      "var res=(saved&&saved.get(link))||getLinkRes(link);"
+      "if(saved)saved.delete(link);if(!res)return;"
+      "if(inFrame){e.preventDefault();e.stopImmediatePropagation();"
+      "openNewTab(res,linkTitle(link),false,false);}"
+      "},true);"
+      "window.addEventListener('click',function(e){"
+      "if(e.button!==0)return;var link=closestLink(e.target);if(!link)return;"
+      "var res=(saved&&saved.get(link))||getLinkRes(link);"
+      "if(saved)saved.delete(link);if(!res)return;"
+      "var modBg=e.ctrlKey||e.metaKey;var modFg=e.shiftKey;var tgt=effTarget(link);"
+      "var wantsNew=modBg||modFg||(tgt!==''&&tgt!=='_self'&&tgt!=='_top'&&tgt!=='_parent');"
+      "if(wantsNew){if(inFrame){e.preventDefault();e.stopImmediatePropagation();"
+      "openNewTab(res,linkTitle(link),!modBg,!modBg&&!modFg);}return;}"
+      "e.preventDefault();e.stopImmediatePropagation();navigateCurrent(res);"
+      "},true);"
+      "window.addEventListener('submit',function(e){"
+      "var form=e.target;if(!form||!form.tagName||form.tagName.toLowerCase()!=='form')return;"
+      "var sub=e.submitter||null;"
+      "var raw=(sub&&sub.getAttribute&&sub.getAttribute('formaction'))||form.getAttribute('action')||DOC_URL;"
+      "var res=resolveUrl(raw);"
+      "if(res){if(sub&&sub.hasAttribute&&sub.hasAttribute('formaction'))sub.setAttribute('formaction',res.proxiedUrl);"
+      "else form.setAttribute('action',res.proxiedUrl);}"
+      "var ft=((sub&&sub.getAttribute&&sub.getAttribute('formtarget'))||form.getAttribute('target')||'').trim().toLowerCase();"
+      "if(ft&&ft!=='_self'){if(sub&&sub.hasAttribute&&sub.hasAttribute('formtarget'))sub.setAttribute('formtarget','_self');"
+      "else form.setAttribute('target','_self');}"
+      "post({type:'wormhole:loading',url:res?res.targetUrl:DOC_URL});"
+      "},true);"
+      "try{window.open=function(u){if(u!=null&&String(u).trim()!==''){"
+      "var res=resolveUrl(String(u));if(res){openNewTab(res,'',true,true);return null;}}return null;};}catch(e){}"
+      "function notify(){post({type:'wormhole:navigated',url:DOC_URL+(window.location.hash||''),title:document.title||''});}"
+      "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',notify,{once:true});else notify();"
+      "window.addEventListener('load',notify);window.addEventListener('pageshow',notify);"
+      "window.addEventListener('hashchange',notify);"
+      "})();";
+  if (xhtml) js += "\n//]]>";
+  js += "</script>";
+  return js;
+}
+
+void inject_free_demo_bridge(std::string& html, bool xhtml, std::string_view proxy_base,
+                             std::string_view document_url, std::string_view dashboard_origin) {
+  const std::string snippet = build_free_demo_bridge_script(proxy_base, document_url, dashboard_origin, xhtml);
+  const std::size_t pos = find_bridge_insert_pos(html);
+  html.insert(pos, snippet);
 }
 
 const char k_builtin_fixture[] =
@@ -373,6 +710,34 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   const bool builtin_next = no_custom_upstream && bare_target == "https://fixture.local/next";
   const bool builtin_style = no_custom_upstream && bare_target == "https://fixture.local/style.css";
   const bool builtin = builtin_page || builtin_next || builtin_style;
+  const FreeDemoLimits& limits = settings_.free_demo;
+  const std::chrono::seconds window(limits.window_seconds);
+
+  if (free_demo && !operator_upstream && !builtin) {
+    if (auto unwrapped = extract_search_redirect_target(bare_target)) {
+      if (guard::check_url(without_fragment_view(*unwrapped), resolver_) != guard::Verdict::allow) {
+        return page(403, "address refused");
+      }
+      if (!is_admin) {
+        store::FreeDemoQuota quota;
+        {
+          std::lock_guard lock(db_mu_);
+          quota = db_.get_free_demo_quota(embedder, now, window);
+        }
+        if (quota.bytes_used >= limits.daily_bytes) {
+          return page(403, "Free-tier daily byte limit reached.");
+        }
+        if (quota.requests_used >= limits.daily_requests) {
+          return page(403, "Free-tier daily request limit reached.");
+        }
+      }
+      Response redirect;
+      redirect.status = 302;
+      redirect.headers.emplace_back("Location", proxy_url(settings_, token, *unwrapped));
+      return redirect;
+    }
+  }
+
   if (!operator_upstream && !builtin) {
     if (guard::check_url(bare_target, resolver_) != guard::Verdict::allow) {
       return page(403, "address refused");
@@ -380,8 +745,6 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     if (!free_demo && !is_allowed) return page(403, "not allowed");
   }
 
-  const FreeDemoLimits& limits = settings_.free_demo;
-  const std::chrono::seconds window(limits.window_seconds);
   if (free_demo && !is_admin) {
     store::FreeDemoQuota quota;
     {
@@ -559,6 +922,14 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     input.document_url = document_url;
     rewriter::Result rewritten = rewriter::rewrite(input);
     response.body = rewritten.passthrough ? std::move(upstream.body) : std::move(rewritten.body);
+    const bool html_doc = (type == "text/html" || type == "application/xhtml+xml");
+    const bool utf16_charset = charset.find("utf-16") != std::string::npos;
+    if (free_demo && method != "HEAD" && response.status >= 200 && response.status < 300 && html_doc &&
+        !rewritten.passthrough && !utf16_charset) {
+      const std::string proxy_base = settings_.public_origin + "/p/" + std::string(token) + "/";
+      inject_free_demo_bridge(response.body, type == "application/xhtml+xml", proxy_base, document_url,
+                              settings_.dashboard_origin);
+    }
     if (!content_type.empty()) response.content_type.assign(content_type);
   }
 

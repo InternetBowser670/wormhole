@@ -195,6 +195,168 @@ export function buildProxiedTabUrl(proxyBase: string, targetUrl: string): string
   return `${normalizedBase}${targetUrl}`;
 }
 
+function isGoogleHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  let rest = "";
+  if (lower.startsWith("google.")) {
+    rest = lower.slice(7);
+  } else {
+    const idx = lower.indexOf(".google.");
+    if (idx <= 0) return false;
+    rest = lower.slice(idx + 8);
+  }
+  return /^[a-z]{2,6}(\.[a-z]{2,6})?$/.test(rest);
+}
+
+function isDuckDuckGoHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase();
+  return lower === "duckduckgo.com" || lower.endsWith(".duckduckgo.com");
+}
+
+function rawQueryParam(search: string, key: string): string {
+  if (!search.startsWith("?")) return "";
+  for (const part of search.slice(1).split("&")) {
+    const eq = part.indexOf("=");
+    const k = eq === -1 ? part : part.slice(0, eq);
+    if (k !== key) continue;
+    const v = eq === -1 ? "" : part.slice(eq + 1);
+    try {
+      return decodeURIComponent(v);
+    } catch {
+      return v;
+    }
+  }
+  return "";
+}
+
+export function unwrapGoogleRedirectUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    let candidate = "";
+    if (isGoogleHost(parsed.hostname) && parsed.pathname === "/url") {
+      candidate = rawQueryParam(parsed.search, "q");
+      if (!candidate || !/^https?:\/\//i.test(candidate)) {
+        candidate = rawQueryParam(parsed.search, "url");
+      }
+    } else if (
+      isDuckDuckGoHost(parsed.hostname) &&
+      (parsed.pathname === "/l/" || parsed.pathname === "/l")
+    ) {
+      candidate = rawQueryParam(parsed.search, "uddg");
+    } else {
+      return parsed.toString();
+    }
+    if (candidate && /^https?:\/\//i.test(candidate)) {
+      const inner = new URL(candidate);
+      if (
+        (inner.protocol === "http:" || inner.protocol === "https:") &&
+        inner.hostname.length > 0
+      ) {
+        return inner.toString();
+      }
+    }
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
+export function resolveNavigatedUrl(
+  rawUrl: string,
+  title?: string,
+): OmniboxResolution | null {
+  try {
+    const unwrapped = unwrapGoogleRedirectUrl(rawUrl.trim());
+    const parsed = new URL(unwrapped);
+    if (
+      (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+      parsed.hostname.length === 0
+    ) {
+      return null;
+    }
+    const cleanTitle = (title ?? "").replace(/\s+/g, " ").trim().slice(0, 80);
+    if (isGoogleHost(parsed.hostname) && parsed.pathname === "/search") {
+      const q = (parsed.searchParams.get("q") ?? "").trim();
+      if (q) {
+        return {
+          kind: "search",
+          query: q,
+          url: parsed.toString(),
+          label: cleanTitle || `${q} — Google`,
+        };
+      }
+    }
+    if (isDuckDuckGoHost(parsed.hostname) && parsed.pathname.startsWith("/html")) {
+      const q = (parsed.searchParams.get("q") ?? "").trim();
+      if (q) {
+        return {
+          kind: "search",
+          query: q,
+          url: parsed.toString(),
+          label: cleanTitle || `${q} — DuckDuckGo`,
+        };
+      }
+    }
+    return {
+      kind: "url",
+      url: parsed.toString(),
+      label: cleanTitle || parsed.hostname,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export type DemoBridgeMessage =
+  | {
+      type: "wormhole:open-tab";
+      url: string;
+      title: string;
+      activate: boolean;
+      fallbackCurrentTab: boolean;
+    }
+  | {
+      type: "wormhole:navigated";
+      url: string;
+      title: string;
+    }
+  | {
+      type: "wormhole:loading";
+      url: string;
+    };
+
+export function parseDemoBridgeMessage(raw: unknown): DemoBridgeMessage | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.type !== "string" || typeof r.url !== "string") return null;
+  const resolved = resolveNavigatedUrl(r.url);
+  if (!resolved) return null;
+
+  if (r.type === "wormhole:open-tab") {
+    return {
+      type: "wormhole:open-tab",
+      url: resolved.url,
+      title: typeof r.title === "string" ? r.title.replace(/\s+/g, " ").trim().slice(0, 80) : "",
+      activate: r.activate === true,
+      fallbackCurrentTab: r.fallbackCurrentTab === true,
+    };
+  }
+  if (r.type === "wormhole:navigated") {
+    return {
+      type: "wormhole:navigated",
+      url: resolved.url,
+      title: typeof r.title === "string" ? r.title.replace(/\s+/g, " ").trim().slice(0, 80) : "",
+    };
+  }
+  if (r.type === "wormhole:loading") {
+    return {
+      type: "wormhole:loading",
+      url: resolved.url,
+    };
+  }
+  return null;
+}
+
 export function formatBytes(bytes: number): string {
   const safe = Number.isFinite(bytes) ? Math.max(0, bytes) : 0;
   if (safe < 1024) {

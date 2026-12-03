@@ -1822,6 +1822,7 @@ int run(int argc, char** argv) {
     auto persist = [&jar, jar_path]() { save_jar(jar, jar_path); };
     proxy::Settings settings;
     settings.public_origin = options.public_origin;
+    settings.dashboard_origin = options.dashboard_origin;
     settings.allow = options.allow;
     settings.fixture_upstream = options.fixture_upstream;
     settings.max_body = options.max_body;

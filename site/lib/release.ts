@@ -1,4 +1,4 @@
-export const VERSION = "0.3.0";
+export const VERSION = "0.3.1";
 
 export const EMBED_SNIPPET =
   '<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />';
@@ -18,6 +18,20 @@ export type Release = {
 };
 
 export const releases: readonly Release[] = [
+  {
+    version: "0.3.1",
+    date: "2026-12-03",
+    displayDate: "3 December 2026",
+    summary:
+      "Fixed search result links leaving the proxy in the Free-Tier Browser Demo and routed middle-clicks and new-tab links into proxy tabs inside /demo.",
+    notes: [
+      {
+        id: "demo-stay-in-proxy-and-middle-click-tabs",
+        title: "Keep search results inside the proxy and open middle-clicks in proxy tabs",
+        body: "Unwrapped Google /url and DuckDuckGo /l/ click redirects on the C++ server (with full SSRF address-guard checks) and injected a lightweight navigation bridge into free-demo HTML responses paired with sandboxed tab iframes and origin-checked postMessage handling in /demo. Search results with target attributes, JS redirects, or click handlers now stay inside Wormhole, middle-clicking or Ctrl/Cmd-clicking links opens a new proxy tab inside /demo instead of a real browser tab, and in-frame navigations sync back to the omnibox, tab title, and Back/Forward history.",
+      },
+    ],
+  },
   {
     version: "0.3.0",
     date: "2026-12-02",
