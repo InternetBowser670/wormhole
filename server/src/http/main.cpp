@@ -465,7 +465,7 @@ void fail(const std::string& message) { throw std::runtime_error(message); }
 
 void usage() {
   std::cerr
-      << "wormhole --listen HOST:PORT --public-origin ORIGIN --db FILE --web DIR\n"
+      << "wormhole --listen HOST:PORT --public-origin ORIGIN --db FILE|postgres://URL --web DIR\n"
       << "  --demo                  fixture allowlist (demo token capped at 1 in-flight, 256 KiB, 1 MiB balance)\n"
       << "  --allow URL             repeatable; required unless --demo adds one\n"
       << "  --session TOK,USER,EMB,BYTES\n"
@@ -675,7 +675,12 @@ Options parse_args(int argc, char** argv) {
   }
   if (options.allow.empty()) fail("an allowlist is required; pass --allow or --demo");
   if (options.sessions.empty()) fail("at least one --session is required, or pass --demo");
-  if (options.jar_path.empty()) options.jar_path = options.db_path + ".jar";
+  if (options.db_path == "wormhole.sqlite") {
+    // Keep database passwords out of the process list: WORMHOLE_DB_URL supplies a postgres:// URL.
+    if (const char* env_db = std::getenv("WORMHOLE_DB_URL"); env_db != nullptr && *env_db != '\0') options.db_path = env_db;
+  }
+  const bool hosted_db = options.db_path.rfind("postgres://", 0) == 0 || options.db_path.rfind("postgresql://", 0) == 0;
+  if (options.jar_path.empty()) options.jar_path = hosted_db ? "wormhole.jar" : options.db_path + ".jar";
   std::string host;
   int port = 0;
   if (!parse_host_port(options.listen, host, port)) fail("--listen must be host:port or [ipv6]:port");
@@ -684,7 +689,7 @@ Options parse_args(int argc, char** argv) {
 
 bool constraint_error(const std::exception& ex) {
   const std::string message = ex.what();
-  return message.find("UNIQUE") != std::string::npos || message.find("constraint") != std::string::npos;
+  return message.find("UNIQUE") != std::string::npos || message.find("duplicate key") != std::string::npos || message.find("constraint") != std::string::npos;
 }
 
 void seed_sessions(store::Db& db, const std::vector<Options::Seed>& sessions) {

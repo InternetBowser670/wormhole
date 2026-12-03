@@ -7,7 +7,7 @@ Node is not installed on this machine. The marketing site is separate. This proc
 ## Packages
 
 ```
-sudo apt install g++ make libsqlite3-dev libssl-dev
+sudo apt install g++ make libsqlite3-dev libssl-dev libpq-dev
 ```
 
 The process links OpenSSL for identity-assertion checks, outbound OAuth token and JWKS fetches, and outbound `https` upstream proxy fetches (with SNI and peer/hostname verification against the system trust store).
@@ -33,7 +33,7 @@ sudo mkdir -p /var/lib/wormhole
 
 `--public-origin` has no trailing slash. The process prints `listening <host> <port>`.
 
-`--demo` allowlists only the built-in fixture (`https://fixture.local/page`, its follow-up `https://fixture.local/next`, and its stylesheet `https://fixture.local/style.css`) for the anonymous `demo` token, with a 256 KiB body, 1 in-flight fetch, and a 1 MiB balance for ten years. Those fixture resources are synthesized and are not dialed. Real upstream fetches support both `http` and `https` (via OpenSSL TLS with SNI/hostname verification and `Transfer-Encoding: chunked` decoding while enforcing per-response body caps), guarded by the SSRF address guard on targets and redirects. Signed-in embedders can generate or rotate an API secret (`whk_...`) via `/dashboard` (`POST /dashboard/secret`) and call `POST /v1/users` and `POST /v1/sessions` to mint unrestricted browse sessions for arbitrary public `http`/`https` targets; see [docs/embedders.md](docs/embedders.md). There is no payment (`POST /v1/topup` is not mounted in v1) and no email login. Visitors do not get a Wormhole password. Demo flags still work without Google flags. On a single-host deploy, the dashboard is static HTML, CSS, and JS at `/dashboard/`, served by this process. When `--public-origin` uses an `api.` or `*-api.` subdomain (or `--dashboard-origin` is set), `/dashboard/` on the API host redirects to `<dashboard-origin>/dashboard`, Google OAuth redirects back there, and the main Next.js site serves the live dashboard backed by this server's JSON endpoints and SQLite ledger. Pass `--dashboard-origin self` to keep `/dashboard/` on the API host. Embedders sign in with Google. The client id and secret come from `--google-client-id` and `--google-client-secret`, not from the repo. Admin is a row in the SQLite `admins` table, a Google subject or email, not a process flag. After the file exists, `INSERT INTO admins (entry) VALUES ('operator@example.com');` adds one. Sign-in does not add someone who is not already listed. The signed-in admin page lists that admin list, saved embedder accounts, and end users. That admin can grant or revoke admin, grant or revoke unlimited embed, edit a stored embedder's remaining byte balance (`POST /dashboard/balance`), and set a stored end user's remaining bytes (`POST /dashboard/users`). Other signed-in embedders do not see the directory. A hosted database for more than one server is later and is not this deploy. An allowlist is required.
+`--demo` allowlists only the built-in fixture (`https://fixture.local/page`, its follow-up `https://fixture.local/next`, and its stylesheet `https://fixture.local/style.css`) for the anonymous `demo` token, with a 256 KiB body, 1 in-flight fetch, and a 1 MiB balance for ten years. Those fixture resources are synthesized and are not dialed. Real upstream fetches support both `http` and `https` (via OpenSSL TLS with SNI/hostname verification and `Transfer-Encoding: chunked` decoding while enforcing per-response body caps), guarded by the SSRF address guard on targets and redirects. Signed-in embedders can generate or rotate an API secret (`whk_...`) via `/dashboard` (`POST /dashboard/secret`) and call `POST /v1/users` and `POST /v1/sessions` to mint unrestricted browse sessions for arbitrary public `http`/`https` targets; see [docs/embedders.md](docs/embedders.md). There is no payment (`POST /v1/topup` is not mounted in v1) and no email login. Visitors do not get a Wormhole password. Demo flags still work without Google flags. On a single-host deploy, the dashboard is static HTML, CSS, and JS at `/dashboard/`, served by this process. When `--public-origin` uses an `api.` or `*-api.` subdomain (or `--dashboard-origin` is set), `/dashboard/` on the API host redirects to `<dashboard-origin>/dashboard`, Google OAuth redirects back there, and the main Next.js site serves the live dashboard backed by this server's JSON endpoints and SQLite ledger. Pass `--dashboard-origin self` to keep `/dashboard/` on the API host. Embedders sign in with Google. The client id and secret come from `--google-client-id` and `--google-client-secret`, not from the repo. Admin is a row in the SQLite `admins` table, a Google subject or email, not a process flag. After the file exists, `INSERT INTO admins (entry) VALUES ('operator@example.com');` adds one. Sign-in does not add someone who is not already listed. The signed-in admin page lists that admin list, saved embedder accounts, and end users. That admin can grant or revoke admin, grant or revoke unlimited embed, edit a stored embedder's remaining byte balance (`POST /dashboard/balance`), and set a stored end user's remaining bytes (`POST /dashboard/users`). Other signed-in embedders do not see the directory. An allowlist is required.
 
 Listen on `127.0.0.1` only.
 
@@ -112,7 +112,7 @@ The Next site is already connected to this GitHub repository in Vercel. The proj
 
 Run the same build on each host and put a load balancer in front, probing `GET /status` (200 = ready). On `SIGTERM` the process answers `503` on `/status`, keeps serving in-flight requests, and exits when idle or after `--drain-seconds` (default 10). For systemd, set `TimeoutStopSec` above `--drain-seconds`.
 
-Reference configs: `scripts/lb/Caddyfile` (Caddy `reverse_proxy` with active health checks) and `scripts/lb/oci-lb.sh` (Oracle Cloud Always Free flexible load balancer, 10 Mbps). Each host still owns a private SQLite ledger, so run active/standby (`lb_policy first`, OCI `backup` backends) until the shared store ships. Open backend port 8080 to the load balancer subnet only.
+Reference configs: `scripts/lb/Caddyfile` (Caddy `reverse_proxy` with active health checks) and `scripts/lb/oci-lb.sh` (Oracle Cloud Always Free flexible load balancer, 10 Mbps). With private SQLite files run active/standby (`lb_policy first`, OCI `backup` backends). With a hosted PostgreSQL (below) run active/active with `ip_hash`. Open backend port 8080 to the load balancer subnet only.
 
 ### Add another VM
 
@@ -122,4 +122,37 @@ Any fresh Ubuntu/Debian VM with SSH access becomes a backend with one command fr
 scripts/lb/add-backend.sh ubuntu@<vm-ip> https://your-api.host --key ~/.ssh/key --lb-cidr 10.0.0.0/16
 ```
 
-It installs the build packages, clones and builds Wormhole, writes `/etc/wormhole.env` (edit `WORMHOLE_FLAGS` there, then `sudo systemctl restart wormhole`), installs the systemd unit with `--drain-seconds 15`, allows port 8080 only from `--lb-cidr`, and checks `/status`. Rerun it to upgrade (`--ref <branch>`). Then add `<vm-private-ip>:8080` to the `reverse_proxy` line in `scripts/lb/Caddyfile` or to the OCI backend set. Open port 8080 in the cloud security group from the load balancer only. Until the shared store ships, the new VM is a standby, not an active peer.
+It installs the build packages, clones and builds Wormhole, writes `/etc/wormhole.env` (edit `WORMHOLE_FLAGS` there, then `sudo systemctl restart wormhole`), installs the systemd unit with `--drain-seconds 15`, allows port 8080 only from `--lb-cidr`, and checks `/status`. Rerun it to upgrade (`--ref <branch>`). Then add `<vm-private-ip>:8080` to the `reverse_proxy` line in `scripts/lb/Caddyfile` or to the OCI backend set. Open port 8080 in the cloud security group from the load balancer only. With private SQLite files the new VM is a standby; with a shared PostgreSQL (`--db-url`) it is an active peer.
+
+### Add another VM (npm CLI or bash)
+
+You can hook up any fresh Ubuntu/Debian VM over SSH using the zero-dependency `wormhole-lb` npm CLI (either `npm run vm:add` from the repo root or `npm install -g ./scripts/lb`):
+
+```
+npm run vm:add -- ubuntu@<vm-ip> --origin https://your-api.host --key ~/.ssh/key --db-url "$WORMHOLE_DB_URL" --lb-host ubuntu@<lb-ip>
+```
+
+Or run the underlying shell script directly:
+
+```
+scripts/lb/add-backend.sh ubuntu@<vm-ip> https://your-api.host --key ~/.ssh/key --lb-cidr 10.0.0.0/16 --db-url "$WORMHOLE_DB_URL"
+```
+
+It installs the build packages (including `libpq-dev`), clones and builds Wormhole, writes `/etc/wormhole.env` (mode 600, storing `WORMHOLE_DB_URL` if provided), installs the systemd unit with `--drain-seconds 15`, opens port 8080 only from `--lb-cidr`, checks `/status`, and—when `--lb-host` or `--oci-lb-id` is passed—registers the new backend with Caddy or Oracle Cloud LB automatically.
+
+### Hosted database (shared ledger)
+
+Pass a PostgreSQL URL instead of a file to share one ledger across hosts: embedders, the admin list, end users and balances, browse and dashboard sessions, OAuth state, and free-demo quotas. The schema is created on startup (guarded by an advisory lock, so hosts can start together), and the byte debit locks the user and embedder rows, so concurrent hosts add up exactly and floor at 0.
+
+```
+export WORMHOLE_DB_URL='postgresql://user:password@host/dbname?sslmode=require'
+./server/src/http/wormhole --demo --listen 0.0.0.0:8080 --public-origin https://your.host --web web
+```
+
+Prefer `WORMHOLE_DB_URL` (or `EnvironmentFile=/etc/wormhole.env`, mode 600) to `--db postgres://...` so the password stays out of the process list. Any managed PostgreSQL works (Neon, Supabase, Oracle, RDS, or a VM you run).
+
+The cookie jar is still a local file per host (`--jar`, default `wormhole.jar` when `--db` is a URL), so use `ip_hash` affinity at the load balancer: a visitor's target-site cookies live on the host that served them. `SHARED_DB=1 scripts/lb/oci-lb.sh ...` and the sample `Caddyfile` do this. Back up the hosted database with your provider's tools instead of copying a file.
+
+### Multi-VM status page
+
+On the Next.js site, set `WORMHOLE_BACKENDS` (e.g. `Primary=https://api.example.com,Node-2=http://10.0.0.12:8080` or a JSON array `[{"id":"vm-1","name":"Chicago A1 #1","region":"us-chicago-1","url":"https://..."}]`) so `/status` and `/api/status` probe and display each backend VM's live online/draining/offline state, version, and latency. When unset, `/status` displays the primary `backendOrigin()` as a single node.

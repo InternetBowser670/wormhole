@@ -26,7 +26,8 @@ These milestones build directly on top of v1 without breaking `<WormholeFrame se
 ### 1. Load balancing & shared state (`v1.x`)
 - ✅ Shipped in `{{VERSION}}`: graceful drain on `SIGTERM`/`SIGINT` (`/status` returns `503` while finishing in-flight fetches and meter commits; `--drain-seconds`), with a health-checked Caddy config and an Oracle Always Free load balancer script in `scripts/lb/` (active/standby until shared storage ships).
 - Trusted forwarded-header handling (`--trust-proxy` CIDRs/addresses for `X-Forwarded-For`, `X-Forwarded-Proto`, `X-Forwarded-Host`).
-- Shared state across multiple C++ instances (moving cookies out of local `*.jar` files into the shared `store` — SQLite WAL for single-host multi-process workers, and a hosted transactional database for multi-host deploys behind Caddy, Nginx, HAProxy, or cloud LBs).
+- ✅ Shipped in `{{VERSION}}`: a hosted PostgreSQL ledger (`--db postgres://...` or `WORMHOLE_DB_URL`) shared by every instance for accounts, balances, sessions, and quotas, plus the `wormhole-lb` npm CLI (`npm run vm:add`) and multi-VM `/status` node tracking (`WORMHOLE_BACKENDS`).
+- Remaining: moving cookies out of local `*.jar` files into the shared store (until then the load balancer uses `ip_hash` affinity).
 
 ### 2. Custom-domain serving
 Serve the iframe shell and proxied pages under your own domain with zero custom proxy code:

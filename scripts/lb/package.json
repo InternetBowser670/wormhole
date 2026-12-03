@@ -1,0 +1,16 @@
+{
+  "name": "wormhole-lb",
+  "version": "1.2.0",
+  "description": "Provision Wormhole backend VMs and wire them into your load balancer and status page",
+  "type": "module",
+  "bin": {
+    "wormhole-lb": "./bin/wormhole-lb.mjs"
+  },
+  "scripts": {
+    "test": "node ./bin/wormhole-lb.mjs --help >/dev/null"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "SEE LICENSE IN ../../LICENSE"
+}

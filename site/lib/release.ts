@@ -14,6 +14,30 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "1.2.0",
+    date: "2026-12-03",
+    displayDate: "3 December 2026",
+    summary:
+      "Wormhole v1.2.0 adds a hosted PostgreSQL ledger shared across servers, the wormhole-lb npm CLI to hook up new VMs, and per-VM health tracking on /status.",
+    notes: [
+      {
+        id: "v1-2-postgres-store",
+        title: "Hosted PostgreSQL ledger",
+        body: "Pass --db postgres://... or set WORMHOLE_DB_URL to share embedders, admins, users, balances, browse and dashboard sessions, OAuth state, and free-demo quotas across servers. Byte debits lock the user and embedder rows so concurrent hosts add up exactly. SQLite files still work unchanged.",
+      },
+      {
+        id: "v1-2-wormhole-lb-cli",
+        title: "wormhole-lb npm CLI & scripts/lb/add-backend.sh",
+        body: "Install scripts/lb or run npm run vm:add to provision a fresh Ubuntu/Debian VM over SSH, wire it to WORMHOLE_DB_URL, and automatically register it with Caddy or Oracle Cloud Load Balancer.",
+      },
+      {
+        id: "v1-2-multi-vm-status",
+        title: "Per-VM online/offline tracking on /status",
+        body: "The /status page now shows a Backend VMs list probing every node configured in WORMHOLE_BACKENDS (defaulting to the primary API origin) with online, draining, degraded, and offline states, version, and latency.",
+      },
+    ],
+  },
+  {
     version: "1.1.0",
     date: "2026-12-03",
     displayDate: "3 December 2026",

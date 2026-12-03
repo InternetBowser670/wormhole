@@ -7,13 +7,15 @@
 #include <string_view>
 #include <vector>
 
-struct sqlite3;
 struct sqlite3_stmt;
 
 namespace wormhole::store {
 
+struct Conn;
+
 class Db {
  public:
+  // path is a SQLite file, or a postgres:// / postgresql:// URL for a shared hosted database.
   explicit Db(std::string_view path);
   ~Db();
 
@@ -183,7 +185,7 @@ class Db {
   void revoke_free_demo_sessions(std::string_view embedder_id);
 
  private:
-  sqlite3* db_ = nullptr;
+  Conn* db_ = nullptr;
 
   mutable sqlite3_stmt* stmt_lookup_session_ = nullptr;
   mutable sqlite3_stmt* stmt_lookup_session_budgets_ = nullptr;
@@ -200,7 +202,7 @@ class Db {
   mutable sqlite3_stmt* stmt_lookup_embedder_secret_ = nullptr;
   mutable sqlite3_stmt* stmt_lookup_dash_session_ = nullptr;
 
-  sqlite3_stmt* prepare_cached(sqlite3_stmt*& slot, const char* sql) const;
+  void close_connection() noexcept;
   void finalize_statements() noexcept;
   void exec(const char* sql);
 };

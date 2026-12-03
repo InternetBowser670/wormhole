@@ -1,0 +1,8 @@
+{
+  "name": "wormhole-workspace",
+  "private": true,
+  "scripts": {
+    "vm:add": "node scripts/lb/bin/wormhole-lb.mjs add",
+    "vm:status": "node scripts/lb/bin/wormhole-lb.mjs status"
+  }
+}
