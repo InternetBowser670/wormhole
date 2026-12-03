@@ -15,7 +15,7 @@
     display: grid;
     grid-template-columns: 15.5rem minmax(0, 1fr) 14.5rem;
     gap: 2.5rem;
-    align-items: start;
+    align-items: stretch;
     padding-block-start: 2rem;
   }
 
@@ -513,6 +513,12 @@
     background: var(--bg-raised) !important;
   }
 
+  .doc-code-frame pre.shiki,
+  .doc-tab-panel pre.shiki {
+    border: 0;
+    border-radius: 0;
+  }
+
   .doc-prose pre.shiki code {
     font-family: inherit;
     background: transparent;
@@ -648,6 +654,8 @@
   .doc-prompt-body {
     margin: 0;
     padding: 1rem 1.15rem;
+    border: 0;
+    border-radius: 0;
     overflow-x: auto;
     white-space: pre-wrap;
     word-break: break-word;
@@ -765,18 +773,31 @@
 
   .docs-toc-cta {
     margin-block-start: 1rem;
-    padding: 0.85rem;
-    border: 1px solid var(--line);
+    padding: 0.9rem;
+    border: 1px solid color-mix(in oklab, var(--accent-fill) 38%, var(--line-strong));
     border-radius: var(--radius-card);
-    background: var(--bg-raised);
+    background: var(--accent-tint);
     display: flex;
     flex-direction: column;
-    gap: 0.4rem;
+    gap: 0.45rem;
+  }
+
+  .docs-toc-cta-badge {
+    align-self: flex-start;
+    padding: 0.12rem 0.48rem;
+    border-radius: var(--radius-pill);
+    background: var(--accent-fill);
+    color: var(--accent-ink);
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
   }
 
   .docs-toc-cta-title {
     margin: 0;
-    font-size: 0.84rem;
+    font-size: 0.86rem;
     font-weight: 700;
     color: var(--ink);
   }
@@ -786,6 +807,14 @@
     font-size: 0.8rem;
     line-height: 1.45;
     color: var(--muted);
+  }
+
+  .docs-toc-cta-actions {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.45rem;
+    margin-block-start: 0.15rem;
   }
 
   .docs-toc-cta-link {

@@ -8,8 +8,7 @@ Changes land in this repository. The project is under the [PolyForm Strict Licen
 
 A shipped change increments the version in the changelog. In [site/lib/release.ts](site/lib/release.ts):
 
-- Bump `VERSION`. The header, the footer, and the changelog page read that string.
-- Add a release at the top of `releases`. Set `version` to the same string.
+- Add a release at the top of `releases` with the new `version`. `VERSION` is derived directly from `releases[0].version`, and the site header, footer, changelog, Markdown docs (`{{VERSION}}`), `/llms*.txt`, and the C++ server binary (`GET /status`) all read from that single source of truth automatically.
 - `date` is `YYYY-MM-DD`. `displayDate` is that day written out, as in `2 December 2026`.
 - `summary` is one sentence. `notes` are the user-visible changes. Each note has an `id`, a `title`, and a `body`.
 

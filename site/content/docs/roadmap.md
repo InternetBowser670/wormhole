@@ -1,14 +1,14 @@
 ---
 title: Limitations & Roadmap
-description: Honest breakdown of what Wormhole v1 (0.4.0) does not do yet, what ships in v1.x, and what is reserved for v2.
+description: Honest breakdown of what Wormhole v1 ({{VERSION}}) does not do yet, what ships in v1.x, and what is reserved for v2.
 eyebrow: Reference & Operations
 ---
 
 :::warning Pre-1.0 Transparency
-Wormhole `0.4.0` is an **early-adopter v1 build**. Core embedder workflows work today and are free, but several capabilities required for full browser parity, high-scale deployments, and anti-blocking setups are still ahead on the roadmap.
+Wormhole `{{VERSION}}` is an **early-adopter v1 build**. Core embedder workflows work today and are free, but several capabilities required for full browser parity, high-scale deployments, and anti-blocking setups are still ahead on the roadmap.
 :::
 
-## Current v1 (`0.4.0`) limitations
+## Current v1 (`{{VERSION}}`) limitations
 
 Plan around these boundaries when integrating today:
 

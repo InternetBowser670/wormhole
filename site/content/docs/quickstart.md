@@ -1,10 +1,14 @@
 ---
-title: Early-Adopter Setup Guide
-description: Step-by-step setup from Google sign-in and API secret creation to creating users, minting sessions, and embedding WormholeFrame.
+title: Manual Setup Guide
+description: Step-by-step manual setup from Google sign-in and API secret creation to creating users, minting sessions, and embedding WormholeFrame.
 eyebrow: Getting Started
 ---
 
-This guide takes you from zero to a working embedded Wormhole proxy in about five minutes. All v1 APIs are free during early access (`POST /v1/topup` is unmounted).
+:::tip Fastest path: let a coding agent do Steps 3–6 for you
+Using **Claude Code, Codex, Cursor, Windsurf, or Antigravity**? Generate your API secret in Step 1 below, save it to `.env.local`, and then paste our one-shot prompt from [AI Agent Setup & Prompts](/docs/agent-prompts) (or pass [`/llms-full.txt`](/llms-full.txt)) to wire up your backend and `<WormholeFrame />` automatically.
+:::
+
+This guide walks through the manual setup from zero to a working embedded Wormhole proxy in about five minutes. All v1 APIs are free during early access (`POST /v1/topup` is unmounted).
 
 :::info Prerequisites
 - A Google account to sign in to the [Embedder Dashboard](/dashboard).
@@ -129,7 +133,7 @@ Check the API health endpoint first:
 
 ```bash title="Verify API reachability"
 curl -sS "$WORMHOLE_API_ORIGIN/status"
-# {"ok":true,"version":"0.4.0"}
+# {"ok":true,"version":"{{VERSION}}"}
 ```
 
 If you want a completely local loop without touching the hosted API, start the local C++ server from the repo root:

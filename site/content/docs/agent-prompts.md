@@ -1,22 +1,63 @@
 ---
-title: AI Agent Prompts
-description: Copy-pasteable, spec-accurate prompts for Claude Code, Cursor, Codex, Windsurf, and Antigravity to wire up or audit Wormhole v1.
-eyebrow: Integration & Code
-badge: Copy
+title: AI Agent Setup & Prompts
+description: "The fastest way to integrate Wormhole v1 ({{VERSION}}): copy one spec-accurate prompt into Claude Code, Codex, Cursor, Windsurf, or Antigravity, or hand your agent /llms-full.txt."
+eyebrow: Getting Started
+badge: Fastest
 ---
 
-Use these prompts directly in **Claude Code, Codex, Cursor, Windsurf, or Antigravity**. Each prompt encodes Wormhole `0.4.0`'s exact API routes, security invariants, and v1 boundaries so your agent does not hallucinate endpoints, leak `whk_...` secrets to client code, or assume v2 features that are not shipped yet.
+For most projects, **agentic setup is the fastest and safest way to integrate Wormhole**. Instead of wiring up environment variables, user-ID persistence, session minting, `Cache-Control: no-store`, error handling, and `<WormholeFrame />` by hand, let **Claude Code, Codex, Cursor, Windsurf, or Antigravity** inspect your codebase and build the exact integration for your stack.
 
-:::tip Feed the full docs to any coding agent in one URL
-If your agent supports URL or `@web` context, give it our machine-readable Markdown endpoints:
-- **Concise index:** [`https://wormhole.internetbowser.com/llms.txt`](/llms.txt)
-- **Complete concatenated docs:** [`https://wormhole.internetbowser.com/llms-full.txt`](/llms-full.txt)
+Every prompt below encodes Wormhole `{{VERSION}}`'s exact API routes, security invariants, and v1 boundaries so your agent will not hallucinate endpoints, leak `whk_...` secrets into client bundles, or build unmounted v2 billing flows.
+
+## How agentic setup works (60 seconds)
+
+1. **Generate your API secret:** Sign in at the [Embedder Dashboard](/dashboard), click **Generate API secret**, and save `WORMHOLE_API_SECRET` in your local `.env` or secret manager. *(Never paste your actual `whk_...` value into an AI chat.)*
+2. **Paste one prompt below:** Use the **Universal Auto-Detect prompt** for any repository, or pick a stack-specific prompt.
+3. **Review & run:** Your agent writes the backend endpoint + `<WormholeFrame />`, adds `.env.example`, verifies zero client-side secret leakage, and runs your test suite.
+
+:::tip Give any coding agent the entire Wormhole docs in one URL
+If your agent supports URL or `@web` context, attach our machine-readable Markdown endpoints directly:
+- **Complete concatenated docs (recommended):** [`https://wormhole.internetbowser.com/llms-full.txt`](/llms-full.txt)
+- **Concise page index:** [`https://wormhole.internetbowser.com/llms.txt`](/llms.txt)
+:::
+
+## 0. Universal auto-detect setup (recommended for any repo)
+
+Works out of the box on Next.js, Express, FastAPI, Flask, Django, Go, Rails, or pure static sites (GitHub Pages / Cloudflare Pages / Netlify / Vercel):
+
+:::prompt title="Auto-detect stack & integrate Wormhole v1" agents="Claude Code · Codex · Cursor · Windsurf · Antigravity"
+Integrate Wormhole v1 ({{VERSION}}) into this repository.
+
+If you have web access, read the complete specification first: https://wormhole.internetbowser.com/llms-full.txt
+Follow the exact Wormhole v1 contract strictly:
+- Base API origin: `WORMHOLE_API_ORIGIN` env var (default `https://wormhole-api.internetbowser.com`, strip trailing slash).
+- Embedder API secret: `WORMHOLE_API_SECRET` env var (format `whk_...`). SERVER-ONLY — never expose in client bundles, `NEXT_PUBLIC_*` / `VITE_*`, static HTML, `wrangler.toml`, logs, or git.
+- `POST <origin>/v1/users`:
+  - Headers: `Authorization: Bearer <secret>`, `Content-Type: application/json`
+  - Body: `{"remainingBytes": 10485760}` (optional, non-negative integer; defaults to 1048576)
+  - Response: HTTP 201 JSON `{"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}`
+- `POST <origin>/v1/sessions`:
+  - Headers: `Authorization: Bearer <secret>`, `Content-Type: application/json`
+  - Body: `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, 60..86400)
+  - Response: HTTP 201 JSON `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<origin>/frame/?token=<token>"}`
+- `POST /v1/topup` is NOT mounted in v1 (returns 404). Do not implement billing or top-up UI.
+- v1 rewrites HTML and CSS on the server (JavaScript is untouched; no WebSockets yet).
+
+Tasks:
+1. Inspect this repo to detect its framework/hosting model (full-stack app, separate API + SPA, or static site needing a single Cloudflare/Netlify/Vercel serverless function) and follow its existing conventions.
+2. Implement a server-only session endpoint (`POST`) that:
+   - Looks up or creates a persistent Wormhole `usr_...` ID per user/visitor (storing it in the app's DB, session, or an `HttpOnly; Secure` cookie, and transparently re-creating if Wormhole returns 404).
+   - Calls `POST /v1/sessions` with `ttlSeconds: 3600`.
+   - Returns ONLY `{ iframeUrl, expiresAt, expiresIn }` with `Cache-Control: no-store`.
+   - Handles 401/403/404/5xx upstream failures cleanly without leaking secrets.
+3. Add a typed `<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />` component (strictly `{ sessionUrl, title }` -> `<iframe src={sessionUrl} title={title} />`) or equivalent static HTML `<iframe>` inside an explicitly sized container with loading, error, and session-refresh controls.
+4. Update `.env.example` (or print exact secret-upload commands for serverless hosts), verify zero occurrences of `WORMHOLE_API_SECRET` in client bundles or committed files, and run the project's lint/typecheck/tests.
 :::
 
 ## 1. Integrate Wormhole into a Next.js App Router app
 
 :::prompt title="Next.js App Router + TypeScript full integration" agents="Claude Code · Codex · Cursor · Antigravity"
-Integrate Wormhole v1 (0.4.0) into this Next.js App Router project.
+Integrate Wormhole v1 ({{VERSION}}) into this Next.js App Router project.
 
 Wormhole v1 contract (follow strictly):
 - Base API origin: `process.env.WORMHOLE_API_ORIGIN` (default `https://wormhole-api.internetbowser.com`, strip trailing slash).
@@ -47,7 +88,7 @@ Tasks:
 ## 2. Integrate Wormhole into an Express / Node backend + React frontend
 
 :::prompt title="Node.js / Express backend + React frontend integration" agents="Claude Code · Codex · Cursor · Antigravity"
-Add Wormhole v1 (0.4.0) proxied browsing to this Node.js/Express + React project.
+Add Wormhole v1 ({{VERSION}}) proxied browsing to this Node.js/Express + React project.
 
 Exact Wormhole v1 API contract:
 - Server env vars: `WORMHOLE_API_ORIGIN` (default `https://wormhole-api.internetbowser.com`) and `WORMHOLE_API_SECRET` (`whk_...`, server-only).
@@ -66,7 +107,7 @@ Tasks:
 ## 3. Integrate Wormhole into a Python (FastAPI / Flask / Django) app
 
 :::prompt title="Python backend integration (FastAPI / Flask / Django)" agents="Claude Code · Codex · Cursor · Antigravity"
-Wire up Wormhole v1 (0.4.0) in this Python web application.
+Wire up Wormhole v1 ({{VERSION}}) in this Python web application.
 
 Wormhole v1 API details:
 - Read `WORMHOLE_API_ORIGIN` (default `https://wormhole-api.internetbowser.com`) and `WORMHOLE_API_SECRET` (`whk_...`) from environment variables on the server only.
@@ -85,7 +126,7 @@ Tasks:
 ## 4. Security & v1 edge-case audit prompt
 
 :::prompt title="Audit an existing Wormhole v1 integration" agents="Claude Code · Codex · Cursor · Antigravity"
-Audit this codebase's Wormhole v1 (0.4.0) integration for security, reliability, and spec compliance.
+Audit this codebase's Wormhole v1 ({{VERSION}}) integration for security, reliability, and spec compliance.
 
 Check every item and report concrete file:line findings (fix any issues you find after reporting them):
 1. Secret hygiene: verify `WORMHOLE_API_SECRET` (`whk_...`) never appears in client bundles, `NEXT_PUBLIC_*` / `VITE_*` env vars, logs, error responses, or git-tracked files.
@@ -99,7 +140,7 @@ Check every item and report concrete file:line findings (fix any issues you find
 ## 5. Self-host Wormhole on a Linux VPS (systemd + Caddy)
 
 :::prompt title="Self-host Wormhole C++ server on Ubuntu/Debian" agents="Claude Code · Codex · Cursor · Antigravity"
-Help me deploy a self-hosted Wormhole v1 (0.4.0) single-box instance on Ubuntu/Debian Linux.
+Help me deploy a self-hosted Wormhole v1 ({{VERSION}}) single-box instance on Ubuntu/Debian Linux.
 
 Verified Wormhole v1 deployment rules:
 - One C++20 binary (`server/src/http/wormhole`) + one SQLite file (`/var/lib/wormhole/wormhole.sqlite`). Do NOT install Node, Redis, Docker, or a second database on the proxy host.
@@ -123,7 +164,7 @@ Generate:
 ## 6. Static site (GitHub Pages / Cloudflare Pages / Netlify / Vercel) + serverless backend
 
 :::prompt title="Static HTML/JS site + serverless Wormhole session minter" agents="Claude Code · Codex · Cursor · Antigravity"
-Add Wormhole v1 (0.4.0) proxied browsing to this static HTML/CSS/JS site using a single serverless function so `WORMHOLE_API_SECRET` never reaches the browser.
+Add Wormhole v1 ({{VERSION}}) proxied browsing to this static HTML/CSS/JS site using a single serverless function so `WORMHOLE_API_SECRET` never reaches the browser.
 
 Exact Wormhole v1 contract:
 - Wormhole API origin: `WORMHOLE_API_ORIGIN` (default `https://wormhole-api.internetbowser.com`, strip trailing slash).

@@ -1,6 +1,6 @@
 ---
 title: HTTP API Reference
-description: Exact endpoints, authentication headers, request/response schemas, and HTTP status codes for Wormhole v1 (0.4.0).
+description: Exact endpoints, authentication headers, request/response schemas, and HTTP status codes for Wormhole v1 ({{VERSION}}).
 eyebrow: Reference & Operations
 ---
 
@@ -125,7 +125,7 @@ Public health and version probe with `Cache-Control: no-store` and `Access-Contr
 ```json title="200 OK"
 {
   "ok": true,
-  "version": "0.4.0"
+  "version": "{{VERSION}}"
 }
 ```
 

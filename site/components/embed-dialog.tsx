@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import {
   Dialog,
@@ -33,6 +34,19 @@ export function EmbedDialog() {
         <p className="lede">
           Shown as text. This site does not load the component as a dependency.
         </p>
+        <p className="aside">
+          Using Claude Code, Codex, Cursor, Windsurf, or Antigravity? Let your
+          agent wire up the backend session route and{" "}
+          <code>&lt;WormholeFrame&gt;</code> in one shot.
+        </p>
+        <div className="actions">
+          <Link className="button primary" href="/docs/agent-prompts">
+            Set up with an AI agent
+          </Link>
+          <a className="button" href="/llms-full.txt">
+            /llms-full.txt
+          </a>
+        </div>
       </div>
       <div className="code-card">
         <div className="code-card-head">

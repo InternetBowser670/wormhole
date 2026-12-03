@@ -68,10 +68,17 @@ export const DOCS_NAV: readonly DocNavSection[] = [
         badge: `v${VERSION}`,
       },
       {
+        slug: "agent-prompts",
+        href: "/docs/agent-prompts",
+        title: "AI Agent Setup & Prompts",
+        shortTitle: "AI Agent Setup",
+        badge: "Fastest",
+      },
+      {
         slug: "quickstart",
         href: "/docs/quickstart",
-        title: "Early-Adopter Setup Guide",
-        shortTitle: "Setup Guide",
+        title: "Manual Setup Guide",
+        shortTitle: "Manual Setup",
       },
     ],
   },
@@ -96,13 +103,6 @@ export const DOCS_NAV: readonly DocNavSection[] = [
         href: "/docs/static-sites",
         title: "Static Sites & Serverless Backends",
         shortTitle: "Static Sites",
-      },
-      {
-        slug: "agent-prompts",
-        href: "/docs/agent-prompts",
-        title: "AI Agent Prompts",
-        shortTitle: "Agent Prompts",
-        badge: "Copy",
       },
     ],
   },
@@ -203,27 +203,39 @@ async function renderMarkdownFragment(markdown: string): Promise<string> {
 }
 
 /**
- * Expands custom Wormhole doc directives into semantic HTML containers before
- * running the unified Markdown/Shiki pipeline:
+ * Expands custom Wormhole doc directives into semantic HTML containers and
+ * replaces them with single-line HTML comment placeholders while the
+ * surrounding Markdown runs through unified/remark/Shiki. Restoring the blocks
+ * after Markdown parsing prevents blank lines inside `:::prompt`, `::::tabs`,
+ * or callout blocks from terminating CommonMark HTML blocks and corrupting
+ * rendered content.
  *
  * - ::::tabs ... :::tab Label ... ::: ... ::::
  * - :::prompt title="..." agents="..." ... :::
  * - :::warning|info|tip|caution Optional Title ... :::
  */
-async function preprocessDirectives(source: string): Promise<string> {
+async function renderMarkdownWithDirectives(
+  source: string,
+  state: { tabGroupCounter: number } = { tabGroupCounter: 0 },
+): Promise<string> {
   const normalized = source.replace(/\r\n/g, "\n");
   const lines = normalized.split("\n");
   const output: string[] = [];
+  const blocks: string[] = [];
   let i = 0;
-  let tabGroupCounter = 0;
+
+  const pushBlock = (html: string) => {
+    const idx = blocks.push(html) - 1;
+    output.push("", `<!--WORMHOLE_BLOCK_${idx}-->`, "");
+  };
 
   while (i < lines.length) {
     const line = lines[i];
 
     // 1. Tab group: ::::tabs ... ::::
     if (line.trim() === "::::tabs") {
-      tabGroupCounter += 1;
-      const groupId = `doc-tabs-${tabGroupCounter}`;
+      state.tabGroupCounter += 1;
+      const groupId = `doc-tabs-${state.tabGroupCounter}`;
       i += 1;
       const tabs: Array<{ label: string; body: string }> = [];
       let currentLabel: string | null = null;
@@ -261,7 +273,7 @@ async function preprocessDirectives(source: string): Promise<string> {
 
       const renderedTabs = await Promise.all(
         tabs.map(async (tab, idx) => {
-          const panelHtml = await renderMarkdownFragment(tab.body);
+          const panelHtml = await renderMarkdownWithDirectives(tab.body, state);
           return { label: tab.label, idx, panelHtml };
         }),
       );
@@ -280,7 +292,7 @@ async function preprocessDirectives(source: string): Promise<string> {
         )
         .join("");
 
-      output.push(
+      pushBlock(
         `<div class="doc-tabs" data-doc-tabs="true"><div class="doc-tab-list" role="tablist">${buttonsHtml}</div>${panelsHtml}</div>`,
       );
       continue;
@@ -304,7 +316,7 @@ async function preprocessDirectives(source: string): Promise<string> {
         i += 1;
       }
       const promptText = bodyLines.join("\n").trim();
-      output.push(
+      pushBlock(
         `<section class="doc-prompt" data-doc-prompt="true">` +
           `<div class="doc-prompt-head">` +
           `<div class="doc-prompt-meta">` +
@@ -340,8 +352,8 @@ async function preprocessDirectives(source: string): Promise<string> {
       if (i < lines.length && lines[i].trim() === ":::") {
         i += 1;
       }
-      const innerHtml = await renderMarkdownFragment(bodyLines.join("\n").trim());
-      output.push(
+      const innerHtml = await renderMarkdownWithDirectives(bodyLines.join("\n").trim(), state);
+      pushBlock(
         `<aside class="doc-callout doc-callout-${kind}" role="note">` +
           `<p class="doc-callout-title">${escapeHtml(title)}</p>` +
           `<div class="doc-callout-body">${innerHtml}</div>` +
@@ -354,7 +366,12 @@ async function preprocessDirectives(source: string): Promise<string> {
     i += 1;
   }
 
-  return output.join("\n");
+  const rendered = await renderMarkdownFragment(output.join("\n"));
+  if (blocks.length === 0) return rendered;
+  return rendered.replace(/<!--WORMHOLE_BLOCK_(\d+)-->/g, (_match, rawIndex) => {
+    const block = blocks[Number(rawIndex)];
+    return block ?? "";
+  });
 }
 
 function extractHeadings(html: string): DocHeading[] {
@@ -403,7 +420,7 @@ async function loadDocPage(slug: string): Promise<DocPage | null> {
   const filePath = path.join(CONTENT_DIR, `${slug}.md`);
   if (!fs.existsSync(filePath)) return null;
 
-  const rawFile = fs.readFileSync(filePath, "utf8");
+  const rawFile = fs.readFileSync(filePath, "utf8").replaceAll("{{VERSION}}", VERSION);
   const parsed = matter(rawFile);
   const frontmatter = parsed.data as {
     title?: string;
@@ -412,8 +429,7 @@ async function loadDocPage(slug: string): Promise<DocPage | null> {
     badge?: string;
   };
 
-  const expanded = await preprocessDirectives(parsed.content);
-  const html = await renderMarkdownFragment(expanded);
+  const html = await renderMarkdownWithDirectives(parsed.content);
   const headings = extractHeadings(html);
 
   return {

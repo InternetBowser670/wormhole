@@ -4,6 +4,6 @@
 
 namespace wormhole::http {
 
-inline constexpr std::string_view k_version = "0.4.1";
+std::string_view server_version() noexcept;
 
 }  // namespace wormhole::http

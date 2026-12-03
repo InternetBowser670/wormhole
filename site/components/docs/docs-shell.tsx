@@ -20,6 +20,7 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [activeHeading, setActiveHeading] = useState<string>(page.headings[0]?.id ?? "");
   const [copiedPage, setCopiedPage] = useState(false);
+  const [copiedLlmsUrl, setCopiedLlmsUrl] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   // Sync active heading with scroll position
@@ -164,6 +165,17 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
       window.setTimeout(() => setCopiedPage(false), 1800);
     } catch {
       setCopiedPage(false);
+    }
+  };
+
+  const handleCopyLlmsUrl = async () => {
+    try {
+      const url = `${window.location.origin}/llms-full.txt`;
+      await navigator.clipboard.writeText(url);
+      setCopiedLlmsUrl(true);
+      window.setTimeout(() => setCopiedLlmsUrl(false), 1800);
+    } catch {
+      setCopiedLlmsUrl(false);
     }
   };
 
@@ -312,13 +324,25 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
             )}
 
             <div className="docs-toc-cta">
-              <p className="docs-toc-cta-title">Using a coding agent?</p>
+              <span className="docs-toc-cta-badge">Recommended</span>
+              <p className="docs-toc-cta-title">Fastest setup: use a coding agent</p>
               <p className="docs-toc-cta-copy">
-                Paste a spec-accurate prompt or hand your agent <code>/llms-full.txt</code>.
+                Let Claude Code, Codex, Cursor, or Antigravity wire up your backend and{" "}
+                <code>&lt;WormholeFrame&gt;</code> in one shot.
               </p>
-              <Link href="/docs/agent-prompts" className="docs-toc-cta-link">
-                Open Agent Prompts →
-              </Link>
+              <div className="docs-toc-cta-actions">
+                <Link href="/docs/agent-prompts" className="docs-toc-cta-link">
+                  Open AI Agent Setup →
+                </Link>
+                <button
+                  type="button"
+                  className="doc-copy-btn"
+                  onClick={handleCopyLlmsUrl}
+                  data-copied={copiedLlmsUrl ? "true" : undefined}
+                >
+                  {copiedLlmsUrl ? "Copied /llms-full.txt URL" : "Copy /llms-full.txt URL"}
+                </button>
+              </div>
             </div>
           </div>
         </aside>

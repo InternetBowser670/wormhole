@@ -1,11 +1,11 @@
 ---
 title: Overview & Early-Adopter Status
-description: What Wormhole v1 (0.4.0) does today, how the architecture works, and what is still coming before 1.0 and v2.
+description: What Wormhole v1 ({{VERSION}}) does today, how the architecture works, and what is still coming before 1.0 and v2.
 eyebrow: Getting Started
 ---
 
 :::warning Early Adopter Preview — Wormhole v1 is not yet feature-complete
-You are reading documentation for **Wormhole `0.4.0`** (pre-1.0). Core embedder APIs (`POST /v1/users`, `POST /v1/sessions`), hashed API secret rotation, admin balance editing, per-session concurrency metering, the live iframe shell, and TypeScript `<WormholeFrame>` are live and free to test.
+You are reading documentation for **Wormhole `{{VERSION}}`** (pre-1.0). Core embedder APIs (`POST /v1/users`, `POST /v1/sessions`), hashed API secret rotation, admin balance editing, per-session concurrency metering, the live iframe shell, and TypeScript `<WormholeFrame>` are live and free to test.
 
 **Not built yet:** JavaScript rewriting, WebSockets, in-proxy OAuth/Google sign-in, multi-instance load balancing (v1.x), custom-domain serving, egress IP rotation, and v2 encrypted byte tunneling / billing (`POST /v1/topup` remains unmounted and returns `404`). Read the full [Limitations & Roadmap](/docs/roadmap) before shipping to production users.
 :::
@@ -19,6 +19,33 @@ export function BrowseView({ iframeUrl }: { iframeUrl: string }) {
   return <WormholeFrame sessionUrl={iframeUrl} title="Browse" />;
 }
 ```
+
+## Fastest setup: let your coding agent wire it up
+
+Most teams integrate Wormhole in **under two minutes** with a coding agent (**Claude Code, Codex, Cursor, Windsurf, or Antigravity**). Your agent can inspect your existing stack, wire up server-only secret handling, persist `usr_...` user IDs, mount `<WormholeFrame />`, and run your tests automatically:
+
+1. Sign in at the [Embedder Dashboard](/dashboard), click **Generate API secret**, and store `WORMHOLE_API_SECRET` in your backend `.env` or secret manager (never paste your real secret into a prompt).
+2. Paste the universal prompt below into your coding agent — or see [AI Agent Setup & Prompts](/docs/agent-prompts) for framework-specific, static-site, audit, and self-hosting prompts.
+
+:::prompt title="Universal auto-detect setup (any stack)" agents="Claude Code · Codex · Cursor · Windsurf · Antigravity"
+Integrate Wormhole v1 ({{VERSION}}) into this repository.
+
+First, fetch the full specification if you have web access: https://wormhole.internetbowser.com/llms-full.txt
+Otherwise follow the exact Wormhole v1 contract below:
+- API origin env var: `WORMHOLE_API_ORIGIN` (default `https://wormhole-api.internetbowser.com`, strip trailing slash).
+- API secret env var: `WORMHOLE_API_SECRET` (format `whk_...`). SERVER-ONLY — never expose in client bundles, `NEXT_PUBLIC_*` / `VITE_*`, static HTML, or git.
+- Create end user: `POST <origin>/v1/users` with `Authorization: Bearer <secret>` and JSON `{"remainingBytes": 10485760}` -> HTTP 201 `{"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}`.
+- Mint browse session: `POST <origin>/v1/sessions` with `Authorization: Bearer <secret>` and JSON `{"userId":"usr_...","ttlSeconds":3600}` (`ttlSeconds` 60..86400) -> HTTP 201 `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<origin>/frame/?token=<token>"}`.
+- Do NOT implement billing (`POST /v1/topup` is unmounted in v1 and returns 404). v1 rewrites HTML and CSS on the server (no JS rewriting or WebSockets yet).
+
+Tasks:
+1. Inspect this repo's stack (Next.js, Express, FastAPI/Flask/Django, Go, or static site needing a serverless Worker/Function) and follow its existing conventions.
+2. Add a server-only endpoint that persists one `usr_...` ID per visitor/account (re-creating on 404), mints a 1-hour browse session via `POST /v1/sessions`, and returns ONLY `{ iframeUrl, expiresAt, expiresIn }` with `Cache-Control: no-store`.
+3. Render `<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />` (strictly `{ sessionUrl, title }` -> `<iframe src={sessionUrl} title={title} />`) or an `<iframe>` in a sized container with loading, error, and session-refresh controls.
+4. Update `.env.example` (never commit real secrets), verify zero secret leakage into client bundles, and run the project's typecheck/lint/tests.
+:::
+
+Prefer to wire it up step by step yourself? Follow the [Manual Setup Guide](/docs/quickstart) or copy directly from [Code Examples](/docs/examples).
 
 ## How v1 works
 
@@ -48,9 +75,9 @@ Visitor Browser                  Your Backend Server                 Wormhole C+
 - **Transparent about v1 encryption.** Because v1 fetches and rewrites HTML/CSS on the C++ server, the Wormhole server reads proxied documents. **v1 is free** and never claims end-to-end blindness. The encrypted byte tunnel where Wormhole only forwards ciphertext arrives in **v2**.
 - **Stable embed contract.** `<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />` will not change when custom domains, script rewriting, WebSockets, or the v2 encrypted tunnel land.
 
-## What works today in `0.4.0`
+## What works today in `{{VERSION}}`
 
-| Capability | Status in `0.4.0` |
+| Capability | Status in `{{VERSION}}` |
 | --- | --- |
 | Google OAuth dashboard (`/dashboard`) & hashed API secret rotation | **Live** |
 | `POST /v1/users` & `POST /v1/sessions` (256-bit hashed browse tokens) | **Live** |
@@ -66,9 +93,9 @@ Visitor Browser                  Your Backend Server                 Wormhole C+
 
 ## Where to go next
 
-- **Start integrating in 5 minutes:** follow the [Early-Adopter Setup Guide](/docs/quickstart).
+- **Fastest integration (recommended):** let your coding agent wire everything up with [AI Agent Setup & Prompts](/docs/agent-prompts) or [`/llms-full.txt`](/llms-full.txt).
+- **Prefer manual setup?** Follow the step-by-step [Manual Setup Guide](/docs/quickstart).
 - **Running a static site (GitHub Pages / Cloudflare / Netlify)?** Follow [Static Sites & Serverless Backends](/docs/static-sites).
 - **Copy working code:** browse the [Code Examples](/docs/examples) for Next.js, Express, Python, Go, Vanilla JS, and `cURL`.
-- **Let your coding agent wire it up:** grab a ready-made prompt from [AI Agent Prompts](/docs/agent-prompts) or point your agent at [`/llms-full.txt`](/llms-full.txt).
 - **Inspect exact payloads & status codes:** read the [HTTP API Reference](/docs/api).
 - **Run your own C++ instance:** see [Self-Hosting & Deployment](/docs/self-hosting).

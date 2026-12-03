@@ -65,8 +65,8 @@ def fetch_detailed(url, method="GET"):
 
 def release_version():
     release_ts = (ROOT / "site" / "lib" / "release.ts").read_text(encoding="utf-8")
-    match = re.search(r'export const VERSION = "([^"]+)";', release_ts)
-    expect(match is not None, "could not read VERSION from site/lib/release.ts")
+    match = re.search(r'^\s*version:\s*"([^"]+)"', release_ts, re.MULTILINE)
+    expect(match is not None, "could not read top release version from site/lib/release.ts")
     return match.group(1)
 
 

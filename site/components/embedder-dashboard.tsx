@@ -11,8 +11,28 @@ import {
   rotateEmbedderSecret,
   type DashboardSessionPayload,
 } from "@/lib/dashboard";
+import { VERSION } from "@/lib/release";
 
 const numberFormat = new Intl.NumberFormat("en-US");
+
+function buildAgentSetupPrompt(origin: string) {
+  const cleanOrigin = origin.replace(/\/$/, "");
+  return `Integrate Wormhole v1 (${VERSION}) into this repository.
+
+If you have web access, read the complete docs first: https://wormhole.internetbowser.com/llms-full.txt
+Follow the exact Wormhole v1 contract strictly:
+- API origin env var: WORMHOLE_API_ORIGIN (default ${cleanOrigin}, strip trailing slash).
+- API secret env var: WORMHOLE_API_SECRET (format whk_...). SERVER-ONLY — never expose in client bundles, NEXT_PUBLIC_* / VITE_*, static HTML, or git.
+- Create end user: POST <origin>/v1/users with Authorization: Bearer <secret> and JSON {"remainingBytes": 10485760} -> HTTP 201 {"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}.
+- Mint browse session: POST <origin>/v1/sessions with Authorization: Bearer <secret> and JSON {"userId":"usr_...","ttlSeconds":3600} -> HTTP 201 {"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<origin>/frame/?token=<token>"}.
+- Do NOT implement billing (POST /v1/topup is unmounted in v1 and returns 404). v1 rewrites HTML and CSS on the server (no JS rewriting or WebSockets yet).
+
+Tasks:
+1. Detect this repo's stack (Next.js, Express, Python, Go, or static site needing a serverless Worker/Function) and follow existing conventions.
+2. Add a server-only endpoint that persists one usr_... ID per visitor/account (re-creating on 404), mints a 1-hour browse session via POST /v1/sessions, and returns ONLY { iframeUrl, expiresAt, expiresIn } with Cache-Control: no-store.
+3. Render <WormholeFrame sessionUrl={session.iframeUrl} title="Browse" /> (strictly { sessionUrl, title } -> <iframe src={sessionUrl} title={title} />) or an <iframe> in a sized container with loading, error, and session-refresh controls.
+4. Update .env.example (never commit real secrets), verify zero client-side secret leakage, and run typecheck/lint/tests.`;
+}
 
 function buildQuickStartSnippet(origin: string) {
   const cleanOrigin = origin.replace(/\/$/, "");
@@ -50,6 +70,7 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
   const [secretError, setSecretError] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
   const [snippetCopyStatus, setSnippetCopyStatus] = useState("");
+  const [agentPromptStatus, setAgentPromptStatus] = useState("");
   const [error, setError] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -156,6 +177,19 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
       setSnippetCopyStatus("Snippet copied.");
     } catch {
       setSnippetCopyStatus("Clipboard access failed. Select the snippet and copy it.");
+    }
+  }
+
+  async function onCopyAgentPrompt() {
+    try {
+      await navigator.clipboard.writeText(buildAgentSetupPrompt(origin));
+      setAgentPromptStatus(
+        "Agent prompt copied — paste it into Claude Code, Codex, Cursor, Windsurf, or Antigravity.",
+      );
+    } catch {
+      setAgentPromptStatus(
+        "Clipboard access failed. Open AI Agent Setup to copy the prompt.",
+      );
     }
   }
 
@@ -422,16 +456,29 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                 </p>
               ) : null}
               <div className="actions">
+                <button
+                  type="button"
+                  className="button primary"
+                  onClick={() => void onCopyAgentPrompt()}
+                >
+                  <CopyIcon />
+                  <span>Copy AI agent prompt</span>
+                </button>
+                <Link className="button" href="/docs/agent-prompts">
+                  AI agent setup
+                </Link>
                 <Link className="button" href="/docs/quickstart">
-                  Early-adopter setup guide
+                  Manual setup guide
                 </Link>
                 <Link className="button" href="/docs/examples">
                   Code examples
                 </Link>
-                <Link className="button" href="/docs/agent-prompts">
-                  AI agent prompts
-                </Link>
               </div>
+              {agentPromptStatus ? (
+                <p className="row-status" role="status">
+                  {agentPromptStatus}
+                </p>
+              ) : null}
             </section>
 
             <section

@@ -2,7 +2,7 @@
 
 [PLAN.md](PLAN.md) is the product contract. This file is how to implement it. A behavior change updates both files in the same change. [README.md](README.md) stays a short description of the product.
 
-A shipped change increments the version in the changelog. Bump `VERSION` in [site/lib/release.ts](site/lib/release.ts), add that version at the top of `releases`, and keep `k_version` in [server/src/http/version.hpp](server/src/http/version.hpp) in sync.
+A shipped change increments the version in the changelog. Add the new release entry at the top of `releases` in [site/lib/release.ts](site/lib/release.ts) — that single source of truth automatically derives `VERSION` for the site, interpolates `{{VERSION}}` across `site/content/docs/*.md` and `/llms*.txt`, and generates the C++ server's `GET /status` version at build time via [server/src/http/Makefile](server/src/http/Makefile).
 
 v1 does not bill. Do not mount `POST /v1/topup` in v1. The operator price and the v2 encrypted tunnel are in [PLAN.md](PLAN.md).
 

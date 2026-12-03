@@ -70,7 +70,7 @@ PREV_BIN="$REPO_DIR/server/src/http/wormhole.prev"
 need_build=0
 if [ ! -x "$BIN" ] || [ "${FORCE_REBUILD:-0}" = "1" ] || [ -z "$PREV_HEAD" ] || [ "$PREV_HEAD" = "$NEW_HEAD" ]; then
   need_build=1
-elif ! git_repo diff --quiet "$PREV_HEAD" "$NEW_HEAD" -- server/src/ scripts/deploy.sh; then
+elif ! git_repo diff --quiet "$PREV_HEAD" "$NEW_HEAD" -- server/src/ scripts/deploy.sh site/lib/release.ts; then
   need_build=1
 fi
 

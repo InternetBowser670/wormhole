@@ -1,8 +1,3 @@
-export const VERSION = "0.4.1";
-
-export const EMBED_SNIPPET =
-  '<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />';
-
 export type ReleaseNote = {
   id: string;
   title: string;
@@ -18,6 +13,30 @@ export type Release = {
 };
 
 export const releases: readonly Release[] = [
+  {
+    version: "0.4.2",
+    date: "2026-12-03",
+    displayDate: "3 December 2026",
+    summary:
+      "Derived website, docs, and C++ server versions from a single source of truth, fixed docs code-block corners, sticky sidebars, and agent prompt rendering, and promoted one-shot AI agent setup.",
+    notes: [
+      {
+        id: "single-source-version-sync",
+        title: "Single-source-of-truth version across site, docs, and C++ server",
+        body: "Derived VERSION directly from the top entry of releases in site/lib/release.ts, interpolated {{VERSION}} across all Markdown docs and /llms*.txt endpoints automatically, and generated the C++ server version header directly from site/lib/release.ts at build time so the website, docs, and GET /status cannot drift.",
+      },
+      {
+        id: "docs-layout-and-prompt-fixes",
+        title: "Fixed docs sticky sidebars, code-block corners, and AI agent prompt rendering",
+        body: "Changed the docs grid to align-items: stretch so left navigation and right table-of-contents sidebars stay sticky while scrolling, removed inherited inner borders and border-radius from framed Shiki code blocks and prompt bodies in docs.css, and replaced inline multi-line HTML injection in the docs directive parser with post-render placeholder substitution so blank lines inside :::prompt blocks no longer break out into malformed lists or double-escaped entities.",
+      },
+      {
+        id: "agentic-setup-first",
+        title: "First-class AI agent setup across docs, dashboard, and homepage",
+        body: "Promoted AI Agent Setup & Prompts to the top of Getting Started with a universal auto-detect prompt right on /docs, added a one-click Copy AI agent prompt action in /dashboard and /llms-full.txt quick-copy in the docs sidebar, and linked agentic setup directly from the homepage Embed section.",
+      },
+    ],
+  },
   {
     version: "0.4.1",
     date: "2026-12-03",
@@ -322,3 +341,8 @@ export const releases: readonly Release[] = [
     ],
   },
 ];
+
+export const VERSION: string = releases[0].version;
+
+export const EMBED_SNIPPET =
+  '<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />';

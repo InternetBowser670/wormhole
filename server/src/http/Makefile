@@ -20,6 +20,8 @@ vpath %.cpp . ../auth ../proxy ../guard ../jar ../store ../meter ../rewriter ../
 NAMES := main api_http dashboard_http version upstream oauth_http auth proxy guard jar db meter charset css html rewriter url session
 OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(NAMES)))
 DEPS := $(OBJS:.o=.d)
+RELEASE_FILE := ../../../site/lib/release.ts
+VERSION_GEN := $(BUILD)/version_gen.hpp
 
 .PHONY: all test clean
 
@@ -31,6 +33,18 @@ ifeq ($(OS),Windows_NT)
 else
 	mkdir -p $(BUILD)
 endif
+
+$(VERSION_GEN): $(RELEASE_FILE) Makefile | $(BUILD)
+ifeq ($(OS),Windows_NT)
+	$(PY) -c "import pathlib, re, sys; m = re.search(r'^\s*version:\s*\x22([^\x22]+)\x22', pathlib.Path(sys.argv[1]).read_text(encoding='utf-8'), re.M); assert m, 'version not found'; pathlib.Path(sys.argv[2]).write_text('#pragma once\n#define WORMHOLE_VERSION \x22' + m.group(1) + '\x22\n', encoding='utf-8')" $(RELEASE_FILE) $@
+else
+	@ver="$$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' $(RELEASE_FILE) | head -n 1)"; \
+	test -n "$$ver" || { echo "could not read version from $(RELEASE_FILE)" >&2; exit 1; }; \
+	printf '#pragma once\n#define WORMHOLE_VERSION "%s"\n' "$$ver" > $@
+endif
+
+$(BUILD)/version.o: version.cpp version.hpp $(VERSION_GEN) Makefile | $(BUILD)
+	$(CXX) $(CXXFLAGS) -I$(BUILD) -MMD -MP -c $< -o $@
 
 $(BUILD)/%.o: %.cpp Makefile | $(BUILD)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@

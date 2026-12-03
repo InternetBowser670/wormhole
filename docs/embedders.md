@@ -1,7 +1,7 @@
-# Wormhole Embedder Guide (v1 / `0.4.0`)
+# Wormhole Embedder Guide (v1)
 
 > [!IMPORTANT]
-> **Pre-1.0 / work-in-progress notice:** Wormhole v1 (`0.4.0`) is pre-1.0 and is **not yet feature-complete**.
+> **Pre-1.0 / work-in-progress notice:** Wormhole v1 is pre-1.0 and is **not yet feature-complete**.
 >
 > **What works today:** Google OAuth embedder sign-in, hashed embedder API secrets (`whk_...`), `POST /v1/users`, `POST /v1/sessions`, proxying arbitrary public `http` and `https` targets (OpenSSL TLS with SNI/hostname verification and `Transfer-Encoding: chunked` decoding), HTML/CSS/URL/redirect rewriting, per-user server-side cookies, SSRF protection, SQLite byte metering, per-session concurrency caps, the live iframe browse shell (`web/frame/`), and the TypeScript `<WormholeFrame>` component.
 >
