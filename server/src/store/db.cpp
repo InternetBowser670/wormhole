@@ -641,7 +641,8 @@ std::optional<Db::SessionWithBudgets> Db::lookup_session_with_budgets(
   CachedStmt stmt(
       db_,
       prepare_cached(stmt_lookup_session_budgets_,
-                     "SELECT s.embedder_id, s.user_id, s.expiry_ns, u.remaining, e.balance, e.unlimited "
+                     "SELECT s.embedder_id, s.user_id, s.expiry_ns, u.remaining, e.balance, e.unlimited, "
+                     "EXISTS(SELECT 1 FROM admins WHERE entry = e.id OR (e.email <> '' AND entry = lower(e.email))) "
                      "FROM sessions s "
                      "LEFT JOIN users u ON u.id = s.user_id "
                      "LEFT JOIN embedders e ON e.id = s.embedder_id "
@@ -668,6 +669,7 @@ std::optional<Db::SessionWithBudgets> Db::lookup_session_with_budgets(
   out.budgets.user_remaining = sqlite3_column_int64(stmt.get(), 3);
   out.budgets.embedder_remaining = sqlite3_column_int64(stmt.get(), 4);
   out.budgets.embedder_unlimited = sqlite3_column_int64(stmt.get(), 5) != 0;
+  out.embedder_admin = sqlite3_column_int64(stmt.get(), 6) != 0;
   return out;
 }
 

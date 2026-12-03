@@ -426,7 +426,7 @@ bool read_chunked(Reader& reader, std::int64_t cap, proxy::UpstreamReply& reply)
       }
     }
     const std::int64_t current = static_cast<std::int64_t>(body.size());
-    if (size > static_cast<std::uint64_t>(cap) || static_cast<std::int64_t>(size) > cap - current) {
+    if (cap >= 0 && (size > static_cast<std::uint64_t>(cap) || static_cast<std::int64_t>(size) > cap - current)) {
       const std::int64_t buffered = static_cast<std::int64_t>(body.size() + reader.pending.size());
       reply.too_big = true;
       reply.bytes_read = std::max<std::int64_t>(buffered, cap + 1);
@@ -557,7 +557,7 @@ void read_response(Stream& stream, std::string_view method, std::int64_t cap, pr
   }
 
   if (saw_length) {
-    if (content_length > cap) {
+    if (cap >= 0 && content_length > cap) {
       const std::int64_t buffered = static_cast<std::int64_t>(reader.pending.size());
       reply.too_big = true;
       reply.bytes_read = std::max<std::int64_t>(buffered, cap + 1);
@@ -565,7 +565,7 @@ void read_response(Stream& stream, std::string_view method, std::int64_t cap, pr
       return;
     }
     std::string body;
-    if (content_length > 0) {
+    if (content_length > 0 && (cap < 0 ? content_length <= 64 * 1024 * 1024 : true)) {
       body.reserve(static_cast<std::size_t>(content_length));
     }
     if (!reader.take(static_cast<std::size_t>(content_length), body)) {
@@ -581,7 +581,7 @@ void read_response(Stream& stream, std::string_view method, std::int64_t cap, pr
 
   std::string body = std::move(reader.pending);
   reader.pending.clear();
-  if (static_cast<std::int64_t>(body.size()) > cap) {
+  if (cap >= 0 && static_cast<std::int64_t>(body.size()) > cap) {
     reply.too_big = true;
     reply.bytes_read = static_cast<std::int64_t>(body.size());
     reply.body.clear();
@@ -598,7 +598,7 @@ void read_response(Stream& stream, std::string_view method, std::int64_t cap, pr
     }
     if (got == 0) break;
     body.append(buffer, static_cast<std::size_t>(got));
-    if (static_cast<std::int64_t>(body.size()) > cap) {
+    if (cap >= 0 && static_cast<std::int64_t>(body.size()) > cap) {
       reply.too_big = true;
       reply.bytes_read = static_cast<std::int64_t>(body.size());
       reply.body.clear();
@@ -755,7 +755,7 @@ proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call) {
     return reply;
   }
 
-  const std::int64_t cap = call.max_body > 0 ? call.max_body : 256 * 1024;
+  const std::int64_t cap = call.max_body < 0 ? -1 : (call.max_body > 0 ? call.max_body : 256 * 1024);
   const std::string method = call.method.empty() ? "GET" : call.method;
   const std::string wire = build_request_head(call, target);
 

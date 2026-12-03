@@ -341,12 +341,15 @@ std::string demo_usage_json(const proxy::FreeDemoLimits& limits, const store::Fr
 std::string demo_status_json(bool signed_in, bool google_configured, const store::EmbedderIdentity* who,
                              std::string_view csrf, const proxy::FreeDemoLimits& limits,
                              const store::FreeDemoQuota* quota, int requests_last_minute,
-                             std::string_view session_token, std::int64_t expires_at_epoch_sec,
+                             std::string_view session_token, std::int64_t expires_at_epoch_sec, int session_ttl_seconds,
                              std::string_view proxy_base) {
+  const bool admin_unlimited = signed_in && who != nullptr && who->admin;
   std::string out = "{\"ok\":true,\"signedIn\":";
   out += signed_in ? "true" : "false";
   out += ",\"googleConfigured\":";
   out += google_configured ? "true" : "false";
+  out += ",\"unlimited\":";
+  out += admin_unlimited ? "true" : "false";
   out += ",\"limits\":";
   out += demo_limits_json(limits);
   if (signed_in && who != nullptr && quota != nullptr) {
@@ -362,7 +365,7 @@ std::string demo_status_json(bool signed_in, bool google_configured, const store
       out += ",\"expiresAtEpochSec\":";
       out += std::to_string(expires_at_epoch_sec);
       out += ",\"ttlSeconds\":";
-      out += std::to_string(limits.session_ttl_seconds);
+      out += std::to_string(session_ttl_seconds);
       out += ",\"proxyBase\":";
       out += js_quote(proxy_base);
       out += "}";
@@ -772,10 +775,10 @@ HttpResponse handle_demo_status(AuthContext& auth, const Incoming& incoming, boo
 
   std::string body;
   if (!who) {
-    body = demo_status_json(false, configured, nullptr, "", limits, nullptr, 0, "", 0, "");
+    body = demo_status_json(false, configured, nullptr, "", limits, nullptr, 0, "", 0, 0, "");
   } else {
     const int rpm = auth.service != nullptr ? auth.service->free_demo_requests_last_minute(who->subject) : 0;
-    body = demo_status_json(true, configured, &(*who), csrf, limits, &quota, rpm, "", 0, "");
+    body = demo_status_json(true, configured, &(*who), csrf, limits, &quota, rpm, "", 0, 0, "");
   }
   proxy::Headers extra;
   extra.emplace_back("Cache-Control", "no-store");
@@ -802,6 +805,7 @@ HttpResponse handle_demo_session(AuthContext& auth, const Incoming& incoming, bo
   std::string session_csrf;
   std::string raw_token;
   std::chrono::system_clock::time_point expiry{};
+  int ttl_seconds = limits.session_ttl_seconds;
   store::FreeDemoQuota quota;
   {
     std::lock_guard<std::mutex> lock(auth.db_mutex);
@@ -818,7 +822,8 @@ HttpResponse handle_demo_session(AuthContext& auth, const Incoming& incoming, bo
     }
     session_csrf = session->csrf;
     raw_token = auth::generate_token();
-    expiry = now + std::chrono::seconds(limits.session_ttl_seconds);
+    if (who->admin) ttl_seconds = std::max<int>(43200, limits.session_ttl_seconds);
+    expiry = now + std::chrono::seconds(ttl_seconds);
     auth.db->insert_free_demo_session(raw_token, who->subject, expiry, now);
     quota = auth.db->get_free_demo_quota(who->subject, now, window);
   }
@@ -827,8 +832,8 @@ HttpResponse handle_demo_session(AuthContext& auth, const Incoming& incoming, bo
   const std::int64_t expires_sec =
       std::chrono::duration_cast<std::chrono::seconds>(expiry.time_since_epoch()).count();
   const std::string proxy_base = auth.public_origin + "/p/" + raw_token + "/";
-  std::string body =
-      demo_status_json(true, configured, &(*who), session_csrf, limits, &quota, rpm, raw_token, expires_sec, proxy_base);
+  std::string body = demo_status_json(true, configured, &(*who), session_csrf, limits, &quota, rpm, raw_token,
+                                      expires_sec, ttl_seconds, proxy_base);
   proxy::Headers extra;
   extra.emplace_back("Cache-Control", "no-store");
   append_cors_headers(auth, incoming.headers, extra);

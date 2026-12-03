@@ -2327,6 +2327,40 @@
     cursor: not-allowed;
   }
 
+  .browser-engine-switch {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    padding: 0.16rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-pill);
+    background: var(--bg);
+    gap: 0.15rem;
+  }
+
+  .browser-engine-btn {
+    min-block-size: 1.75rem;
+    padding: 0.12rem 0.58rem;
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: var(--muted);
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 650;
+    cursor: pointer;
+  }
+
+  .browser-engine-btn:hover {
+    color: var(--ink);
+  }
+
+  .browser-engine-btn.is-active {
+    background: var(--accent-tint);
+    color: var(--accent-fill);
+    box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--accent-fill) 32%, var(--line));
+  }
+
   .browser-viewport {
     inline-size: 100%;
     min-block-size: 28rem;
