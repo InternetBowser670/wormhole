@@ -83,6 +83,18 @@ rollback_git() {
 
 rebuilt=0
 if [ "$need_build" = "1" ]; then
+  if ! command -v pg_config >/dev/null 2>&1; then
+    echo "wormhole-deploy: libpq-dev (pg_config) not found; attempting install..."
+    if [ "$(id -u)" = "0" ]; then
+      DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libpq-dev
+    elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+      sudo DEBIAN_FRONTEND=noninteractive apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libpq-dev
+    else
+      echo "wormhole-deploy: install libpq-dev on this host first: sudo apt-get update && sudo apt-get install -y libpq-dev" >&2
+      rollback_git
+      exit 1
+    fi
+  fi
   JOBS="$(calc_jobs)"
   echo "wormhole-deploy: building server/src/http/wormhole.next (-j${JOBS})"
   rm -f "$STAGE"

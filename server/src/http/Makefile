@@ -3,13 +3,13 @@ BUILD := build
 
 ifeq ($(OS),Windows_NT)
 EXE := .exe
-CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -I.. -I../guard -I../jar -I../rewriter -I$(shell pg_config --includedir)
+CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -I.. -I../guard -I../jar -I../rewriter $(if $(strip $(shell pg_config --includedir 2>/dev/null)),-I$(shell pg_config --includedir 2>/dev/null))
 LDLIBS := -lpq -lsqlite3 -lws2_32 -lcrypt32 -lssl -lcrypto -pthread
 PY := python
 AUTH_BIN := ../auth/auth_check.exe
 else
 EXE :=
-CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -pipe -I.. -I../guard -I../jar -I../rewriter -I$(shell pg_config --includedir)
+CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -pipe -I.. -I../guard -I../jar -I../rewriter $(if $(strip $(shell pg_config --includedir 2>/dev/null)),-I$(shell pg_config --includedir 2>/dev/null))
 LDLIBS := -lpq -lsqlite3 -pthread -lssl -lcrypto
 PY := python3
 AUTH_BIN := ../auth/auth_test
