@@ -27,8 +27,8 @@ export const releases: readonly Release[] = [
       },
       {
         id: "docs-layout-and-prompt-fixes",
-        title: "Fixed docs sticky sidebars, code-block corners, and AI agent prompt rendering",
-        body: "Changed the docs grid to align-items: stretch so left navigation and right table-of-contents sidebars stay sticky while scrolling, removed inherited inner borders and border-radius from framed Shiki code blocks and prompt bodies in docs.css, and replaced inline multi-line HTML injection in the docs directive parser with post-render placeholder substitution so blank lines inside :::prompt blocks no longer break out into malformed lists or double-escaped entities.",
+        title: "Fixed docs sticky sidebars, code-block corners, TOC escaping, and agent prompt rendering",
+        body: "Changed the docs grid to align-items: stretch so left navigation and right table-of-contents sidebars stay sticky while scrolling, removed inherited inner borders and border-radius from framed Shiki code blocks and prompt bodies in docs.css, decoded hex/decimal HTML entities when extracting right-rail TOC headings, and replaced inline multi-line HTML injection in the docs directive parser with post-render placeholder substitution so blank lines inside :::prompt blocks no longer break out into malformed lists or double-escaped entities.",
       },
       {
         id: "agentic-setup-first",
