@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
+import { Suspense } from "react";
 import { ThemeToggle } from "@/components/theme-toggle";
 import { VERSION } from "@/lib/release";
 
@@ -13,9 +14,43 @@ const links = [
   { href: "/changelog", label: "Changelog", path: "/changelog" },
 ] as const;
 
-export function SiteHeader() {
+function StaticNavLinks() {
+  return (
+    <div className="nav-links">
+      {links.map((link) => (
+        <Link key={link.href} href={link.href} className="nav-link">
+          {link.label}
+        </Link>
+      ))}
+    </div>
+  );
+}
+
+function ActiveNavLinks() {
   const pathname = usePathname();
 
+  return (
+    <div className="nav-links">
+      {links.map((link) => {
+        const current =
+          pathname === link.path ||
+          (link.path === "/docs" && pathname.startsWith("/docs/"));
+        return (
+          <Link
+            key={link.href}
+            href={link.href}
+            className="nav-link"
+            aria-current={current ? "page" : undefined}
+          >
+            {link.label}
+          </Link>
+        );
+      })}
+    </div>
+  );
+}
+
+export function SiteHeader() {
   return (
     <header className="site-header">
       <div className="header-bar">
@@ -34,23 +69,9 @@ export function SiteHeader() {
           </Link>
         </div>
         <nav className="header-nav" aria-label="Primary">
-          <div className="nav-links">
-            {links.map((link) => {
-              const current =
-                pathname === link.path ||
-                (link.path === "/docs" && pathname.startsWith("/docs/"));
-              return (
-                <Link
-                  key={link.href}
-                  href={link.href}
-                  className="nav-link"
-                  aria-current={current ? "page" : undefined}
-                >
-                  {link.label}
-                </Link>
-              );
-            })}
-          </div>
+          <Suspense fallback={<StaticNavLinks />}>
+            <ActiveNavLinks />
+          </Suspense>
           <ThemeToggle />
         </nav>
       </div>

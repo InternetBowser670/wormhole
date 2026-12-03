@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
+import { Suspense } from "react";
 import { DocsShell } from "@/components/docs/docs-shell";
 import { DOCS_NAV, getAllDocSlugs, getDocPage, getDocsSearchIndex } from "@/lib/docs";
 
@@ -23,7 +24,7 @@ export async function generateMetadata({
   };
 }
 
-export default async function DocsSlugPage({
+async function DocsSlugContent({
   params,
 }: {
   params: Promise<{ slug: string }>;
@@ -37,4 +38,16 @@ export default async function DocsSlugPage({
   if (!page) notFound();
 
   return <DocsShell page={page} nav={DOCS_NAV} searchIndex={searchIndex} />;
+}
+
+export default function DocsSlugPage({
+  params,
+}: {
+  params: Promise<{ slug: string }>;
+}) {
+  return (
+    <Suspense fallback={<div className="docs-root" />}>
+      <DocsSlugContent params={params} />
+    </Suspense>
+  );
 }

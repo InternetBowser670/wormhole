@@ -383,21 +383,15 @@ function getFlatNav(): Array<{ section: string; item: DocNavItem }> {
   return flat;
 }
 
-const pageCache = new Map<string, Promise<DocPage | null>>();
-
 export function getAllDocSlugs(): string[] {
   return getFlatNav()
     .map((entry) => entry.item.slug)
     .filter((slug) => slug !== "index");
 }
 
-export function getDocPage(slug: string): Promise<DocPage | null> {
-  const cached = pageCache.get(slug);
-  if (cached) return cached;
-
-  const promise = loadDocPage(slug);
-  pageCache.set(slug, promise);
-  return promise;
+export async function getDocPage(slug: string): Promise<DocPage | null> {
+  "use cache";
+  return loadDocPage(slug);
 }
 
 async function loadDocPage(slug: string): Promise<DocPage | null> {
@@ -438,36 +432,31 @@ async function loadDocPage(slug: string): Promise<DocPage | null> {
   };
 }
 
-let searchIndexCache: Promise<DocSearchEntry[]> | null = null;
-
-export function getDocsSearchIndex(): Promise<DocSearchEntry[]> {
-  if (searchIndexCache) return searchIndexCache;
-  searchIndexCache = (async () => {
-    const flat = getFlatNav();
-    const entries: DocSearchEntry[] = [];
-    for (const { section, item } of flat) {
-      const page = await getDocPage(item.slug);
-      if (!page) continue;
-      const plainBody = page.rawMarkdown
-        .replace(/```[\s\S]*?```/g, " ")
-        .replace(/^:::+.*$/gm, " ")
-        .replace(/[#*_`>\[\]()]/g, " ")
-        .replace(/\s+/g, " ")
-        .trim()
-        .slice(0, 1400);
-      entries.push({
-        slug: page.slug,
-        href: page.href,
-        section,
-        title: page.title,
-        description: page.description,
-        headings: page.headings.map((h) => h.text),
-        body: plainBody,
-      });
-    }
-    return entries;
-  })();
-  return searchIndexCache;
+export async function getDocsSearchIndex(): Promise<DocSearchEntry[]> {
+  "use cache";
+  const flat = getFlatNav();
+  const entries: DocSearchEntry[] = [];
+  for (const { section, item } of flat) {
+    const page = await getDocPage(item.slug);
+    if (!page) continue;
+    const plainBody = page.rawMarkdown
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/^:::+.*$/gm, " ")
+      .replace(/[#*_`>\[\]()]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 1400);
+    entries.push({
+      slug: page.slug,
+      href: page.href,
+      section,
+      title: page.title,
+      description: page.description,
+      headings: page.headings.map((h) => h.text),
+      body: plainBody,
+    });
+  }
+  return entries;
 }
 
 export async function buildLlmsTxt(): Promise<string> {
