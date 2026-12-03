@@ -113,3 +113,13 @@ The Next site is already connected to this GitHub repository in Vercel. The proj
 Run the same build on each host and put a load balancer in front, probing `GET /status` (200 = ready). On `SIGTERM` the process answers `503` on `/status`, keeps serving in-flight requests, and exits when idle or after `--drain-seconds` (default 10). For systemd, set `TimeoutStopSec` above `--drain-seconds`.
 
 Reference configs: `scripts/lb/Caddyfile` (Caddy `reverse_proxy` with active health checks) and `scripts/lb/oci-lb.sh` (Oracle Cloud Always Free flexible load balancer, 10 Mbps). Each host still owns a private SQLite ledger, so run active/standby (`lb_policy first`, OCI `backup` backends) until the shared store ships. Open backend port 8080 to the load balancer subnet only.
+
+### Add another VM
+
+Any fresh Ubuntu/Debian VM with SSH access becomes a backend with one command from the repo root:
+
+```
+scripts/lb/add-backend.sh ubuntu@<vm-ip> https://your-api.host --key ~/.ssh/key --lb-cidr 10.0.0.0/16
+```
+
+It installs the build packages, clones and builds Wormhole, writes `/etc/wormhole.env` (edit `WORMHOLE_FLAGS` there, then `sudo systemctl restart wormhole`), installs the systemd unit with `--drain-seconds 15`, allows port 8080 only from `--lb-cidr`, and checks `/status`. Rerun it to upgrade (`--ref <branch>`). Then add `<vm-private-ip>:8080` to the `reverse_proxy` line in `scripts/lb/Caddyfile` or to the OCI backend set. Open port 8080 in the cloud security group from the load balancer only. Until the shared store ships, the new VM is a standby, not an active peer.
