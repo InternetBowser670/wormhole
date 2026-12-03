@@ -15,9 +15,9 @@ PY := python3
 AUTH_BIN := ../auth/auth_test
 endif
 
-vpath %.cpp . ../auth ../proxy ../guard ../jar ../store ../meter ../rewriter
+vpath %.cpp . ../auth ../proxy ../guard ../jar ../store ../meter ../rewriter ../session
 
-NAMES := main dashboard_http version upstream oauth_http auth proxy guard jar db meter charset css html rewriter url
+NAMES := main api_http dashboard_http version upstream oauth_http auth proxy guard jar db meter charset css html rewriter url session
 OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(NAMES)))
 DEPS := $(OBJS:.o=.d)
 
@@ -45,6 +45,7 @@ test: wormhole$(EXE)
 	$(MAKE) -C ../auth test
 	$(PY) ../../tests/auth/auth_test.py wormhole$(EXE) $(AUTH_BIN)
 	$(PY) ../../tests/demo/free_demo_test.py wormhole$(EXE) $(AUTH_BIN)
+	$(PY) ../../tests/v1/v1_api_test.py wormhole$(EXE)
 
 clean:
 ifeq ($(OS),Windows_NT)

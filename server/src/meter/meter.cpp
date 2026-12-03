@@ -39,4 +39,34 @@ void Inflight::release() {
   }
 }
 
+PerSessionInflight::PerSessionInflight(int cap) : cap_(cap) {
+  if (cap < 0) {
+    throw std::invalid_argument("in-flight cap must be non-negative");
+  }
+}
+
+bool PerSessionInflight::try_acquire(std::string_view session_key) {
+  if (cap_ == 0) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(mu_);
+  int& count = held_[std::string(session_key)];
+  if (count >= cap_) {
+    return false;
+  }
+  ++count;
+  return true;
+}
+
+void PerSessionInflight::release(std::string_view session_key) {
+  std::lock_guard<std::mutex> lock(mu_);
+  const auto it = held_.find(std::string(session_key));
+  if (it == held_.end()) {
+    return;
+  }
+  if (--it->second <= 0) {
+    held_.erase(it);
+  }
+}
+
 }  // namespace wormhole::meter

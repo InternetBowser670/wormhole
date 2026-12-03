@@ -325,8 +325,9 @@ std::string admin_key(std::string_view entry) {
   return std::string(entry);
 }
 
-bool embedders_has_column(sqlite3* db, std::string_view column) {
-  Statement stmt(db, "PRAGMA table_info(embedders)");
+bool table_has_column(sqlite3* db, const char* table, std::string_view column) {
+  const std::string sql = std::string("PRAGMA table_info(") + table + ")";
+  Statement stmt(db, sql.c_str());
   for (;;) {
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) {
@@ -349,6 +350,8 @@ Db::EmbedderIdentity read_embedder(sqlite3_stmt* stmt) {
   out.unlimited = sqlite3_column_int64(stmt, 3) != 0;
   out.balance = sqlite3_column_int64(stmt, 4);
   out.admin = sqlite3_column_int64(stmt, 5) != 0;
+  out.has_secret = sqlite3_column_int64(stmt, 6) != 0;
+  out.secret_prefix = column_text(stmt, 7);
   return out;
 }
 
@@ -415,18 +418,28 @@ Db::Db(std::string_view path) {
         "  expiry_ns INTEGER NOT NULL"
         ");");
     // Older files have only id and balance. Named seed INSERTs rely on defaults.
-    if (!embedders_has_column(db_, "email")) {
+    if (!table_has_column(db_, "embedders", "email")) {
       exec("ALTER TABLE embedders ADD COLUMN email TEXT NOT NULL DEFAULT ''");
     }
-    if (!embedders_has_column(db_, "name")) {
+    if (!table_has_column(db_, "embedders", "name")) {
       exec("ALTER TABLE embedders ADD COLUMN name TEXT NOT NULL DEFAULT ''");
     }
-    if (!embedders_has_column(db_, "unlimited")) {
+    if (!table_has_column(db_, "embedders", "unlimited")) {
       exec("ALTER TABLE embedders ADD COLUMN unlimited INTEGER NOT NULL DEFAULT 0");
     }
-    if (!embedders_has_column(db_, "admin")) {
+    if (!table_has_column(db_, "embedders", "admin")) {
       exec("ALTER TABLE embedders ADD COLUMN admin INTEGER NOT NULL DEFAULT 0");
     }
+    if (!table_has_column(db_, "embedders", "secret_hash")) {
+      exec("ALTER TABLE embedders ADD COLUMN secret_hash TEXT NOT NULL DEFAULT ''");
+    }
+    if (!table_has_column(db_, "embedders", "secret_prefix")) {
+      exec("ALTER TABLE embedders ADD COLUMN secret_prefix TEXT NOT NULL DEFAULT ''");
+    }
+    if (!table_has_column(db_, "sessions", "unrestricted")) {
+      exec("ALTER TABLE sessions ADD COLUMN unrestricted INTEGER NOT NULL DEFAULT 0");
+    }
+    exec("CREATE INDEX IF NOT EXISTS idx_embedders_secret_hash ON embedders(secret_hash);");
   } catch (...) {
     finalize_statements();
     sqlite3_close(db_);
@@ -457,7 +470,7 @@ void Db::finalize_statements() noexcept {
       &stmt_lookup_session_, &stmt_lookup_session_budgets_, &stmt_budgets_user_, &stmt_budgets_embedder_,
       &stmt_begin_,          &stmt_commit_,                 &stmt_rollback_,     &stmt_apply_user_sel_,
       &stmt_apply_emb_sel_,  &stmt_apply_user_upd_,         &stmt_apply_emb_upd_, &stmt_get_embedder_,
-      &stmt_lookup_dash_session_,
+      &stmt_lookup_embedder_secret_, &stmt_lookup_dash_session_,
   };
   for (sqlite3_stmt** slot : all) {
     if (*slot != nullptr) {
@@ -597,14 +610,16 @@ void Db::apply_bytes(std::string_view user_id, std::string_view embedder_id, std
 }
 
 void Db::insert_session(std::string_view raw_token, std::string_view embedder_id, std::string_view user_id,
-                        std::chrono::system_clock::time_point expiry) {
+                        std::chrono::system_clock::time_point expiry, bool unrestricted) {
   const std::string hash = sha256_hex(raw_token);
   Statement stmt(db_,
-                 "INSERT INTO sessions (token_hash, embedder_id, user_id, expiry_ns) VALUES (?, ?, ?, ?)");
+                 "INSERT INTO sessions (token_hash, embedder_id, user_id, expiry_ns, unrestricted) "
+                 "VALUES (?, ?, ?, ?, ?)");
   stmt.bind_text(1, hash);
   stmt.bind_text(2, embedder_id);
   stmt.bind_text(3, user_id);
   stmt.bind_int64(4, to_ns(expiry));
+  stmt.bind_int64(5, unrestricted ? 1 : 0);
   if (stmt.step() != SQLITE_DONE) {
     throw std::runtime_error(std::string("insert_session: ") + sqlite3_errmsg(db_));
   }
@@ -614,7 +629,8 @@ std::optional<Db::Session> Db::lookup_session(std::string_view raw_token,
                                               std::chrono::system_clock::time_point now) const {
   const std::string hash = sha256_hex(raw_token);
   CachedStmt stmt(db_, prepare_cached(stmt_lookup_session_,
-                                      "SELECT embedder_id, user_id, expiry_ns FROM sessions WHERE token_hash = ?"));
+                                      "SELECT embedder_id, user_id, expiry_ns, unrestricted, token_hash "
+                                      "FROM sessions WHERE token_hash = ?"));
   stmt.bind_text(1, hash);
   const int rc = stmt.step();
   if (rc == SQLITE_DONE) {
@@ -632,6 +648,8 @@ std::optional<Db::Session> Db::lookup_session(std::string_view raw_token,
   session.embedder_id = column_text(stmt.get(), 0);
   session.user_id = column_text(stmt.get(), 1);
   session.expiry = from_ns(expiry_ns);
+  session.unrestricted = sqlite3_column_int64(stmt.get(), 3) != 0;
+  session.token_hash = column_text(stmt.get(), 4);
   return session;
 }
 
@@ -642,7 +660,8 @@ std::optional<Db::SessionWithBudgets> Db::lookup_session_with_budgets(
       db_,
       prepare_cached(stmt_lookup_session_budgets_,
                      "SELECT s.embedder_id, s.user_id, s.expiry_ns, u.remaining, e.balance, e.unlimited, "
-                     "EXISTS(SELECT 1 FROM admins WHERE entry = e.id OR (e.email <> '' AND entry = lower(e.email))) "
+                     "EXISTS(SELECT 1 FROM admins WHERE entry = e.id OR (e.email <> '' AND entry = lower(e.email))), "
+                     "s.unrestricted, s.token_hash "
                      "FROM sessions s "
                      "LEFT JOIN users u ON u.id = s.user_id "
                      "LEFT JOIN embedders e ON e.id = s.embedder_id "
@@ -666,6 +685,8 @@ std::optional<Db::SessionWithBudgets> Db::lookup_session_with_budgets(
   out.session.embedder_id = column_text(stmt.get(), 0);
   out.session.user_id = column_text(stmt.get(), 1);
   out.session.expiry = from_ns(expiry_ns);
+  out.session.unrestricted = sqlite3_column_int64(stmt.get(), 7) != 0;
+  out.session.token_hash = column_text(stmt.get(), 8);
   out.budgets.user_remaining = sqlite3_column_int64(stmt.get(), 3);
   out.budgets.embedder_remaining = sqlite3_column_int64(stmt.get(), 4);
   out.budgets.embedder_unlimited = sqlite3_column_int64(stmt.get(), 5) != 0;
@@ -703,7 +724,8 @@ std::optional<Db::EmbedderIdentity> Db::get_embedder(std::string_view subject) c
       prepare_cached(stmt_get_embedder_,
                      "SELECT id, email, name, unlimited, balance, "
                      "EXISTS(SELECT 1 FROM admins WHERE entry = embedders.id "
-                     "OR (embedders.email <> '' AND entry = lower(embedders.email))) "
+                     "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
+                     "(secret_hash <> ''), secret_prefix "
                      "FROM embedders WHERE id = ?"));
   stmt.bind_text(1, subject);
   const int rc = stmt.step();
@@ -721,7 +743,8 @@ std::vector<Db::EmbedderIdentity> Db::list_embedders() const {
   Statement stmt(db_,
                  "SELECT id, email, name, unlimited, balance, "
                  "EXISTS(SELECT 1 FROM admins WHERE entry = embedders.id "
-                 "OR (embedders.email <> '' AND entry = lower(embedders.email))) "
+                 "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
+                 "(secret_hash <> ''), secret_prefix "
                  "FROM embedders ORDER BY email, id");
   for (;;) {
     const int rc = stmt.step();
@@ -733,6 +756,51 @@ std::vector<Db::EmbedderIdentity> Db::list_embedders() const {
   }
 }
 
+bool Db::create_user(std::string_view user_id, std::string_view embedder_id, std::int64_t remaining) {
+  if (user_id.empty() || embedder_id.empty() || remaining < 0) return false;
+  Transaction tx(db_);
+  {
+    Statement stmt(db_, "SELECT id FROM embedders WHERE id = ?");
+    stmt.bind_text(1, embedder_id);
+    const int rc = stmt.step();
+    if (rc == SQLITE_DONE) return false;
+    if (rc != SQLITE_ROW) {
+      throw std::runtime_error(std::string("create_user embedder check: ") + sqlite3_errmsg(db_));
+    }
+  }
+  {
+    Statement stmt(db_, "INSERT OR IGNORE INTO users (id, embedder_id, remaining, consumed) VALUES (?, ?, ?, 0)");
+    stmt.bind_text(1, user_id);
+    stmt.bind_text(2, embedder_id);
+    stmt.bind_int64(3, remaining);
+    if (stmt.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("create_user: ") + sqlite3_errmsg(db_));
+    }
+    if (sqlite3_changes(db_) != 1) {
+      return false;
+    }
+  }
+  tx.commit();
+  return true;
+}
+
+std::optional<Db::UserAccount> Db::get_user(std::string_view user_id) const {
+  if (user_id.empty()) return std::nullopt;
+  Statement stmt(db_, "SELECT id, embedder_id, remaining, consumed FROM users WHERE id = ?");
+  stmt.bind_text(1, user_id);
+  const int rc = stmt.step();
+  if (rc == SQLITE_DONE) return std::nullopt;
+  if (rc != SQLITE_ROW) {
+    throw std::runtime_error(std::string("get_user: ") + sqlite3_errmsg(db_));
+  }
+  UserAccount row;
+  row.id = column_text(stmt.get(), 0);
+  row.embedder_id = column_text(stmt.get(), 1);
+  row.remaining = sqlite3_column_int64(stmt.get(), 2);
+  row.consumed = sqlite3_column_int64(stmt.get(), 3);
+  return row;
+}
+
 std::vector<Db::UserAccount> Db::list_users() const {
   std::vector<UserAccount> rows;
   Statement stmt(db_, "SELECT id, embedder_id, remaining, consumed FROM users ORDER BY embedder_id, id");
@@ -741,6 +809,25 @@ std::vector<Db::UserAccount> Db::list_users() const {
     if (rc == SQLITE_DONE) return rows;
     if (rc != SQLITE_ROW) {
       throw std::runtime_error(std::string("list_users: ") + sqlite3_errmsg(db_));
+    }
+    UserAccount row;
+    row.id = column_text(stmt.get(), 0);
+    row.embedder_id = column_text(stmt.get(), 1);
+    row.remaining = sqlite3_column_int64(stmt.get(), 2);
+    row.consumed = sqlite3_column_int64(stmt.get(), 3);
+    rows.push_back(std::move(row));
+  }
+}
+
+std::vector<Db::UserAccount> Db::list_users_for_embedder(std::string_view embedder_id) const {
+  std::vector<UserAccount> rows;
+  Statement stmt(db_, "SELECT id, embedder_id, remaining, consumed FROM users WHERE embedder_id = ? ORDER BY id");
+  stmt.bind_text(1, embedder_id);
+  for (;;) {
+    const int rc = stmt.step();
+    if (rc == SQLITE_DONE) return rows;
+    if (rc != SQLITE_ROW) {
+      throw std::runtime_error(std::string("list_users_for_embedder: ") + sqlite3_errmsg(db_));
     }
     UserAccount row;
     row.id = column_text(stmt.get(), 0);
@@ -806,6 +893,78 @@ bool Db::set_unlimited(std::string_view subject, bool on) {
   }
   tx.commit();
   return true;
+}
+
+bool Db::set_embedder_balance(std::string_view subject, std::int64_t balance) {
+  if (subject.empty() || balance < 0) return false;
+  Transaction tx(db_);
+  {
+    Statement stmt(db_, "SELECT id FROM embedders WHERE id = ?");
+    stmt.bind_text(1, subject);
+    const int rc = stmt.step();
+    if (rc == SQLITE_DONE) return false;
+    if (rc != SQLITE_ROW) {
+      throw std::runtime_error(std::string("set_embedder_balance: ") + sqlite3_errmsg(db_));
+    }
+  }
+  {
+    Statement stmt(db_, "UPDATE embedders SET balance = ? WHERE id = ?");
+    stmt.bind_int64(1, balance);
+    stmt.bind_text(2, subject);
+    if (stmt.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("set_embedder_balance: ") + sqlite3_errmsg(db_));
+    }
+  }
+  tx.commit();
+  return true;
+}
+
+bool Db::set_embedder_secret(std::string_view subject, std::string_view raw_secret, std::string_view prefix) {
+  if (subject.empty() || raw_secret.empty()) return false;
+  const std::string hash = sha256_hex(raw_secret);
+  Transaction tx(db_);
+  {
+    Statement stmt(db_, "SELECT id FROM embedders WHERE id = ?");
+    stmt.bind_text(1, subject);
+    const int rc = stmt.step();
+    if (rc == SQLITE_DONE) return false;
+    if (rc != SQLITE_ROW) {
+      throw std::runtime_error(std::string("set_embedder_secret: ") + sqlite3_errmsg(db_));
+    }
+  }
+  {
+    Statement stmt(db_, "UPDATE embedders SET secret_hash = ?, secret_prefix = ? WHERE id = ?");
+    stmt.bind_text(1, hash);
+    stmt.bind_text(2, prefix);
+    stmt.bind_text(3, subject);
+    if (stmt.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("set_embedder_secret: ") + sqlite3_errmsg(db_));
+    }
+  }
+  tx.commit();
+  return true;
+}
+
+std::optional<Db::EmbedderIdentity> Db::lookup_embedder_by_secret(std::string_view raw_secret) const {
+  if (raw_secret.empty()) return std::nullopt;
+  const std::string hash = sha256_hex(raw_secret);
+  CachedStmt stmt(
+      db_,
+      prepare_cached(stmt_lookup_embedder_secret_,
+                     "SELECT id, email, name, unlimited, balance, "
+                     "EXISTS(SELECT 1 FROM admins WHERE entry = embedders.id "
+                     "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
+                     "(secret_hash <> ''), secret_prefix "
+                     "FROM embedders WHERE secret_hash = ? AND secret_hash <> ''"));
+  stmt.bind_text(1, hash);
+  const int rc = stmt.step();
+  if (rc == SQLITE_DONE) {
+    return std::nullopt;
+  }
+  if (rc != SQLITE_ROW) {
+    throw std::runtime_error(std::string("lookup_embedder_by_secret: ") + sqlite3_errmsg(db_));
+  }
+  return read_embedder(stmt.get());
 }
 
 void Db::remember_admin(std::string_view entry) {

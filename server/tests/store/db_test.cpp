@@ -376,6 +376,109 @@ void test_free_demo_quotas() {
   CHECK(after_err.requests_used == 1);
 }
 
+void test_v1_embedder_controls_and_users() {
+  const char* path = "v1_store_test.sqlite";
+  std::remove(path);
+  [[maybe_unused]] FileCleanup cleanup{path};
+
+  // Create a legacy-schema database without secret_hash/secret_prefix/unrestricted to verify migration.
+  {
+    SqliteCloser raw;
+    CHECK(sqlite3_open(path, &raw.db) == SQLITE_OK);
+    CHECK(sqlite3_exec(raw.db,
+                       "CREATE TABLE embedders (id TEXT PRIMARY KEY NOT NULL, balance INTEGER NOT NULL);"
+                       "CREATE TABLE users (id TEXT PRIMARY KEY NOT NULL, embedder_id TEXT NOT NULL, "
+                       "remaining INTEGER NOT NULL, consumed INTEGER NOT NULL);"
+                       "CREATE TABLE sessions (token_hash TEXT PRIMARY KEY NOT NULL, embedder_id TEXT NOT NULL, "
+                       "user_id TEXT NOT NULL, expiry_ns INTEGER NOT NULL);"
+                       "INSERT INTO embedders (id, balance) VALUES ('legacy-emb', 500);",
+                       nullptr, nullptr, nullptr) == SQLITE_OK);
+  }
+
+  const std::string raw_secret = "whk_0123456789abcdef0123456789abcdef0123456789abcdef";
+  const std::string prefix = "whk_01234567";
+  const auto now = std::chrono::system_clock::now();
+  const auto expiry = now + std::chrono::hours(1);
+
+  {
+    wormhole::store::Db db(path);
+    const auto legacy = db.get_embedder("legacy-emb");
+    CHECK(legacy.has_value());
+    if (legacy) {
+      CHECK(legacy->balance == 500);
+      CHECK(!legacy->has_secret);
+      CHECK(legacy->secret_prefix.empty());
+    }
+
+    // set_embedder_balance rejects missing and negative, does not insert.
+    CHECK(!db.set_embedder_balance("missing-emb", 100));
+    CHECK(!db.get_embedder("missing-emb").has_value());
+    CHECK(!db.set_embedder_balance("legacy-emb", -1));
+    CHECK(db.set_embedder_balance("legacy-emb", 2048));
+    CHECK(db.get_embedder("legacy-emb")->balance == 2048);
+
+    // set_embedder_secret hashes secret, rejects missing embedder / empty secret.
+    CHECK(!db.set_embedder_secret("missing-emb", raw_secret, prefix));
+    CHECK(!db.set_embedder_secret("legacy-emb", "", prefix));
+    CHECK(db.set_embedder_secret("legacy-emb", raw_secret, prefix));
+
+    const auto with_secret = db.get_embedder("legacy-emb");
+    CHECK(with_secret.has_value() && with_secret->has_secret && with_secret->secret_prefix == prefix);
+
+    // lookup_embedder_by_secret
+    CHECK(!db.lookup_embedder_by_secret("").has_value());
+    CHECK(!db.lookup_embedder_by_secret("whk_wrong").has_value());
+    const auto found_emb = db.lookup_embedder_by_secret(raw_secret);
+    CHECK(found_emb.has_value() && found_emb->subject == "legacy-emb" && found_emb->has_secret &&
+          found_emb->secret_prefix == prefix);
+
+    // upsert_google_embedder preserves secret_hash / secret_prefix and populates them.
+    const auto upserted = db.upsert_google_embedder("legacy-emb", "legacy@example.com", "Legacy");
+    CHECK(upserted.has_secret && upserted.secret_prefix == prefix);
+    CHECK(db.lookup_embedder_by_secret(raw_secret).has_value());
+
+    // create_user / get_user / list_users_for_embedder
+    CHECK(!db.create_user("u1", "missing-emb", 100));
+    CHECK(!db.create_user("u1", "legacy-emb", -5));
+    CHECK(db.create_user("u1", "legacy-emb", 1000));
+    CHECK(!db.create_user("u1", "legacy-emb", 2000));  // duplicate rejected
+    CHECK(db.create_user("u2", "legacy-emb", 500));
+    db.seed_embedder("other-emb", 100);
+    CHECK(db.create_user("u3", "other-emb", 300));
+
+    const auto got_u1 = db.get_user("u1");
+    CHECK(got_u1.has_value() && got_u1->embedder_id == "legacy-emb" && got_u1->remaining == 1000 &&
+          got_u1->consumed == 0);
+    CHECK(!db.get_user("missing-user").has_value());
+
+    const auto legacy_users = db.list_users_for_embedder("legacy-emb");
+    CHECK(legacy_users.size() == 2 && legacy_users[0].id == "u1" && legacy_users[1].id == "u2");
+    const auto other_users = db.list_users_for_embedder("other-emb");
+    CHECK(other_users.size() == 1 && other_users[0].id == "u3");
+
+    // insert_session unrestricted flag and token_hash population.
+    db.insert_session("restricted-tok", "legacy-emb", "u1", expiry);
+    db.insert_session("unrestricted-tok", "legacy-emb", "u1", expiry, true);
+
+    const auto r_sess = db.lookup_session("restricted-tok", now);
+    CHECK(r_sess.has_value() && !r_sess->unrestricted && r_sess->token_hash.size() == 64);
+    const auto u_sess = db.lookup_session("unrestricted-tok", now);
+    CHECK(u_sess.has_value() && u_sess->unrestricted && u_sess->token_hash.size() == 64);
+
+    const auto u_with_budgets = db.lookup_session_with_budgets("unrestricted-tok", now);
+    CHECK(u_with_budgets.has_value() && u_with_budgets->session.unrestricted &&
+          u_with_budgets->session.token_hash == u_sess->token_hash);
+  }
+
+  // Verify raw secret is never stored plaintext on disk.
+  std::string blob;
+  {
+    std::ifstream in(path, std::ios::binary);
+    blob.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  }
+  CHECK(blob.find(raw_secret) == std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -387,6 +490,7 @@ int main() {
   test_dashboard_session_delete();
   test_free_demo_sessions();
   test_free_demo_quotas();
+  test_v1_embedder_controls_and_users();
   if (g_failures != 0) {
     std::cerr << "store_test: " << g_failures << " failed\n";
     return 1;
