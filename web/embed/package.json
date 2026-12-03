@@ -1,0 +1,33 @@
+{
+  "name": "@wormhole/embed",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Wormhole iframe embed component for React/TypeScript and static pages.",
+  "main": "./wormhole-frame.js",
+  "types": "./WormholeFrame.tsx",
+  "exports": {
+    ".": {
+      "types": "./WormholeFrame.tsx",
+      "import": "./WormholeFrame.tsx"
+    },
+    "./react": {
+      "types": "./WormholeFrame.tsx",
+      "import": "./WormholeFrame.tsx"
+    },
+    "./static": {
+      "import": "./wormhole-frame.js"
+    },
+    "./wormhole-frame.js": {
+      "import": "./wormhole-frame.js"
+    }
+  },
+  "peerDependencies": {
+    "react": ">=18"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    }
+  }
+}
