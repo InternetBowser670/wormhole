@@ -1,4 +1,4 @@
-export const VERSION = "0.2.8";
+export const VERSION = "0.2.9";
 
 export const EMBED_SNIPPET =
   '<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />';
@@ -18,6 +18,25 @@ export type Release = {
 };
 
 export const releases: readonly Release[] = [
+  {
+    version: "0.2.9",
+    date: "2026-12-02",
+    displayDate: "2 December 2026",
+    summary:
+      "Always show Google’s account chooser during OAuth sign-in and keep live admin controls dedicated to /admin with a conditional link for admins.",
+    notes: [
+      {
+        id: "oauth-select-account",
+        title: "Always prompt for Google account selection",
+        body: "Added prompt=select_account to the Google OAuth authorization redirect so signing into the dashboard always lets the embedder pick which Google account to use.",
+      },
+      {
+        id: "admin-dashboard-separation",
+        title: "Dedicated admin dashboard with conditional link",
+        body: "Moved live admin controls (admin list, embedder accounts, unlimited embed grants, and end-user remaining bytes) exclusively to /admin. On /dashboard, signed-in admins see a conditional Open admin dashboard button while non-admins see only their own account.",
+      },
+    ],
+  },
   {
     version: "0.2.8",
     date: "2026-12-02",

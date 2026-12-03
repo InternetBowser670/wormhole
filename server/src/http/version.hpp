@@ -4,6 +4,6 @@
 
 namespace wormhole::http {
 
-inline constexpr std::string_view k_version = "0.2.8";
+inline constexpr std::string_view k_version = "0.2.9";
 
 }  // namespace wormhole::http

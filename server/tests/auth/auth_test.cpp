@@ -209,8 +209,8 @@ void run_db(const std::filesystem::path& fixtures) {
     }
 
     const auto started = wormhole::auth::begin_sign_in(db, config, k_now);
-    if (started.state.empty()) {
-      fail("begin_sign_in returned an empty state");
+    if (started.state.empty() || !contains(started.location, "prompt=select_account")) {
+      fail("begin_sign_in returned an empty state or omitted prompt=select_account");
       return;
     }
     const auto mismatched = finish(db, config, started.state, started.state + "x", admin, jwks);

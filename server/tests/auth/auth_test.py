@@ -186,9 +186,10 @@ def begin(host, port):
     expect(status == 302 and len(locations) == 1, "sign-in start status %s" % status)
     parsed, query = query_map(locations[0])
     expect(parsed.scheme == "https" and parsed.netloc == "accounts.google.com", "sign-in location %s" % locations[0])
-    for key in ("client_id", "redirect_uri", "response_type", "scope", "state"):
+    for key in ("client_id", "redirect_uri", "response_type", "scope", "prompt", "state"):
         expect(key in query and query[key][0] != "", "missing %s" % key)
     expect("openid" in query["scope"][0], "scope missing openid")
+    expect(query["prompt"] == ["select_account"], "unexpected prompt %r" % (query.get("prompt"),))
     cookie = set_cookie(headers, "wh_oauth_state")
     expect(cookie != "" and cookie == query["state"][0], "state cookie did not match the redirect")
     return locations[0], cookie, body

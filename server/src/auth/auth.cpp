@@ -657,6 +657,8 @@ BeginResult begin_sign_in(store::Db& db, const Config& config, std::chrono::syst
   result.location += percent_encode("code");
   result.location += "&scope=";
   result.location += percent_encode("openid email profile");
+  result.location += "&prompt=";
+  result.location += percent_encode("select_account");
   result.location += "&state=";
   result.location += percent_encode(result.state);
   return result;
