@@ -18,6 +18,7 @@ jobs:
           make -C server/src/guard test
           make -C server/src/jar test
           make -C server/src/store test
+          make -C server/src/session test
       - name: Test the proxy
         run: sh scripts/start.sh test
       - name: Install the React demo packages
@@ -25,6 +26,8 @@ jobs:
         run: npm ci
       - name: Demo URL tests
         run: node --test server/tests/demo/url.test.mjs
+      - name: Iframe shell tests
+        run: node --test web/frame/frame.test.mjs
       - name: React frame test
         working-directory: web/react
         run: node --test WormholeFrame.test.mjs

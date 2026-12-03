@@ -26,7 +26,7 @@ Without `--demo`, pass at least one `--allow` and one `--session token,user,embe
 
 Build remaining milestones in this order. Start a later step only when the earlier step's tests pass against the code that step ships.
 
-1. v1 load balancing and shared state: `/status` health/drain readiness, graceful shutdown, trusted forwarded-header handling (`--trust-proxy`), and shared cookie/session/ledger storage (SQLite WAL for single-host multi-process and a hosted transactional database behind `store` for multi-host deploys behind Caddy/Nginx/HAProxy/cloud LB).
+1. v1.x load balancing and shared state: `/status` health/drain readiness, graceful shutdown, trusted forwarded-header handling (`--trust-proxy`), and shared cookie/session/ledger storage (SQLite WAL for single-host multi-process and a hosted transactional database behind `store` for multi-host deploys behind Caddy/Nginx/HAProxy/cloud LB).
 2. Custom-domain serving: declarative host path-rewrite bases with configurable neutral prefixes and encoded target segments, plus verified embedder subdomains (shared-IP edge or Caddy on-demand TLS).
 3. Egress IP rotation: configurable IPv4/IPv6 outbound source-address pools and per-session/per-request rotation in the C++ dialer.
 4. C++ x402 top-up (`POST /v1/topup`): quote, verify, credit, settle, replay refusal (v2 billing).
@@ -223,23 +223,13 @@ The anonymous `--demo` token remains strictly locked to the built-in `https://fi
 - Saved admin accounts (`admins` table) have no usage limits on either the browser demo or normal proxy sessions (exempt from byte, request, burst rate, response size, concurrency, tab, HTTP method, and media/binary caps, with an extended 12-hour demo session TTL; usage counters still record and the SSRF address guard remains active).
 - v1 still does not bill and `POST /v1/topup` remains unmounted.
 
-The baseline deployment is one Linux machine, one C++ process, one SQLite file, and systemd, as [PLAN.md](PLAN.md) records. The demo's server config is a fixture allowlist, one in-flight fetch, a 256 KiB body cap, and a 1 MiB balance, with no top-up. Do not add a second service for the demo. For horizontal scaling, failover, or zero-downtime deploys in v1, run multiple C++ instances behind an HTTP load balancer with the shared-state rules under [Load balancing](#load-balancing).
-
-## Load balancing
-
-When running more than one Wormhole C++ instance behind an HTTP load balancer (Caddy, Nginx, HAProxy, or a cloud edge LB):
-
-- **Health and drain**: expose `GET /status` and `HEAD /status` for load-balancer health probes. On `SIGTERM`/`SIGINT`, mark the instance draining (returning HTTP `503` on `/status`), stop accepting new connections, and let in-flight upstream fetches and meter commits finish before exiting.
-- **Forwarded headers**: honor `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` only when the peer address matches configured `--trust-proxy` CIDRs/addresses; ignore them from untrusted peers.
-- **Shared store**: keep embedders, the admin list, end users, balances, browse/dashboard sessions, free-demo quotas, and the per-user cookie jar in one shared store behind `server/src/store/` (move cookies out of per-process local `*.jar` files). Byte decrements remain a single atomic transaction flooring at `0`.
-  - Single-host multi-process deploys share one SQLite file in `WAL` mode with a busy timeout and atomic transactions.
-  - Multi-host deploys share one hosted transactional database behind `server/src/store/`. Never run multiple hosts against private local SQLite files.
-- **Routing**: session-affinity routing (by browse token or session path) keeps per-session in-flight caps and burst rate limits local and fast with automatic failover if a worker drains or restarts.
-- **Tests**: boot at least two server instances against the shared store behind a local load-balancing test harness and verify cross-instance session/cookie/balance consistency, trusted vs. spoofed forwarded headers, and graceful drain completing an in-flight fetch while `/status` returns `503`.
+Deployment for v1.0 is one Linux machine, one C++ process, one SQLite file, and systemd, as [PLAN.md](PLAN.md) records. The demo's server config is a fixture allowlist, one in-flight fetch, a 256 KiB body cap, and a 1 MiB balance, with no top-up. Do not add a second service for the demo. Multi-instance load balancing and shared storage are a v1.x milestone under [Later milestones](#later-milestones).
 
 ## Later milestones
 
-v1 leaves these extension points in place. Later work adds implementations behind them and keeps `<WormholeFrame sessionUrl>` stable.
+v1.0 leaves these extension points in place. Later work adds implementations behind them and keeps `<WormholeFrame sessionUrl>` stable.
+
+- Load balancing (v1.x). Run multiple Wormhole C++ instances behind an HTTP load balancer (Caddy, Nginx, HAProxy, or a cloud edge LB) for horizontal scaling, failover, and zero-downtime deploys: probe `GET`/`HEAD /status` and return `503` while draining on `SIGTERM`/`SIGINT` until in-flight fetches and meter commits finish; honor `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` only from configured `--trust-proxy` CIDRs/addresses; move per-user cookies out of local `*.jar` files into the shared store behind `server/src/store/` (SQLite WAL with busy timeout for single-host multi-process, or a hosted transactional database for multi-host deploys) keeping byte decrements in one atomic transaction; use session-affinity routing by browse token so per-session in-flight caps stay local with automatic failover; boot at least two instances in tests behind a local load-balancing harness to verify shared state, forwarded headers, and graceful drain.
 
 - Custom-domain serving. Allow embedders to serve the iframe shell and proxied resources on their own domain without running custom backend code: either a declarative path-rewrite prefix on their existing host (`embedder.com/<prefix>/...` via Vercel, Netlify, Cloudflare, Caddy, or Nginx rewrites—keeping all visitor traffic on `embedder.com`'s own host IP with no Wormhole DNS/CNAME/IP exposure, paired with a configurable neutral prefix, encoded target-URL path segments, and a dashboard warning about same-origin exposure and host proxy limits) or a verified custom subdomain pointed at Wormhole via DNS CNAME (fronted by a shared-IP CDN/edge such as Cloudflare for SaaS for hosted deploys, or Caddy on-demand TLS gated by an internal ledger check for self-hosted deploys, preserving origin isolation and v2 WebSocket/tunnel support). Pass the embedder's resolved public base (origin plus optional path prefix) into the rewriter, redirect handler, iframe shell, and `session.iframeUrl`, reject mismatched request hosts against the session's embedder, and keep `/dashboard/`, `/admin`, and OAuth callbacks strictly on Wormhole's primary origin.
 - Egress IP rotation. Bind outbound upstream sockets in the C++ transport layer to a configured pool of IPv4 addresses, a routed IPv6 subnet, or egress peers with per-session or per-request rotation and cooldown tracking, keeping `<WormholeFrame sessionUrl>` and the SSRF address guard unchanged.

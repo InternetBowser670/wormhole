@@ -21,7 +21,7 @@ The operator pays. Visitors do not pay and do not have a Wormhole password. v1 s
 
 ## v1
 
-The hot path is a C++20 server. It speaks HTTP/1.1 (with OpenSSL TLS—SNI, peer/hostname verification against the system/distro trust store—for `https` upstream targets, plus `Transfer-Encoding: chunked` decoding while enforcing per-response body caps), keeps the ledger in SQLite, and leaves visitor TLS to a reverse proxy. The demo fixture (`https://fixture.local/page`, its linked follow-up `https://fixture.local/next`, and its stylesheet `https://fixture.local/style.css`) is built in and is not dialed. The server exposes `GET /status` (and `HEAD /status`) returning JSON `{ "ok": true, "version": "<version>" }` with `Cache-Control: no-store` so callers and the website's `/status` page can check whether the API is online and which version it is running. On the hosted deployment, the live embedder dashboard runs on the main website at `/dashboard` (showing embedder API secret management, a conditional link to `/admin` only for saved admins, and a link to `/demo`), the account-gated Free-Tier Browser Demo runs at `/demo` (linked from `/dashboard` and `/#demo`), and all live admin controls live on `/admin`, backed by the C++ server's credentialed session and mutation endpoints (`/dashboard/session`, `/dashboard/logout`, `/dashboard/secret`, `/dashboard/balance`, `/dashboard/grant`, `/dashboard/admin`, `/dashboard/users`, `/dashboard/demo/status`, `/dashboard/demo/session`); requests to `/dashboard/` on the API subdomain redirect to the main domain, and Google OAuth redirects back to the main domain (`next=/dashboard`, `next=/admin`, or `next=/demo`) after setting the `HttpOnly` dashboard session cookie on the API server. Single-host self-hosted deployments with no separate main site continue to serve the static HTML, CSS, and JS dashboard directly from the C++ process at `/dashboard/`. There is no second database; all dashboard reads and writes go through the C++ server's ledger. Public navigation hides `/admin`, and non-admins never receive or see the admin directory. `<WormholeFrame>` stays TypeScript (`web/embed/WormholeFrame.tsx`, plus `web/react/WormholeFrame.d.ts`) and calls that server; `web/frame/` serves the fixture demo when `token` is `demo` or absent and a live URL-bar browse shell when loaded with a minted `?token=<token>`. Single-box v1 deploys keep the ledger in-process with SQLite, so a byte decrement is one transaction. v1 also supports horizontal load balancing across multiple C++ server instances—using SQLite WAL for single-host multi-process workers or a shared hosted transactional database for multi-host deployments—as defined in [Load balancing](#load-balancing).
+The hot path is a C++20 server. It speaks HTTP/1.1 (with OpenSSL TLS—SNI, peer/hostname verification against the system/distro trust store—for `https` upstream targets, plus `Transfer-Encoding: chunked` decoding while enforcing per-response body caps), keeps the ledger in SQLite, and leaves visitor TLS to a reverse proxy. The demo fixture (`https://fixture.local/page`, its linked follow-up `https://fixture.local/next`, and its stylesheet `https://fixture.local/style.css`) is built in and is not dialed. The server exposes `GET /status` (and `HEAD /status`) returning JSON `{ "ok": true, "version": "<version>" }` with `Cache-Control: no-store` so callers and the website's `/status` page can check whether the API is online and which version it is running. On the hosted deployment, the live embedder dashboard runs on the main website at `/dashboard` (showing embedder API secret management, a conditional link to `/admin` only for saved admins, and a link to `/demo`), the account-gated Free-Tier Browser Demo runs at `/demo` (linked from `/dashboard` and `/#demo`), and all live admin controls live on `/admin`, backed by the C++ server's credentialed session and mutation endpoints (`/dashboard/session`, `/dashboard/logout`, `/dashboard/secret`, `/dashboard/balance`, `/dashboard/grant`, `/dashboard/admin`, `/dashboard/users`, `/dashboard/demo/status`, `/dashboard/demo/session`); requests to `/dashboard/` on the API subdomain redirect to the main domain, and Google OAuth redirects back to the main domain (`next=/dashboard`, `next=/admin`, or `next=/demo`) after setting the `HttpOnly` dashboard session cookie on the API server. Single-host self-hosted deployments with no separate main site continue to serve the static HTML, CSS, and JS dashboard directly from the C++ process at `/dashboard/`. There is no second database; all dashboard reads and writes go through the C++ server's ledger. Public navigation hides `/admin`, and non-admins never receive or see the admin directory. `<WormholeFrame>` stays TypeScript (`web/embed/WormholeFrame.tsx`, plus `web/react/WormholeFrame.d.ts`) and calls that server; `web/frame/` serves the fixture demo when `token` is `demo` or absent and a live URL-bar browse shell when loaded with a minted `?token=<token>`. v1.0 keeps the ledger in-process with SQLite, so a byte decrement is one transaction. Multi-instance horizontal load balancing (SQLite WAL for single-host multi-process workers and a shared hosted transactional database for multi-host deploys) is a v1.x milestone in [Later: load balancing (v1.x)](#later-load-balancing-v1x).
 
 ### Embed
 
@@ -74,19 +74,6 @@ Signed-in embedders can launch an account-gated **Free-Tier Browser Demo** at `/
 - Saved admin accounts (`admins` table) never have usage limits on either the browser demo or normal proxy sessions (exempt from byte, request, burst rate, response size, concurrency, tab, HTTP method, and media/binary caps, with an extended 12-hour demo session TTL; usage counters still record for visibility, and the SSRF address guard remains active).
 - v1 still does not bill and `POST /v1/topup` remains unmounted.
 
-### Load balancing
-
-Single-box deployments continue to run one C++ process with one local SQLite file. When traffic outgrows a single process or requires zero-downtime deploys and failover, v1 supports running multiple Wormhole C++ server instances behind an HTTP load balancer (such as Caddy, Nginx, HAProxy, or a cloud edge load balancer):
-
-- **Health checks and graceful drain**: load balancers probe `GET /status` (or `HEAD /status`). On `SIGTERM`/`SIGINT`, an instance enters draining mode—returning HTTP `503` on `/status` and stopping new listener accepts—while allowing in-flight upstream fetches and meter transactions to finish before exiting.
-- **Trusted forwarded headers**: an explicit trusted-proxy configuration (`--trust-proxy` CIDRs/addresses) controls when the server honors `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` so client IP checks, public origin derivation, and custom-domain validation remain accurate behind a load balancer without trusting spoofed client headers.
-- **Shared state across instances**:
-  - Every instance shares one authoritative store for embedders, the admin list, end users, balances, browse and dashboard sessions, free-demo quotas, and the per-user cookie jar (cookies move out of per-process local `*.jar` files into the shared store). Byte decrements remain a single atomic transaction flooring at `0`.
-  - Single-host multi-process deploys share one SQLite database configured with `WAL` mode, a busy timeout, and atomic transactions.
-  - Multi-host deploys across separate machines or regions use a shared hosted transactional database behind the `store` interface; separate hosts never run against private local SQLite files.
-- **Routing and per-session concurrency**: the load balancer may use session-affinity routing (hashing the browse token or session path) so per-session in-flight caps and burst rate limits stay local with automatic failover when a backend leaves the pool, while all durable session, cookie, and balance state stays consistent across instances.
-- **Stable embed contract**: load balancing lives strictly in the server and edge tier; `<WormholeFrame sessionUrl>` and the HTML/CSS rewriter do not change.
-
 ### Top-up
 
 v1 does not mount this route. It is the v2 check for the operator invoice in [Pricing](#pricing).
@@ -115,6 +102,7 @@ Google sign-in inside a proxied page is a later project of its own. It needs scr
 
 ## Later
 
+- Load balancing (v1.x) in [Later: load balancing (v1.x)](#later-load-balancing-v1x), so multiple C++ server instances can run behind Caddy, Nginx, HAProxy, or a cloud LB with shared state and graceful drain.
 - Custom-domain serving in [Later: custom-domain serving](#later-custom-domain-serving), so embedders can serve the proxy under their own domain without running custom backend code.
 - Egress IP rotation in [Later: egress IP rotation](#later-egress-ip-rotation), so outbound upstream fetches can rotate across configured IPv4/IPv6 egress pools rather than sharing one datacenter IP.
 - The encrypted byte tunnel in [Encryption](#encryption). This is the v2 transport.
@@ -151,17 +139,32 @@ The trial exists so an operator can judge speed. It is not a free backend for th
 
 ## Own deployment
 
-The baseline deployment is one machine you already pay for, or a new one in the $4–6/month class (1 shared vCPU, 1 GB RAM, about 20 GB disk) running one C++ binary and one SQLite file. A home box is the same shape. Scaling to multiple processes or multiple hosts behind a load balancer is covered in [Load balancing](#load-balancing).
+The baseline deployment for v1.0 is one machine you already pay for, or a new one in the $4–6/month class (1 shared vCPU, 1 GB RAM, about 20 GB disk) running one C++ binary and one SQLite file. A home box is the same shape. Scaling to multiple processes or multiple hosts behind a load balancer is a v1.x milestone in [Later: load balancing (v1.x)](#later-load-balancing-v1x).
 
 - Build on that machine with `g++`, `make`, `libsqlite3-dev`, and `libssl-dev`: `make -C server/src/http`. The process links OpenSSL for identity-assertion checks, outbound token and JWKS fetches, and outbound `https` upstream proxy fetches. Run `./server/src/http/wormhole --demo --listen 127.0.0.1:8080 --public-origin https://your.host --db /var/lib/wormhole/wormhole.sqlite --web web`. Do not copy a Windows executable onto the server.
 - systemd runs the binary. It restarts on failure. Nothing else is required to serve. Caddy, or the equivalent, terminates Let's Encrypt on one hostname and proxies to `127.0.0.1:8080`.
-- On a single-box deploy, the ledger is the SQLite file on that disk. A backup is a copy of the file. No second database service is required until scaling across multiple hosts behind a load balancer ([Load balancing](#load-balancing)).
+- On a single-box v1.0 deploy, the ledger is the SQLite file on that disk. A backup is a copy of the file. No second database service is required until scaling across multiple hosts behind a load balancer ([Later: load balancing (v1.x)](#later-load-balancing-v1x)).
 - TLS is a free Let's Encrypt certificate on one hostname. Caddy or the binary itself can terminate it.
 - The demo is two pages beside the binary: a static page and a React page. The same process serves the files. Node is not installed on the machine. The React page loads React in the browser.
 - The demo is not an open proxy. Its config is a fixture allowlist, one in-flight fetch, a 256 KiB body cap, and a 1 MiB balance. It has no top-up.
 - Not required for a single-box deploy: a container cluster, a managed database, Redis, a second region, a separate frontend host, a GPU, or a hosted payment facilitator.
 
 Payment stays a later step. When it arrives, it is a config change on this same process, not a new service.
+
+## Later: load balancing (v1.x)
+
+Single-box deployments continue to run one C++ process with one local SQLite file. When traffic outgrows a single process or requires zero-downtime deploys and failover, v1.x adds support for running multiple Wormhole C++ server instances behind an HTTP load balancer (such as Caddy, Nginx, HAProxy, or a cloud edge load balancer):
+
+- **Health checks and graceful drain**: load balancers probe `GET /status` (or `HEAD /status`). On `SIGTERM`/`SIGINT`, an instance enters draining mode—returning HTTP `503` on `/status` and stopping new listener accepts—while allowing in-flight upstream fetches and meter transactions to finish before exiting.
+- **Trusted forwarded headers**: an explicit trusted-proxy configuration (`--trust-proxy` CIDRs/addresses) controls when the server honors `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` so client IP checks, public origin derivation, and custom-domain validation remain accurate behind a load balancer without trusting spoofed client headers.
+- **Shared state across instances**:
+  - Every instance shares one authoritative store for embedders, the admin list, end users, balances, browse and dashboard sessions, free-demo quotas, and the per-user cookie jar (cookies move out of per-process local `*.jar` files into the shared store). Byte decrements remain a single atomic transaction flooring at `0`.
+  - Single-host multi-process deploys share one SQLite database configured with `WAL` mode, a busy timeout, and atomic transactions.
+  - Multi-host deploys across separate machines or regions use a shared hosted transactional database behind the `store` interface; separate hosts never run against private local SQLite files.
+- **Routing and per-session concurrency**: the load balancer may use session-affinity routing (hashing the browse token or session path) so per-session in-flight caps and burst rate limits stay local with automatic failover when a backend leaves the pool, while all durable session, cookie, and balance state stays consistent across instances.
+- **Stable embed contract**: load balancing lives strictly in the server and edge tier; `<WormholeFrame sessionUrl>` and the HTML/CSS rewriter do not change.
+
+This item is a v1.x milestone, not v1.0. Single-box deployments continue to run one process and one local SQLite file with no extra services.
 
 ## Later: custom-domain serving
 
@@ -194,7 +197,7 @@ When egress IP rotation starts:
 
 ## Remaining build order
 
-1. v1 load balancing and shared state: `/status` health/drain readiness, graceful shutdown, trusted forwarded-header handling (`--trust-proxy`), and shared cookie/session/ledger storage (SQLite WAL for single-host multi-process and a hosted transactional database behind `store` for multi-host deploys behind Caddy/Nginx/HAProxy/cloud LB).
+1. v1.x load balancing and shared state: `/status` health/drain readiness, graceful shutdown, trusted forwarded-header handling (`--trust-proxy`), and shared cookie/session/ledger storage (SQLite WAL for single-host multi-process and a hosted transactional database behind `store` for multi-host deploys behind Caddy/Nginx/HAProxy/cloud LB).
 2. Custom-domain serving: declarative host path-rewrite bases with configurable neutral prefixes and encoded target segments, plus verified embedder subdomains (shared-IP edge or Caddy on-demand TLS).
 3. Egress IP rotation: configurable IPv4/IPv6 outbound source-address pools and per-session/per-request rotation in the C++ dialer.
 4. C++ x402 top-up (`POST /v1/topup`): quote, verify, credit, settle, replay refusal (v2 billing).
