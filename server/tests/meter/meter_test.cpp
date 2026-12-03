@@ -137,6 +137,16 @@ void test_per_session_inflight() {
   wormhole::meter::PerSessionInflight none(0);
   CHECK(!none.try_acquire("s"));
 
+  wormhole::meter::PerSessionInflight override_slots(16);
+  CHECK(override_slots.try_acquire("demo", 1));
+  CHECK(!override_slots.try_acquire("demo", 1));
+  CHECK(override_slots.try_acquire("v1", 2));
+  CHECK(override_slots.try_acquire("v1", 2));
+  CHECK(!override_slots.try_acquire("v1", 2));
+  override_slots.release("demo");
+  override_slots.release("v1");
+  override_slots.release("v1");
+
   bool threw = false;
   try {
     wormhole::meter::PerSessionInflight bad(-1);

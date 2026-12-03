@@ -32,8 +32,29 @@ jobs:
         working-directory: web/react
         run: node --test WormholeFrame.test.mjs
 
+  site:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - name: Install site dependencies
+        run: npm ci
+      - name: Lint site
+        run: npm run lint
+      - name: Typecheck site
+        run: npx tsc --noEmit
+      - name: Build site
+        run: npm run build
+
   deploy:
-    needs: test
+    needs: [test, site]
     if: >-
       github.repository == 'InternetBowser670/wormhole' &&
       ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||

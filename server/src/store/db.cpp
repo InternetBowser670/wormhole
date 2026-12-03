@@ -439,7 +439,12 @@ Db::Db(std::string_view path) {
     if (!table_has_column(db_, "sessions", "unrestricted")) {
       exec("ALTER TABLE sessions ADD COLUMN unrestricted INTEGER NOT NULL DEFAULT 0");
     }
-    exec("CREATE INDEX IF NOT EXISTS idx_embedders_secret_hash ON embedders(secret_hash);");
+    exec(
+        "CREATE INDEX IF NOT EXISTS idx_embedders_secret_hash ON embedders(secret_hash);"
+        "CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expiry_ns);"
+        "CREATE INDEX IF NOT EXISTS idx_oauth_states_expiry ON oauth_states(expiry_ns);"
+        "CREATE INDEX IF NOT EXISTS idx_dashboard_sessions_expiry ON dashboard_sessions(expiry_ns);"
+        "CREATE INDEX IF NOT EXISTS idx_free_demo_sessions_expiry ON free_demo_sessions(expiry_ns);");
   } catch (...) {
     finalize_statements();
     sqlite3_close(db_);
@@ -610,19 +615,31 @@ void Db::apply_bytes(std::string_view user_id, std::string_view embedder_id, std
 }
 
 void Db::insert_session(std::string_view raw_token, std::string_view embedder_id, std::string_view user_id,
-                        std::chrono::system_clock::time_point expiry, bool unrestricted) {
+                        std::chrono::system_clock::time_point expiry, bool unrestricted,
+                        std::chrono::system_clock::time_point now) {
   const std::string hash = sha256_hex(raw_token);
-  Statement stmt(db_,
-                 "INSERT INTO sessions (token_hash, embedder_id, user_id, expiry_ns, unrestricted) "
-                 "VALUES (?, ?, ?, ?, ?)");
-  stmt.bind_text(1, hash);
-  stmt.bind_text(2, embedder_id);
-  stmt.bind_text(3, user_id);
-  stmt.bind_int64(4, to_ns(expiry));
-  stmt.bind_int64(5, unrestricted ? 1 : 0);
-  if (stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("insert_session: ") + sqlite3_errmsg(db_));
+  Transaction tx(db_);
+  {
+    Statement prune(db_, "DELETE FROM sessions WHERE expiry_ns <= ?");
+    prune.bind_int64(1, to_ns(now));
+    if (prune.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("insert_session prune: ") + sqlite3_errmsg(db_));
+    }
   }
+  {
+    Statement stmt(db_,
+                   "INSERT INTO sessions (token_hash, embedder_id, user_id, expiry_ns, unrestricted) "
+                   "VALUES (?, ?, ?, ?, ?)");
+    stmt.bind_text(1, hash);
+    stmt.bind_text(2, embedder_id);
+    stmt.bind_text(3, user_id);
+    stmt.bind_int64(4, to_ns(expiry));
+    stmt.bind_int64(5, unrestricted ? 1 : 0);
+    if (stmt.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("insert_session: ") + sqlite3_errmsg(db_));
+    }
+  }
+  tx.commit();
 }
 
 std::optional<Db::Session> Db::lookup_session(std::string_view raw_token,
@@ -1068,14 +1085,26 @@ bool Db::set_admin(std::string_view subject, bool on) {
   return true;
 }
 
-void Db::insert_oauth_state(std::string_view raw_state, std::chrono::system_clock::time_point expiry) {
+void Db::insert_oauth_state(std::string_view raw_state, std::chrono::system_clock::time_point expiry,
+                            std::chrono::system_clock::time_point now) {
   const std::string hash = sha256_hex(raw_state);
-  Statement stmt(db_, "INSERT INTO oauth_states (state_hash, expiry_ns) VALUES (?, ?)");
-  stmt.bind_text(1, hash);
-  stmt.bind_int64(2, to_ns(expiry));
-  if (stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("insert_oauth_state: ") + sqlite3_errmsg(db_));
+  Transaction tx(db_);
+  {
+    Statement prune(db_, "DELETE FROM oauth_states WHERE expiry_ns <= ?");
+    prune.bind_int64(1, to_ns(now));
+    if (prune.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("insert_oauth_state prune: ") + sqlite3_errmsg(db_));
+    }
   }
+  {
+    Statement stmt(db_, "INSERT INTO oauth_states (state_hash, expiry_ns) VALUES (?, ?)");
+    stmt.bind_text(1, hash);
+    stmt.bind_int64(2, to_ns(expiry));
+    if (stmt.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("insert_oauth_state: ") + sqlite3_errmsg(db_));
+    }
+  }
+  tx.commit();
 }
 
 bool Db::consume_oauth_state(std::string_view raw_state, std::chrono::system_clock::time_point now) {
@@ -1097,18 +1126,30 @@ bool Db::consume_oauth_state(std::string_view raw_state, std::chrono::system_clo
 }
 
 void Db::insert_dashboard_session(std::string_view raw_token, std::string_view embedder_id,
-                                  std::string_view csrf, std::chrono::system_clock::time_point expiry) {
+                                  std::string_view csrf, std::chrono::system_clock::time_point expiry,
+                                  std::chrono::system_clock::time_point now) {
   const std::string hash = sha256_hex(raw_token);
-  Statement stmt(db_,
-                 "INSERT INTO dashboard_sessions (token_hash, embedder_id, csrf_token, expiry_ns) "
-                 "VALUES (?, ?, ?, ?)");
-  stmt.bind_text(1, hash);
-  stmt.bind_text(2, embedder_id);
-  stmt.bind_text(3, csrf);
-  stmt.bind_int64(4, to_ns(expiry));
-  if (stmt.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("insert_dashboard_session: ") + sqlite3_errmsg(db_));
+  Transaction tx(db_);
+  {
+    Statement prune(db_, "DELETE FROM dashboard_sessions WHERE expiry_ns <= ?");
+    prune.bind_int64(1, to_ns(now));
+    if (prune.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("insert_dashboard_session prune: ") + sqlite3_errmsg(db_));
+    }
   }
+  {
+    Statement stmt(db_,
+                   "INSERT INTO dashboard_sessions (token_hash, embedder_id, csrf_token, expiry_ns) "
+                   "VALUES (?, ?, ?, ?)");
+    stmt.bind_text(1, hash);
+    stmt.bind_text(2, embedder_id);
+    stmt.bind_text(3, csrf);
+    stmt.bind_int64(4, to_ns(expiry));
+    if (stmt.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("insert_dashboard_session: ") + sqlite3_errmsg(db_));
+    }
+  }
+  tx.commit();
 }
 
 std::optional<Db::DashboardSession> Db::lookup_dashboard_session(std::string_view raw_token,

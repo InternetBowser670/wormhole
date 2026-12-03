@@ -1,19 +1,19 @@
 ---
-title: Overview & Early-Adopter Status
-description: What Wormhole v1 ({{VERSION}}) does today, how the architecture works, and what is still coming before 1.0 and v2.
+title: Overview & v1 Scope
+description: What Wormhole v1 ({{VERSION}}) includes, how the architecture works, and what is planned for v1.x and v2.
 eyebrow: Getting Started
 ---
 
-:::warning Early Adopter Preview — Wormhole v1 is not yet feature-complete
-You are reading documentation for **Wormhole `{{VERSION}}`** (pre-1.0). Core embedder APIs (`POST /v1/users`, `POST /v1/sessions`), hashed API secret rotation, admin balance editing, per-session concurrency metering, the live iframe shell, and TypeScript `<WormholeFrame>` are live and free to test.
+:::info Wormhole v1 ({{VERSION}}) scope
+You are reading documentation for **Wormhole `{{VERSION}}`**. v1 is free (`POST /v1/topup` remains unmounted and returns `404`) and includes the core embedder APIs (`POST /v1/users`, `POST /v1/sessions`), hashed API secret rotation, admin balance editing, per-session concurrency metering, the live iframe shell, and TypeScript `<WormholeFrame>`.
 
-**Not built yet:** JavaScript rewriting, WebSockets, in-proxy OAuth/Google sign-in, multi-instance load balancing (v1.x), custom-domain serving, egress IP rotation, and v2 encrypted byte tunneling / billing (`POST /v1/topup` remains unmounted and returns `404`). Read the full [Limitations & Roadmap](/docs/roadmap) before shipping to production users.
+**Planned for v1.x & v2:** Multi-instance load balancing (v1.x), custom-domain serving, egress IP rotation, JavaScript rewriting, WebSockets, in-proxy OAuth/Google sign-in, and v2 encrypted byte tunneling / billing. Read [Limitations & Roadmap](/docs/roadmap) before shipping to production users.
 :::
 
 Wormhole is a hosted **C++20 web proxy** built for site operators running browser-in-a-page experiences (similar in shape to CroxyProxy or PeteZah). You authenticate your backend with a hashed API secret, mint short-lived browse sessions for your visitors, and render one iframe component on your page:
 
 ```tsx title="BrowseView.tsx"
-import { WormholeFrame } from "@wormhole/embed";
+import { WormholeFrame } from "./WormholeFrame";
 
 export function BrowseView({ iframeUrl }: { iframeUrl: string }) {
   return <WormholeFrame sessionUrl={iframeUrl} title="Browse" />;

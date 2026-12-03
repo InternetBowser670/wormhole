@@ -14,7 +14,7 @@ Demo preset, from the repo root:
 ./server/src/http/wormhole --demo --listen 127.0.0.1:8080 --public-origin http://127.0.0.1:8080 --db wormhole.sqlite --web web
 ```
 
-`--demo` allowlists only the built-in fixture (`https://fixture.local/page`, its follow-up `https://fixture.local/next`, and its stylesheet `https://fixture.local/style.css`), caps one response at 256 KiB, allows one in-flight fetch, and seeds the token `demo` with a 1 MiB balance for ten years. Those fixture resources are synthesized in the process and are not dialed. Proxy target parsing restores a single reverse-proxy-collapsed scheme slash (`https:/` to `https://`, `http:/` to `http://`) before running the scheme and address guard. Real upstream fetches support both `http` and `https` (via OpenSSL TLS with SNI, peer/hostname verification against the system/distro trust store, and `Transfer-Encoding: chunked` decoding while enforcing per-response body caps). Visitor TLS belongs on Caddy or another reverse proxy in front of the process. `--public-origin` is the origin visitors use, with no trailing slash. The process prints `listening <host> <port>`.
+`--demo` allowlists only the built-in fixture (`https://fixture.local/page`, its follow-up `https://fixture.local/next`, and its stylesheet `https://fixture.local/style.css`) for the anonymous `demo` token, capping that restricted fixture session at 256 KiB and 1 in-flight fetch (unless `--max-body` or `--inflight` overrides it), and seeds the token `demo` with a 1 MiB balance for ten years. Minted `/v1/sessions` tokens keep the server's normal `--max-body` (default 2 MiB) and `--inflight` (default 16) caps. Those fixture resources are synthesized in the process and are not dialed. Proxy target parsing restores a single reverse-proxy-collapsed scheme slash (`https:/` to `https://`, `http:/` to `http://`) before running the scheme and address guard. Real upstream fetches support both `http` and `https` (via OpenSSL TLS with SNI, peer/hostname verification against the system/distro trust store, and `Transfer-Encoding: chunked` decoding while enforcing per-response body caps). Visitor TLS belongs on Caddy or another reverse proxy in front of the process. `--public-origin` is the origin visitors use, with no trailing slash. The process prints `listening <host> <port>`.
 
 Optional free-tier demo CLI overrides: `--free-demo-bytes`, `--free-demo-requests`, `--free-demo-rpm`, `--free-demo-max-body`, `--free-demo-ttl`, `--free-demo-inflight`.
 
@@ -107,7 +107,7 @@ Leave these URLs unchanged: `data:`, `blob:`, `javascript:`, `mailto:`, and frag
 Run this before every upstream connection, including every redirect target the server is about to hand back to the iframe.
 
 - Allow scheme `http` and `https` only.
-- Resolve the host and test every returned address.
+- Resolve the host and test every returned address, returning the validated public addresses so the upstream dialer connects directly to the pinned IPs without re-resolving DNS (preventing DNS rebinding TOCTOU).
 - Refuse loopback, link-local, private, and unspecified addresses, including `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `169.254.0.0/16`, `0.0.0.0/8`, `::1`, `fc00::/7`, `fe80::/10`, and `::`.
 - Refuse a literal address in those ranges when the URL has no name to resolve.
 - A failure here returns a short error page and does not open a socket to that address.
@@ -137,7 +137,7 @@ Cap one response body at a configured maximum. Past the cap, close the upstream 
 
 Key each stored cookie by end-user id and the target host it belongs to. Honor `Domain`, `Path`, `Expires`, `Max-Age`, and `Secure` when choosing which cookies to attach to an upstream request. `Secure` cookies attach only to `https` targets.
 
-The jar survives across browse sessions for that same end user, because usage and login state on the target site belong to the user, not to one iframe token. Delete expired cookies when they are read.
+The jar survives across browse sessions for that same end user, because usage and login state on the target site belong to the user, not to one iframe token. Delete expired cookies when they are read. On disk, the jar snapshot is taken in memory under the jar lock and written outside that lock via a temporary file plus atomic rename.
 
 ## Meter
 
@@ -185,7 +185,7 @@ Store the embedder API secret as a hash. There is no embedder password. The dash
 - Visitors are not accounts and do not get a Wormhole password.
 - Signed-in embedders generate or rotate an API secret (`whk_...`, 192-bit random) via `POST /dashboard/secret`. Secrets are stored SHA-256 hashed in SQLite, shown only once on creation/rotation, and surfaced as a 12-character `secretPrefix` thereafter.
 - `POST /v1/users` (authenticated via `Authorization: Bearer <secret>` or `X-Wormhole-Secret: <secret>`) creates an end user owned by that embedder (optional `{"remainingBytes": <non-negative int>}`, default `1048576` = 1 MiB) and returns `201` JSON with `Cache-Control: no-store`: `{"id":"usr_...","embedderId":"...","remainingBytes":1048576,"consumedBytes":0}`.
-- `POST /v1/sessions` (authenticated via `Authorization: Bearer <secret>` or `X-Wormhole-Secret: <secret>`) takes `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, default 3600s, allowed range `60..86400`), verifies `userId` belongs to the authenticated embedder (`404` otherwise), mints a 256-bit cryptographic browse token stored SHA-256 hashed in SQLite (`unrestricted = 1`), and returns `201` JSON with `Cache-Control: no-store`: `{"token":"...","userId":"...","expiresAt":"YYYY-MM-DDTHH:MM:SSZ","expiresIn":3600,"iframeUrl":"<public_origin>/frame/?token=<token>"}`.
+- `POST /v1/sessions` (authenticated via `Authorization: Bearer <secret>` or `X-Wormhole-Secret: <secret>`) takes `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, default 3600s, allowed range `60..86400`), verifies `userId` belongs to the authenticated embedder (`404` otherwise), mints a 256-bit cryptographic browse token stored SHA-256 hashed in SQLite (`unrestricted = 1`), and returns `201` JSON with `Cache-Control: no-store`: `{"token":"...","userId":"...","expiresAt":"YYYY-MM-DDTHH:MM:SSZ","expiresIn":3600,"iframeUrl":"<public_origin>/frame/?token=<token>"}`. Expired `sessions`, `oauth_states`, and `dashboard_sessions` rows are pruned on insert.
 - `POST /dashboard/users` sets remaining bytes on an end user who is already stored. It does not create a user (`404` on missing user). `POST /dashboard/balance` lets a saved admin edit remaining bytes on a stored embedder and does not insert a missing embedder (`404`).
 - A browse token is 256 bits from a cryptographic generator, stored SHA-256 hashed, bound to one embedder and one end user, and defaults to a one-hour lifetime.
 - Dashboard sessions are separate hashed cookies, not browse tokens.

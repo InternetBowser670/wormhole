@@ -4,8 +4,8 @@ description: Honest breakdown of what Wormhole v1 ({{VERSION}}) does not do yet,
 eyebrow: Reference & Operations
 ---
 
-:::warning Pre-1.0 Transparency
-Wormhole `{{VERSION}}` is an **early-adopter v1 build**. Core embedder workflows work today and are free, but several capabilities required for full browser parity, high-scale deployments, and anti-blocking setups are still ahead on the roadmap.
+:::info v1 Scope & Roadmap
+Wormhole `{{VERSION}}` is the **v1 release**. Core embedder workflows are live and free, while capabilities for full browser parity, multi-instance scaling, custom domains, and billing belong to v1.x and v2.
 :::
 
 ## Current v1 (`{{VERSION}}`) limitations

@@ -637,7 +637,7 @@ const char k_builtin_style[] =
 
 }  // namespace
 
-Service::Service(store::Db& db, jar::Jar& jar, Settings settings, std::function<void()> persist_jar, guard::Resolver resolver)
+Service::Service(store::Db& db, jar::Jar& jar, Settings settings, PersistJar persist_jar, guard::Resolver resolver)
     : db_(db),
       jar_(jar),
       settings_(std::move(settings)),
@@ -742,10 +742,13 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     }
   }
 
+  std::vector<guard::Address> pinned_addresses;
   if (!operator_upstream && !builtin) {
-    if (guard::check_url(bare_target, resolver_) != guard::Verdict::allow) {
+    const guard::CheckResult checked = guard::check_url_with_addresses(bare_target, resolver_);
+    if (checked.verdict != guard::Verdict::allow) {
       return page(403, "address refused");
     }
+    pinned_addresses = checked.addresses;
     if (!free_demo && !unrestricted && !is_allowed) return page(403, "not allowed");
   }
 
@@ -808,7 +811,11 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
       free_release.embedder = embedder;
     }
   } else if (!is_admin) {
-    if (!inflight_.try_acquire(session_key)) return page(503, "busy");
+    const int session_inflight_cap =
+        (settings_.demo_mode && !unrestricted && !settings_.inflight_set)
+            ? settings_.demo_inflight_cap
+            : settings_.inflight_cap;
+    if (!inflight_.try_acquire(session_key, session_inflight_cap)) return page(503, "busy");
     release.inflight = &inflight_;
     release.key = session_key;
   }
@@ -843,11 +850,16 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
         default_port ? target_parts.host : target_parts.host + ":" + std::to_string(target_parts.port);
     call.path_and_query = target_parts.path.empty() ? "/" : target_parts.path;
     call.body = request.body;
-    call.max_body = is_admin ? -1 : (free_demo ? limits.max_body : settings_.max_body);
+    const std::int64_t normal_max_body =
+        (settings_.demo_mode && !unrestricted && !settings_.max_body_set)
+            ? settings_.demo_max_body
+            : settings_.max_body;
+    call.max_body = is_admin ? -1 : (free_demo ? limits.max_body : normal_max_body);
     if (operator_upstream) {
       call.connect_url = settings_.fixture_upstream;
     } else {
       call.connect_url = target_parts.scheme + "://" + target_parts.host + ":" + std::to_string(target_parts.port);
+      call.resolved_addresses = std::move(pinned_addresses);
     }
     const std::string_view accept = header_value_view(request.headers, "accept");
     const std::string_view language = header_value_view(request.headers, "accept-language");
@@ -888,13 +900,21 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     if (has_set_cookie) {
       const std::string target_host = host_of(target);
       const auto jar_now = std::chrono::system_clock::now();
-      std::lock_guard lock(jar_mu_);
-      for (const auto& header : upstream.headers) {
-        if (ascii_iequal(header.first, "set-cookie")) {
-          jar_.store(jar_key, target_host, header.second, jar_now);
+      std::string snapshot;
+      std::uint64_t seq = 0;
+      {
+        std::lock_guard lock(jar_mu_);
+        for (const auto& header : upstream.headers) {
+          if (ascii_iequal(header.first, "set-cookie")) {
+            jar_.store(jar_key, target_host, header.second, jar_now);
+          }
+        }
+        if (persist_jar_) {
+          snapshot = jar_.export_state();
+          seq = ++jar_persist_seq_;
         }
       }
-      if (persist_jar_) persist_jar_();
+      if (persist_jar_) persist_jar_(seq, std::move(snapshot));
     }
   }
 

@@ -325,7 +325,37 @@ constexpr bool ipv6_is_blocked(const std::uint8_t addr[16]) {
 
 enum class Tri { allow, block, bad };
 
-constexpr Tri judge_ipv6_text(std::string_view text) {
+constexpr void append_octet(std::string& out, unsigned octet) {
+  if (octet >= 100u) out.push_back(static_cast<char>('0' + (octet / 100u)));
+  if (octet >= 10u) out.push_back(static_cast<char>('0' + ((octet / 10u) % 10u)));
+  out.push_back(static_cast<char>('0' + (octet % 10u)));
+}
+
+constexpr std::string format_ipv4(std::uint32_t ip) {
+  std::string out;
+  out.reserve(15);
+  append_octet(out, (ip >> 24) & 0xffu);
+  out.push_back('.');
+  append_octet(out, (ip >> 16) & 0xffu);
+  out.push_back('.');
+  append_octet(out, (ip >> 8) & 0xffu);
+  out.push_back('.');
+  append_octet(out, ip & 0xffu);
+  return out;
+}
+
+constexpr std::string format_ipv6(const std::uint8_t addr[16]) {
+  std::string out;
+  for (int i = 0; i < 8; ++i) {
+    if (i > 0) out.push_back(':');
+    const std::uint32_t group =
+        (static_cast<std::uint32_t>(addr[i * 2]) << 8) | static_cast<std::uint32_t>(addr[i * 2 + 1]);
+    out += format_hex16(group);
+  }
+  return out;
+}
+
+constexpr Tri judge_ipv6_text(std::string_view text, std::string* canonical_out = nullptr) {
   std::vector<std::array<std::uint8_t, 16>> addrs;
   if (!expand_ipv6(text, addrs) || addrs.empty()) return Tri::bad;
   std::sort(addrs.begin(), addrs.end());
@@ -334,6 +364,7 @@ constexpr Tri judge_ipv6_text(std::string_view text) {
     if (ipv6_is_blocked(addr.data())) return Tri::block;
   }
   if (addrs.size() != 1) return Tri::block;
+  if (canonical_out != nullptr) *canonical_out = format_ipv6(addrs[0].data());
   return Tri::allow;
 }
 
@@ -377,7 +408,7 @@ constexpr bool valid_dns_name(std::string_view host) {
 
 enum class HostRoute { resolve, allow, refuse };
 
-constexpr HostRoute route_host(std::string& host) {
+constexpr HostRoute route_host(std::string& host, std::string* canonical_ipv4 = nullptr) {
   if (host.empty()) return HostRoute::refuse;
   if (host.back() == '.') {
     host.pop_back();
@@ -393,6 +424,7 @@ constexpr HostRoute route_host(std::string& host) {
       if (ipv4_is_blocked(ip)) return HostRoute::refuse;
     }
     if (ips.size() != 1) return HostRoute::refuse;
+    if (canonical_ipv4 != nullptr) *canonical_ipv4 = format_ipv4(ips[0]);
     return HostRoute::allow;
   }
   if (!valid_dns_name(host)) return HostRoute::refuse;
@@ -455,10 +487,11 @@ constexpr bool decoded_host_chars_ok(std::string_view host) {
 struct Target {
   enum class Kind { resolve, allow, refuse } kind;
   std::string host;
+  std::vector<wormhole::guard::Address> addresses;
 };
 
 constexpr Target parse_target(std::string_view url) {
-  Target bad{Target::Kind::refuse, {}};
+  Target bad{Target::Kind::refuse, {}, {}};
   if (url.empty()) return bad;
   for (char ch : url) {
     const unsigned char c = static_cast<unsigned char>(ch);
@@ -493,8 +526,9 @@ constexpr Target parse_target(std::string_view url) {
     }
     std::string inner;
     if (!percent_decode(rest.substr(1, end - 1), inner)) return bad;
-    if (judge_ipv6_text(inner) != Tri::allow) return bad;
-    return Target{Target::Kind::allow, {}};
+    std::string canonical_v6;
+    if (judge_ipv6_text(inner, &canonical_v6) != Tri::allow) return bad;
+    return Target{Target::Kind::allow, {}, {wormhole::guard::Address{6, std::move(canonical_v6)}}};
   }
 
   std::string_view hostview = rest;
@@ -510,45 +544,64 @@ constexpr Target parse_target(std::string_view url) {
   std::string host;
   if (!percent_decode(hostview, host) || !decoded_host_chars_ok(host)) return bad;
   ascii_tolower_inplace(host);
-  const HostRoute route = route_host(host);
-  if (route == HostRoute::allow) return Target{Target::Kind::allow, {}};
+  std::string canonical_v4;
+  const HostRoute route = route_host(host, &canonical_v4);
+  if (route == HostRoute::allow) {
+    return Target{Target::Kind::allow, {}, {wormhole::guard::Address{4, std::move(canonical_v4)}}};
+  }
   if (route == HostRoute::refuse) return bad;
-  return Target{Target::Kind::resolve, std::move(host)};
+  return Target{Target::Kind::resolve, std::move(host), {}};
 }
 
-constexpr bool address_is_blocked(const wormhole::guard::Address& address) {
+constexpr bool normalize_address(const wormhole::guard::Address& address, wormhole::guard::Address& out) {
   if (address.family == 4) {
     std::uint32_t ip = 0;
-    if (!parse_ipv4_strict(address.numeric, ip)) return true;
-    return ipv4_is_blocked(ip);
+    if (!parse_ipv4_strict(address.numeric, ip)) return false;
+    if (ipv4_is_blocked(ip)) return false;
+    out = wormhole::guard::Address{4, format_ipv4(ip)};
+    return true;
   }
-  if (address.family == 6) return judge_ipv6_text(address.numeric) != Tri::allow;
-  return true;
+  if (address.family == 6) {
+    std::string canonical;
+    if (judge_ipv6_text(address.numeric, &canonical) != Tri::allow) return false;
+    out = wormhole::guard::Address{6, std::move(canonical)};
+    return true;
+  }
+  return false;
 }
 
 template <class Fetch>
-constexpr wormhole::guard::Verdict evaluate(std::string_view url, Fetch&& fetch) {
+constexpr wormhole::guard::CheckResult evaluate(std::string_view url, Fetch&& fetch) {
+  using wormhole::guard::CheckResult;
   using wormhole::guard::Verdict;
   const Target target = parse_target(url);
-  if (target.kind == Target::Kind::allow) return Verdict::allow;
-  if (target.kind == Target::Kind::refuse) return Verdict::refuse;
+  if (target.kind == Target::Kind::allow) return CheckResult{Verdict::allow, target.addresses};
+  if (target.kind == Target::Kind::refuse) return CheckResult{Verdict::refuse, {}};
   const auto addrs = fetch(std::string_view(target.host));
-  if (addrs.empty()) return Verdict::refuse;
+  if (addrs.empty()) return CheckResult{Verdict::refuse, {}};
+  std::vector<wormhole::guard::Address> validated;
+  validated.reserve(addrs.size());
   for (const auto& address : addrs) {
-    if (address_is_blocked(address)) return Verdict::refuse;
+    wormhole::guard::Address norm{};
+    if (!normalize_address(address, norm)) return CheckResult{Verdict::refuse, {}};
+    validated.push_back(std::move(norm));
   }
-  return Verdict::allow;
+  return CheckResult{Verdict::allow, std::move(validated)};
 }
 
 }  // namespace
 
 namespace wormhole::guard {
 
-Verdict check_url(std::string_view absolute_url, const Resolver& resolver) {
+CheckResult check_url_with_addresses(std::string_view absolute_url, const Resolver& resolver) {
   return evaluate(absolute_url, [&](std::string_view host) {
     if (!resolver) return std::vector<Address>{};
     return resolver(host);
   });
+}
+
+Verdict check_url(std::string_view absolute_url, const Resolver& resolver) {
+  return check_url_with_addresses(absolute_url, resolver).verdict;
 }
 
 }  // namespace wormhole::guard

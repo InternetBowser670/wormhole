@@ -648,7 +648,7 @@ VerifyResult verify_id_token(const VerifyInput& input) {
 BeginResult begin_sign_in(store::Db& db, const Config& config, std::chrono::system_clock::time_point now) {
   BeginResult result;
   result.state = random_token();
-  db.insert_oauth_state(result.state, now + std::chrono::minutes(10));
+  db.insert_oauth_state(result.state, now + std::chrono::minutes(10), now);
   result.location = "https://accounts.google.com/o/oauth2/v2/auth?client_id=";
   result.location += percent_encode(config.client_id);
   result.location += "&redirect_uri=";
@@ -694,7 +694,7 @@ FinishResult finish_sign_in(store::Db& db, const Config& config, std::string_vie
   result.session_token = random_token();
   result.csrf = random_token();
   db.insert_dashboard_session(result.session_token, verified.identity.subject, result.csrf,
-                              now + std::chrono::hours(12));
+                              now + std::chrono::hours(12), now);
   result.code = Code::ok;
   return result;
 }

@@ -436,7 +436,7 @@ struct Options {
     std::int64_t embedder_remaining = 0;
   };
   std::vector<Seed> sessions;
-  std::int64_t max_body = 256 * 1024;
+  std::int64_t max_body = 2 * 1024 * 1024;
   int inflight = 16;
   bool demo = false;
   bool max_body_set = false;
@@ -460,7 +460,7 @@ void fail(const std::string& message) { throw std::runtime_error(message); }
 void usage() {
   std::cerr
       << "wormhole --listen HOST:PORT --public-origin ORIGIN --db FILE --web DIR\n"
-      << "  --demo                  fixture allowlist, 1 in-flight, 256 KiB, token demo, 1 MiB\n"
+      << "  --demo                  fixture allowlist (demo token capped at 1 in-flight, 256 KiB, 1 MiB balance)\n"
       << "  --allow URL             repeatable; required unless --demo adds one\n"
       << "  --session TOK,USER,EMB,BYTES\n"
       << "  --session TOK,USER,EMB,USERBYTES,EMBEDDERBYTES\n"
@@ -632,8 +632,6 @@ Options parse_args(int argc, char** argv) {
     }
   }
   if (options.demo) {
-    if (!options.max_body_set) options.max_body = 262144;
-    if (!options.inflight_set) options.inflight = 1;
     auto ensure_allow = [&](const std::string& target) {
       for (const std::string& rule : options.allow) {
         if (rule == target) return;
@@ -679,9 +677,10 @@ bool constraint_error(const std::exception& ex) {
 }
 
 void seed_sessions(store::Db& db, const std::vector<Options::Seed>& sessions) {
-  const auto expiry = std::chrono::system_clock::now() + std::chrono::hours(24 * 365 * 10);
+  const auto now = std::chrono::system_clock::now();
+  const auto expiry = now + std::chrono::hours(24 * 365 * 10);
   for (const Options::Seed& seed : sessions) {
-    if (db.lookup_session(seed.token, std::chrono::system_clock::now())) continue;
+    if (db.lookup_session(seed.token, now)) continue;
     try {
       db.seed_embedder(seed.embedder, seed.embedder_remaining);
     } catch (const std::exception& ex) {
@@ -693,7 +692,7 @@ void seed_sessions(store::Db& db, const std::vector<Options::Seed>& sessions) {
       if (!constraint_error(ex)) throw;
     }
     try {
-      db.insert_session(seed.token, seed.embedder, seed.user, expiry);
+      db.insert_session(seed.token, seed.embedder, seed.user, expiry, false, now);
     } catch (const std::exception& ex) {
       if (!constraint_error(ex)) throw;
     }
@@ -706,12 +705,29 @@ jar::Jar load_jar(const std::string& path) {
   return jar::Jar::import_state(blob);
 }
 
-void save_jar(const jar::Jar& jar, const std::string& path) {
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  if (!out) return;
-  const std::string blob = jar.export_state();
-  out.write(blob.data(), static_cast<std::streamsize>(blob.size()));
-}
+struct JarWriter {
+  std::string path;
+  std::mutex mu;
+  std::uint64_t last_seq = 0;
+
+  void write(std::uint64_t seq, const std::string& blob) {
+    std::lock_guard<std::mutex> lock(mu);
+    if (seq <= last_seq) return;
+    const std::string tmp_path = path + ".tmp";
+    {
+      std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+      if (!out) return;
+      out.write(blob.data(), static_cast<std::streamsize>(blob.size()));
+      out.flush();
+      if (!out.good()) return;
+    }
+    std::error_code ec;
+    std::filesystem::rename(tmp_path, path, ec);
+    if (!ec) {
+      last_seq = seq;
+    }
+  }
+};
 
 std::vector<guard::Address> resolve_name(std::string_view host) {
   std::vector<guard::Address> found;
@@ -1836,8 +1852,9 @@ int run(int argc, char** argv) {
     auth_context.jwks_url = options.oauth_jwks_url;
     auth_context.jwks_file = options.oauth_jwks_file;
 
-    const std::string jar_path = options.jar_path;
-    auto persist = [&jar, jar_path]() { save_jar(jar, jar_path); };
+    auto jar_writer = std::make_shared<JarWriter>();
+    jar_writer->path = options.jar_path;
+    auto persist = [jar_writer](std::uint64_t seq, std::string blob) { jar_writer->write(seq, blob); };
     proxy::Settings settings;
     settings.public_origin = options.public_origin;
     settings.dashboard_origin = options.dashboard_origin;
@@ -1845,6 +1862,9 @@ int run(int argc, char** argv) {
     settings.fixture_upstream = options.fixture_upstream;
     settings.max_body = options.max_body;
     settings.inflight_cap = options.inflight;
+    settings.demo_mode = options.demo;
+    settings.max_body_set = options.max_body_set;
+    settings.inflight_set = options.inflight_set;
     settings.free_demo.daily_bytes = options.free_demo_bytes;
     settings.free_demo.daily_requests = options.free_demo_requests;
     settings.free_demo.requests_per_minute = options.free_demo_rpm;

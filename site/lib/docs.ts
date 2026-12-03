@@ -63,7 +63,7 @@ export const DOCS_NAV: readonly DocNavSection[] = [
       {
         slug: "index",
         href: "/docs",
-        title: "Overview & Early-Adopter Status",
+        title: "Overview & v1 Scope",
         shortTitle: "Overview",
         badge: `v${VERSION}`,
       },
@@ -344,7 +344,7 @@ async function renderMarkdownWithDirectives(
     if (calloutMatch) {
       const kind = calloutMatch[1];
       const defaultTitles: Record<string, string> = {
-        warning: "Early-adopter notice",
+        warning: "Important",
         info: "Note",
         tip: "Tip",
         caution: "Important",
@@ -485,9 +485,9 @@ export async function getDocsSearchIndex(): Promise<DocSearchEntry[]> {
 export async function buildLlmsTxt(): Promise<string> {
   const flat = getFlatNav();
   const lines: string[] = [
-    `# Wormhole Documentation (v${VERSION} — Early Adopter Preview)`,
+    `# Wormhole Documentation (v${VERSION})`,
     "",
-    "> Wormhole is a hosted C++20 web proxy for site operators. Embedders create end users (`POST /v1/users`), mint short-lived browse sessions (`POST /v1/sessions`), and render `<WormholeFrame sessionUrl={session.iframeUrl} title=\"Browse\" />`. v1 is free (`POST /v1/topup` is unmounted), rewrites HTML and CSS on the server (leaving JavaScript untouched), and is pre-1.0.",
+    "> Wormhole is a hosted C++20 web proxy for site operators. Embedders create end users (`POST /v1/users`), mint short-lived browse sessions (`POST /v1/sessions`), and render `<WormholeFrame sessionUrl={session.iframeUrl} title=\"Browse\" />`. v1 is free (`POST /v1/topup` is unmounted) and rewrites HTML and CSS on the server (leaving JavaScript untouched).",
     "",
     "Full concatenated documentation for coding agents: https://wormhole.internetbowser.com/llms-full.txt",
     "",
@@ -514,7 +514,7 @@ export async function buildLlmsFullTxt(): Promise<string> {
     `# Wormhole Complete Documentation (v${VERSION})`,
     "",
     "Source: https://wormhole.internetbowser.com/docs",
-    "Status: Early Adopter Preview (pre-1.0). v1 is free and does not mount POST /v1/topup.",
+    "Status: v1 release. v1 is free and does not mount POST /v1/topup.",
     "",
   ];
 

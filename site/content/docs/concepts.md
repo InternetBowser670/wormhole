@@ -38,7 +38,7 @@ Because actual response size is known only as bytes stream in from upstream, sev
 Two caps bound that overshoot:
 
 1. **Per-session in-flight cap** (`--inflight`, default `16` concurrent upstream fetches per browse token): tracked per `token_hash` in `meter::PerSessionInflight`. Excess concurrent requests for that session receive `503 busy` without blocking unrelated sessions.
-2. **Per-response body cap** (`--max-body`, default `256 KiB` in `--demo`, configurable on self-hosted instances): if an upstream response exceeds the cap (whether `Content-Length` or `Transfer-Encoding: chunked`), Wormhole closes the upstream socket, bills the bytes already read, and returns `502` (`413` on free-tier demo sessions).
+2. **Per-response body cap** (`--max-body`, default `2 MiB`, or `256 KiB` for the anonymous `--demo` fixture token): if an upstream response exceeds the cap (whether `Content-Length` or `Transfer-Encoding: chunked`), Wormhole closes the upstream socket, bills the bytes already read, and returns `502` (`413` on free-tier demo sessions).
 
 ## Per-user, per-site cookie jar
 

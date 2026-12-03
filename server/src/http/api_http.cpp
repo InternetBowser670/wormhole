@@ -383,7 +383,7 @@ HttpResponse handle_create_session(AuthContext& auth, const store::EmbedderIdent
     raw_token = session::generate_browse_token();
     const auto now = std::chrono::system_clock::now();
     expiry = now + std::chrono::seconds(ttl_seconds);
-    auth.db->insert_session(raw_token, embedder.subject, user->id, expiry, true);
+    auth.db->insert_session(raw_token, embedder.subject, user->id, expiry, true, now);
   }
 
   const std::string expires_at = session::format_iso8601_utc(expiry);

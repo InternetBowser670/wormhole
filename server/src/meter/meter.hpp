@@ -33,6 +33,7 @@ class PerSessionInflight {
   explicit PerSessionInflight(int cap = 16);
 
   bool try_acquire(std::string_view session_key);
+  bool try_acquire(std::string_view session_key, int cap);
   void release(std::string_view session_key);
 
  private:

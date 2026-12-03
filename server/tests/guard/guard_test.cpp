@@ -10,9 +10,11 @@
 namespace {
 
 using wormhole::guard::Address;
+using wormhole::guard::CheckResult;
 using wormhole::guard::Resolver;
 using wormhole::guard::Verdict;
 using wormhole::guard::check_url;
+using wormhole::guard::check_url_with_addresses;
 
 int g_failed = 0;
 int g_passed = 0;
@@ -285,6 +287,26 @@ int main() {
     Resolver empty;
     expect(check_url("http://8.8.8.8/", empty) == Verdict::allow, "literal ignores empty resolver");
     expect(check_url("http://example.com/", empty) == Verdict::refuse, "name without resolver refuses");
+  }
+
+  {
+    Calls calls;
+    const CheckResult lit4 = check_url_with_addresses("http://0x08080808/", calls.resolver({}));
+    expect(lit4.verdict == Verdict::allow && lit4.addresses.size() == 1 && lit4.addresses[0].family == 4 &&
+               lit4.addresses[0].numeric == "8.8.8.8",
+           "canonical ipv4 literal pinned");
+    const CheckResult lit6 = check_url_with_addresses("https://[2001:4860:4860:0:0:0:0:8888]/", calls.resolver({}));
+    expect(lit6.verdict == Verdict::allow && lit6.addresses.size() == 1 && lit6.addresses[0].family == 6 &&
+               lit6.addresses[0].numeric == "2001:4860:4860:0:0:0:0:8888",
+           "canonical ipv6 literal pinned");
+    const CheckResult res =
+        check_url_with_addresses("https://example.com/", calls.resolver({v4("8.8.8.8"), v4("1.1.1.1")}));
+    expect(res.verdict == Verdict::allow && res.addresses.size() == 2 && res.addresses[0].numeric == "8.8.8.8" &&
+               res.addresses[1].numeric == "1.1.1.1",
+           "resolved addresses returned for pinning");
+    const CheckResult bad =
+        check_url_with_addresses("https://rebinding.example/", calls.resolver({v4("8.8.8.8"), v4("127.0.0.1")}));
+    expect(bad.verdict == Verdict::refuse && bad.addresses.empty(), "mixed resolution returns no addresses");
   }
 
   if (g_failed != 0) {
