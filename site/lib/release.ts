@@ -35,6 +35,11 @@ export const releases: readonly Release[] = [
         title: "HTTPS and chunked upstream fetching",
         body: "Upgraded the C++ upstream proxy client to support HTTPS via OpenSSL TLS (SNI + hostname verification + system/distro trust store) and Transfer-Encoding: chunked decoding while enforcing per-response byte caps.",
       },
+      {
+        id: "reactor-wal-and-fast-deploys",
+        title: "Non-blocking reactor, HTTP/1.1 keep-alive, SQLite WAL, and incremental deploy builds",
+        body: "Replaced thread-per-connection sockets with a non-blocking epoll/WSAPoll reactor, HTTP/1.1 keep-alive, bounded worker pool, 4096 listen backlog, raised RLIMIT_NOFILE, SIGPIPE protection, shared cached SSL_CTX, SQLite WAL mode with cached prepared statements, lock-free inflight metering, and incremental RAM-aware parallel object builds for faster deployments.",
+      },
     ],
   },
   {

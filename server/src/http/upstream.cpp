@@ -688,6 +688,19 @@ void init_ssl_once() {
   });
 }
 
+SSL_CTX* shared_ssl_ctx() {
+  init_ssl_once();
+  static std::unique_ptr<SSL_CTX, SslCtxFree> cached = [] {
+    std::unique_ptr<SSL_CTX, SslCtxFree> ctx(SSL_CTX_new(TLS_client_method()));
+    if (ctx) {
+      SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
+      load_trust(ctx.get());
+    }
+    return ctx;
+  }();
+  return cached.get();
+}
+
 bool is_ip_literal(const std::string& host) {
   struct in_addr v4{};
   struct in6_addr v6{};
@@ -748,19 +761,15 @@ proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call) {
   const std::string wire = build_request_head(call, target);
 
   if (target.https) {
-    init_ssl_once();
-    OwnedSocket owned;
-    if (!dial(target, owned, reply.error)) return reply;
-
-    std::unique_ptr<SSL_CTX, SslCtxFree> ctx(SSL_CTX_new(TLS_client_method()));
-    if (!ctx) {
+    SSL_CTX* ctx = shared_ssl_ctx();
+    if (ctx == nullptr) {
       reply.error = "TLS setup failed.";
       return reply;
     }
-    SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
-    load_trust(ctx.get());
+    OwnedSocket owned;
+    if (!dial(target, owned, reply.error)) return reply;
 
-    std::unique_ptr<SSL, SslFree> ssl(SSL_new(ctx.get()));
+    std::unique_ptr<SSL, SslFree> ssl(SSL_new(ctx));
     if (!ssl) {
       reply.error = "TLS setup failed.";
       return reply;

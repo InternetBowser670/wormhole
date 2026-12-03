@@ -48,6 +48,7 @@ After=network.target
 
 [Service]
 Restart=on-failure
+LimitNOFILE=65536
 WorkingDirectory=/opt/wormhole
 ExecStart=/opt/wormhole/server/src/http/wormhole --demo --listen 127.0.0.1:8080 --public-origin https://your.host --db /var/lib/wormhole/wormhole.sqlite --web web
 
@@ -100,7 +101,7 @@ On every push to `main` (and on manual `workflow_dispatch`), once the `test` job
 
 That wrapper locks `/var/lock/wormhole-deploy.lock`, fetches and resets `/opt/wormhole` to `origin/main`, and runs `scripts/deploy.sh --apply <prev-head>`:
 
-- Rebuilds `server/src/http/wormhole.next` when `server/` or `scripts/deploy.sh` changed (or on manual re-deploy), swaps it atomically into `server/src/http/wormhole`, and restarts `wormhole.service`.
+- Rebuilds `server/src/http/wormhole.next` incrementally (`server/src/http/build/*.o` with RAM-aware parallel `-j`) when `server/src/` or `scripts/deploy.sh` changed (or on manual re-deploy), swaps it atomically into `server/src/http/wormhole`, and restarts `wormhole.service`.
 - Verifies `wormhole.service` is active and `http://127.0.0.1:8080/backend.js` responds; on build or health-check failure it rolls back the checkout and previous binary so the running service stays up.
 
 Required repository secrets: `DEPLOY_HOST`, `DEPLOY_USER`, `DEPLOY_SSH_KEY`, and `DEPLOY_KNOWN_HOSTS`.
