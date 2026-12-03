@@ -15,7 +15,7 @@ The paying customer is the person who runs the site. Their visitors do not pay, 
 
 ## v1
 
-The server is C++. It is the proxy, the HTML and CSS rewriter, the cookie jar, the byte meter, sessions, and the x402 top-up check. The embed component is React and calls that server. The dashboard is static HTML, CSS, and JS served by that process at `/dashboard/`. It is not a separate React app and not a second database. The Next.js site shows the embedder dashboard with fixture rows and hides the admin dashboard from visitors without admin access. It does not write the ledger. Embedders sign in with Google. Admin is a row in that SQLite file, not a process flag. A saved admin sees the admin list, the saved embedder accounts, and end users, and can grant admin, grant unlimited embed, and set an end user's remaining bytes.
+The server is C++. It is the proxy, the HTML and CSS rewriter, the cookie jar, the byte meter, and the user/session API (`POST /v1/users`, `POST /v1/sessions`). The embed component is TypeScript/React (`<WormholeFrame>`) and calls that server. Note: Wormhole v1 (`0.4.0`) is pre-1.0 and still in progress—see [docs/embedders.md](docs/embedders.md) for what works today and what is coming next. On single-host deploys, the C++ process serves the static dashboard at `/dashboard/`; on hosted deploys, the main Next.js site serves the live dashboard (`/dashboard`) and restricted admin dashboard (`/admin`) backed directly by the C++ server's SQLite ledger (there is no second database). Embedders sign in with Google and generate a hashed API secret (`whk_...`) for server-to-server calls. Admin is a row in that SQLite file, not a process flag. A saved admin sees the admin list, saved embedder accounts, and end users, and can grant admin, grant unlimited embed, edit an embedder's remaining balance, and set an end user's remaining bytes.
 
 v1 rewrites documents and stylesheets: URL attributes, `<base>`, meta refresh, CSS `url()` and `@import`, and redirect targets. Cookies stay in a server-side jar per end user and target site. Script source is left as the site sent it. A page that builds URLs in JavaScript leaves the proxy.
 
@@ -35,11 +35,12 @@ make -C server/src/http
 ./server/src/http/wormhole --demo --listen 127.0.0.1:8080 --public-origin https://your.host --db /var/lib/wormhole/wormhole.sqlite --web web
 ```
 
-The process links OpenSSL for identity-assertion checks and for the outbound token and JWKS fetches. `--demo` serves the pages in `web/` and allowlists only the built-in fixture. Put Caddy, or another reverse proxy, on the public hostname and proxy it to that port. Build on the server. This binary fetches upstream HTTP only. The fixture page is not a real network fetch.
+The process links OpenSSL for identity-assertion checks, outbound OAuth token and JWKS fetches, and outbound `https` upstream proxy fetches (with SNI and hostname verification). `--demo` serves the pages in `web/` and locks the anonymous `demo` token to the built-in fixture, while minted `/v1/sessions` tokens proxy public `http` and `https` targets. Put Caddy, or another reverse proxy, on the public hostname and proxy it to that port. Build on the server.
 
 The full server guide is [DEPLOY.md](DEPLOY.md). Local demo: `scripts/start.sh` or `scripts/start.ps1`. Add `test` to either script to run the proxy checks. GitHub Actions runs those checks. Vercel deploys the site from `main`.
 
 ## Docs
 
+- [docs/embedders.md](docs/embedders.md) is the embedder integration guide for v1.
 - [PLAN.md](PLAN.md) is the product contract.
 - [AGENTS.md](AGENTS.md) is the development procedure.

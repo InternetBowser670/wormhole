@@ -21,7 +21,7 @@ The operator pays. Visitors do not pay and do not have a Wormhole password. v1 s
 
 ## v1
 
-The hot path is a C++20 server. It speaks HTTP/1.1 (with OpenSSL TLS—SNI, peer/hostname verification against the system/distro trust store—for `https` upstream targets, plus `Transfer-Encoding: chunked` decoding while enforcing per-response body caps), keeps the ledger in SQLite, and leaves visitor TLS to a reverse proxy. The demo fixture (`https://fixture.local/page`, its linked follow-up `https://fixture.local/next`, and its stylesheet `https://fixture.local/style.css`) is built in and is not dialed. The server exposes `GET /status` (and `HEAD /status`) returning JSON `{ "ok": true, "version": "<version>" }` with `Cache-Control: no-store` so callers and the website's `/status` page can check whether the API is online and which version it is running. On the hosted deployment, the live embedder dashboard runs on the main website at `/dashboard` (showing a conditional link to `/admin` only for saved admins, plus a link to `/demo`), the account-gated Free-Tier Browser Demo runs at `/demo` (linked from `/dashboard` and `/#demo`), and all live admin controls live on `/admin`, backed by the C++ server's credentialed session and mutation endpoints (`/dashboard/session`, `/dashboard/logout`, `/dashboard/grant`, `/dashboard/admin`, `/dashboard/users`, `/dashboard/demo/status`, `/dashboard/demo/session`); requests to `/dashboard/` on the API subdomain redirect to the main domain, and Google OAuth redirects back to the main domain (`next=/dashboard`, `next=/admin`, or `next=/demo`) after setting the `HttpOnly` dashboard session cookie on the API server. Single-host self-hosted deployments with no separate main site continue to serve the static HTML, CSS, and JS dashboard directly from the C++ process at `/dashboard/`. There is no second database; all dashboard reads and writes go through the C++ server's SQLite ledger. Public navigation hides `/admin`, and non-admins never receive or see the admin directory. `<WormholeFrame>` stays TypeScript and calls that server. v1 keeps the ledger in-process with SQLite, so a byte decrement is one transaction. More than one server instance waits on the hosted ledger in [Later: hosted ledger](#later-hosted-ledger).
+The hot path is a C++20 server. It speaks HTTP/1.1 (with OpenSSL TLS—SNI, peer/hostname verification against the system/distro trust store—for `https` upstream targets, plus `Transfer-Encoding: chunked` decoding while enforcing per-response body caps), keeps the ledger in SQLite, and leaves visitor TLS to a reverse proxy. The demo fixture (`https://fixture.local/page`, its linked follow-up `https://fixture.local/next`, and its stylesheet `https://fixture.local/style.css`) is built in and is not dialed. The server exposes `GET /status` (and `HEAD /status`) returning JSON `{ "ok": true, "version": "<version>" }` with `Cache-Control: no-store` so callers and the website's `/status` page can check whether the API is online and which version it is running. On the hosted deployment, the live embedder dashboard runs on the main website at `/dashboard` (showing embedder API secret management, a conditional link to `/admin` only for saved admins, and a link to `/demo`), the account-gated Free-Tier Browser Demo runs at `/demo` (linked from `/dashboard` and `/#demo`), and all live admin controls live on `/admin`, backed by the C++ server's credentialed session and mutation endpoints (`/dashboard/session`, `/dashboard/logout`, `/dashboard/secret`, `/dashboard/balance`, `/dashboard/grant`, `/dashboard/admin`, `/dashboard/users`, `/dashboard/demo/status`, `/dashboard/demo/session`); requests to `/dashboard/` on the API subdomain redirect to the main domain, and Google OAuth redirects back to the main domain (`next=/dashboard`, `next=/admin`, or `next=/demo`) after setting the `HttpOnly` dashboard session cookie on the API server. Single-host self-hosted deployments with no separate main site continue to serve the static HTML, CSS, and JS dashboard directly from the C++ process at `/dashboard/`. There is no second database; all dashboard reads and writes go through the C++ server's ledger. Public navigation hides `/admin`, and non-admins never receive or see the admin directory. `<WormholeFrame>` stays TypeScript (`web/embed/WormholeFrame.tsx`, plus `web/react/WormholeFrame.d.ts`) and calls that server; `web/frame/` serves the fixture demo when `token` is `demo` or absent and a live URL-bar browse shell when loaded with a minted `?token=<token>`. Single-box v1 deploys keep the ledger in-process with SQLite, so a byte decrement is one transaction. v1 also supports horizontal load balancing across multiple C++ server instances—using SQLite WAL for single-host multi-process workers or a shared hosted transactional database for multi-host deployments—as defined in [Load balancing](#load-balancing).
 
 ### Embed
 
@@ -35,10 +35,11 @@ The hot path is a C++20 server. It speaks HTTP/1.1 (with OpenSSL TLS—SNI, peer
 
 - Dashboard sign-in is Google OAuth (`prompt=select_account` so Google always shows the account chooser), not email and a password. A successful login upserts that embedder into the one SQLite ledger: the Google subject is the embedder id, plus email, and the display name when Google sends one. Signing in again updates that row. It does not insert a duplicate subject.
 - Admin is a row in the `admins` table of that same SQLite file, a Google subject or an email, not a process flag and not whoever logged in first. Sign-in does not add someone who is not already listed. When a listed person signs in, their Google subject is saved on that list too. A saved admin can grant or revoke admin for another saved embedder. That write does not insert a missing embedder. Only a saved admin can grant and revoke unlimited embed. The signed-in admin page lists the admin list, every saved embedder, and every end user. Other embedders do not see that directory. Unlimited does not delete usage counters.
-- `POST /v1/users` with the embedder secret creates an end user and returns an id. `POST /v1/sessions` with that id returns a token, an expiry, and `iframeUrl`. User create, session mint, and embedder balance editing stay later. They are not mounted. The admin can set an end user's remaining bytes on the dashboard. That does not create a user.
-- Default session lifetime is 1 hour.
+- Signed-in embedders generate or rotate an API secret (`whk_...`, 192-bit random) via `/dashboard` (`POST /dashboard/secret`). The secret is stored SHA-256 hashed in SQLite, shown only once on creation/rotation, and displayed as a non-secret 12-character prefix (`secretPrefix`) thereafter.
+- `POST /v1/users` authenticated with `Authorization: Bearer <secret>` (or `X-Wormhole-Secret: <secret>`) creates an end user owned by that embedder (optional `{"remainingBytes": <non-negative int>}`, default `1048576` = 1 MiB) and returns `201` JSON with `Cache-Control: no-store`: `{"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}`.
+- `POST /v1/sessions` authenticated with the embedder secret takes `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, default 1 hour, allowed range `60..86400`), verifies `userId` belongs to the authenticated embedder (`404` otherwise), mints a 256-bit cryptographic browse token stored SHA-256 hashed in SQLite (`unrestricted = 1`), and returns `201` JSON with `Cache-Control: no-store`: `{"token":"...","userId":"...","expiresAt":"YYYY-MM-DDTHH:MM:SSZ","expiresIn":3600,"iframeUrl":"<public_origin>/frame/?token=<token>"}`.
 - The token is bound to one embedder and one end user. Browse tokens are stored hashed. Dashboard sessions are separate hashed cookies, not browse tokens.
-- The admin dashboard sets the remaining bytes on an end user who is already stored. It shows each embedder's balance and does not edit that balance. Creating end users stays on `POST /v1/users`, which stays later.
+- The admin dashboard sets remaining bytes on a stored end user (`POST /dashboard/users`) and edits remaining bytes on a stored embedder (`POST /dashboard/balance`). Neither endpoint inserts missing rows (`404`). `POST /v1/topup` remains unmounted and v1 does not charge.
 
 ### Proxy
 
@@ -72,6 +73,19 @@ Signed-in embedders can launch an account-gated **Free-Tier Browser Demo** at `/
   - Audio/video/binary content types blocked (HTTP 403).
 - Saved admin accounts (`admins` table) never have usage limits on either the browser demo or normal proxy sessions (exempt from byte, request, burst rate, response size, concurrency, tab, HTTP method, and media/binary caps, with an extended 12-hour demo session TTL; usage counters still record for visibility, and the SSRF address guard remains active).
 - v1 still does not bill and `POST /v1/topup` remains unmounted.
+
+### Load balancing
+
+Single-box deployments continue to run one C++ process with one local SQLite file. When traffic outgrows a single process or requires zero-downtime deploys and failover, v1 supports running multiple Wormhole C++ server instances behind an HTTP load balancer (such as Caddy, Nginx, HAProxy, or a cloud edge load balancer):
+
+- **Health checks and graceful drain**: load balancers probe `GET /status` (or `HEAD /status`). On `SIGTERM`/`SIGINT`, an instance enters draining mode—returning HTTP `503` on `/status` and stopping new listener accepts—while allowing in-flight upstream fetches and meter transactions to finish before exiting.
+- **Trusted forwarded headers**: an explicit trusted-proxy configuration (`--trust-proxy` CIDRs/addresses) controls when the server honors `X-Forwarded-For`, `X-Forwarded-Proto`, and `X-Forwarded-Host` so client IP checks, public origin derivation, and custom-domain validation remain accurate behind a load balancer without trusting spoofed client headers.
+- **Shared state across instances**:
+  - Every instance shares one authoritative store for embedders, the admin list, end users, balances, browse and dashboard sessions, free-demo quotas, and the per-user cookie jar (cookies move out of per-process local `*.jar` files into the shared store). Byte decrements remain a single atomic transaction flooring at `0`.
+  - Single-host multi-process deploys share one SQLite database configured with `WAL` mode, a busy timeout, and atomic transactions.
+  - Multi-host deploys across separate machines or regions use a shared hosted transactional database behind the `store` interface; separate hosts never run against private local SQLite files.
+- **Routing and per-session concurrency**: the load balancer may use session-affinity routing (hashing the browse token or session path) so per-session in-flight caps and burst rate limits stay local with automatic failover when a backend leaves the pool, while all durable session, cookie, and balance state stays consistent across instances.
+- **Stable embed contract**: load balancing lives strictly in the server and edge tier; `<WormholeFrame sessionUrl>` and the HTML/CSS rewriter do not change.
 
 ### Top-up
 
@@ -137,15 +151,15 @@ The trial exists so an operator can judge speed. It is not a free backend for th
 
 ## Own deployment
 
-One machine you already pay for, or a new one in the $4–6/month class (1 shared vCPU, 1 GB RAM, about 20 GB disk). The v1 process is one C++ binary and one SQLite file, so that size is the target. A home box is the same shape.
+The baseline deployment is one machine you already pay for, or a new one in the $4–6/month class (1 shared vCPU, 1 GB RAM, about 20 GB disk) running one C++ binary and one SQLite file. A home box is the same shape. Scaling to multiple processes or multiple hosts behind a load balancer is covered in [Load balancing](#load-balancing).
 
 - Build on that machine with `g++`, `make`, `libsqlite3-dev`, and `libssl-dev`: `make -C server/src/http`. The process links OpenSSL for identity-assertion checks, outbound token and JWKS fetches, and outbound `https` upstream proxy fetches. Run `./server/src/http/wormhole --demo --listen 127.0.0.1:8080 --public-origin https://your.host --db /var/lib/wormhole/wormhole.sqlite --web web`. Do not copy a Windows executable onto the server.
 - systemd runs the binary. It restarts on failure. Nothing else is required to serve. Caddy, or the equivalent, terminates Let's Encrypt on one hostname and proxies to `127.0.0.1:8080`.
-- The ledger is the SQLite file on that disk. A backup is a copy of the file. There is no second database service. A hosted database for more than one server is [Later: hosted ledger](#later-hosted-ledger), and it is not this deploy.
+- On a single-box deploy, the ledger is the SQLite file on that disk. A backup is a copy of the file. No second database service is required until scaling across multiple hosts behind a load balancer ([Load balancing](#load-balancing)).
 - TLS is a free Let's Encrypt certificate on one hostname. Caddy or the binary itself can terminate it.
 - The demo is two pages beside the binary: a static page and a React page. The same process serves the files. Node is not installed on the machine. The React page loads React in the browser.
 - The demo is not an open proxy. Its config is a fixture allowlist, one in-flight fetch, a 256 KiB body cap, and a 1 MiB balance. It has no top-up.
-- Not in this deploy: a container cluster, a managed database, Redis, a second region, a separate frontend host, a GPU, or a hosted payment facilitator.
+- Not required for a single-box deploy: a container cluster, a managed database, Redis, a second region, a separate frontend host, a GPU, or a hosted payment facilitator.
 
 Payment stays a later step. When it arrives, it is a config change on this same process, not a new service.
 
@@ -178,19 +192,10 @@ When egress IP rotation starts:
 - Outbound source binding remains strictly inside the C++ transport layer so neither `<WormholeFrame>` nor the HTML/CSS rewriter changes, and the SSRF address guard still runs on every target and redirect hop before dialing.
 - This item is not the current deploy. v1 still dials from the host's default outbound address.
 
-## Later: hosted ledger
-
-The ledger today is one SQLite file on the machine that runs the process. That file cannot be the ledger for more than one server.
-
-Before Wormhole runs as more than one process behind a load balancer, move the ledger to a hosted database. That database is the shared store for embedders, the admin list, end users, balances, sessions, and cookies. Each server reads and writes it. A byte decrement stays one transaction. The processes do not each keep a private SQLite file.
-
-This item is not the current deploy. v1 still ships one process and one local SQLite file. Do not add the hosted database, a second process, or a load balancer until this item starts.
-
 ## Remaining build order
 
-1. End-user API and balance controls: `POST /v1/users`, `POST /v1/sessions`, and embedder balance editing.
+1. v1 load balancing and shared state: `/status` health/drain readiness, graceful shutdown, trusted forwarded-header handling (`--trust-proxy`), and shared cookie/session/ledger storage (SQLite WAL for single-host multi-process and a hosted transactional database behind `store` for multi-host deploys behind Caddy/Nginx/HAProxy/cloud LB).
 2. Custom-domain serving: declarative host path-rewrite bases with configurable neutral prefixes and encoded target segments, plus verified embedder subdomains (shared-IP edge or Caddy on-demand TLS).
 3. Egress IP rotation: configurable IPv4/IPv6 outbound source-address pools and per-session/per-request rotation in the C++ dialer.
 4. C++ x402 top-up (`POST /v1/topup`): quote, verify, credit, settle, replay refusal (v2 billing).
-5. Hosted ledger, so more than one process can share one database behind a load balancer. Until it starts, v1 stays one process and one local SQLite file.
-6. v2 encrypted tunnel, script rewriting, WebSockets, and in-proxy OAuth sign-in.
+5. v2 encrypted tunnel, script rewriting, WebSockets, and in-proxy OAuth sign-in.
