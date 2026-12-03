@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,6 +24,36 @@ STORED_EMAIL = "stored@embedder.test"
 
 class TokenHandler(BaseHTTPRequestHandler):
     tokens = {}
+    jwks = b""
+    chunked_split = False
+
+    def send_chunked_split(self, status, body):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        size_line = ("%x\r\n" % len(body)).encode("ascii")
+        split = min(16, len(body))
+        self.wfile.write(size_line + body[:split])
+        self.wfile.flush()
+        time.sleep(0.02)
+        self.wfile.write(body[split:] + b"\r\n0\r\n\r\n")
+        self.wfile.flush()
+
+    def do_GET(self):
+        if self.path == "/jwks" and TokenHandler.jwks:
+            if TokenHandler.chunked_split:
+                self.send_chunked_split(200, TokenHandler.jwks)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(TokenHandler.jwks)))
+            self.end_headers()
+            self.wfile.write(TokenHandler.jwks)
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
@@ -36,6 +67,9 @@ class TokenHandler(BaseHTTPRequestHandler):
         else:
             body = json.dumps({"id_token": token}).encode("utf-8")
             status = 200
+        if TokenHandler.chunked_split:
+            self.send_chunked_split(status, body)
+            return
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -563,6 +597,284 @@ def run_http(binary, lines, scratch):
         token_server.server_close()
 
 
+def run_dashboard_origin(binary, lines):
+    admin_jwt = (FIXTURES / "admin.jwt").read_text(encoding="utf-8").strip()
+    member_jwt = (FIXTURES / "member.jwt").read_text(encoding="utf-8").strip()
+    TokenHandler.tokens = {"admin": admin_jwt, "member": member_jwt}
+    TokenHandler.jwks = (FIXTURES / "jwks.json").read_bytes()
+    TokenHandler.chunked_split = True
+    token_server = ThreadingHTTPServer(("127.0.0.1", 0), TokenHandler)
+    thread = threading.Thread(target=token_server.serve_forever, daemon=True)
+    thread.start()
+    token_port = token_server.server_address[1]
+    main_origin = "https://wormhole.internetbowser.com"
+    api_origin = "https://wormhole-api.internetbowser.com"
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = str(Path(tmp) / "wormhole.sqlite")
+            args = [
+                "--listen",
+                "127.0.0.1:0",
+                "--public-origin",
+                api_origin,
+                "--db",
+                db_path,
+                "--web",
+                str(WEB),
+                "--allow",
+                "https://fixture.local/page",
+                "--session",
+                "tok,visitor,sub-trusted,500,0",
+                "--google-client-id",
+                "test-client",
+                "--google-client-secret",
+                "test-secret",
+                "--oauth-token-url",
+                "http://127.0.0.1:%d/token" % token_port,
+                "--oauth-jwks-url",
+                "http://127.0.0.1:%d/jwks" % token_port,
+            ]
+            proc, host, port = start_server(binary, args)
+            try:
+                for path in ("/dashboard", "/dashboard/"):
+                    status, headers, _body = http_exchange(host, port, "GET", path)
+                    expect(
+                        status == 302 and header_values(headers, "Location") == [main_origin + "/dashboard"],
+                        "api %s redirect %s %r" % (path, status, header_values(headers, "Location")),
+                    )
+
+                status, headers, _body = http_exchange(host, port, "GET", "/auth/google")
+                expect(status == 302, "api auth start %s" % status)
+                locations = header_values(headers, "Location")
+                parsed, query = query_map(locations[0])
+                expect(
+                    query.get("redirect_uri") == [api_origin + "/auth/google/callback"],
+                    "redirect_uri %r" % (query.get("redirect_uri"),),
+                )
+                state = set_cookie(headers, "wh_oauth_state")
+                expect(state != "", "missing state cookie")
+                raw_cookies = "\n".join(header_values(headers, "Set-Cookie"))
+                expect("; Secure" in raw_cookies, "https cookie missing Secure")
+
+                bad_status, bad_headers, _bad_body = callback(host, port, state, state + "x", "member")
+                expect(
+                    bad_status == 302
+                    and header_values(bad_headers, "Location") == [main_origin + "/dashboard?auth_error=state_mismatch"],
+                    "error redirect %s %r" % (bad_status, header_values(bad_headers, "Location")),
+                )
+
+                cb_status, cb_headers, _cb_body = callback(host, port, state, state, "member")
+                member_cookie = set_cookie(cb_headers, "wh_dashboard")
+                expect(
+                    cb_status == 302
+                    and member_cookie != ""
+                    and header_values(cb_headers, "Location") == [main_origin + "/dashboard"],
+                    "chunked member sign-in %s %r" % (cb_status, header_values(cb_headers, "Location")),
+                )
+                expect("; Secure" in "\n".join(header_values(cb_headers, "Set-Cookie")), "session cookie missing Secure")
+
+                opt_ok, opt_headers, _ = http_exchange(
+                    host, port, "OPTIONS", "/dashboard/session", headers={"Origin": main_origin}
+                )
+                expect(
+                    opt_ok == 204
+                    and header_values(opt_headers, "Access-Control-Allow-Origin") == [main_origin]
+                    and header_values(opt_headers, "Access-Control-Allow-Credentials") == ["true"],
+                    "preflight ok %s %r" % (opt_ok, opt_headers),
+                )
+                opt_bad, _, _ = http_exchange(
+                    host, port, "OPTIONS", "/dashboard/session", headers={"Origin": "https://evil.example"}
+                )
+                expect(opt_bad == 403, "preflight evil %s" % opt_bad)
+
+                lo_status, lo_headers, lo_body = http_exchange(
+                    host, port, "GET", "/dashboard/session", headers={"Origin": main_origin}
+                )
+                lo_json = json.loads(lo_body.decode("utf-8"))
+                expect(
+                    lo_status == 200
+                    and lo_json.get("signedIn") is False
+                    and lo_json.get("googleConfigured") is True
+                    and header_values(lo_headers, "Access-Control-Allow-Origin") == [main_origin],
+                    "logged-out session %s %r" % (lo_status, lo_json),
+                )
+
+                m_status, _, m_body = http_exchange(
+                    host,
+                    port,
+                    "GET",
+                    "/dashboard/session",
+                    headers={"Origin": main_origin, "Cookie": "wh_dashboard=" + member_cookie},
+                )
+                m_json = json.loads(m_body.decode("utf-8"))
+                expect(
+                    m_status == 200
+                    and m_json.get("signedIn") is True
+                    and m_json["embedder"]["email"] == "moe@embedder.test"
+                    and m_json["embedder"]["admin"] is False
+                    and "admins" not in m_json
+                    and "embedders" not in m_json
+                    and "users" not in m_json,
+                    "member session json %r" % (m_json,),
+                )
+
+                remember_admin(db_path, "ada@embedder.test")
+                s2, h2, _ = http_exchange(host, port, "GET", "/auth/google?next=/admin")
+                expect(s2 == 302, "admin auth start %s" % s2)
+                state2 = set_cookie(h2, "wh_oauth_state")
+                next2 = set_cookie(h2, "wh_oauth_next")
+                expect(next2 == "/admin", "next cookie %r" % (next2,))
+                cb2_path = "/auth/google/callback?" + urllib.parse.urlencode({"code": "admin", "state": state2})
+                cb2_status, cb2_headers, _ = http_exchange(
+                    host,
+                    port,
+                    "GET",
+                    cb2_path,
+                    headers={"Cookie": "wh_oauth_state=%s; wh_oauth_next=%s" % (state2, next2)},
+                )
+                admin_cookie = set_cookie(cb2_headers, "wh_dashboard")
+                expect(
+                    cb2_status == 302
+                    and admin_cookie != ""
+                    and header_values(cb2_headers, "Location") == [main_origin + "/admin"],
+                    "admin next=/admin redirect %s %r" % (cb2_status, header_values(cb2_headers, "Location")),
+                )
+
+                a_status, _, a_body = http_exchange(
+                    host,
+                    port,
+                    "GET",
+                    "/dashboard/session",
+                    headers={"Origin": main_origin, "Cookie": "wh_dashboard=" + admin_cookie},
+                )
+                a_json = json.loads(a_body.decode("utf-8"))
+                expect(
+                    a_status == 200
+                    and a_json.get("signedIn") is True
+                    and a_json["embedder"]["admin"] is True
+                    and "ada@embedder.test" in a_json.get("admins", [])
+                    and any(row["subject"] == "sub-trusted" for row in a_json.get("embedders", []))
+                    and any(row["id"] == "visitor" for row in a_json.get("users", [])),
+                    "admin session json %r" % (a_json,),
+                )
+                admin_csrf = a_json["csrf"]
+
+                evil_post, _, _ = http_exchange(
+                    host,
+                    port,
+                    "POST",
+                    "/dashboard/grant",
+                    body=urllib.parse.urlencode({"subject": "sub-trusted", "unlimited": "1", "csrf": admin_csrf}).encode(),
+                    headers={
+                        "Origin": "https://evil.example",
+                        "Accept": "application/json",
+                        "Cookie": "wh_dashboard=" + admin_cookie,
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    },
+                )
+                expect(evil_post == 403, "evil origin post %s" % evil_post)
+
+                g_status, g_headers, g_body = http_exchange(
+                    host,
+                    port,
+                    "POST",
+                    "/dashboard/grant",
+                    body=urllib.parse.urlencode({"subject": "sub-trusted", "unlimited": "1", "csrf": admin_csrf}).encode(),
+                    headers={
+                        "Origin": main_origin,
+                        "Accept": "application/json",
+                        "Cookie": "wh_dashboard=" + admin_cookie,
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    },
+                )
+                g_json = json.loads(g_body.decode("utf-8"))
+                expect(
+                    g_status == 200
+                    and g_json.get("ok") is True
+                    and header_values(g_headers, "Access-Control-Allow-Origin") == [main_origin]
+                    and any(row["subject"] == "sub-trusted" and row["unlimited"] is True for row in g_json["embedders"]),
+                    "json grant %s %r" % (g_status, g_json),
+                )
+
+                ad_status, _, ad_body = http_exchange(
+                    host,
+                    port,
+                    "POST",
+                    "/dashboard/admin",
+                    body=urllib.parse.urlencode({"subject": "sub-trusted", "admin": "1", "csrf": admin_csrf}).encode(),
+                    headers={
+                        "Origin": main_origin,
+                        "Accept": "application/json",
+                        "Cookie": "wh_dashboard=" + admin_cookie,
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    },
+                )
+                ad_json = json.loads(ad_body.decode("utf-8"))
+                expect(
+                    ad_status == 200
+                    and ad_json.get("ok") is True
+                    and any(row["subject"] == "sub-trusted" and row["admin"] is True for row in ad_json["embedders"]),
+                    "json admin %s %r" % (ad_status, ad_json),
+                )
+
+                u_status, _, u_body = http_exchange(
+                    host,
+                    port,
+                    "POST",
+                    "/dashboard/users",
+                    body=urllib.parse.urlencode({"user": "visitor", "remaining": "222", "csrf": admin_csrf}).encode(),
+                    headers={
+                        "Origin": main_origin,
+                        "Accept": "application/json",
+                        "Cookie": "wh_dashboard=" + admin_cookie,
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    },
+                )
+                u_json = json.loads(u_body.decode("utf-8"))
+                expect(
+                    u_status == 200
+                    and u_json.get("ok") is True
+                    and any(row["id"] == "visitor" and row["remaining"] == 222 for row in u_json["users"]),
+                    "json users %s %r" % (u_status, u_json),
+                )
+
+                out_status, _, out_body = http_exchange(
+                    host,
+                    port,
+                    "POST",
+                    "/dashboard/logout",
+                    body=urllib.parse.urlencode({"csrf": admin_csrf}).encode(),
+                    headers={
+                        "Origin": main_origin,
+                        "Accept": "application/json",
+                        "Cookie": "wh_dashboard=" + admin_cookie,
+                        "Content-Type": "application/x-www-form-urlencoded",
+                    },
+                )
+                out_json = json.loads(out_body.decode("utf-8"))
+                expect(out_status == 200 and out_json.get("signedIn") is False, "logout %s %r" % (out_status, out_json))
+
+                after_status, _, after_body = http_exchange(
+                    host,
+                    port,
+                    "GET",
+                    "/dashboard/session",
+                    headers={"Origin": main_origin, "Cookie": "wh_dashboard=" + admin_cookie},
+                )
+                expect(
+                    after_status == 200 and json.loads(after_body.decode("utf-8")).get("signedIn") is False,
+                    "session still alive after logout",
+                )
+                lines.append("chunked_oauth_and_dashboard_origin=ok")
+            finally:
+                stop_process(proc)
+    finally:
+        TokenHandler.chunked_split = False
+        TokenHandler.jwks = b""
+        token_server.shutdown()
+        token_server.server_close()
+
+
 def try_playwright(binary, scratch):
     if scratch is None:
         return
@@ -658,6 +970,7 @@ def main():
     launch_once(binary, 1, scratch)
     launch_once(binary, 2, scratch)
     run_http(binary, lines, scratch)
+    run_dashboard_origin(binary, lines)
     text = "\n".join(lines) + "\n"
     if scratch is not None:
         (scratch / "auth-tests.log").write_text(text, encoding="utf-8")

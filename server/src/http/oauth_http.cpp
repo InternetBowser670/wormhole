@@ -123,8 +123,11 @@ bool wait_writable(Socket socket, std::chrono::steady_clock::time_point deadline
     FD_ZERO(&write_set);
     FD_SET(socket, &write_set);
 #ifdef _WIN32
-    const int selected = ::select(0, nullptr, &write_set, nullptr, &tv);
-    if (selected > 0) return true;
+    fd_set except_set;
+    FD_ZERO(&except_set);
+    FD_SET(socket, &except_set);
+    const int selected = ::select(0, nullptr, &write_set, &except_set, &tv);
+    if (selected > 0) return FD_ISSET(socket, &write_set) != 0;
     if (selected == 0) return false;
     return false;
 #else
@@ -143,7 +146,7 @@ bool connect_timeout(Socket socket, const addrinfo* item) {
   if (rc != 0) {
     const int err = last_error();
     if (!connect_in_progress(err)) return false;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     if (!wait_writable(socket, deadline)) return false;
     int so_error = 0;
     socklen_t length = sizeof so_error;
@@ -319,7 +322,6 @@ struct Reader {
 
   bool fill() {
     if (failed) return false;
-    if (!pending.empty()) return true;
     if (eof) return false;
     char buf[4096];
     const int n = stream->read_some(buf, static_cast<int>(sizeof buf));
@@ -342,9 +344,7 @@ struct Reader {
 
   bool take(std::size_t n, std::string& out) {
     while (pending.size() < n) {
-      const std::size_t before = pending.size();
       if (!fill()) return false;
-      if (pending.size() == before && eof) return false;
     }
     out.append(pending, 0, n);
     pending.erase(0, n);

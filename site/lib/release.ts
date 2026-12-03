@@ -1,4 +1,4 @@
-export const VERSION = "0.2.7";
+export const VERSION = "0.2.8";
 
 export const EMBED_SNIPPET =
   '<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />';
@@ -18,6 +18,25 @@ export type Release = {
 };
 
 export const releases: readonly Release[] = [
+  {
+    version: "0.2.8",
+    date: "2026-12-02",
+    displayDate: "2 December 2026",
+    summary:
+      "Moved the live embedder and admin dashboard to the main domain and fixed Google OAuth hanging after account selection.",
+    notes: [
+      {
+        id: "oauth-chunked-reader-fix",
+        title: "Fixed Google OAuth callback hang",
+        body: "Fixed an infinite loop in the C++ OAuth HTTP reader (Reader::fill returned early when partial chunk bytes were already buffered) that caused token exchange and JWKS fetches against Google’s chunked HTTPS responses to hang after selecting a Google account. Added mutex serialization around auth SQLite writes and Secure attributes on HTTPS session cookies.",
+      },
+      {
+        id: "main-domain-dashboard",
+        title: "Live dashboard on the main domain",
+        body: "Moved the live embedder and admin dashboard from the API subdomain to the main domain (/dashboard and /admin), backed by credentialed JSON session and admin endpoints on the C++ server with strict origin-checked CORS. Requests to /dashboard/ on the API subdomain and completed Google OAuth callbacks now redirect to the main domain, while single-host self-hosted deployments continue serving /dashboard/ directly.",
+      },
+    ],
+  },
   {
     version: "0.2.7",
     date: "2026-12-02",

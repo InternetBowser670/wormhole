@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <mutex>
 #include <sstream>
 #include <optional>
 #include <stdexcept>
@@ -79,6 +80,8 @@ struct OwnedSocket {
 struct Options {
   std::string listen = "127.0.0.1:8080";
   std::string public_origin;
+  std::string dashboard_origin;
+  bool dashboard_origin_set = false;
   std::string db_path = "wormhole.sqlite";
   std::string web = "web";
   std::string jar_path;
@@ -120,6 +123,7 @@ void usage() {
       << "  --jar FILE              defaults to the database path plus .jar\n"
       << "  --google-client-id ID\n"
       << "  --google-client-secret SECRET\n"
+      << "  --dashboard-origin ORIGIN         optional main-site origin for /dashboard (self disables auto-detect)\n"
       << "  --oauth-issuer ISSUER             empty means https://accounts.google.com\n"
       << "  --oauth-token-url URL             default https://oauth2.googleapis.com/token\n"
       << "  --oauth-jwks-url URL              default https://www.googleapis.com/oauth2/v3/certs\n"
@@ -160,6 +164,30 @@ bool parse_host_port(std::string_view spec, std::string& host, int& port) {
   } catch (...) {
     return false;
   }
+}
+
+std::string derive_dashboard_origin(std::string_view public_origin) {
+  const auto scheme_end = public_origin.find("://");
+  if (scheme_end == std::string_view::npos) return {};
+  const std::string_view scheme = public_origin.substr(0, scheme_end + 3);
+  const std::string_view rest = public_origin.substr(scheme_end + 3);
+  if (rest.empty() || rest.front() == '[' || rest.find('/') != std::string_view::npos) return {};
+  const auto colon = rest.rfind(':');
+  const std::string_view host = colon == std::string_view::npos ? rest : rest.substr(0, colon);
+  const std::string_view port = colon == std::string_view::npos ? std::string_view{} : rest.substr(colon);
+  const auto dot = host.find('.');
+  if (dot == std::string_view::npos || dot == 0 || dot + 1 >= host.size()) return {};
+  const std::string_view label = host.substr(0, dot);
+  const std::string_view parent = host.substr(dot + 1);
+  if (parent.find('.') == std::string_view::npos) return {};
+  if (label == "api") {
+    return std::string(scheme) + std::string(parent) + std::string(port);
+  }
+  if (label.size() > 4 && label.substr(label.size() - 4) == "-api") {
+    return std::string(scheme) + std::string(label.substr(0, label.size() - 4)) + "." + std::string(parent) +
+           std::string(port);
+  }
+  return {};
 }
 
 Options parse_args(int argc, char** argv) {
@@ -221,6 +249,9 @@ Options parse_args(int argc, char** argv) {
       options.google_client_id = need(arg);
     } else if (arg == "--google-client-secret") {
       options.google_client_secret = need(arg);
+    } else if (arg == "--dashboard-origin") {
+      options.dashboard_origin = need(arg);
+      options.dashboard_origin_set = true;
     } else if (arg == "--oauth-issuer") {
       options.oauth_issuer = need(arg);
     } else if (arg == "--oauth-token-url") {
@@ -252,6 +283,21 @@ Options parse_args(int argc, char** argv) {
   while (!options.public_origin.empty() && options.public_origin.back() == '/') options.public_origin.pop_back();
   if (options.public_origin.rfind("http://", 0) != 0 && options.public_origin.rfind("https://", 0) != 0) {
     fail("--public-origin must be an http or https origin with no trailing slash");
+  }
+  if (options.dashboard_origin_set) {
+    while (!options.dashboard_origin.empty() && options.dashboard_origin.back() == '/') {
+      options.dashboard_origin.pop_back();
+    }
+    if (options.dashboard_origin == "self" || options.dashboard_origin == "none") {
+      options.dashboard_origin.clear();
+    } else if (!options.dashboard_origin.empty() &&
+               options.dashboard_origin.rfind("http://", 0) != 0 &&
+               options.dashboard_origin.rfind("https://", 0) != 0) {
+      fail("--dashboard-origin must be an http or https origin, or self");
+    }
+    if (options.dashboard_origin == options.public_origin) options.dashboard_origin.clear();
+  } else {
+    options.dashboard_origin = derive_dashboard_origin(options.public_origin);
   }
   if (options.allow.empty()) fail("an allowlist is required; pass --allow or --demo");
   if (options.sessions.empty()) fail("at least one --session is required, or pass --demo");
@@ -379,6 +425,7 @@ bool recv_some(Socket socket, std::string& buffer) {
 const char* reason_phrase(int status) {
   switch (status) {
     case 200: return "OK";
+    case 204: return "No Content";
     case 301: return "Moved Permanently";
     case 302: return "Found";
     case 400: return "Bad Request";
@@ -397,8 +444,10 @@ const char* reason_phrase(int status) {
 void write_http(Socket socket, int status, const std::string& content_type, const proxy::Headers& extra,
                 const std::string& body, bool head_only) {
   std::string wire = "HTTP/1.1 " + std::to_string(status) + " " + reason_phrase(status) + "\r\n";
-  wire += "Content-Type: " + content_type + "\r\n";
-  wire += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+  if (status != 204) {
+    wire += "Content-Type: " + content_type + "\r\n";
+    wire += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+  }
   wire += "Connection: close\r\n";
   for (const auto& header : extra) {
     wire += header.first;
@@ -407,7 +456,7 @@ void write_http(Socket socket, int status, const std::string& content_type, cons
     wire += "\r\n";
   }
   wire += "\r\n";
-  if (!head_only) wire += body;
+  if (!head_only && status != 204) wire += body;
   send_all(socket, wire);
 }
 
@@ -445,17 +494,26 @@ std::string html_escape(std::string_view text) {
 }
 
 std::string js_quote(std::string_view text) {
+  static constexpr char hex[] = "0123456789abcdef";
   std::string out = "\"";
   for (unsigned char ch : text) {
     if (ch == '\\' || ch == '"') {
       out.push_back('\\');
       out.push_back(static_cast<char>(ch));
+    } else if (ch == '\b') {
+      out += "\\b";
+    } else if (ch == '\f') {
+      out += "\\f";
     } else if (ch == '\n') {
       out += "\\n";
     } else if (ch == '\r') {
       out += "\\r";
+    } else if (ch == '\t') {
+      out += "\\t";
     } else if (ch < 0x20) {
-      continue;
+      out += "\\u00";
+      out.push_back(hex[ch >> 4]);
+      out.push_back(hex[ch & 0x0F]);
     } else {
       out.push_back(static_cast<char>(ch));
     }
@@ -764,7 +822,10 @@ Bound bind_listen(const std::string& spec) {
 
 struct AuthContext {
   store::Db* db = nullptr;
+  std::mutex db_mutex;
   auth::Config config;
+  std::string public_origin;
+  std::string dashboard_origin;
   std::string token_url;
   std::string jwks_url;
   std::string jwks_file;
@@ -891,7 +952,10 @@ std::string fetch_id_token(const AuthContext& auth, std::string_view code) {
                            "&client_id=" + form_encode(auth.config.client_id) +
                            "&client_secret=" + form_encode(auth.config.client_secret);
   const HttpResult response = http_request(auth.token_url, "POST", "application/x-www-form-urlencoded", body);
-  if (response.status != 200) return {};
+  if (response.status != 200) {
+    std::cerr << "oauth token fetch failed: status=" << response.status << " error=" << response.error << '\n';
+    return {};
+  }
   const std::optional<std::string> token = auth::id_token_from_json(response.body);
   return token ? *token : std::string{};
 }
@@ -900,13 +964,160 @@ std::string load_jwks(const AuthContext& auth) {
   constexpr std::size_t cap = 1024 * 1024;
   if (!auth.jwks_file.empty()) return read_limited(auth.jwks_file, cap);
   const HttpResult response = http_request(auth.jwks_url, "GET", "", "");
-  if (response.status != 200) return {};
+  if (response.status != 200) {
+    std::cerr << "oauth jwks fetch failed: status=" << response.status << " error=" << response.error << '\n';
+    return {};
+  }
   if (response.body.size() > cap) return response.body.substr(0, cap + 1);
   return response.body;
 }
 
 bool dashboard_path(std::string_view path) {
   return path == "/dashboard" || path == "/dashboard/" || path == "/dashboard/index.html";
+}
+
+bool dashboard_api_path(std::string_view path) {
+  return path == "/dashboard/session" || path == "/dashboard/grant" || path == "/dashboard/users" ||
+         path == "/dashboard/admin" || path == "/dashboard/logout";
+}
+
+bool wants_json(const proxy::Headers& headers) {
+  std::string accept = header_value(headers, "accept");
+  for (char& ch : accept) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+  }
+  return accept.find("application/json") != std::string::npos;
+}
+
+bool is_https_origin(std::string_view origin) { return origin.rfind("https://", 0) == 0; }
+
+std::string cookie_attrs(const AuthContext& auth, int max_age) {
+  std::string attrs = "; HttpOnly; Path=/; SameSite=Lax; Max-Age=" + std::to_string(max_age);
+  if (is_https_origin(auth.public_origin)) attrs += "; Secure";
+  return attrs;
+}
+
+std::string safe_next_path(std::string_view next) {
+  if (next == "/admin") return "/admin";
+  return "/dashboard";
+}
+
+std::string dashboard_redirect_url(const AuthContext& auth, std::string_view next_path = "/dashboard") {
+  if (!auth.dashboard_origin.empty()) return auth.dashboard_origin + safe_next_path(next_path);
+  return "/dashboard/";
+}
+
+bool origin_allowed_for_cors(const AuthContext& auth, std::string_view req_origin) {
+  if (req_origin.empty()) return false;
+  if (!auth.dashboard_origin.empty() && req_origin == auth.dashboard_origin) return true;
+  if (!auth.public_origin.empty() && req_origin == auth.public_origin) return true;
+  return false;
+}
+
+bool origin_allowed_for_post(const AuthContext& auth, const proxy::Headers& headers) {
+  const std::string req_origin = header_value(headers, "origin");
+  if (req_origin.empty()) return true;
+  return origin_allowed_for_cors(auth, req_origin);
+}
+
+void append_cors_headers(const AuthContext& auth, const proxy::Headers& req_headers, proxy::Headers& out) {
+  const std::string req_origin = header_value(req_headers, "origin");
+  if (origin_allowed_for_cors(auth, req_origin)) {
+    out.push_back({"Access-Control-Allow-Origin", req_origin});
+    out.push_back({"Access-Control-Allow-Credentials", "true"});
+    out.push_back({"Vary", "Origin"});
+  }
+}
+
+std::string embedder_json(const store::EmbedderIdentity& row) {
+  std::string out = "{\"subject\":";
+  out += js_quote(row.subject);
+  out += ",\"email\":";
+  out += js_quote(row.email);
+  out += ",\"name\":";
+  out += js_quote(row.name);
+  out += ",\"admin\":";
+  out += row.admin ? "true" : "false";
+  out += ",\"unlimited\":";
+  out += row.unlimited ? "true" : "false";
+  out += ",\"balance\":";
+  out += std::to_string(row.balance);
+  out += "}";
+  return out;
+}
+
+std::string dashboard_state_json(bool signed_in, bool google_configured, const store::EmbedderIdentity* who,
+                                 std::string_view csrf, bool admin,
+                                 const std::vector<store::EmbedderIdentity>& embedders,
+                                 const std::vector<store::UserAccount>& users,
+                                 const std::vector<std::string>& admins, bool include_ok = false) {
+  std::string out = "{";
+  if (include_ok) out += "\"ok\":true,";
+  out += "\"signedIn\":";
+  out += signed_in ? "true" : "false";
+  out += ",\"googleConfigured\":";
+  out += google_configured ? "true" : "false";
+  if (signed_in && who != nullptr) {
+    out += ",\"csrf\":";
+    out += js_quote(csrf);
+    out += ",\"embedder\":";
+    out += embedder_json(*who);
+    if (admin) {
+      out += ",\"admins\":[";
+      for (std::size_t i = 0; i < admins.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out += js_quote(admins[i]);
+      }
+      out += "],\"embedders\":[";
+      for (std::size_t i = 0; i < embedders.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out += embedder_json(embedders[i]);
+      }
+      out += "],\"users\":[";
+      for (std::size_t i = 0; i < users.size(); ++i) {
+        if (i > 0) out.push_back(',');
+        out += "{\"id\":";
+        out += js_quote(users[i].id);
+        out += ",\"embedderId\":";
+        out += js_quote(users[i].embedder_id);
+        out += ",\"consumed\":";
+        out += std::to_string(users[i].consumed);
+        out += ",\"remaining\":";
+        out += std::to_string(users[i].remaining);
+        out += "}";
+      }
+      out += "]";
+    }
+  }
+  out += "}\n";
+  return out;
+}
+
+void write_dashboard_error(Socket socket, const AuthContext& auth, const Incoming& incoming, int status,
+                           std::string_view message, bool head) {
+  if (wants_json(incoming.headers)) {
+    proxy::Headers extra;
+    extra.push_back({"Cache-Control", "no-store"});
+    append_cors_headers(auth, incoming.headers, extra);
+    const std::string body = "{\"ok\":false,\"error\":" + js_quote(message) + "}\n";
+    write_http(socket, status, "application/json; charset=utf-8", extra, body, head);
+    return;
+  }
+  write_http(socket, status, "text/html; charset=utf-8", {}, html_page(message), head);
+}
+
+void handle_dashboard_options(Socket socket, const AuthContext& auth, const Incoming& incoming) {
+  const std::string req_origin = header_value(incoming.headers, "origin");
+  if (!origin_allowed_for_cors(auth, req_origin)) {
+    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("Origin not allowed."), false);
+    return;
+  }
+  proxy::Headers extra;
+  append_cors_headers(auth, incoming.headers, extra);
+  extra.push_back({"Access-Control-Allow-Methods", "GET, POST, OPTIONS"});
+  extra.push_back({"Access-Control-Allow-Headers", "Content-Type, Accept"});
+  extra.push_back({"Access-Control-Max-Age", "600"});
+  write_http(socket, 204, "text/plain; charset=utf-8", extra, "", true);
 }
 
 void write_logged_out(Socket socket, const std::filesystem::path& web_root, std::string_view path, bool head) {
@@ -923,21 +1134,35 @@ void write_logged_out(Socket socket, const std::filesystem::path& web_root, std:
   write_http(socket, file.status, file.content_type, {}, file.body, head);
 }
 
-std::optional<store::DashboardSession> dashboard_session(store::Db& db, const proxy::Headers& headers) {
+std::optional<store::DashboardSession> dashboard_session_locked(store::Db& db, const proxy::Headers& headers) {
   const std::string token = cookie_value(headers, "wh_dashboard");
   if (token.empty()) return std::nullopt;
   return db.lookup_dashboard_session(token, std::chrono::system_clock::now());
 }
 
-void handle_google_start(Socket socket, AuthContext& auth, bool head) {
+void handle_google_start(Socket socket, AuthContext& auth, std::string_view query, bool head) {
   if (auth.config.client_id.empty()) {
     write_http(socket, 503, "text/html; charset=utf-8", {}, html_page("Google sign-in is not configured."), head);
     return;
   }
-  const auth::BeginResult started = auth::begin_sign_in(*auth.db, auth.config, std::chrono::system_clock::now());
+  std::string next_path = "/dashboard";
+  std::vector<std::pair<std::string, std::string>> fields;
+  if (!query.empty() && parse_form(query, fields)) {
+    if (const std::string* next = form_field(fields, "next")) {
+      next_path = safe_next_path(*next);
+    }
+  }
+  auth::BeginResult started;
+  {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    started = auth::begin_sign_in(*auth.db, auth.config, std::chrono::system_clock::now());
+  }
   proxy::Headers extra;
   extra.push_back({"Location", started.location});
-  extra.push_back({"Set-Cookie", "wh_oauth_state=" + started.state + "; HttpOnly; Path=/; SameSite=Lax; Max-Age=600"});
+  extra.push_back({"Set-Cookie", "wh_oauth_state=" + started.state + cookie_attrs(auth, 600)});
+  if (!auth.dashboard_origin.empty()) {
+    extra.push_back({"Set-Cookie", "wh_oauth_next=" + next_path + cookie_attrs(auth, 600)});
+  }
   write_http(socket, 302, "text/html; charset=utf-8", extra, html_page("Redirecting to Google."), head);
 }
 
@@ -948,6 +1173,14 @@ void handle_google_callback(Socket socket, AuthContext& auth, const Incoming& in
   }
   std::vector<std::pair<std::string, std::string>> fields;
   if (!parse_form(query, fields)) {
+    if (!auth.dashboard_origin.empty()) {
+      proxy::Headers extra;
+      extra.push_back({"Location", auth.dashboard_origin + "/dashboard?auth_error=malformed"});
+      extra.push_back({"Set-Cookie", "wh_oauth_state=" + cookie_attrs(auth, 0)});
+      extra.push_back({"Set-Cookie", "wh_oauth_next=" + cookie_attrs(auth, 0)});
+      write_http(socket, 302, "text/html; charset=utf-8", extra, html_page("Sign-in failed."), head);
+      return;
+    }
     write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("auth_result=malformed"), head);
     return;
   }
@@ -959,28 +1192,54 @@ void handle_google_callback(Socket socket, AuthContext& auth, const Incoming& in
   std::string id_token;
   std::string jwks;
   if (match) {
-    if (code != nullptr) id_token = fetch_id_token(auth, *code);
-    jwks = load_jwks(auth);
+    if (code != nullptr && !code->empty()) id_token = fetch_id_token(auth, *code);
+    if (!id_token.empty()) jwks = load_jwks(auth);
   }
-  const auth::FinishResult finished =
-      auth::finish_sign_in(*auth.db, auth.config, cookie, query_state_text, id_token, jwks, std::chrono::system_clock::now());
+  auth::FinishResult finished;
+  {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    finished = auth::finish_sign_in(*auth.db, auth.config, cookie, query_state_text, id_token, jwks,
+                                    std::chrono::system_clock::now());
+  }
   if (finished.code != auth::Code::ok) {
+    std::cerr << "oauth callback rejected: " << auth::code_name(finished.code) << '\n';
+    if (!auth.dashboard_origin.empty()) {
+      proxy::Headers extra;
+      extra.push_back(
+          {"Location", auth.dashboard_origin + "/dashboard?auth_error=" + std::string(auth::code_name(finished.code))});
+      extra.push_back({"Set-Cookie", "wh_oauth_state=" + cookie_attrs(auth, 0)});
+      extra.push_back({"Set-Cookie", "wh_oauth_next=" + cookie_attrs(auth, 0)});
+      write_http(socket, 302, "text/html; charset=utf-8", extra, html_page("Sign-in failed."), head);
+      return;
+    }
     write_http(socket, 400, "text/html; charset=utf-8", {},
                html_page(std::string("auth_result=") + auth::code_name(finished.code)), head);
     return;
   }
+  const std::string next_path = safe_next_path(cookie_value(incoming.headers, "wh_oauth_next"));
   proxy::Headers extra;
-  extra.push_back({"Location", "/dashboard/"});
-  extra.push_back({"Set-Cookie", "wh_dashboard=" + finished.session_token +
-                                     "; HttpOnly; Path=/; SameSite=Lax; Max-Age=43200"});
-  extra.push_back({"Set-Cookie", "wh_oauth_state=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0"});
+  extra.push_back({"Location", dashboard_redirect_url(auth, next_path)});
+  extra.push_back({"Set-Cookie", "wh_dashboard=" + finished.session_token + cookie_attrs(auth, 43200)});
+  extra.push_back({"Set-Cookie", "wh_oauth_state=" + cookie_attrs(auth, 0)});
+  if (!auth.dashboard_origin.empty()) {
+    extra.push_back({"Set-Cookie", "wh_oauth_next=" + cookie_attrs(auth, 0)});
+  }
   write_http(socket, 302, "text/html; charset=utf-8", extra, html_page("Signed in."), head);
 }
 
-std::string signed_in_page(AuthContext& auth, const store::EmbedderIdentity& who, std::string_view csrf, bool admin) {
+std::string signed_in_page_locked(AuthContext& auth, const store::EmbedderIdentity& who, std::string_view csrf,
+                                  bool admin) {
   if (!admin) return auth::render_signed_in(who, false, csrf);
   return auth::render_signed_in(who, true, csrf, auth.db->list_embedders(), auth.db->list_users(),
                                 auth.db->list_admins());
+}
+
+std::string signed_in_json_locked(AuthContext& auth, const store::EmbedderIdentity& who, std::string_view csrf,
+                                  bool admin, bool include_ok) {
+  const bool configured = !auth.config.client_id.empty();
+  if (!admin) return dashboard_state_json(true, configured, &who, csrf, false, {}, {}, {}, include_ok);
+  return dashboard_state_json(true, configured, &who, csrf, true, auth.db->list_embedders(), auth.db->list_users(),
+                              auth.db->list_admins(), include_ok);
 }
 
 void insert_before_body(std::string& html, const std::string& paragraph) {
@@ -989,165 +1248,297 @@ void insert_before_body(std::string& html, const std::string& paragraph) {
   else html.insert(at, paragraph);
 }
 
+void handle_dashboard_session(Socket socket, AuthContext& auth, const Incoming& incoming, bool head) {
+  const bool configured = !auth.config.client_id.empty();
+  std::string body;
+  {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
+    if (!session) {
+      body = dashboard_state_json(false, configured, nullptr, "", false, {}, {}, {});
+    } else {
+      const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
+      if (!who) {
+        body = dashboard_state_json(false, configured, nullptr, "", false, {}, {}, {});
+      } else {
+        const bool admin = auth::is_admin(*auth.db, who->subject);
+        body = signed_in_json_locked(auth, *who, session->csrf, admin, false);
+      }
+    }
+  }
+  proxy::Headers extra;
+  extra.push_back({"Cache-Control", "no-store"});
+  append_cors_headers(auth, incoming.headers, extra);
+  write_http(socket, 200, "application/json; charset=utf-8", extra, body, head);
+}
+
+void handle_dashboard_logout(Socket socket, AuthContext& auth, const Incoming& incoming, bool head) {
+  if (!origin_allowed_for_post(auth, incoming.headers)) {
+    write_dashboard_error(socket, auth, incoming, 403, "Origin not allowed.", head);
+    return;
+  }
+  const std::string token = cookie_value(incoming.headers, "wh_dashboard");
+  std::vector<std::pair<std::string, std::string>> fields;
+  if (!parse_form(incoming.body, fields)) {
+    write_dashboard_error(socket, auth, incoming, 400, "The form was unreadable.", head);
+    return;
+  }
+  const std::string* csrf = form_field(fields, "csrf");
+  {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
+    if (session) {
+      if (csrf == nullptr || *csrf != session->csrf) {
+        write_dashboard_error(socket, auth, incoming, 403, "The form token does not match.", head);
+        return;
+      }
+      if (!token.empty()) auth.db->delete_dashboard_session(token);
+    }
+  }
+  proxy::Headers extra;
+  extra.push_back({"Cache-Control", "no-store"});
+  extra.push_back({"Set-Cookie", "wh_dashboard=" + cookie_attrs(auth, 0)});
+  append_cors_headers(auth, incoming.headers, extra);
+  if (wants_json(incoming.headers)) {
+    const std::string body =
+        dashboard_state_json(false, !auth.config.client_id.empty(), nullptr, "", false, {}, {}, {}, true);
+    write_http(socket, 200, "application/json; charset=utf-8", extra, body, head);
+    return;
+  }
+  extra.push_back({"Location", dashboard_redirect_url(auth)});
+  write_http(socket, 302, "text/html; charset=utf-8", extra, html_page("Signed out."), head);
+}
+
 void handle_dashboard(Socket socket, AuthContext& auth, const Incoming& incoming, const std::filesystem::path& web_root,
                       std::string_view path, bool head) {
-  const std::optional<store::DashboardSession> session = dashboard_session(*auth.db, incoming.headers);
-  if (!session) {
-    write_logged_out(socket, web_root, path, head);
+  if (!auth.dashboard_origin.empty()) {
+    proxy::Headers extra;
+    extra.push_back({"Location", auth.dashboard_origin + "/dashboard"});
+    write_http(socket, 302, "text/html; charset=utf-8", extra, html_page("Moved to the dashboard."), head);
     return;
   }
-  const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
-  if (!who) {
-    write_logged_out(socket, web_root, path, head);
-    return;
+  std::string html;
+  {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
+    if (!session) {
+      write_logged_out(socket, web_root, path, head);
+      return;
+    }
+    const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
+    if (!who) {
+      write_logged_out(socket, web_root, path, head);
+      return;
+    }
+    const bool admin = auth::is_admin(*auth.db, who->subject);
+    html = signed_in_page_locked(auth, *who, session->csrf, admin);
   }
-  const bool admin = auth::is_admin(*auth.db, who->subject);
-  const std::string html = signed_in_page(auth, *who, session->csrf, admin);
   write_http(socket, 200, "text/html; charset=utf-8", {}, html, head);
 }
 
 void handle_grant(Socket socket, AuthContext& auth, const Incoming& incoming, bool head) {
-  const std::optional<store::DashboardSession> session = dashboard_session(*auth.db, incoming.headers);
-  if (!session) {
-    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("Sign in required."), head);
-    return;
-  }
-  const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
-  if (!who) {
-    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("Sign in required."), head);
+  if (!origin_allowed_for_post(auth, incoming.headers)) {
+    write_dashboard_error(socket, auth, incoming, 403, "Origin not allowed.", head);
     return;
   }
   std::vector<std::pair<std::string, std::string>> fields;
   if (!parse_form(incoming.body, fields)) {
-    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The form was unreadable."), head);
+    write_dashboard_error(socket, auth, incoming, 400, "The form was unreadable.", head);
     return;
   }
   const std::string* subject = form_field(fields, "subject");
   const std::string* unlimited = form_field(fields, "unlimited");
   const std::string* csrf = form_field(fields, "csrf");
-  if (subject == nullptr || subject->empty() || unlimited == nullptr || csrf == nullptr) {
-    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The form was incomplete."), head);
+  const bool json = wants_json(incoming.headers);
+  std::string response_body;
+  {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
+    if (!session) {
+      write_dashboard_error(socket, auth, incoming, 403, "Sign in required.", head);
+      return;
+    }
+    const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
+    if (!who) {
+      write_dashboard_error(socket, auth, incoming, 403, "Sign in required.", head);
+      return;
+    }
+    if (subject == nullptr || subject->empty() || unlimited == nullptr || csrf == nullptr) {
+      write_dashboard_error(socket, auth, incoming, 400, "The form was incomplete.", head);
+      return;
+    }
+    if (*csrf != session->csrf) {
+      write_dashboard_error(socket, auth, incoming, 403, "The form token does not match.", head);
+      return;
+    }
+    if (*unlimited != "0" && *unlimited != "1") {
+      write_dashboard_error(socket, auth, incoming, 400, "The access value was unreadable.", head);
+      return;
+    }
+    const bool on = *unlimited == "1";
+    const auth::GrantCode granted = auth::grant_unlimited(*auth.db, who->subject, *subject, on);
+    if (granted == auth::GrantCode::forbidden) {
+      write_dashboard_error(socket, auth, incoming, 403, "You cannot change that access.", head);
+      return;
+    }
+    if (granted == auth::GrantCode::missing) {
+      write_dashboard_error(socket, auth, incoming, 404, "That embedder is not on file.", head);
+      return;
+    }
+    const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
+    if (json) {
+      response_body = signed_in_json_locked(auth, fresh ? *fresh : *who, session->csrf, true, true);
+    } else {
+      response_body = signed_in_page_locked(auth, fresh ? *fresh : *who, session->csrf, true);
+      const std::string paragraph = std::string("<p id=\"grant-result\">grant_bit=") + (on ? "1" : "0") + "</p>";
+      insert_before_body(response_body, paragraph);
+    }
+  }
+  if (json) {
+    proxy::Headers extra;
+    extra.push_back({"Cache-Control", "no-store"});
+    append_cors_headers(auth, incoming.headers, extra);
+    write_http(socket, 200, "application/json; charset=utf-8", extra, response_body, head);
     return;
   }
-  if (*csrf != session->csrf) {
-    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("The form token does not match."), head);
-    return;
-  }
-  if (*unlimited != "0" && *unlimited != "1") {
-    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The access value was unreadable."), head);
-    return;
-  }
-  const bool on = *unlimited == "1";
-  const auth::GrantCode granted = auth::grant_unlimited(*auth.db, who->subject, *subject, on);
-  if (granted == auth::GrantCode::forbidden) {
-    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("You cannot change that access."), head);
-    return;
-  }
-  if (granted == auth::GrantCode::missing) {
-    write_http(socket, 404, "text/html; charset=utf-8", {}, html_page("That embedder is not on file."), head);
-    return;
-  }
-  const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
-  std::string html = signed_in_page(auth, fresh ? *fresh : *who, session->csrf, true);
-  const std::string paragraph = std::string("<p id=\"grant-result\">grant_bit=") + (on ? "1" : "0") + "</p>";
-  insert_before_body(html, paragraph);
-  write_http(socket, 200, "text/html; charset=utf-8", {}, html, head);
+  write_http(socket, 200, "text/html; charset=utf-8", {}, response_body, head);
 }
 
 void handle_user_remaining(Socket socket, AuthContext& auth, const Incoming& incoming, bool head) {
-  const std::optional<store::DashboardSession> session = dashboard_session(*auth.db, incoming.headers);
-  if (!session) {
-    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("Sign in required."), head);
-    return;
-  }
-  const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
-  if (!who) {
-    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("Sign in required."), head);
+  if (!origin_allowed_for_post(auth, incoming.headers)) {
+    write_dashboard_error(socket, auth, incoming, 403, "Origin not allowed.", head);
     return;
   }
   std::vector<std::pair<std::string, std::string>> fields;
   if (!parse_form(incoming.body, fields)) {
-    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The form was unreadable."), head);
+    write_dashboard_error(socket, auth, incoming, 400, "The form was unreadable.", head);
     return;
   }
   const std::string* user = form_field(fields, "user");
   const std::string* remaining_text = form_field(fields, "remaining");
   const std::string* csrf = form_field(fields, "csrf");
-  if (user == nullptr || user->empty() || remaining_text == nullptr || csrf == nullptr) {
-    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The form was incomplete."), head);
+  const bool json = wants_json(incoming.headers);
+  std::string response_body;
+  {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
+    if (!session) {
+      write_dashboard_error(socket, auth, incoming, 403, "Sign in required.", head);
+      return;
+    }
+    const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
+    if (!who) {
+      write_dashboard_error(socket, auth, incoming, 403, "Sign in required.", head);
+      return;
+    }
+    if (user == nullptr || user->empty() || remaining_text == nullptr || csrf == nullptr) {
+      write_dashboard_error(socket, auth, incoming, 400, "The form was incomplete.", head);
+      return;
+    }
+    if (*csrf != session->csrf) {
+      write_dashboard_error(socket, auth, incoming, 403, "The form token does not match.", head);
+      return;
+    }
+    if (!auth::is_admin(*auth.db, who->subject)) {
+      write_dashboard_error(socket, auth, incoming, 403, "You cannot change that access.", head);
+      return;
+    }
+    std::int64_t remaining = 0;
+    if (!parse_i64(*remaining_text, remaining)) {
+      write_dashboard_error(socket, auth, incoming, 400, "The remaining value was unreadable.", head);
+      return;
+    }
+    if (!auth.db->set_user_remaining(*user, remaining)) {
+      write_dashboard_error(socket, auth, incoming, 404, "That user is not on file.", head);
+      return;
+    }
+    const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
+    if (json) {
+      response_body = signed_in_json_locked(auth, fresh ? *fresh : *who, session->csrf, true, true);
+    } else {
+      response_body = signed_in_page_locked(auth, fresh ? *fresh : *who, session->csrf, true);
+      const std::string paragraph =
+          "<p id=\"user-result\">user=" + html_escape(*user) + " remaining=" + std::to_string(remaining) + "</p>";
+      insert_before_body(response_body, paragraph);
+    }
+  }
+  if (json) {
+    proxy::Headers extra;
+    extra.push_back({"Cache-Control", "no-store"});
+    append_cors_headers(auth, incoming.headers, extra);
+    write_http(socket, 200, "application/json; charset=utf-8", extra, response_body, head);
     return;
   }
-  if (*csrf != session->csrf) {
-    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("The form token does not match."), head);
-    return;
-  }
-  if (!auth::is_admin(*auth.db, who->subject)) {
-    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("You cannot change that access."), head);
-    return;
-  }
-  std::int64_t remaining = 0;
-  if (!parse_i64(*remaining_text, remaining)) {
-    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The remaining value was unreadable."), head);
-    return;
-  }
-  if (!auth.db->set_user_remaining(*user, remaining)) {
-    write_http(socket, 404, "text/html; charset=utf-8", {}, html_page("That user is not on file."), head);
-    return;
-  }
-  const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
-  std::string html = signed_in_page(auth, fresh ? *fresh : *who, session->csrf, true);
-  const std::string paragraph = "<p id=\"user-result\">user=" + html_escape(*user) + " remaining=" + std::to_string(remaining) + "</p>";
-  insert_before_body(html, paragraph);
-  write_http(socket, 200, "text/html; charset=utf-8", {}, html, head);
+  write_http(socket, 200, "text/html; charset=utf-8", {}, response_body, head);
 }
 
 void handle_admin(Socket socket, AuthContext& auth, const Incoming& incoming, bool head) {
-  const std::optional<store::DashboardSession> session = dashboard_session(*auth.db, incoming.headers);
-  if (!session) {
-    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("Sign in required."), head);
-    return;
-  }
-  const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
-  if (!who) {
-    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("Sign in required."), head);
+  if (!origin_allowed_for_post(auth, incoming.headers)) {
+    write_dashboard_error(socket, auth, incoming, 403, "Origin not allowed.", head);
     return;
   }
   std::vector<std::pair<std::string, std::string>> fields;
   if (!parse_form(incoming.body, fields)) {
-    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The form was unreadable."), head);
+    write_dashboard_error(socket, auth, incoming, 400, "The form was unreadable.", head);
     return;
   }
   const std::string* subject = form_field(fields, "subject");
   const std::string* admin_text = form_field(fields, "admin");
   const std::string* csrf = form_field(fields, "csrf");
-  if (subject == nullptr || subject->empty() || admin_text == nullptr || csrf == nullptr) {
-    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The form was incomplete."), head);
+  const bool json = wants_json(incoming.headers);
+  std::string response_body;
+  {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
+    if (!session) {
+      write_dashboard_error(socket, auth, incoming, 403, "Sign in required.", head);
+      return;
+    }
+    const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
+    if (!who) {
+      write_dashboard_error(socket, auth, incoming, 403, "Sign in required.", head);
+      return;
+    }
+    if (subject == nullptr || subject->empty() || admin_text == nullptr || csrf == nullptr) {
+      write_dashboard_error(socket, auth, incoming, 400, "The form was incomplete.", head);
+      return;
+    }
+    if (*csrf != session->csrf) {
+      write_dashboard_error(socket, auth, incoming, 403, "The form token does not match.", head);
+      return;
+    }
+    if (*admin_text != "0" && *admin_text != "1") {
+      write_dashboard_error(socket, auth, incoming, 400, "The access value was unreadable.", head);
+      return;
+    }
+    const bool on = *admin_text == "1";
+    const auth::GrantCode granted = auth::grant_admin(*auth.db, who->subject, *subject, on);
+    if (granted == auth::GrantCode::forbidden) {
+      write_dashboard_error(socket, auth, incoming, 403, "You cannot change that access.", head);
+      return;
+    }
+    if (granted == auth::GrantCode::missing) {
+      write_dashboard_error(socket, auth, incoming, 404, "That embedder is not on file.", head);
+      return;
+    }
+    const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
+    const bool still = fresh && fresh->admin;
+    if (json) {
+      response_body = signed_in_json_locked(auth, fresh ? *fresh : *who, session->csrf, still, true);
+    } else {
+      response_body = signed_in_page_locked(auth, fresh ? *fresh : *who, session->csrf, still);
+      const std::string paragraph = std::string("<p id=\"admin-result\">admin_bit=") + (on ? "1" : "0") + "</p>";
+      insert_before_body(response_body, paragraph);
+    }
+  }
+  if (json) {
+    proxy::Headers extra;
+    extra.push_back({"Cache-Control", "no-store"});
+    append_cors_headers(auth, incoming.headers, extra);
+    write_http(socket, 200, "application/json; charset=utf-8", extra, response_body, head);
     return;
   }
-  if (*csrf != session->csrf) {
-    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("The form token does not match."), head);
-    return;
-  }
-  if (*admin_text != "0" && *admin_text != "1") {
-    write_http(socket, 400, "text/html; charset=utf-8", {}, html_page("The access value was unreadable."), head);
-    return;
-  }
-  const bool on = *admin_text == "1";
-  const auth::GrantCode granted = auth::grant_admin(*auth.db, who->subject, *subject, on);
-  if (granted == auth::GrantCode::forbidden) {
-    write_http(socket, 403, "text/html; charset=utf-8", {}, html_page("You cannot change that access."), head);
-    return;
-  }
-  if (granted == auth::GrantCode::missing) {
-    write_http(socket, 404, "text/html; charset=utf-8", {}, html_page("That embedder is not on file."), head);
-    return;
-  }
-  const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
-  const bool still = fresh && fresh->admin;
-  std::string html = signed_in_page(auth, fresh ? *fresh : *who, session->csrf, still);
-  const std::string paragraph = std::string("<p id=\"admin-result\">admin_bit=") + (on ? "1" : "0") + "</p>";
-  insert_before_body(html, paragraph);
-  write_http(socket, 200, "text/html; charset=utf-8", {}, html, head);
+  write_http(socket, 200, "text/html; charset=utf-8", {}, response_body, head);
 }
 
 void serve_client(Socket raw, proxy::Service& service, const std::filesystem::path& web_root, const std::string& origin,
@@ -1185,12 +1576,16 @@ void serve_client(Socket raw, proxy::Service& service, const std::filesystem::pa
     return;
   }
 
+  if (auth != nullptr && incoming.method == "OPTIONS" && dashboard_api_path(path)) {
+    handle_dashboard_options(client.socket, *auth, incoming);
+    return;
+  }
   if (auth != nullptr && path == "/auth/google") {
     if (!read_method) {
       write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
       return;
     }
-    handle_google_start(client.socket, *auth, head);
+    handle_google_start(client.socket, *auth, query, head);
     return;
   }
   if (auth != nullptr && path == "/auth/google/callback") {
@@ -1201,9 +1596,25 @@ void serve_client(Socket raw, proxy::Service& service, const std::filesystem::pa
     handle_google_callback(client.socket, *auth, incoming, query, head);
     return;
   }
+  if (auth != nullptr && path == "/dashboard/session") {
+    if (!read_method) {
+      write_dashboard_error(client.socket, *auth, incoming, 405, "Method not allowed.", false);
+      return;
+    }
+    handle_dashboard_session(client.socket, *auth, incoming, head);
+    return;
+  }
+  if (auth != nullptr && path == "/dashboard/logout") {
+    if (incoming.method != "POST") {
+      write_dashboard_error(client.socket, *auth, incoming, 405, "Method not allowed.", false);
+      return;
+    }
+    handle_dashboard_logout(client.socket, *auth, incoming, false);
+    return;
+  }
   if (auth != nullptr && path == "/dashboard/grant") {
     if (incoming.method != "POST") {
-      write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+      write_dashboard_error(client.socket, *auth, incoming, 405, "Method not allowed.", false);
       return;
     }
     handle_grant(client.socket, *auth, incoming, false);
@@ -1211,7 +1622,7 @@ void serve_client(Socket raw, proxy::Service& service, const std::filesystem::pa
   }
   if (auth != nullptr && path == "/dashboard/users") {
     if (incoming.method != "POST") {
-      write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+      write_dashboard_error(client.socket, *auth, incoming, 405, "Method not allowed.", false);
       return;
     }
     handle_user_remaining(client.socket, *auth, incoming, false);
@@ -1219,7 +1630,7 @@ void serve_client(Socket raw, proxy::Service& service, const std::filesystem::pa
   }
   if (auth != nullptr && path == "/dashboard/admin") {
     if (incoming.method != "POST") {
-      write_http(client.socket, 405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+      write_dashboard_error(client.socket, *auth, incoming, 405, "Method not allowed.", false);
       return;
     }
     handle_admin(client.socket, *auth, incoming, false);
@@ -1288,6 +1699,8 @@ int run(int argc, char** argv) {
     auth_context.config.client_secret = options.google_client_secret;
     auth_context.config.redirect_uri = options.public_origin + "/auth/google/callback";
     auth_context.config.issuer = options.oauth_issuer;
+    auth_context.public_origin = options.public_origin;
+    auth_context.dashboard_origin = options.dashboard_origin;
     auth_context.token_url = options.oauth_token_url;
     auth_context.jwks_url = options.oauth_jwks_url;
     auth_context.jwks_file = options.oauth_jwks_file;

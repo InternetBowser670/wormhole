@@ -256,6 +256,16 @@ void test_hash_and_consumed_on_disk() {
   CHECK(blob.find(std::string(32, 'x')) == std::string::npos);
 }
 
+void test_dashboard_session_delete() {
+  wormhole::store::Db db(":memory:");
+  db.seed_embedder("emb-1", 0);
+  const auto now = std::chrono::system_clock::now();
+  db.insert_dashboard_session("dash-tok-1", "emb-1", "csrf-1", now + std::chrono::hours(1));
+  CHECK(db.lookup_dashboard_session("dash-tok-1", now).has_value());
+  db.delete_dashboard_session("dash-tok-1");
+  CHECK(!db.lookup_dashboard_session("dash-tok-1", now).has_value());
+}
+
 }  // namespace
 
 int main() {
@@ -264,6 +274,7 @@ int main() {
   test_quoted_ids_and_rejections();
   test_session_lookup();
   test_hash_and_consumed_on_disk();
+  test_dashboard_session_delete();
   if (g_failures != 0) {
     std::cerr << "store_test: " << g_failures << " failed\n";
     return 1;

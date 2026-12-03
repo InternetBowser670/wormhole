@@ -114,6 +114,7 @@ class Db {
   // nullopt when unknown or expiry_ns is not strictly after now.
   std::optional<DashboardSession> lookup_dashboard_session(std::string_view raw_token,
                                                            std::chrono::system_clock::time_point now) const;
+  void delete_dashboard_session(std::string_view raw_token);
 
  private:
   sqlite3* db_ = nullptr;

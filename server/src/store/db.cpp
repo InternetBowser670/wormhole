@@ -798,4 +798,13 @@ std::optional<Db::DashboardSession> Db::lookup_dashboard_session(std::string_vie
   return session;
 }
 
+void Db::delete_dashboard_session(std::string_view raw_token) {
+  const std::string hash = sha256_hex(raw_token);
+  Statement stmt(db_, "DELETE FROM dashboard_sessions WHERE token_hash = ?");
+  stmt.bind_text(1, hash);
+  if (stmt.step() != SQLITE_DONE) {
+    throw std::runtime_error(std::string("delete_dashboard_session: ") + sqlite3_errmsg(db_));
+  }
+}
+
 }  // namespace wormhole::store

@@ -10,7 +10,7 @@ export function canAccessAdminDashboard() {
   return process.env.WORMHOLE_ADMIN_PREVIEW === "1";
 }
 
-export type FixtureEmbedder = {
+export type EmbedderAccount = {
   name: string;
   email: string;
   subject: string;
@@ -19,12 +19,38 @@ export type FixtureEmbedder = {
   balance: number;
 };
 
-export type FixtureUser = {
+export type UserAccount = {
   id: string;
   embedderId: string;
   consumed: number;
   remaining: number;
 };
+
+export type SignedInDashboardSession = {
+  signedIn: true;
+  googleConfigured: boolean;
+  csrf: string;
+  embedder: EmbedderAccount;
+  admins?: string[];
+  embedders?: EmbedderAccount[];
+  users?: UserAccount[];
+};
+
+export type SignedOutDashboardSession = {
+  signedIn: false;
+  googleConfigured: boolean;
+};
+
+export type DashboardSessionPayload =
+  | SignedInDashboardSession
+  | SignedOutDashboardSession;
+
+export type DashboardActionResult =
+  | { ok: true; session: DashboardSessionPayload }
+  | { ok: false; error: string };
+
+export type FixtureEmbedder = EmbedderAccount;
+export type FixtureUser = UserAccount;
 
 export const fixtureOperator: FixtureEmbedder = {
   name: "Fixture operator",
@@ -63,3 +89,148 @@ export const fixtureUsers: readonly FixtureUser[] = [
     remaining: 0,
   },
 ];
+
+export function authErrorMessage(code: string | null): string | null {
+  if (!code) return null;
+  switch (code) {
+    case "state_mismatch":
+      return "Your sign-in state expired or did not match. Please try signing in with Google again.";
+    case "bad_signature":
+      return "Google’s identity signature could not be verified. Please try again.";
+    case "bad_issuer":
+      return "The identity token issuer did not match Google.";
+    case "bad_audience":
+      return "The identity token audience did not match this Wormhole server.";
+    case "expired":
+      return "The Google sign-in token expired before it could be verified. Please try again.";
+    case "malformed":
+      return "Google sign-in did not complete cleanly. Please try again.";
+    default:
+      return `Google sign-in failed (${code}). Please try again.`;
+  }
+}
+
+export function authStartUrl(origin: string, nextPath: "/dashboard" | "/admin" = "/dashboard"): string {
+  const clean = origin.replace(/\/$/, "");
+  if (nextPath === "/admin") {
+    return `${clean}/auth/google?next=%2Fadmin`;
+  }
+  return `${clean}/auth/google`;
+}
+
+function parseSessionPayload(raw: unknown): DashboardSessionPayload | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const record = raw as Record<string, unknown>;
+  if (record.signedIn === false) {
+    return {
+      signedIn: false,
+      googleConfigured: record.googleConfigured !== false,
+    };
+  }
+  if (
+    record.signedIn === true &&
+    typeof record.csrf === "string" &&
+    typeof record.embedder === "object" &&
+    record.embedder !== null
+  ) {
+    const emb = record.embedder as Record<string, unknown>;
+    if (
+      typeof emb.subject === "string" &&
+      typeof emb.email === "string" &&
+      typeof emb.name === "string" &&
+      typeof emb.admin === "boolean" &&
+      typeof emb.unlimited === "boolean" &&
+      typeof emb.balance === "number"
+    ) {
+      const payload: SignedInDashboardSession = {
+        signedIn: true,
+        googleConfigured: record.googleConfigured !== false,
+        csrf: record.csrf,
+        embedder: {
+          subject: emb.subject,
+          email: emb.email,
+          name: emb.name,
+          admin: emb.admin,
+          unlimited: emb.unlimited,
+          balance: emb.balance,
+        },
+      };
+      if (Array.isArray(record.admins)) {
+        payload.admins = record.admins.filter((item): item is string => typeof item === "string");
+      }
+      if (Array.isArray(record.embedders)) {
+        payload.embedders = record.embedders as EmbedderAccount[];
+      }
+      if (Array.isArray(record.users)) {
+        payload.users = record.users as UserAccount[];
+      }
+      return payload;
+    }
+  }
+  return null;
+}
+
+export async function fetchDashboardSession(
+  origin: string,
+  signal?: AbortSignal,
+): Promise<DashboardSessionPayload> {
+  const clean = origin.replace(/\/$/, "");
+  const response = await fetch(`${clean}/dashboard/session`, {
+    method: "GET",
+    credentials: "include",
+    cache: "no-store",
+    headers: { Accept: "application/json" },
+    signal,
+  });
+  if (!response.ok) {
+    throw new Error(`Dashboard session check failed with HTTP ${response.status}.`);
+  }
+  const parsed = parseSessionPayload(await response.json());
+  if (!parsed) {
+    throw new Error("Dashboard session response was unreadable.");
+  }
+  return parsed;
+}
+
+export async function postDashboardAction(
+  origin: string,
+  path: "/dashboard/grant" | "/dashboard/admin" | "/dashboard/users" | "/dashboard/logout",
+  fields: Record<string, string>,
+): Promise<DashboardActionResult> {
+  const clean = origin.replace(/\/$/, "");
+  const body = new URLSearchParams(fields);
+  try {
+    const response = await fetch(`${clean}${path}`, {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Accept: "application/json",
+      },
+      body: body.toString(),
+    });
+    let json: unknown = null;
+    try {
+      json = await response.json();
+    } catch {
+      json = null;
+    }
+    if (!response.ok) {
+      const errorText =
+        typeof json === "object" &&
+        json !== null &&
+        typeof (json as Record<string, unknown>).error === "string"
+          ? ((json as Record<string, unknown>).error as string)
+          : `Request failed with HTTP ${response.status}.`;
+      return { ok: false, error: errorText };
+    }
+    const parsed = parseSessionPayload(json);
+    if (!parsed) {
+      return { ok: false, error: "Server returned an unreadable dashboard response." };
+    }
+    return { ok: true, session: parsed };
+  } catch {
+    return { ok: false, error: "Could not reach the Wormhole API server." };
+  }
+}
