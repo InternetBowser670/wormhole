@@ -27,8 +27,8 @@ export const releases: readonly Release[] = [
     notes: [
       {
         id: "embedder-free-tier-demo",
-        title: "Account-gated Free-Tier Browser Demo",
-        body: "Signed-in embedders can launch /demo (linked from /dashboard and /#demo) to browse via Google Search or URLs across up to 3 tabs with an omnibox search/address bar and the same server-side HTML/CSS rewriter, bounded by strict free-tier caps (5 MiB/24h, 60 requests/24h, 15 requests/minute, 512 KiB max response, 2 concurrent fetches, 10-minute session TTL, GET/HEAD only, audio/video/binary blocked, SSRF guard active). Anonymous visitors stay on the fixture-only demo.",
+        title: "Account-gated Free-Tier Browser Demo (with admin exemption)",
+        body: "Signed-in embedders can launch /demo (linked from /dashboard and /#demo) to browse via DuckDuckGo HTML (default), Google Search, or URLs across up to 3 tabs with an omnibox search/address bar and the same server-side HTML/CSS rewriter, bounded by strict free-tier caps (5 MiB/24h, 60 requests/24h, 15 requests/minute, 512 KiB max response, 2 concurrent fetches, 10-minute session TTL, GET/HEAD only, audio/video/binary blocked, SSRF guard active). Saved admin accounts are exempt from all usage limits (unlimited bytes, requests, rate, response size, concurrency, tabs, methods, and content types, with SSRF guard still active). Signed-out visitors immediately see the original built-in fixture demo directly on /demo as well as /#demo.",
       },
       {
         id: "https-chunked-upstream",

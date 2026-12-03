@@ -39,6 +39,7 @@ export type SignedInDemoStatus = {
   ok: true;
   signedIn: true;
   googleConfigured: boolean;
+  unlimited: boolean;
   csrf: string;
   embedder: EmbedderAccount;
   limits: DemoLimits;
@@ -67,6 +68,41 @@ export const DEFAULT_DEMO_LIMITS: DemoLimits = {
   methods: ["GET", "HEAD"],
   mediaBlocked: true,
 };
+
+export type SearchEngine = "ddg" | "google";
+
+export const SEARCH_ENGINES: Record<
+  SearchEngine,
+  { id: SearchEngine; label: string; shortLabel: string; buildUrl: (query: string) => string }
+> = {
+  ddg: {
+    id: "ddg",
+    label: "DuckDuckGo",
+    shortLabel: "DDG",
+    buildUrl: (query: string) =>
+      `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
+  },
+  google: {
+    id: "google",
+    label: "Google",
+    shortLabel: "Google",
+    buildUrl: (query: string) =>
+      `https://www.google.com/search?q=${encodeURIComponent(query)}`,
+  },
+};
+
+export function buildSearchResolution(
+  query: string,
+  engine: SearchEngine = "ddg",
+): { kind: "search"; query: string; url: string; label: string } {
+  const meta = SEARCH_ENGINES[engine];
+  return {
+    kind: "search",
+    query,
+    url: meta.buildUrl(query),
+    label: `${query} — ${meta.label}`,
+  };
+}
 
 export type OmniboxResolution =
   | { kind: "url"; url: string; label: string }
@@ -108,7 +144,10 @@ function looksLikeHostPath(input: string): boolean {
   return TLD_RE.test(tld);
 }
 
-export function resolveOmniboxInput(raw: string): OmniboxResolution | null {
+export function resolveOmniboxInput(
+  raw: string,
+  engine: SearchEngine = "ddg",
+): OmniboxResolution | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
@@ -130,12 +169,7 @@ export function resolveOmniboxInput(raw: string): OmniboxResolution | null {
         return null;
       }
     }
-    return {
-      kind: "search",
-      query: trimmed,
-      url: `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`,
-      label: `${trimmed} — Google`,
-    };
+    return buildSearchResolution(trimmed, engine);
   }
 
   if (looksLikeHostPath(trimmed)) {
@@ -149,16 +183,11 @@ export function resolveOmniboxInput(raw: string): OmniboxResolution | null {
         };
       }
     } catch {
-      // Fall through to Google search if URL construction fails.
+      // Fall through to web search if URL construction fails.
     }
   }
 
-  return {
-    kind: "search",
-    query: trimmed,
-    url: `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`,
-    label: `${trimmed} — Google`,
-  };
+  return buildSearchResolution(trimmed, engine);
 }
 
 export function buildProxiedTabUrl(proxyBase: string, targetUrl: string): string {
@@ -312,6 +341,7 @@ function parseDemoStatus(raw: unknown): DemoStatusPayload | null {
       ok: true,
       signedIn: true,
       googleConfigured: r.googleConfigured !== false,
+      unlimited: r.unlimited === true || embedder.admin,
       csrf: r.csrf,
       embedder,
       limits,

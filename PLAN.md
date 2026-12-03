@@ -58,11 +58,11 @@ Concurrency: a fetch starts only when the pre-fetch check above allows it. Actua
 
 ### Free-Tier Browser Demo
 
-Signed-in embedders can launch an account-gated **Free-Tier Browser Demo** at `/demo` on the Next.js site (linked from `/dashboard` and `/#demo`; Google OAuth accepts `next=/demo`), while anonymous visitors remain strictly locked to the built-in `https://fixture.local/*` fixture on `--demo`.
+Signed-in embedders can launch an account-gated **Free-Tier Browser Demo** at `/demo` on the Next.js site (linked from `/dashboard` and `/#demo`; Google OAuth accepts `next=/demo`), while signed-out visitors immediately see the original built-in `https://fixture.local/*` fixture demo directly on `/demo` (as well as `/#demo`) and remain strictly locked to that fixture on `--demo`.
 
 - Backed by `GET /dashboard/demo/status` and `POST /dashboard/demo/session` (strict CORS + `wh_dashboard` cookie + CSRF on `POST`), minting a hashed 256-bit free-tier browse token stored in SQLite `free_demo_sessions` (revoked on logout), with rolling 24-hour quotas in SQLite `free_demo_quotas`.
-- Supports Google Search and URL navigation across up to 3 tabs with an omnibox search/address bar, using the same HTML/CSS rewriter (scripts unchanged) and full SSRF address guard on targets and redirects.
-- Strict server-enforced free-tier limits (with optional CLI overrides `--free-demo-bytes`, `--free-demo-requests`, `--free-demo-rpm`, `--free-demo-max-body`, `--free-demo-ttl`, `--free-demo-inflight`):
+- Supports DuckDuckGo HTML (default), Google Search, and URL navigation across up to 3 tabs with an omnibox search/address bar, using the same HTML/CSS rewriter (scripts unchanged) and full SSRF address guard on targets and redirects.
+- Strict server-enforced free-tier limits for non-admin embedders (with optional CLI overrides `--free-demo-bytes`, `--free-demo-requests`, `--free-demo-rpm`, `--free-demo-max-body`, `--free-demo-ttl`, `--free-demo-inflight`):
   - 5 MiB / 24h bytes and 60 requests / 24h.
   - 15 requests / minute (HTTP 429 + `Retry-After`).
   - 512 KiB max single response (HTTP 413).
@@ -70,6 +70,7 @@ Signed-in embedders can launch an account-gated **Free-Tier Browser Demo** at `/
   - 10-minute session TTL.
   - `GET`/`HEAD` only (HTTP 405).
   - Audio/video/binary content types blocked (HTTP 403).
+- Saved admin accounts (`admins` table) never have usage limits on either the browser demo or normal proxy sessions (exempt from byte, request, burst rate, response size, concurrency, tab, HTTP method, and media/binary caps, with an extended 12-hour demo session TTL; usage counters still record for visibility, and the SSRF address guard remains active).
 - v1 still does not bill and `POST /v1/topup` remains unmounted.
 
 ### Top-up
@@ -101,6 +102,7 @@ Google sign-in inside a proxied page is a later project of its own. It needs scr
 ## Later
 
 - Custom-domain serving in [Later: custom-domain serving](#later-custom-domain-serving), so embedders can serve the proxy under their own domain without running custom backend code.
+- Egress IP rotation in [Later: egress IP rotation](#later-egress-ip-rotation), so outbound upstream fetches can rotate across configured IPv4/IPv6 egress pools rather than sharing one datacenter IP.
 - The encrypted byte tunnel in [Encryption](#encryption). This is the v2 transport.
 - Script rewriting in the operator's page, so `fetch`, `location`, and imports stay inside the proxy and the proxied origin stays the operator's domain.
 - WebSockets, then the rest of a normal browser's network surface.
@@ -166,6 +168,16 @@ Server behavior when custom domains are enabled:
 - Custom domains serve only the iframe shell and proxy routes. `/dashboard/`, `/admin`, and Google OAuth callbacks stay strictly on Wormhole's primary origin.
 - Incoming `Cookie` and `Authorization` headers remain stripped before any upstream fetch, so embedder site credentials are never forwarded upstream even under a same-domain path rewrite.
 
+## Later: egress IP rotation
+
+Today every outbound upstream fetch leaves from the single IP address assigned to the Wormhole host. When many users share one cloud VPS IP, upstream sites frequently rate-limit or throttle that address.
+
+When egress IP rotation starts:
+
+- The C++ upstream dialer binds outbound sockets to a configured pool of source addresses (multiple IPv4 interfaces, a routed IPv6 subnet such as `/64`, or configured upstream egress peers) with per-session or per-request rotation and health/cooldown tracking.
+- Outbound source binding remains strictly inside the C++ transport layer so neither `<WormholeFrame>` nor the HTML/CSS rewriter changes, and the SSRF address guard still runs on every target and redirect hop before dialing.
+- This item is not the current deploy. v1 still dials from the host's default outbound address.
+
 ## Later: hosted ledger
 
 The ledger today is one SQLite file on the machine that runs the process. That file cannot be the ledger for more than one server.
@@ -178,6 +190,7 @@ This item is not the current deploy. v1 still ships one process and one local SQ
 
 1. End-user API and balance controls: `POST /v1/users`, `POST /v1/sessions`, and embedder balance editing.
 2. Custom-domain serving: declarative host path-rewrite bases with configurable neutral prefixes and encoded target segments, plus verified embedder subdomains (shared-IP edge or Caddy on-demand TLS).
-3. C++ x402 top-up (`POST /v1/topup`): quote, verify, credit, settle, replay refusal (v2 billing).
-4. Hosted ledger, so more than one process can share one database behind a load balancer. Until it starts, v1 stays one process and one local SQLite file.
-5. v2 encrypted tunnel, script rewriting, WebSockets, and in-proxy OAuth sign-in.
+3. Egress IP rotation: configurable IPv4/IPv6 outbound source-address pools and per-session/per-request rotation in the C++ dialer.
+4. C++ x402 top-up (`POST /v1/topup`): quote, verify, credit, settle, replay refusal (v2 billing).
+5. Hosted ledger, so more than one process can share one database behind a load balancer. Until it starts, v1 stays one process and one local SQLite file.
+6. v2 encrypted tunnel, script rewriting, WebSockets, and in-proxy OAuth sign-in.

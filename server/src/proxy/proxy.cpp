@@ -340,12 +340,14 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   std::string embedder;
   std::string user;
   bool free_demo = false;
+  bool is_admin = false;
   const auto now = std::chrono::system_clock::now();
   {
     std::lock_guard lock(db_mu_);
     const auto found = db_.lookup_session_with_budgets(token, now);
     if (found) {
-      if (!meter::may_start(found->budgets)) return page(403, "byte limit");
+      is_admin = found->embedder_admin;
+      if (!is_admin && !meter::may_start(found->budgets)) return page(403, "byte limit");
       embedder = found->session.embedder_id;
       user = found->session.user_id;
     } else {
@@ -353,11 +355,13 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
       if (!demo_found) return page(401, "session");
       free_demo = true;
       embedder = demo_found->embedder_id;
+      const auto emb = db_.get_embedder(embedder);
+      is_admin = emb.has_value() && emb->admin;
     }
   }
 
   const std::string method = request.method.empty() ? std::string("GET") : upper_copy(request.method);
-  if (free_demo && method != "GET" && method != "HEAD") {
+  if (free_demo && !is_admin && method != "GET" && method != "HEAD") {
     return page(405, "Free tier allows GET and HEAD requests only.");
   }
 
@@ -378,7 +382,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
 
   const FreeDemoLimits& limits = settings_.free_demo;
   const std::chrono::seconds window(limits.window_seconds);
-  if (free_demo) {
+  if (free_demo && !is_admin) {
     store::FreeDemoQuota quota;
     {
       std::lock_guard lock(db_mu_);
@@ -413,27 +417,29 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   } free_release;
 
   if (free_demo) {
-    std::lock_guard lock(free_mu_);
-    const auto steady_now = std::chrono::steady_clock::now();
-    auto& dq = free_rpm_[embedder];
-    const auto cutoff = steady_now - std::chrono::seconds(60);
-    while (!dq.empty() && dq.front() <= cutoff) {
-      dq.pop_front();
+    if (!is_admin) {
+      std::lock_guard lock(free_mu_);
+      const auto steady_now = std::chrono::steady_clock::now();
+      auto& dq = free_rpm_[embedder];
+      const auto cutoff = steady_now - std::chrono::seconds(60);
+      while (!dq.empty() && dq.front() <= cutoff) {
+        dq.pop_front();
+      }
+      if (static_cast<int>(dq.size()) >= limits.requests_per_minute) {
+        Response resp = page(429, "Free-tier rate limit reached. Wait a moment and try again.");
+        resp.headers.emplace_back("Retry-After", "60");
+        return resp;
+      }
+      int& cur_inflight = free_inflight_[embedder];
+      if (cur_inflight >= limits.inflight_cap) {
+        return page(503, "Free-tier concurrency limit reached.");
+      }
+      dq.push_back(steady_now);
+      ++cur_inflight;
+      free_release.service = this;
+      free_release.embedder = embedder;
     }
-    if (static_cast<int>(dq.size()) >= limits.requests_per_minute) {
-      Response resp = page(429, "Free-tier rate limit reached. Wait a moment and try again.");
-      resp.headers.emplace_back("Retry-After", "60");
-      return resp;
-    }
-    int& cur_inflight = free_inflight_[embedder];
-    if (cur_inflight >= limits.inflight_cap) {
-      return page(503, "Free-tier concurrency limit reached.");
-    }
-    dq.push_back(steady_now);
-    ++cur_inflight;
-    free_release.service = this;
-    free_release.embedder = embedder;
-  } else {
+  } else if (!is_admin) {
     if (!inflight_.try_acquire()) return page(503, "busy");
     release.inflight = &inflight_;
   }
@@ -468,7 +474,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
         default_port ? target_parts.host : target_parts.host + ":" + std::to_string(target_parts.port);
     call.path_and_query = target_parts.path.empty() ? "/" : target_parts.path;
     call.body = request.body;
-    call.max_body = free_demo ? limits.max_body : settings_.max_body;
+    call.max_body = is_admin ? -1 : (free_demo ? limits.max_body : settings_.max_body);
     if (operator_upstream) {
       call.connect_url = settings_.fixture_upstream;
     } else {
@@ -477,9 +483,11 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     const std::string_view accept = header_value_view(request.headers, "accept");
     const std::string_view language = header_value_view(request.headers, "accept-language");
     const std::string_view type = header_value_view(request.headers, "content-type");
+    const std::string_view user_agent = header_value_view(request.headers, "user-agent");
     if (!accept.empty()) call.headers.emplace_back("Accept", std::string(accept));
     if (!language.empty()) call.headers.emplace_back("Accept-Language", std::string(language));
     if (!type.empty()) call.headers.emplace_back("Content-Type", std::string(type));
+    if (!user_agent.empty()) call.headers.emplace_back("User-Agent", std::string(user_agent));
     if (!cookie.empty()) call.headers.emplace_back("Cookie", std::move(cookie));
     upstream = fetch(call);
     if (!upstream.error.empty()) return page(502, upstream.error);
@@ -537,7 +545,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   } else {
     const std::string_view content_type = header_value_view(upstream.headers, "content-type");
     const std::string type = media_type(content_type);
-    if (free_demo && is_blocked_free_demo_type(type)) {
+    if (free_demo && !is_admin && is_blocked_free_demo_type(type)) {
       record_usage(static_cast<std::int64_t>(request.body.size()), upstream.bytes_read);
       return page(403, "Free tier blocks audio, video, and binary downloads.");
     }

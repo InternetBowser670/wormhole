@@ -25,7 +25,11 @@ const targets = [
   { value: "other", label: "Any other URL", disabled: true },
 ];
 
-export function FixtureDemo() {
+export function FixtureDemo({
+  embeddedOnDemoPage = false,
+}: {
+  embeddedOnDemoPage?: boolean;
+} = {}) {
   const origin = BACKEND_ORIGIN.replace(/\/$/, "");
   const [target, setTarget] = useState(FIXTURE_TARGET);
   const [message, setMessage] = useState("");
@@ -76,11 +80,21 @@ export function FixtureDemo() {
       : "Ready";
 
   return (
-    <section className="section demo-section" id="demo" aria-labelledby="demo-title">
+    <section
+      className="section demo-section"
+      id={embeddedOnDemoPage ? "fixture-demo" : "demo"}
+      aria-labelledby={embeddedOnDemoPage ? "fixture-demo-title" : "demo-title"}
+    >
       <div className="demo-header">
         <div className="demo-copy">
-          <p className="eyebrow">Fixture preview</p>
-          <h2 id="demo-title">Demo</h2>
+          <p className="eyebrow">
+            {embeddedOnDemoPage
+              ? "No sign-in required · Original demo"
+              : "Fixture preview"}
+          </p>
+          <h2 id={embeddedOnDemoPage ? "fixture-demo-title" : "demo-title"}>
+            {embeddedOnDemoPage ? "Built-in fixture demo" : "Demo"}
+          </h2>
           <p className="lede" id="origin-note">
             Loads the built-in fixture through the live Wormhole proxy with
             rewritten links and styles.
@@ -215,15 +229,18 @@ export function FixtureDemo() {
         </div>
       </div>
 
-      <div className="demo-callout">
-        <p className="aside">
-          <strong>Have an embed account?</strong> Open the Free-Tier Browser
-          Demo (Google Search, multi-tab, address bar, strict free-tier limits).
-        </p>
-        <Link className="button compact" href="/demo">
-          Open /demo
-        </Link>
-      </div>
+      {embeddedOnDemoPage ? null : (
+        <div className="demo-callout">
+          <p className="aside">
+            <strong>Have an embed account?</strong> Open the Free-Tier Browser
+            Demo (DuckDuckGo &amp; Google search, multi-tab, address bar, strict
+            free-tier limits).
+          </p>
+          <Link className="button compact" href="/demo">
+            Open /demo
+          </Link>
+        </div>
+      )}
     </section>
   );
 }

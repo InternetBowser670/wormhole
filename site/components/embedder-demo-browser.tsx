@@ -2,21 +2,25 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { FixtureDemo } from "@/components/fixture-demo";
 import { GoogleSignIn } from "@/components/google-sign-in";
 import { RefreshIcon } from "@/components/icons";
 import { authErrorMessage } from "@/lib/dashboard";
 import {
   buildProxiedTabUrl,
+  buildSearchResolution,
   DEFAULT_DEMO_LIMITS,
   fetchDemoStatus,
   formatBytes,
   formatCountdown,
   mintDemoSession,
   resolveOmniboxInput,
+  SEARCH_ENGINES,
   type DemoLimits,
   type DemoSessionGrant,
   type DemoStatusPayload,
   type OmniboxResolution,
+  type SearchEngine,
 } from "@/lib/demo";
 
 type TabHistoryEntry =
@@ -237,6 +241,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
 
   const [omniboxInput, setOmniboxInput] = useState("");
   const [homeQuery, setHomeQuery] = useState("");
+  const [searchEngine, setSearchEngine] = useState<SearchEngine>("ddg");
   const [browserNotice, setBrowserNotice] = useState("");
   const [limitsOpen, setLimitsOpen] = useState(false);
   const [nowSec, setNowSec] = useState(0);
@@ -382,6 +387,9 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
 
   const limits = status?.limits ?? DEFAULT_DEMO_LIMITS;
   const maxTabs = Math.max(1, limits.maxTabs);
+  const isAdminUnlimited = Boolean(
+    status?.signedIn && (status.unlimited || status.embedder.admin),
+  );
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
   const activeEntry = currentTabEntry(activeTab);
@@ -396,9 +404,9 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
   const sessionExpired = Boolean(sessionGrant) && effectiveNowSec > 0 && sessionSecondsLeft <= 0;
 
   const usage = status?.signedIn ? status.usage : null;
-  const bytesExhausted = Boolean(usage && usage.bytesRemaining <= 0);
-  const requestsExhausted = Boolean(usage && usage.requestsRemaining <= 0);
-  const quotaExhausted = bytesExhausted || requestsExhausted;
+  const bytesExhausted = !isAdminUnlimited && Boolean(usage && usage.bytesRemaining <= 0);
+  const requestsExhausted = !isAdminUnlimited && Boolean(usage && usage.requestsRemaining <= 0);
+  const quotaExhausted = !isAdminUnlimited && (bytesExhausted || requestsExhausted);
 
   const resetSecondsLeft =
     usage && effectiveNowSec > 0
@@ -470,7 +478,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
   }
 
   function onNewTab() {
-    if (tabs.length >= maxTabs) return;
+    if (!isAdminUnlimited && tabs.length >= maxTabs) return;
     const newId = `tab-${nextTabSeqRef.current++}`;
     const fresh = createHomeTab(newId);
     setTabs((prev) => [...prev, fresh]);
@@ -666,7 +674,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
 
   function onSubmitOmnibox(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const resolved = resolveOmniboxInput(omniboxInput);
+    const resolved = resolveOmniboxInput(omniboxInput, searchEngine);
     if (!resolved) return;
     navigateTab(activeTab.id, resolved);
   }
@@ -675,17 +683,11 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
     event.preventDefault();
     const trimmed = homeQuery.trim();
     if (!trimmed) return;
-    const resolved: OmniboxResolution = {
-      kind: "search",
-      query: trimmed,
-      url: `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`,
-      label: `${trimmed} — Google`,
-    };
-    navigateTab(activeTab.id, resolved);
+    navigateTab(activeTab.id, buildSearchResolution(trimmed, searchEngine));
   }
 
   function onLaunchStarter(starter: QuickStarter) {
-    const resolved = resolveOmniboxInput(starter.input);
+    const resolved = resolveOmniboxInput(starter.input, searchEngine);
     if (!resolved) return;
     navigateTab(activeTab.id, resolved);
   }
@@ -697,11 +699,12 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
     void refreshStatus();
   }
 
-  const omniboxPreview = resolveOmniboxInput(omniboxInput);
+  const activeEngine = SEARCH_ENGINES[searchEngine];
+  const omniboxPreview = resolveOmniboxInput(omniboxInput, searchEngine);
   const omniboxModeLabel = !omniboxPreview
     ? "Search / URL"
     : omniboxPreview.kind === "search"
-      ? "Google"
+      ? activeEngine.shortLabel
       : "URL";
 
   const bytesPercent =
@@ -713,12 +716,22 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
     <div className="container">
       <article className="stack">
         <header className="page-head">
-          <p className="eyebrow">Embed account demo</p>
-          <h1>Free-tier browser demo</h1>
+          <p className="eyebrow">
+            {isAdminUnlimited ? "Admin browser demo" : "Demo"}
+          </p>
+          <h1>
+            {isAdminUnlimited
+              ? "Browser demo (no usage limits)"
+              : status?.signedIn
+                ? "Free-tier browser demo"
+                : "Wormhole demo"}
+          </h1>
           <p className="lede">
-            An interactive multi-tab browser inside Wormhole for signed-in embed
-            accounts, with Google Search, a unified search &amp; address bar,
-            and live HTML/CSS rewriting.
+            {isAdminUnlimited
+              ? "Signed in as an admin. Browse with DuckDuckGo or Google search, unlimited tabs, a unified search & address bar, and live HTML/CSS rewriting with all usage limits waived."
+              : status?.signedIn
+                ? "An interactive multi-tab browser inside Wormhole for signed-in embed accounts, with DuckDuckGo & Google search, a unified search & address bar, and live HTML/CSS rewriting."
+                : "Try the original built-in fixture demo immediately below, or sign in with your Google embed account to unlock the multi-tab browser demo."}
           </p>
         </header>
 
@@ -787,72 +800,81 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
             </div>
           </section>
         ) : status && !status.signedIn ? (
-          <section
-            className="surface-card demo-gate-card"
-            aria-labelledby="demo-gate-heading"
-          >
-            <div className="card-head">
-              <div>
-                <p className="eyebrow">Account required</p>
-                <h2 id="demo-gate-heading">
-                  Free-Tier Browser Demo for Embed Accounts
-                </h2>
-              </div>
-              <span
-                className="status-chip"
-                data-tone={status.googleConfigured ? "on" : "warn"}
-              >
-                {status.googleConfigured ? "Free Tier" : "OAuth not configured"}
-              </span>
-            </div>
-            <p className="aside">
-              Sign in with your Google embedder account to unlock the live
-              multi-tab browser demo. Visitors without an account can still
-              preview the rewritten built-in fixture on the homepage.
-            </p>
+          <>
+            <FixtureDemo embeddedOnDemoPage />
 
-            <div className="demo-gate-columns">
-              <div className="demo-gate-box">
-                <h3>What is unlocked</h3>
-                <ul className="demo-feature-list">
-                  <li>Google Search start screen &amp; search-from-omnibox</li>
-                  <li>
-                    Up to {limits.maxTabs} concurrent browser tabs with kept tab
-                    state
-                  </li>
-                  <li>
-                    Unified search &amp; address bar with live URL / Google
-                    detection
-                  </li>
-                  <li>
-                    Same server-side HTML &amp; CSS rewriter used by embedded
-                    frames
-                  </li>
-                </ul>
-              </div>
-              <div className="demo-gate-box">
-                <h3>Strict free-tier limits</h3>
-                <FreeTierSpecsList limits={limits} />
-              </div>
-            </div>
+            <hr className="section-rule" />
 
-            <div className="actions">
-              <GoogleSignIn
-                origin={origin}
-                nextPath="/demo"
-                disabled={!status.googleConfigured}
-              />
-              <Link className="button" href="/#demo">
-                Open anonymous fixture preview
-              </Link>
-            </div>
-          </section>
+            <section
+              className="surface-card demo-gate-card"
+              aria-labelledby="demo-gate-heading"
+            >
+              <div className="card-head">
+                <div>
+                  <p className="eyebrow">Embed account required</p>
+                  <h2 id="demo-gate-heading">
+                    Sign in for the multi-tab browser demo
+                  </h2>
+                </div>
+                <span
+                  className="status-chip"
+                  data-tone={status.googleConfigured ? "on" : "warn"}
+                >
+                  {status.googleConfigured ? "Free Tier" : "OAuth not configured"}
+                </span>
+              </div>
+              <p className="aside">
+                Already have an embed account? Sign in with Google to unlock the
+                multi-tab browser demo with DuckDuckGo (default) &amp; Google
+                search, an omnibox search/address bar, and live HTML/CSS
+                rewriting under free-tier limits (admins have no usage limits).
+              </p>
+
+              <div className="demo-gate-columns">
+                <div className="demo-gate-box">
+                  <h3>What is unlocked</h3>
+                  <ul className="demo-feature-list">
+                    <li>
+                      DuckDuckGo HTML (default) &amp; Google search from the
+                      start screen or omnibox
+                    </li>
+                    <li>
+                      Up to {limits.maxTabs} concurrent browser tabs with kept tab
+                      state (unlimited for admins)
+                    </li>
+                    <li>
+                      Unified search &amp; address bar with live URL / search
+                      detection
+                    </li>
+                    <li>
+                      Same server-side HTML &amp; CSS rewriter used by embedded
+                      frames
+                    </li>
+                  </ul>
+                </div>
+                <div className="demo-gate-box">
+                  <h3>Strict free-tier limits</h3>
+                  <FreeTierSpecsList limits={limits} />
+                </div>
+              </div>
+
+              <div className="actions">
+                <GoogleSignIn
+                  origin={origin}
+                  nextPath="/demo"
+                  disabled={!status.googleConfigured}
+                />
+              </div>
+            </section>
+          </>
         ) : status && status.signedIn && usage ? (
           <section className="demo-workspace" aria-label="Free-tier browser workspace">
             <div className="demo-telemetry-card">
               <div className="demo-telemetry-row">
                 <div className="demo-telemetry-identity">
-                  <span className="demo-mark">Free Tier</span>
+                  <span className="demo-mark">
+                    {isAdminUnlimited ? "Admin · No limits" : "Free Tier"}
+                  </span>
                   <span className="demo-account-label">
                     {status.embedder.email || status.embedder.name || status.embedder.subject}
                   </span>
@@ -862,51 +884,78 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                 </div>
 
                 <div className="demo-telemetry-metrics">
-                  <div className="demo-quota-block">
-                    <div className="demo-quota-head">
-                      <span>Daily bytes</span>
-                      <span className="nums">
-                        {formatBytes(usage.bytesUsed)} / {formatBytes(limits.dailyBytes)}
-                      </span>
-                    </div>
-                    <div
-                      className="demo-progress-track"
-                      role="progressbar"
-                      aria-label="Daily free-tier bytes used"
-                      aria-valuemin={0}
-                      aria-valuemax={limits.dailyBytes}
-                      aria-valuenow={usage.bytesUsed}
-                      data-tone={
-                        bytesExhausted
-                          ? "bad"
-                          : bytesPercent >= 80
-                            ? "warn"
-                            : "ok"
-                      }
-                    >
-                      <span
-                        className="demo-progress-fill"
-                        style={{ width: `${bytesPercent}%` }}
-                      />
-                    </div>
-                  </div>
+                  {isAdminUnlimited ? (
+                    <>
+                      <div className="demo-stat-pill">
+                        <span className="demo-stat-label">Bytes used</span>
+                        <span className="demo-stat-value nums" data-tone="ok">
+                          {formatBytes(usage.bytesUsed)} · Unlimited
+                        </span>
+                      </div>
 
-                  <div className="demo-stat-pill">
-                    <span className="demo-stat-label">Requests</span>
-                    <span
-                      className="demo-stat-value nums"
-                      data-tone={requestsExhausted ? "bad" : undefined}
-                    >
-                      {usage.requestsUsed} / {limits.dailyRequests} req
-                    </span>
-                  </div>
+                      <div className="demo-stat-pill">
+                        <span className="demo-stat-label">Requests</span>
+                        <span className="demo-stat-value nums" data-tone="ok">
+                          {usage.requestsUsed} · Unlimited
+                        </span>
+                      </div>
 
-                  <div className="demo-stat-pill">
-                    <span className="demo-stat-label">Rate cap</span>
-                    <span className="demo-stat-value nums">
-                      {usage.requestsLastMinute} / {limits.requestsPerMinute}/min
-                    </span>
-                  </div>
+                      <div className="demo-stat-pill">
+                        <span className="demo-stat-label">Rate cap</span>
+                        <span className="demo-stat-value nums" data-tone="ok">
+                          None
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="demo-quota-block">
+                        <div className="demo-quota-head">
+                          <span>Daily bytes</span>
+                          <span className="nums">
+                            {formatBytes(usage.bytesUsed)} / {formatBytes(limits.dailyBytes)}
+                          </span>
+                        </div>
+                        <div
+                          className="demo-progress-track"
+                          role="progressbar"
+                          aria-label="Daily free-tier bytes used"
+                          aria-valuemin={0}
+                          aria-valuemax={limits.dailyBytes}
+                          aria-valuenow={usage.bytesUsed}
+                          data-tone={
+                            bytesExhausted
+                              ? "bad"
+                              : bytesPercent >= 80
+                                ? "warn"
+                                : "ok"
+                          }
+                        >
+                          <span
+                            className="demo-progress-fill"
+                            style={{ width: `${bytesPercent}%` }}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="demo-stat-pill">
+                        <span className="demo-stat-label">Requests</span>
+                        <span
+                          className="demo-stat-value nums"
+                          data-tone={requestsExhausted ? "bad" : undefined}
+                        >
+                          {usage.requestsUsed} / {limits.dailyRequests} req
+                        </span>
+                      </div>
+
+                      <div className="demo-stat-pill">
+                        <span className="demo-stat-label">Rate cap</span>
+                        <span className="demo-stat-value nums">
+                          {usage.requestsLastMinute} / {limits.requestsPerMinute}/min
+                        </span>
+                      </div>
+                    </>
+                  )}
 
                   <div className="demo-stat-pill">
                     <span className="demo-stat-label">Session</span>
@@ -942,7 +991,9 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                       {minting
                         ? "Starting…"
                         : sessionExpired
-                          ? "Renew 10-min session"
+                          ? isAdminUnlimited
+                            ? "Renew session"
+                            : "Renew 10-min session"
                           : "Start session"}
                     </button>
                   ) : null}
@@ -953,7 +1004,11 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                     aria-controls="free-tier-limits-panel"
                     onClick={() => setLimitsOpen((open) => !open)}
                   >
-                    {limitsOpen ? "Hide limits" : "Free-tier limits"}
+                    {limitsOpen
+                      ? "Hide limits"
+                      : isAdminUnlimited
+                        ? "Limits (exempt)"
+                        : "Free-tier limits"}
                   </button>
                 </div>
               </div>
@@ -963,11 +1018,23 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                   id="free-tier-limits-panel"
                   className="demo-limits-panel"
                 >
-                  <p className="aside">
-                    All limits below are enforced by the Wormhole backend for
-                    every free-tier browse session.
-                  </p>
-                  <FreeTierSpecsList limits={limits} />
+                  {isAdminUnlimited ? (
+                    <p className="aside">
+                      <strong>Admin exemption active:</strong> saved admin
+                      accounts have no usage limits (no byte, request, burst
+                      rate, response size, concurrency, tab, HTTP method, or
+                      media/binary caps). Usage counters continue recording for
+                      visibility, and the SSRF address guard stays active.
+                    </p>
+                  ) : (
+                    <>
+                      <p className="aside">
+                        All limits below are enforced by the Wormhole backend
+                        for every free-tier browse session.
+                      </p>
+                      <FreeTierSpecsList limits={limits} />
+                    </>
+                  )}
                 </div>
               ) : null}
             </div>
@@ -1091,11 +1158,11 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                     <button
                       type="button"
                       className="browser-new-tab-btn"
-                      disabled={tabs.length >= maxTabs}
+                      disabled={!isAdminUnlimited && tabs.length >= maxTabs}
                       onClick={onNewTab}
                       aria-label="New tab"
                       title={
-                        tabs.length >= maxTabs
+                        !isAdminUnlimited && tabs.length >= maxTabs
                           ? `${tabs.length}/${maxTabs} free-tier tabs open`
                           : "Open new tab"
                       }
@@ -1105,7 +1172,9 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                   </div>
 
                   <span className="browser-tab-cap nums">
-                    {tabs.length}/{maxTabs} {tabs.length >= maxTabs ? "free-tier tabs" : "tabs"}
+                    {isAdminUnlimited
+                      ? `${tabs.length} ${tabs.length === 1 ? "tab" : "tabs"} · Unlimited`
+                      : `${tabs.length}/${maxTabs} ${tabs.length >= maxTabs ? "free-tier tabs" : "tabs"}`}
                   </span>
                 </div>
 
@@ -1151,8 +1220,8 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                       className="browser-nav-btn"
                       disabled={activeEntry.kind === "home"}
                       onClick={onHome}
-                      aria-label="Home (Google Search start page)"
-                      title="Home (Google Search start page)"
+                      aria-label="Home (Search start page)"
+                      title="Home (Search start page)"
                     >
                       <HomeIcon />
                     </button>
@@ -1170,8 +1239,8 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                       className="omnibox-input"
                       value={omniboxInput}
                       onChange={(event) => setOmniboxInput(event.target.value)}
-                      placeholder="Search Google or type a URL (e.g. example.com)"
-                      aria-label="Search Google or enter URL"
+                      placeholder={`Search ${activeEngine.label} or type a URL (e.g. example.com)`}
+                      aria-label={`Search ${activeEngine.label} or enter URL`}
                       spellCheck={false}
                       autoCapitalize="none"
                       autoCorrect="off"
@@ -1184,6 +1253,29 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                       Go
                     </button>
                   </form>
+
+                  <div
+                    className="browser-engine-switch"
+                    role="group"
+                    aria-label="Search engine"
+                  >
+                    {(["ddg", "google"] as const).map((engineId) => {
+                      const item = SEARCH_ENGINES[engineId];
+                      const active = searchEngine === engineId;
+                      return (
+                        <button
+                          key={engineId}
+                          type="button"
+                          className={`browser-engine-btn${active ? " is-active" : ""}`}
+                          aria-pressed={active}
+                          onClick={() => setSearchEngine(engineId)}
+                          title={`Use ${item.label} for searches`}
+                        >
+                          {item.shortLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
                 <div className="browser-viewport">
@@ -1213,12 +1305,14 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                         ) : (
                           <div className="browser-start-screen">
                             <div className="browser-start-inner">
-                              <p className="demo-mark">Proxied Google Search</p>
+                              <p className="demo-mark">
+                                Proxied {activeEngine.label} Search
+                              </p>
                               <h2>Search or browse through Wormhole</h2>
                               <p className="aside">
-                                Every search and page opens inside Wormhole’s
-                                server-side HTML/CSS rewriter (scripts stay
-                                unchanged in v1) under free-tier caps.
+                                {isAdminUnlimited
+                                  ? "Every search and page opens inside Wormhole’s server-side HTML/CSS rewriter (scripts stay unchanged in v1) with no admin usage limits."
+                                  : "Every search and page opens inside Wormhole’s server-side HTML/CSS rewriter (scripts stay unchanged in v1) under free-tier caps."}
                               </p>
 
                               <form
@@ -1232,8 +1326,8 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                                   onChange={(event) =>
                                     setHomeQuery(event.target.value)
                                   }
-                                  placeholder="Search Google…"
-                                  aria-label="Search Google"
+                                  placeholder={`Search ${activeEngine.label}…`}
+                                  aria-label={`Search ${activeEngine.label}`}
                                 />
                                 <button
                                   type="submit"
@@ -1246,7 +1340,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                                   }
                                 >
                                   <SearchIcon />
-                                  <span>Search with Google</span>
+                                  <span>Search with {activeEngine.label}</span>
                                 </button>
                               </form>
 

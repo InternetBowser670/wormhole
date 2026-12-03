@@ -244,20 +244,25 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
               aria-labelledby="free-tier-demo-heading"
             >
               <div className="card-head">
-                <h2 id="free-tier-demo-heading">Free-Tier Browser Demo</h2>
+                <h2 id="free-tier-demo-heading">
+                  {session.embedder.admin
+                    ? "Browser Demo"
+                    : "Free-Tier Browser Demo"}
+                </h2>
                 <span className="status-chip" data-tone="on">
-                  Free Tier
+                  {session.embedder.admin ? "Admin · No limits" : "Free Tier"}
                 </span>
               </div>
               <p className="aside">
-                Try Wormhole’s metered multi-tab browser with Google Search, up
-                to 3 concurrent tabs, a unified search &amp; address bar, and
-                the same server-side HTML/CSS rewriting under strict free-tier
-                caps (5 MiB and 60 requests per 24h, 15 req/min, GET/HEAD only).
+                {session.embedder.admin
+                  ? "Browse with DuckDuckGo (default) or Google search, unlimited tabs, a unified search & address bar, and the same server-side HTML/CSS rewriting. Saved admin accounts have no usage limits."
+                  : "Try Wormhole’s metered multi-tab browser with DuckDuckGo (default) or Google search, up to 3 concurrent tabs, a unified search & address bar, and the same server-side HTML/CSS rewriting under strict free-tier caps (5 MiB and 60 requests per 24h, 15 req/min, GET/HEAD only)."}
               </p>
               <div className="actions">
                 <Link className="button primary" href="/demo">
-                  Open Free-Tier Browser
+                  {session.embedder.admin
+                    ? "Open Browser Demo"
+                    : "Open Free-Tier Browser"}
                 </Link>
               </div>
             </section>

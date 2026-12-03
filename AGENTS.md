@@ -28,9 +28,10 @@ Build remaining milestones in this order. Start a later step only when the earli
 
 1. End-user API and balance controls: `POST /v1/users`, `POST /v1/sessions`, and embedder balance editing.
 2. Custom-domain serving: declarative host path-rewrite bases with configurable neutral prefixes and encoded target segments, plus verified embedder subdomains (shared-IP edge or Caddy on-demand TLS).
-3. C++ x402 top-up (`POST /v1/topup`): quote, verify, credit, settle, replay refusal (v2 billing).
-4. Hosted ledger for more than one process behind a load balancer. Until it starts, keep one process and one local SQLite file.
-5. v2 encrypted tunnel, script rewriting, WebSockets, and in-proxy OAuth sign-in.
+3. Egress IP rotation: configurable IPv4/IPv6 outbound source-address pools and per-session/per-request rotation in the C++ dialer.
+4. C++ x402 top-up (`POST /v1/topup`): quote, verify, credit, settle, replay refusal (v2 billing).
+5. Hosted ledger for more than one process behind a load balancer. Until it starts, keep one process and one local SQLite file.
+6. v2 encrypted tunnel, script rewriting, WebSockets, and in-proxy OAuth sign-in.
 
 Keep the hot path in C++20: accept, budget check, upstream fetch, rewrite, byte count. React calls the server. It does not fetch upstream targets.
 
@@ -211,11 +212,12 @@ Do not reimplement the rewriter, the meter, or the signature check inside a test
 
 The demo is two pages. `web/demo` is static and mounts the frame with `web/embed`. `web/react` renders the same frame through `<WormholeFrame>`. Neither page fetches an arbitrary URL. The frame calls `backendOrigin` in `web/backend.js` and navigates to `/p/<token>/https://fixture.local/page` on that origin. `web/backend.js` defaults `backendOrigin` to the deployed Wormhole API origin, and the C++ server serves `/backend.js` dynamically with its `--public-origin`. Do not add a bundler, a dev server, or a Node service to serve the pages. The production machine does not run Node.
 
-The anonymous `--demo` token remains strictly locked to the built-in `https://fixture.local/*` fixture. For signed-in embedders, the Next.js site also hosts an account-gated **Embedder Free-Tier Browser Demo** at `/demo` (linked from `/dashboard` and `/#demo`; Google OAuth accepts `next=/demo`):
+The anonymous `--demo` token remains strictly locked to the built-in `https://fixture.local/*` fixture (shown directly on `/demo` for signed-out visitors as well as `/#demo`). For signed-in embedders, the Next.js site hosts an account-gated **Embedder Free-Tier Browser Demo** at `/demo` (linked from `/dashboard` and `/#demo`; Google OAuth accepts `next=/demo`):
 
 - Backed by `GET /dashboard/demo/status` and `POST /dashboard/demo/session` (strict CORS + `wh_dashboard` cookie + CSRF on `POST`), minting a hashed 256-bit free-tier browse token stored in SQLite `free_demo_sessions` (revoked on logout), with rolling 24-hour quotas in SQLite `free_demo_quotas`.
-- Supports Google Search and URLs across up to 3 tabs with an omnibox search/address bar, using the same HTML/CSS rewriter (scripts unchanged) and full SSRF address guard on targets and redirects.
-- Strict server-enforced free-tier limits (overridable via `--free-demo-bytes`, `--free-demo-requests`, `--free-demo-rpm`, `--free-demo-max-body`, `--free-demo-ttl`, `--free-demo-inflight`): 5 MiB / 24h bytes, 60 requests / 24h, 15 requests / minute (HTTP 429 + `Retry-After`), 512 KiB max single response (HTTP 413), 2 in-flight fetches per embedder (HTTP 503), 10-minute session TTL, `GET`/`HEAD` only (HTTP 405), and audio/video/binary content types blocked (HTTP 403).
+- Supports DuckDuckGo HTML (default), Google Search, and URLs across up to 3 tabs with an omnibox search/address bar, using the same HTML/CSS rewriter (scripts unchanged) and full SSRF address guard on targets and redirects.
+- Strict server-enforced free-tier limits for non-admin embedders (overridable via `--free-demo-bytes`, `--free-demo-requests`, `--free-demo-rpm`, `--free-demo-max-body`, `--free-demo-ttl`, `--free-demo-inflight`): 5 MiB / 24h bytes, 60 requests / 24h, 15 requests / minute (HTTP 429 + `Retry-After`), 512 KiB max single response (HTTP 413), 2 in-flight fetches per embedder (HTTP 503), 10-minute session TTL, `GET`/`HEAD` only (HTTP 405), and audio/video/binary content types blocked (HTTP 403).
+- Saved admin accounts (`admins` table) have no usage limits on either the browser demo or normal proxy sessions (exempt from byte, request, burst rate, response size, concurrency, tab, HTTP method, and media/binary caps, with an extended 12-hour demo session TTL; usage counters still record and the SSRF address guard remains active).
 - v1 still does not bill and `POST /v1/topup` remains unmounted.
 
 Deployment is one Linux machine, one C++ process, one SQLite file, and systemd, as [PLAN.md](PLAN.md) records. The demo's server config is a fixture allowlist, one in-flight fetch, a 256 KiB body cap, and a 1 MiB balance, with no top-up. Do not add a second service for the demo. A hosted database for more than one process is the later hosted-ledger item. Do not add it in the current deploy.
@@ -225,6 +227,7 @@ Deployment is one Linux machine, one C++ process, one SQLite file, and systemd, 
 v1 leaves these extension points in place. Later work adds implementations behind them and keeps `<WormholeFrame sessionUrl>` stable.
 
 - Custom-domain serving. Allow embedders to serve the iframe shell and proxied resources on their own domain without running custom backend code: either a declarative path-rewrite prefix on their existing host (`embedder.com/<prefix>/...` via Vercel, Netlify, Cloudflare, Caddy, or Nginx rewrites—keeping all visitor traffic on `embedder.com`'s own host IP with no Wormhole DNS/CNAME/IP exposure, paired with a configurable neutral prefix, encoded target-URL path segments, and a dashboard warning about same-origin exposure and host proxy limits) or a verified custom subdomain pointed at Wormhole via DNS CNAME (fronted by a shared-IP CDN/edge such as Cloudflare for SaaS for hosted deploys, or Caddy on-demand TLS gated by an internal ledger check for self-hosted deploys, preserving origin isolation and v2 WebSocket/tunnel support). Pass the embedder's resolved public base (origin plus optional path prefix) into the rewriter, redirect handler, iframe shell, and `session.iframeUrl`, reject mismatched request hosts against the session's embedder, and keep `/dashboard/`, `/admin`, and OAuth callbacks strictly on Wormhole's primary origin.
+- Egress IP rotation. Bind outbound upstream sockets in the C++ transport layer to a configured pool of IPv4 addresses, a routed IPv6 subnet, or egress peers with per-session or per-request rotation and cooldown tracking, keeping `<WormholeFrame sessionUrl>` and the SSRF address guard unchanged.
 - Hosted ledger. v1's ledger is one local SQLite file on the machine that runs the process. Before more than one process runs behind a load balancer, move embedders, the admin list, end users, balances, sessions, and cookies to one hosted database. A byte decrement stays one transaction. Do not point a second process at a private SQLite file.
 - Transport. v1's implementation is one HTTP fetch per resource. WebSockets and longer-lived streams are new implementations of that interface.
 - Rewrite. v1 implements document and CSS rewriting. Script instrumentation is a new implementation. It is the milestone that makes `fetch`, `location`, and imports stay inside the proxy.

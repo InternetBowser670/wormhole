@@ -123,6 +123,14 @@ class FixtureHandler(BaseHTTPRequestHandler):
             return
         self.send_fixed(200, "text/plain; charset=utf-8", b"default-ok")
 
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length) if length > 0 else b""
+        with self.lock:
+            FixtureHandler.paths.append("POST " + path)
+        self.send_fixed(200, "text/plain; charset=utf-8", b"post-ok:" + body)
+
     def log_message(self, fmt, *args):
         return
 
@@ -627,6 +635,98 @@ def test_rate_size_and_quota_caps(binary, token_port, fixture_port, lines):
             stop_process(proc)
 
 
+def test_admin_no_limits(binary, token_port, fixture_port, lines):
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = str(Path(tmp) / "wormhole.sqlite")
+        # Pre-seed ada@embedder.test as a saved admin in the SQLite admins table
+        # AND configure ultra-tiny free-demo caps + a 0-balance normal session for sub-admin.
+        args = base_args(
+            db_path,
+            token_port,
+            [
+                "--allow",
+                "http://fixture.test",
+                "--fixture-upstream",
+                "http://127.0.0.1:%d" % fixture_port,
+                "--session",
+                "admintok,admin-user,sub-admin,0,0",
+                "--free-demo-bytes",
+                "50",
+                "--free-demo-requests",
+                "1",
+                "--free-demo-rpm",
+                "1",
+                "--free-demo-max-body",
+                "64",
+                "--free-demo-inflight",
+                "1",
+                "--free-demo-ttl",
+                "120",
+            ],
+        )
+        proc, host, port = start_server(binary, args)
+        try:
+            # Mark sub-admin / ada@embedder.test in the SQLite admins table before OAuth sign-in.
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute("INSERT OR IGNORE INTO admins (entry) VALUES (?)", ("ada@embedder.test",))
+                conn.commit()
+            finally:
+                conn.close()
+
+            origin = "http://%s:%d" % (host, port)
+            dash_cookie = sign_in_via_oauth(host, port, code="admin")
+
+            st_status, _, st_body = http_exchange(
+                host, port, "GET", "/dashboard/demo/status", headers={"Cookie": "wh_dashboard=" + dash_cookie}
+            )
+            st_json = json.loads(st_body.decode("utf-8"))
+            expect(st_status == 200 and st_json.get("unlimited") is True and st_json["embedder"]["admin"] is True,
+                   "admin status should advertise unlimited=True: %r" % st_json)
+
+            _csrf, minted = mint_free_demo_session(host, port, dash_cookie, origin)
+            expect(minted.get("unlimited") is True, "admin minted response missing unlimited=True: %r" % minted)
+            expect(minted["session"]["ttlSeconds"] >= 43200, "admin session TTL should be extended: %r" % minted["session"])
+            token = minted["session"]["token"]
+
+            # Admin exceeds max-body (400 > 64), daily-bytes (400 > 50), daily-requests (> 1), and RPM (> 1).
+            big1, _, big1_body = http_exchange(host, port, "GET", "/p/%s/http://fixture.test/oversized" % token)
+            expect(big1 == 200 and len(big1_body) == 400, "admin oversized 1 failed: %s len=%d" % (big1, len(big1_body)))
+            big2, _, big2_body = http_exchange(host, port, "GET", "/p/%s/http://fixture.test/oversized" % token)
+            expect(big2 == 200 and len(big2_body) == 400, "admin oversized 2 failed: %s len=%d" % (big2, len(big2_body)))
+            big3, _, _ = http_exchange(host, port, "GET", "/p/%s/http://fixture.test/small" % token)
+            expect(big3 == 200, "admin 3rd request blocked: %s" % big3)
+
+            # Admin is NOT restricted to GET/HEAD or non-media types.
+            post_st, _, post_body = http_exchange(host, port, "POST", "/p/%s/http://fixture.test/small" % token, body=b"hello")
+            expect(post_st == 200 and post_body == b"post-ok:hello", "admin POST blocked: %s %r" % (post_st, post_body))
+            vid_st, _, vid_body = http_exchange(host, port, "GET", "/p/%s/http://fixture.test/video.mp4" % token)
+            expect(vid_st == 200 and vid_body == b"fake-video-bytes", "admin video blocked: %s" % vid_st)
+            bin_st, _, bin_body = http_exchange(host, port, "GET", "/p/%s/http://fixture.test/archive.bin" % token)
+            expect(bin_st == 200 and bin_body == b"fake-binary-bytes", "admin binary blocked: %s" % bin_st)
+
+            # SSRF guard still blocks private addresses even for admins.
+            ssrf_st, _, ssrf_body = http_exchange(
+                host, port, "GET", "/p/%s/http://127.0.0.1:%d/secret" % (token, fixture_port)
+            )
+            expect(ssrf_st == 403 and b"address refused" in ssrf_body, "admin SSRF should still be refused: %s" % ssrf_st)
+
+            # Usage counters still record for visibility without blocking.
+            _, _, st2_body = http_exchange(
+                host, port, "GET", "/dashboard/demo/status", headers={"Cookie": "wh_dashboard=" + dash_cookie}
+            )
+            st2_json = json.loads(st2_body.decode("utf-8"))
+            expect(st2_json["usage"]["requestsUsed"] >= 6 and st2_json["usage"]["bytesUsed"] >= 800,
+                   "admin usage counters should still record: %r" % st2_json)
+
+            # Normal proxy session owned by a saved admin with 0 balance / 0 user remaining is also never blocked.
+            norm_st, _, norm_body = http_exchange(host, port, "GET", "/p/admintok/http://fixture.test/small")
+            expect(norm_st == 200 and norm_body == b"ok-small", "admin normal 0-balance session blocked: %s %r" % (norm_st, norm_body))
+            lines.append("admin_no_limits=ok")
+        finally:
+            stop_process(proc)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("wormhole")
@@ -658,6 +758,7 @@ def main():
         test_oauth_builtin_and_logout(binary, token_port, lines)
         test_proxy_policies_and_rewriting(binary, token_port, FixtureHandler.port, lines)
         test_rate_size_and_quota_caps(binary, token_port, FixtureHandler.port, lines)
+        test_admin_no_limits(binary, token_port, FixtureHandler.port, lines)
     finally:
         fixture_server.shutdown()
         fixture_server.server_close()

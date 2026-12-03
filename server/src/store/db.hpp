@@ -54,6 +54,7 @@ class Db {
   struct SessionWithBudgets {
     Session session;
     Budgets budgets;
+    bool embedder_admin = false;
   };
 
   // Single-query lookup of a live session joined with its user and embedder budgets.
