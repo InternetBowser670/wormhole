@@ -55,6 +55,8 @@ web/embed/              <WormholeFrame> (TypeScript component and package metada
 web/frame/              Document loaded inside the iframe (fixture demo and live URL-bar browse shell).
 web/dashboard/          Google sign-in, synced identity, admin account directory.
 site/app/dashboard/     Live embedder and admin dashboard on the main Next.js site.
+site/app/docs/          Markdown + Shiki documentation system (/docs, /llms.txt, /llms-full.txt).
+site/content/docs/      Source Markdown docs, code examples, and AI agent prompts.
 site/app/admin/         Restricted live admin dashboard on the main Next.js site.
 site/app/demo/          Account-gated Free-Tier Browser Demo on the main Next.js site.
 site/app/status/        Live API reachability and version status page on the Next.js site.

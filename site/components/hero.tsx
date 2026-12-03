@@ -19,8 +19,11 @@ export function Hero() {
           <Link className="button primary" href="#demo">
             Open the demo
           </Link>
+          <Link className="button" href="/docs">
+            Read the docs
+          </Link>
           <Link className="button" href="/changelog">
-            Read the changelog
+            Changelog
           </Link>
         </div>
       </div>

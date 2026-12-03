@@ -1,0 +1,409 @@
+"use client";
+
+import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { DocsContent } from "@/components/docs/docs-content";
+import type { DocNavSection, DocPage, DocSearchEntry } from "@/lib/docs";
+
+type DocsShellProps = {
+  page: DocPage;
+  nav: readonly DocNavSection[];
+  searchIndex: DocSearchEntry[];
+};
+
+export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
+  const router = useRouter();
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [activeHeading, setActiveHeading] = useState<string>(page.headings[0]?.id ?? "");
+  const [copiedPage, setCopiedPage] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  // Sync active heading with scroll position
+  useEffect(() => {
+    const ids = page.headings.map((h) => h.id);
+    if (ids.length === 0) return;
+
+    const elements = ids
+      .map((id) => document.getElementById(id))
+      .filter((el): el is HTMLElement => el !== null);
+    if (elements.length === 0) return;
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const visible = entries
+          .filter((entry) => entry.isIntersecting)
+          .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+        if (visible[0]?.target.id) {
+          setActiveHeading(visible[0].target.id);
+        }
+      },
+      {
+        rootMargin: "-88px 0px -68% 0px",
+        threshold: 0,
+      },
+    );
+
+    elements.forEach((el) => observer.observe(el));
+    return () => observer.disconnect();
+  }, [page.headings]);
+
+  // Global Cmd/Ctrl+K or "/" shortcut for docs search
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      const inField =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setSearchOpen((prev) => !prev);
+        return;
+      }
+
+      if (!inField && event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        event.preventDefault();
+        setSearchOpen(true);
+        return;
+      }
+
+      if (event.key === "Escape") {
+        setSearchOpen(false);
+        setMobileNavOpen(false);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Focus search input when modal opens
+  useEffect(() => {
+    if (!searchOpen) return;
+    const frame = window.requestAnimationFrame(() => {
+      searchInputRef.current?.focus();
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [searchOpen]);
+
+  const searchResults = useMemo(() => {
+    const trimmed = query.trim().toLowerCase();
+    if (!trimmed) {
+      return searchIndex.map((entry) => ({
+        entry,
+        matchedHeadings: entry.headings.slice(0, 3),
+        score: 0,
+      }));
+    }
+
+    const terms = trimmed.split(/\s+/).filter(Boolean);
+    const scored: Array<{ entry: DocSearchEntry; matchedHeadings: string[]; score: number }> = [];
+
+    for (const entry of searchIndex) {
+      const titleLower = entry.title.toLowerCase();
+      const descLower = entry.description.toLowerCase();
+      const bodyLower = entry.body.toLowerCase();
+      const headingsLower = entry.headings.map((h) => h.toLowerCase());
+
+      let score = 0;
+      let allMatched = true;
+      for (const term of terms) {
+        let termScore = 0;
+        if (titleLower.includes(term)) termScore += 10;
+        if (descLower.includes(term)) termScore += 5;
+        if (headingsLower.some((h) => h.includes(term))) termScore += 6;
+        if (bodyLower.includes(term)) termScore += 2;
+        if (termScore === 0) {
+          allMatched = false;
+          break;
+        }
+        score += termScore;
+      }
+
+      if (!allMatched) continue;
+      const matchedHeadings = entry.headings.filter((h) =>
+        terms.some((term) => h.toLowerCase().includes(term)),
+      );
+      scored.push({
+        entry,
+        matchedHeadings: matchedHeadings.length > 0 ? matchedHeadings.slice(0, 3) : entry.headings.slice(0, 2),
+        score,
+      });
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    return scored;
+  }, [query, searchIndex]);
+
+  const safeSelectedIndex =
+    searchResults.length === 0 ? 0 : Math.min(selectedIndex, searchResults.length - 1);
+
+  const openSearch = () => {
+    setQuery("");
+    setSelectedIndex(0);
+    setSearchOpen(true);
+  };
+
+  const navigateToResult = (href: string) => {
+    setSearchOpen(false);
+    setMobileNavOpen(false);
+    router.push(href);
+  };
+
+  const handleCopyMarkdown = async () => {
+    try {
+      await navigator.clipboard.writeText(`# ${page.title}\n\n${page.rawMarkdown}\n`);
+      setCopiedPage(true);
+      window.setTimeout(() => setCopiedPage(false), 1800);
+    } catch {
+      setCopiedPage(false);
+    }
+  };
+
+  return (
+    <div className="docs-root">
+      {/* Mobile controls bar */}
+      <div className="docs-mobile-bar">
+        <button
+          type="button"
+          className="docs-mobile-btn"
+          aria-expanded={mobileNavOpen}
+          onClick={() => setMobileNavOpen((prev) => !prev)}
+        >
+          <span>{mobileNavOpen ? "Close menu" : "Docs menu"}</span>
+        </button>
+        <span className="docs-mobile-crumb">{page.section}</span>
+        <button type="button" className="docs-mobile-btn" onClick={openSearch}>
+          Search
+        </button>
+      </div>
+
+      <div className="docs-grid">
+        {/* Left sidebar */}
+        <aside
+          className={`docs-sidebar${mobileNavOpen ? " is-open" : ""}`}
+          aria-label="Documentation navigation"
+        >
+          <div className="docs-sidebar-inner">
+            <button type="button" className="docs-search-trigger" onClick={openSearch}>
+              <span className="docs-search-label">Search docs…</span>
+              <kbd className="docs-kbd">Ctrl K</kbd>
+            </button>
+
+            <nav className="docs-nav">
+              {nav.map((section) => (
+                <div key={section.id} className="docs-nav-group">
+                  <p className="docs-nav-heading">{section.title}</p>
+                  <ul className="docs-nav-list">
+                    {section.items.map((item) => {
+                      const active = item.slug === page.slug;
+                      return (
+                        <li key={item.slug}>
+                          <Link
+                            href={item.href}
+                            className={`docs-nav-link${active ? " is-active" : ""}`}
+                            aria-current={active ? "page" : undefined}
+                            onClick={() => setMobileNavOpen(false)}
+                          >
+                            <span>{item.shortTitle || item.title}</span>
+                            {item.badge ? (
+                              <span className="docs-nav-badge">{item.badge}</span>
+                            ) : null}
+                          </Link>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              ))}
+            </nav>
+
+            <div className="docs-sidebar-foot">
+              <p className="docs-nav-heading">Machine-readable</p>
+              <div className="docs-llms-links">
+                <a href="/llms.txt" className="docs-llms-link">
+                  /llms.txt
+                </a>
+                <a href="/llms-full.txt" className="docs-llms-link">
+                  /llms-full.txt
+                </a>
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        {/* Main article */}
+        <article className="docs-article">
+          <header className="docs-article-head">
+            <div className="docs-article-topline">
+              <p className="docs-breadcrumb">
+                <Link href="/docs">Docs</Link>
+                <span aria-hidden="true">/</span>
+                <span>{page.eyebrow}</span>
+              </p>
+              <button
+                type="button"
+                className="doc-copy-btn"
+                onClick={handleCopyMarkdown}
+                data-copied={copiedPage ? "true" : undefined}
+              >
+                {copiedPage ? "Copied Markdown" : "Copy Markdown"}
+              </button>
+            </div>
+
+            <div className="docs-title-row">
+              <h1>{page.title}</h1>
+              {page.badge ? <span className="docs-title-badge">{page.badge}</span> : null}
+            </div>
+            {page.description ? <p className="docs-lede">{page.description}</p> : null}
+          </header>
+
+          <hr className="docs-rule" />
+
+          <DocsContent html={page.html} />
+
+          <nav className="docs-pager" aria-label="Adjacent documentation pages">
+            {page.prev ? (
+              <Link href={page.prev.href} className="docs-pager-card">
+                <span className="docs-pager-dir">← Previous</span>
+                <strong className="docs-pager-title">{page.prev.title}</strong>
+              </Link>
+            ) : (
+              <span />
+            )}
+            {page.next ? (
+              <Link href={page.next.href} className="docs-pager-card docs-pager-next">
+                <span className="docs-pager-dir">Next →</span>
+                <strong className="docs-pager-title">{page.next.title}</strong>
+              </Link>
+            ) : null}
+          </nav>
+        </article>
+
+        {/* Right Table of Contents */}
+        <aside className="docs-toc" aria-label="On this page">
+          <div className="docs-toc-inner">
+            <p className="docs-toc-title">On this page</p>
+            {page.headings.length > 0 ? (
+              <ul className="docs-toc-list">
+                {page.headings.map((heading) => (
+                  <li
+                    key={heading.id}
+                    className={heading.level === 3 ? "docs-toc-item-sub" : undefined}
+                  >
+                    <a
+                      href={`#${heading.id}`}
+                      className={`docs-toc-link${activeHeading === heading.id ? " is-active" : ""}`}
+                    >
+                      {heading.text}
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="docs-toc-empty">Top of page</p>
+            )}
+
+            <div className="docs-toc-cta">
+              <p className="docs-toc-cta-title">Using a coding agent?</p>
+              <p className="docs-toc-cta-copy">
+                Paste a spec-accurate prompt or hand your agent <code>/llms-full.txt</code>.
+              </p>
+              <Link href="/docs/agent-prompts" className="docs-toc-cta-link">
+                Open Agent Prompts →
+              </Link>
+            </div>
+          </div>
+        </aside>
+      </div>
+
+      {/* Search modal */}
+      {searchOpen ? (
+        <div
+          className="docs-search-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Search documentation"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setSearchOpen(false);
+          }}
+        >
+          <div className="docs-search-modal">
+            <div className="docs-search-input-row">
+              <input
+                ref={searchInputRef}
+                type="search"
+                className="docs-search-input"
+                placeholder="Search setup guides, API endpoints, code examples, prompts…"
+                value={query}
+                onChange={(event) => {
+                  setQuery(event.target.value);
+                  setSelectedIndex(0);
+                }}
+                onKeyDown={(event) => {
+                  if (event.key === "ArrowDown" && searchResults.length > 0) {
+                    event.preventDefault();
+                    setSelectedIndex((prev) => (prev + 1) % searchResults.length);
+                  } else if (event.key === "ArrowUp" && searchResults.length > 0) {
+                    event.preventDefault();
+                    setSelectedIndex((prev) => (prev - 1 + searchResults.length) % searchResults.length);
+                  } else if (event.key === "Enter" && searchResults[safeSelectedIndex]) {
+                    event.preventDefault();
+                    navigateToResult(searchResults[safeSelectedIndex].entry.href);
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="docs-search-close"
+                onClick={() => setSearchOpen(false)}
+              >
+                Esc
+              </button>
+            </div>
+
+            <div className="docs-search-results" role="listbox">
+              {searchResults.length === 0 ? (
+                <p className="docs-search-empty">No matching documentation pages for “{query}”.</p>
+              ) : (
+                searchResults.map(({ entry, matchedHeadings }, idx) => (
+                  <button
+                    key={entry.slug}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === safeSelectedIndex}
+                    className={`docs-search-item${idx === safeSelectedIndex ? " is-selected" : ""}`}
+                    onMouseEnter={() => setSelectedIndex(idx)}
+                    onClick={() => navigateToResult(entry.href)}
+                  >
+                    <span className="docs-search-item-section">{entry.section}</span>
+                    <strong className="docs-search-item-title">{entry.title}</strong>
+                    {entry.description ? (
+                      <span className="docs-search-item-desc">{entry.description}</span>
+                    ) : null}
+                    {matchedHeadings.length > 0 ? (
+                      <span className="docs-search-item-chips">
+                        {matchedHeadings.map((h) => (
+                          <span key={h} className="docs-search-chip">
+                            # {h}
+                          </span>
+                        ))}
+                      </span>
+                    ) : null}
+                  </button>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}

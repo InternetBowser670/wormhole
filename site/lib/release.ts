@@ -1,4 +1,4 @@
-export const VERSION = "0.4.0";
+export const VERSION = "0.4.1";
 
 export const EMBED_SNIPPET =
   '<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />';
@@ -18,6 +18,20 @@ export type Release = {
 };
 
 export const releases: readonly Release[] = [
+  {
+    version: "0.4.1",
+    date: "2026-12-03",
+    displayDate: "3 December 2026",
+    summary:
+      "Added a full Markdown + Shiki documentation system at /docs with an early-adopter setup guide, multi-framework code examples, copyable AI agent prompts, instant search, and /llms.txt + /llms-full.txt endpoints.",
+    notes: [
+      {
+        id: "full-docs-system-and-agent-prompts",
+        title: "Full documentation system, code examples, and AI agent prompts",
+        body: "Added a Markdown + Shiki documentation system at /docs with an early-adopter setup guide, multi-framework code examples (Next.js, Express, Python FastAPI, Go, Vanilla JS, cURL), one-click-copyable AI agent prompts, instant Cmd/Ctrl+K search, API & self-hosting references, and machine-readable /llms.txt and /llms-full.txt endpoints.",
+      },
+    ],
+  },
   {
     version: "0.4.0",
     date: "2026-12-03",
