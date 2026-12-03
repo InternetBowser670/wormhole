@@ -14,6 +14,35 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "1.0.0",
+    date: "2026-12-03",
+    displayDate: "3 December 2026",
+    summary:
+      "Wormhole v1.0.0 release: isolated --demo fixture caps from /v1/sessions, pinned guard-validated IPs to block DNS rebinding, made cookie jar persistence atomic, pruned expired SQLite rows, and aligned docs and CI.",
+    notes: [
+      {
+        id: "v1-demo-cap-isolation",
+        title: "Scoped --demo limits away from /v1/sessions",
+        body: "Restricted the --demo 256 KiB response cap and 1 in-flight limit strictly to the anonymous demo fixture token while giving minted /v1/sessions tokens the default 2 MiB response cap and 16 concurrent fetches per session.",
+      },
+      {
+        id: "ssrf-pinned-ip-dialing",
+        title: "DNS rebinding protection via pinned guard IPs",
+        body: "Returned validated canonical IP addresses from the SSRF address guard directly to the upstream HTTP/HTTPS dialer so outbound connections never re-resolve hostnames after checking.",
+      },
+      {
+        id: "atomic-jar-and-sqlite-pruning",
+        title: "Atomic cookie jar persistence and expired SQLite row pruning",
+        body: "Snapshotted the cookie jar under lock and wrote updates via a temporary file plus atomic rename, added expiry indexes, and pruned expired sessions, OAuth states, and dashboard sessions on insert.",
+      },
+      {
+        id: "v1-hygiene-and-ci",
+        title: "v1.0.0 documentation, User-Agent sync, and CI coverage",
+        body: "Synced the fallback upstream User-Agent with the single-source server version, removed pre-1.0 notices and the unpublished @wormhole/embed import from docs, and added Next.js site lint, typecheck, and build checks to GitHub Actions.",
+      },
+    ],
+  },
+  {
     version: "0.4.2",
     date: "2026-12-03",
     displayDate: "3 December 2026",

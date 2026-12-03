@@ -8,7 +8,7 @@ eyebrow: Getting Started
 Using **Claude Code, Codex, Cursor, Windsurf, or Antigravity**? Generate your API secret in Step 1 below, save it to `.env.local`, and then paste our one-shot prompt from [AI Agent Setup & Prompts](/docs/agent-prompts) (or pass [`/llms-full.txt`](/llms-full.txt)) to wire up your backend and `<WormholeFrame />` automatically.
 :::
 
-This guide walks through the manual setup from zero to a working embedded Wormhole proxy in about five minutes. All v1 APIs are free during early access (`POST /v1/topup` is unmounted).
+This guide walks through the manual setup from zero to a working embedded Wormhole proxy in about five minutes. All v1 APIs are free (`POST /v1/topup` is unmounted).
 
 :::info Prerequisites
 - A Google account to sign in to the [Embedder Dashboard](/dashboard).
@@ -35,11 +35,11 @@ Never put `WORMHOLE_API_SECRET` in `NEXT_PUBLIC_*`, `VITE_*`, or any client-side
 
 ## Step 2 — Check your embedder balance
 
-New embedder accounts start with a byte balance of **`0`** until an operator/admin credits your account or grants **unlimited embed** for early-adopter testing.
+New embedder accounts start with a byte balance of **`0`** until an operator/admin credits your account or grants **unlimited embed**.
 
 - Check your current balance and unlimited status on `/dashboard`.
 - If you are **self-hosting**, sign in once, add your Google email or subject to the SQLite `admins` table (see [Self-Hosting](/docs/self-hosting)), and then use `/admin` (`POST /dashboard/balance` or **Grant unlimited**) to fund your embedder account.
-- If you are testing on the **hosted early-adopter API** (`https://wormhole-api.internetbowser.com`), you can immediately test browsing via the built-in [Free-Tier Browser Demo](/demo) (5 MiB / 24h, 60 requests / 24h), or contact the operator to enable balance / unlimited access on your embedder account for `/v1/*` sessions.
+- If you are using the **hosted Wormhole API** (`https://wormhole-api.internetbowser.com`), you can immediately test browsing via the built-in [Free-Tier Browser Demo](/demo) (5 MiB / 24h, 60 requests / 24h), or contact the operator to enable balance / unlimited access on your embedder account for `/v1/*` sessions.
 
 :::tip How budgets work
 Before every upstream fetch, Wormhole checks two budgets:
@@ -151,7 +151,7 @@ sh scripts/start.sh
 :::
 ::::
 
-## Early-adopter production checklist
+## Production checklist
 
 Before sending live traffic to your integration, double-check every box:
 

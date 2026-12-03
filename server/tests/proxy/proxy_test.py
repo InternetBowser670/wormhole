@@ -1,5 +1,6 @@
 """Boot the wormhole binary. This file does not reimplement the server."""
 
+import http.client
 import json
 import os
 import re
@@ -21,15 +22,21 @@ WEB = ROOT / "web"
 
 class FixtureHandler(BaseHTTPRequestHandler):
     paths = []
+    seen_cookies = []
+    seen_user_agents = []
     lock = threading.Lock()
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
         with self.lock:
             FixtureHandler.paths.append(path)
+            FixtureHandler.seen_cookies.append(self.headers.get("Cookie", ""))
+            FixtureHandler.seen_user_agents.append(self.headers.get("User-Agent", ""))
         body = ("fixture-path:" + path).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
+        if path == "/set-cookie":
+            self.send_header("Set-Cookie", "sid=jar_persist_ok; Path=/; Max-Age=3600")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -275,6 +282,66 @@ def test_sessions(binary):
         fixture.shutdown()
 
 
+def test_cookie_jar_atomic_persist_and_user_agent(binary):
+    with FixtureHandler.lock:
+        FixtureHandler.paths.clear()
+        FixtureHandler.seen_cookies.clear()
+        FixtureHandler.seen_user_agents.clear()
+    fixture, fixture_port = start_fixture()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = os.path.join(tmp, "wormhole.sqlite")
+            jar_path = db_path + ".jar"
+            args = base_args(
+                db_path,
+                [
+                    "--allow",
+                    "http://fixture.test",
+                    "--fixture-upstream",
+                    "http://127.0.0.1:%d" % fixture_port,
+                    "--session",
+                    "jar-tok,jar-user,emb,5000000",
+                ],
+            )
+            proc, host, port = start_server(binary, args)
+            try:
+                conn = http.client.HTTPConnection(host, port, timeout=8)
+                try:
+                    conn.request("GET", "/p/jar-tok/http://fixture.test/set-cookie")
+                    resp = conn.getresponse()
+                    st = resp.status
+                    hdr = resp.headers
+                    resp.read()
+                finally:
+                    conn.close()
+                expect(st == 200, "set-cookie fetch got %s" % st)
+                expect(hdr.get("Set-Cookie") is None, "Set-Cookie leaked to client")
+                expect(os.path.isfile(jar_path), "jar file was not written")
+                expect(not os.path.exists(jar_path + ".tmp"), "leftover .tmp jar file")
+                with FixtureHandler.lock:
+                    expected_ua = "Wormhole/" + release_version()
+                    expect(
+                        any(expected_ua in ua for ua in FixtureHandler.seen_user_agents),
+                        "expected User-Agent containing %r, got %r" % (expected_ua, FixtureHandler.seen_user_agents),
+                    )
+            finally:
+                stop_process(proc)
+
+            # Restart server against the same db + jar and confirm cookie persisted atomically.
+            with FixtureHandler.lock:
+                FixtureHandler.seen_cookies.clear()
+            proc, host, port = start_server(binary, args)
+            try:
+                st2, _, _ = fetch_detailed("http://%s:%d/p/jar-tok/http://fixture.test/check" % (host, port))
+                expect(st2 == 200, "post-restart check got %s" % st2)
+                with FixtureHandler.lock:
+                    expect("sid=jar_persist_ok" in FixtureHandler.seen_cookies, "persisted cookie missing after restart: %r" % FixtureHandler.seen_cookies)
+            finally:
+                stop_process(proc)
+    finally:
+        fixture.shutdown()
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: proxy_test.py WORMHOLE", file=sys.stderr)
@@ -295,6 +362,8 @@ def main():
     print("refused ok")
     test_sessions(binary)
     print("sessions ok")
+    test_cookie_jar_atomic_persist_and_user_agent(binary)
+    print("cookie_jar_persist ok")
     print("ok")
     return 0
 

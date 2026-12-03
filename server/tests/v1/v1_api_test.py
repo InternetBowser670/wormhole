@@ -72,6 +72,9 @@ class FixtureHandler(BaseHTTPRequestHandler):
         if path == "/ten":
             self.send_fixed(200, "text/plain; charset=utf-8", b"0123456789")
             return
+        if path == "/large":
+            self.send_fixed(200, "text/plain; charset=utf-8", b"L" * (300 * 1024))
+            return
         self.send_fixed(200, "text/plain; charset=utf-8", ("ok:" + path).encode("utf-8"))
 
     def log_message(self, fmt, *args):
@@ -617,6 +620,119 @@ def test_self_hosted_dashboard_forms(binary, token_port):
             stop_process(proc)
 
 
+def test_demo_mode_does_not_throttle_v1_sessions(binary, token_port, fixture_port):
+    """When --demo is passed alongside /v1/sessions (as in production), minted v1 sessions keep normal inflight (16) and max_body (2 MiB)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = str(Path(tmp) / "demo_and_v1.sqlite")
+        args = base_args(
+            db_path,
+            token_port,
+            [
+                "--demo",
+                "--allow",
+                "http://fixture.test",
+                "--allow",
+                "https://fixture.local/slow",
+                "--fixture-upstream",
+                "http://127.0.0.1:%d" % fixture_port,
+            ],
+        )
+        proc, host, port = start_server(binary, args)
+        try:
+            remember_admin(db_path, "ada@embedder.test")
+            admin_cookie = sign_in(host, port, "admin")
+            _, admin_sess = get_session_json(host, port, admin_cookie)
+            admin_csrf = admin_sess["csrf"]
+
+            # Generate API secret for admin (admins bypass budgets) and also test non-admin embedder with balance.
+            member_cookie = sign_in(host, port, "member")
+            _, member_sess = get_session_json(host, port, member_cookie)
+            member_csrf = member_sess["csrf"]
+            member_sub = member_sess["embedder"]["subject"]
+
+            bal_st, _, _ = http_exchange(
+                host, port, "POST", "/dashboard/balance",
+                body=urllib.parse.urlencode({"csrf": admin_csrf, "subject": member_sub, "balance": "5000000"}).encode(),
+                headers={
+                    "Cookie": "wh_dashboard=" + admin_cookie,
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                },
+            )
+            expect(bal_st == 200, "balance grant failed: %s" % bal_st)
+
+            sec_st, _, sec_body = http_exchange(
+                host, port, "POST", "/dashboard/secret",
+                body=urllib.parse.urlencode({"csrf": member_csrf}).encode(),
+                headers={
+                    "Cookie": "wh_dashboard=" + member_cookie,
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                },
+            )
+            expect(sec_st == 200, "secret gen failed: %s" % sec_st)
+            secret = json.loads(sec_body.decode("utf-8"))["secret"]
+
+            u_st, _, u_body = http_exchange(
+                host, port, "POST", "/v1/users",
+                body=b'{"remainingBytes": 5000000}',
+                headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json"},
+            )
+            expect(u_st == 201, "create user failed: %s" % u_st)
+            user_id = json.loads(u_body.decode("utf-8"))["id"]
+
+            s_st, _, s_body = http_exchange(
+                host, port, "POST", "/v1/sessions",
+                body=json.dumps({"userId": user_id}).encode("utf-8"),
+                headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json"},
+            )
+            expect(s_st == 201, "create session failed: %s" % s_st)
+            v1_tok = json.loads(s_body.decode("utf-8"))["token"]
+
+            # 1. Minted v1 session can fetch > 256 KiB (300 KiB).
+            lg_st, _, lg_body = http_exchange(host, port, "GET", "/p/%s/http://fixture.test/large" % v1_tok)
+            expect(lg_st == 200 and len(lg_body) == 300 * 1024, "v1 large fetch failed under --demo: %s len=%d" % (lg_st, len(lg_body)))
+
+            # 2. Minted v1 session allows concurrent fetches (> 1 inflight) on the SAME token!
+            FixtureHandler.slow_entered.clear()
+            FixtureHandler.slow_release.clear()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                slow_fut = pool.submit(http_exchange, host, port, "GET", "/p/%s/http://fixture.test/slow" % v1_tok)
+                expect(FixtureHandler.slow_entered.wait(timeout=5), "slow request never entered")
+                try:
+                    c2_st, _, c2_body = http_exchange(host, port, "GET", "/p/%s/http://fixture.test/ten" % v1_tok)
+                    expect(c2_st == 200 and c2_body == b"0123456789", "v1 same-session 2nd concurrent fetch blocked under --demo: %s %r" % (c2_st, c2_body))
+                finally:
+                    FixtureHandler.slow_release.set()
+                slow_st, _, slow_body = slow_fut.result(timeout=8)
+                expect(slow_st == 200 and slow_body == b"slow-done", "slow failed: %s" % slow_st)
+
+            # 3. Built-in demo token remains capped at 1 in-flight even though v1_tok allows concurrency!
+            FixtureHandler.slow_entered.clear()
+            FixtureHandler.slow_release.clear()
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                demo_slow = pool.submit(http_exchange, host, port, "GET", "/p/demo/https://fixture.local/slow")
+                expect(FixtureHandler.slow_entered.wait(timeout=5), "demo slow request never entered")
+                try:
+                    demo_busy_st, _, demo_busy_body = http_exchange(
+                        host, port, "GET", "/p/demo/https://fixture.local/page"
+                    )
+                    expect(
+                        demo_busy_st == 503 and b"busy" in demo_busy_body,
+                        "demo 2nd concurrent request should be 503 busy, got %s %r" % (demo_busy_st, demo_busy_body),
+                    )
+                finally:
+                    FixtureHandler.slow_release.set()
+                ds_st, _, ds_body = demo_slow.result(timeout=8)
+                expect(ds_st == 200 and ds_body == b"slow-done", "demo slow failed: %s" % ds_st)
+
+            # 4. Demo token refuses non-allowlisted targets.
+            d_ext_st, _, _ = http_exchange(host, port, "GET", "/p/demo/https://example.com/")
+            expect(d_ext_st == 403, "demo token was allowed non-allowlisted target: %s" % d_ext_st)
+        finally:
+            stop_process(proc)
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: v1_api_test.py WORMHOLE", file=sys.stderr)
@@ -643,6 +759,8 @@ def main():
         print("v1_end_to_end ok")
         test_self_hosted_dashboard_forms(binary, token_server.server_address[1])
         print("self_hosted_dashboard_forms ok")
+        test_demo_mode_does_not_throttle_v1_sessions(binary, token_server.server_address[1], fixture_server.server_address[1])
+        print("demo_mode_v1_isolation ok")
         print("v1_api_test: PASS")
         return 0
     finally:

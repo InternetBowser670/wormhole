@@ -113,9 +113,9 @@ Now sign in at `/dashboard/` with that Google account. You can then:
 | `--public-origin ORIGIN` | Required; public visitor origin with **no trailing slash**. |
 | `--db FILE` | Path to the SQLite ledger (`wormhole.sqlite`). |
 | `--web DIR` | Path to static `web/` directory (frame shell, demos, single-host dashboard). |
-| `--demo` | Seeds fixture allowlist (`https://fixture.local/*`) and `demo` token (1 MiB) while still allowing `/v1/sessions` tokens to browse public URLs under the SSRF guard. |
-| `--max-body BYTES` | Max single upstream response size (default `262144` in `--demo`; raise e.g. `2097152` for production sessions). |
-| `--inflight N` | Per-session concurrent upstream fetch cap (default `16`, or `1` under `--demo` unless overridden). |
+| `--demo` | Seeds fixture allowlist (`https://fixture.local/*`) and `demo` token (1 MiB balance, 256 KiB response cap, 1 in-flight fetch) while `/v1/sessions` tokens browse public URLs under the SSRF guard with normal limits. |
+| `--max-body BYTES` | Max single upstream response size (default `2097152` = 2 MiB; anonymous `--demo` fixture token uses `262144` unless `--max-body` is set). |
+| `--inflight N` | Per-session concurrent upstream fetch cap (default `16`; anonymous `--demo` fixture token uses `1` unless `--inflight` is set). |
 | `--dashboard-origin ORIGIN` | Main-site origin for `/dashboard` CORS/redirects; pass `self` to serve `/dashboard/` directly from C++. |
 | `--google-client-id` / `--google-client-secret` | Google OAuth credentials for dashboard sign-in. |
 | `--free-demo-bytes`, `--free-demo-requests`, `--free-demo-rpm`, `--free-demo-max-body`, `--free-demo-ttl`, `--free-demo-inflight` | Optional overrides for the account-gated Free-Tier Browser Demo. |

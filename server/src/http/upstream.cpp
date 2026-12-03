@@ -1,4 +1,5 @@
 #include "upstream.hpp"
+#include "version.hpp"
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
@@ -621,12 +622,12 @@ void load_trust(SSL_CTX* ctx) {
   }
 }
 
-bool dial(const ConnectTarget& target, OwnedSocket& owned, std::string& error) {
-  sockaddr_in addr4{};
-  sockaddr_in6 addr6{};
-  if (inet_pton(AF_INET, target.host.c_str(), &addr4.sin_addr) == 1) {
+bool dial_numeric(int family, const char* numeric, int port, OwnedSocket& owned) {
+  if (family == 4) {
+    sockaddr_in addr4{};
+    if (inet_pton(AF_INET, numeric, &addr4.sin_addr) != 1) return false;
     addr4.sin_family = AF_INET;
-    addr4.sin_port = htons(static_cast<std::uint16_t>(target.port));
+    addr4.sin_port = htons(static_cast<std::uint16_t>(port));
     OwnedSocket candidate;
     candidate.socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (candidate.socket != k_bad &&
@@ -635,12 +636,13 @@ bool dial(const ConnectTarget& target, OwnedSocket& owned, std::string& error) {
       candidate.socket = k_bad;
       return true;
     }
-    error = "The upstream connection failed.";
     return false;
   }
-  if (inet_pton(AF_INET6, target.host.c_str(), &addr6.sin6_addr) == 1) {
+  if (family == 6) {
+    sockaddr_in6 addr6{};
+    if (inet_pton(AF_INET6, numeric, &addr6.sin6_addr) != 1) return false;
     addr6.sin6_family = AF_INET6;
-    addr6.sin6_port = htons(static_cast<std::uint16_t>(target.port));
+    addr6.sin6_port = htons(static_cast<std::uint16_t>(port));
     OwnedSocket candidate;
     candidate.socket = ::socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
     if (candidate.socket != k_bad &&
@@ -649,6 +651,32 @@ bool dial(const ConnectTarget& target, OwnedSocket& owned, std::string& error) {
       candidate.socket = k_bad;
       return true;
     }
+    return false;
+  }
+  return false;
+}
+
+bool dial(const ConnectTarget& target, const std::vector<guard::Address>& pinned_addresses, OwnedSocket& owned,
+          std::string& error) {
+  if (!pinned_addresses.empty()) {
+    for (const guard::Address& addr : pinned_addresses) {
+      if (dial_numeric(addr.family, addr.numeric.c_str(), target.port, owned)) {
+        return true;
+      }
+    }
+    error = "The upstream connection failed.";
+    return false;
+  }
+
+  sockaddr_in addr4{};
+  sockaddr_in6 addr6{};
+  if (inet_pton(AF_INET, target.host.c_str(), &addr4.sin_addr) == 1) {
+    if (dial_numeric(4, target.host.c_str(), target.port, owned)) return true;
+    error = "The upstream connection failed.";
+    return false;
+  }
+  if (inet_pton(AF_INET6, target.host.c_str(), &addr6.sin6_addr) == 1) {
+    if (dial_numeric(6, target.host.c_str(), target.port, owned)) return true;
     error = "The upstream connection failed.";
     return false;
   }
@@ -734,7 +762,9 @@ std::string build_request_head(const proxy::UpstreamCall& call, const ConnectTar
     wire += "\r\n";
   }
   if (!has_user_agent) {
-    wire += "User-Agent: Mozilla/5.0 (compatible; Wormhole/0.3)\r\n";
+    wire += "User-Agent: Mozilla/5.0 (compatible; Wormhole/";
+    wire += server_version();
+    wire += ")\r\n";
   }
   if (!call.body.empty() || verb == "POST" || verb == "PUT" || verb == "PATCH") {
     wire += "Content-Length: ";
@@ -766,7 +796,7 @@ proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call) {
       return reply;
     }
     OwnedSocket owned;
-    if (!dial(target, owned, reply.error)) return reply;
+    if (!dial(target, call.resolved_addresses, owned, reply.error)) return reply;
 
     std::unique_ptr<SSL, SslFree> ssl(SSL_new(ctx));
     if (!ssl) {
@@ -806,7 +836,7 @@ proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call) {
   }
 
   OwnedSocket owned;
-  if (!dial(target, owned, reply.error)) return reply;
+  if (!dial(target, call.resolved_addresses, owned, reply.error)) return reply;
   TcpStream stream(owned.socket);
   if (!stream.write_all(wire) || (!call.body.empty() && !stream.write_all(call.body))) {
     reply.error = "The upstream request was not sent.";

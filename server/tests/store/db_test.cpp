@@ -479,6 +479,47 @@ void test_v1_embedder_controls_and_users() {
   CHECK(blob.find(raw_secret) == std::string::npos);
 }
 
+void test_expired_row_pruning() {
+  const char* path = "prune_test.sqlite";
+  std::remove(path);
+  [[maybe_unused]] FileCleanup cleanup{path};
+  const auto t0 = std::chrono::system_clock::now();
+  const auto past = t0 - std::chrono::seconds(10);
+  const auto future = t0 + std::chrono::hours(1);
+
+  {
+    wormhole::store::Db db(path);
+    db.insert_session("s-old", "emb", "usr", past, false, t0 - std::chrono::seconds(20));
+    db.insert_session("s-live", "emb", "usr", future, true, t0);
+    db.insert_oauth_state("st-old", past, t0 - std::chrono::seconds(20));
+    db.insert_oauth_state("st-live", future, t0);
+    db.insert_dashboard_session("d-old", "emb", "c1", past, t0 - std::chrono::seconds(20));
+    db.insert_dashboard_session("d-live", "emb", "c2", future, t0);
+
+    CHECK(!db.lookup_session("s-old", t0).has_value());
+    CHECK(db.lookup_session("s-live", t0).has_value());
+    CHECK(!db.consume_oauth_state("st-old", t0));
+    CHECK(db.consume_oauth_state("st-live", t0));
+    CHECK(!db.lookup_dashboard_session("d-old", t0).has_value());
+    CHECK(db.lookup_dashboard_session("d-live", t0).has_value());
+  }
+
+  SqliteCloser raw;
+  CHECK(sqlite3_open(path, &raw.db) == SQLITE_OK);
+  auto count_rows = [&](const char* table) {
+    sqlite3_stmt* stmt = nullptr;
+    const std::string sql = std::string("SELECT COUNT(*) FROM ") + table;
+    CHECK(sqlite3_prepare_v2(raw.db, sql.c_str(), -1, &stmt, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(stmt) == SQLITE_ROW);
+    const int n = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    return n;
+  };
+  CHECK(count_rows("sessions") == 1);
+  CHECK(count_rows("oauth_states") == 0);
+  CHECK(count_rows("dashboard_sessions") == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -491,6 +532,7 @@ int main() {
   test_free_demo_sessions();
   test_free_demo_quotas();
   test_v1_embedder_controls_and_users();
+  test_expired_row_pruning();
   if (g_failures != 0) {
     std::cerr << "store_test: " << g_failures << " failed\n";
     return 1;

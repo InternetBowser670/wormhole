@@ -46,12 +46,16 @@ PerSessionInflight::PerSessionInflight(int cap) : cap_(cap) {
 }
 
 bool PerSessionInflight::try_acquire(std::string_view session_key) {
-  if (cap_ == 0) {
+  return try_acquire(session_key, cap_);
+}
+
+bool PerSessionInflight::try_acquire(std::string_view session_key, int cap) {
+  if (cap <= 0) {
     return false;
   }
   std::lock_guard<std::mutex> lock(mu_);
   int& count = held_[std::string(session_key)];
-  if (count >= cap_) {
+  if (count >= cap) {
     return false;
   }
   ++count;

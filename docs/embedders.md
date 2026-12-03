@@ -1,11 +1,11 @@
 # Wormhole Embedder Guide (v1)
 
 > [!IMPORTANT]
-> **Pre-1.0 / work-in-progress notice:** Wormhole v1 is pre-1.0 and is **not yet feature-complete**.
+> **v1 scope notice:** Wormhole v1 is free (`POST /v1/topup` is **not** mounted in v1) and ships the HTML/CSS proxy, `/v1/*` API, cookie jar, SSRF guard, and SQLite byte meter.
 >
-> **What works today:** Google OAuth embedder sign-in, hashed embedder API secrets (`whk_...`), `POST /v1/users`, `POST /v1/sessions`, proxying arbitrary public `http` and `https` targets (OpenSSL TLS with SNI/hostname verification and `Transfer-Encoding: chunked` decoding), HTML/CSS/URL/redirect rewriting, per-user server-side cookies, SSRF protection, SQLite byte metering, per-session concurrency caps, the live iframe browse shell (`web/frame/`), and the TypeScript `<WormholeFrame>` component.
+> **Included in v1:** Google OAuth embedder sign-in, hashed embedder API secrets (`whk_...`), `POST /v1/users`, `POST /v1/sessions`, proxying arbitrary public `http` and `https` targets (OpenSSL TLS with SNI/hostname verification and `Transfer-Encoding: chunked` decoding), HTML/CSS/URL/redirect rewriting, per-user server-side cookies, SSRF protection with pinned IP dialing, SQLite byte metering, per-session concurrency caps, the live iframe browse shell (`web/frame/`), and the TypeScript `<WormholeFrame>` component.
 >
-> **What is still coming:** JavaScript rewriting (SPAs/dynamic URLs), WebSockets, in-proxy OAuth/Google sign-in, custom-domain serving, egress IP rotation, multi-instance load-balanced shared storage, the v2 encrypted byte tunnel, and operator billing (`POST /v1/topup` is **not** mounted in v1).
+> **Coming in v1.x & v2:** Multi-instance load-balanced shared storage (v1.x), custom-domain serving, egress IP rotation, JavaScript rewriting (SPAs/dynamic URLs), WebSockets, in-proxy OAuth/Google sign-in, the v2 encrypted byte tunnel, and operator billing (`POST /v1/topup`).
 
 ---
 
@@ -221,7 +221,7 @@ v1 does **not** bill. `POST /v1/topup` is intentionally unmounted and returns `4
 
 - **Per-session in-flight cap:** Each browse session allows up to **16** concurrent upstream fetches by default. Additional concurrent fetches receive `503`. Because fetches are metered on completion, this cap bounds how far concurrent fetches can overshoot a low remaining balance.
 - **Max response body cap:** A single upstream response exceeding the configured cap is aborted and returns an error page; bytes already read are still metered.
-- **Demo isolation:** When the server runs with `--demo`, the anonymous `demo` token remains strictly locked to the built-in `https://fixture.local/*` fixture (256 KiB cap, 1 in-flight fetch). Minted `/v1/sessions` tokens are unrestricted for public `http`/`https` targets.
+- **Demo isolation:** When the server runs with `--demo`, the anonymous `demo` token remains strictly locked to the built-in `https://fixture.local/*` fixture (256 KiB cap, 1 in-flight fetch). Minted `/v1/sessions` tokens are unrestricted for public `http`/`https` targets and retain the server's normal response cap (default 2 MiB) and per-session in-flight cap (default 16).
 
 ### Server-side cookie jar
 

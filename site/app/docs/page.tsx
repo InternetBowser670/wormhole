@@ -6,7 +6,7 @@ import { DOCS_NAV, getDocPage, getDocsSearchIndex } from "@/lib/docs";
 export const metadata: Metadata = {
   title: "Docs",
   description:
-    "Early-adopter setup guide, code examples, AI agent prompts, HTTP API reference, and self-hosting docs for Wormhole v1.",
+    "Setup guide, code examples, AI agent prompts, HTTP API reference, and self-hosting docs for Wormhole v1.",
 };
 
 export default async function DocsIndexPage() {

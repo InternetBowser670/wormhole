@@ -36,9 +36,10 @@ class Db {
   void apply_bytes(std::string_view user_id, std::string_view embedder_id, std::int64_t request_body,
                    std::int64_t response_body);
 
-  // raw_token is hashed before it is stored. This is the library seam, not an HTTP route.
+  // raw_token is hashed before it is stored. Prunes expired sessions as of now.
   void insert_session(std::string_view raw_token, std::string_view embedder_id, std::string_view user_id,
-                      std::chrono::system_clock::time_point expiry, bool unrestricted = false);
+                      std::chrono::system_clock::time_point expiry, bool unrestricted = false,
+                      std::chrono::system_clock::time_point now = std::chrono::system_clock::now());
 
   struct Session {
     std::string embedder_id;
@@ -121,7 +122,8 @@ class Db {
   // false if the user does not exist or remaining is negative. Does not insert.
   bool set_user_remaining(std::string_view user_id, std::int64_t remaining);
 
-  void insert_oauth_state(std::string_view raw_state, std::chrono::system_clock::time_point expiry);
+  void insert_oauth_state(std::string_view raw_state, std::chrono::system_clock::time_point expiry,
+                          std::chrono::system_clock::time_point now = std::chrono::system_clock::now());
   // true only when the hash is present and expiry_ns is strictly after now.
   // Deletes the row when it was present, including when it is already expired.
   bool consume_oauth_state(std::string_view raw_state, std::chrono::system_clock::time_point now);
@@ -132,9 +134,10 @@ class Db {
     std::chrono::system_clock::time_point expiry;
   };
 
-  // raw_token is hashed before storage. csrf is stored as given.
+  // raw_token is hashed before storage. csrf is stored as given. Prunes expired rows as of now.
   void insert_dashboard_session(std::string_view raw_token, std::string_view embedder_id,
-                                std::string_view csrf, std::chrono::system_clock::time_point expiry);
+                                std::string_view csrf, std::chrono::system_clock::time_point expiry,
+                                std::chrono::system_clock::time_point now = std::chrono::system_clock::now());
 
   // nullopt when unknown or expiry_ns is not strictly after now.
   std::optional<DashboardSession> lookup_dashboard_session(std::string_view raw_token,

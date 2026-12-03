@@ -28,6 +28,7 @@ struct UpstreamCall {
   Headers headers;
   std::string body;
   std::int64_t max_body = 0;
+  std::vector<guard::Address> resolved_addresses;
 };
 
 struct UpstreamReply {
@@ -57,8 +58,13 @@ struct Settings {
   std::string dashboard_origin;
   std::vector<std::string> allow;
   std::string fixture_upstream;
-  std::int64_t max_body = 256 * 1024;
+  std::int64_t max_body = 2 * 1024 * 1024;
   int inflight_cap = 16;
+  bool demo_mode = false;
+  bool max_body_set = false;
+  bool inflight_set = false;
+  std::int64_t demo_max_body = 262144;
+  int demo_inflight_cap = 1;
   FreeDemoLimits free_demo;
 };
 
@@ -76,9 +82,11 @@ struct Response {
   std::string body;
 };
 
+using PersistJar = std::function<void(std::uint64_t seq, std::string snapshot)>;
+
 class Service {
  public:
-  Service(store::Db& db, jar::Jar& jar, Settings settings, std::function<void()> persist_jar, guard::Resolver resolver);
+  Service(store::Db& db, jar::Jar& jar, Settings settings, PersistJar persist_jar, guard::Resolver resolver);
 
   Response handle(const Request& request, const Upstream& fetch);
 
@@ -90,10 +98,11 @@ class Service {
   jar::Jar& jar_;
   Settings settings_;
   meter::PerSessionInflight inflight_;
-  std::function<void()> persist_jar_;
+  PersistJar persist_jar_;
   guard::Resolver resolver_;
   std::mutex db_mu_;
   std::mutex jar_mu_;
+  std::uint64_t jar_persist_seq_ = 0;
   std::mutex free_mu_;
   std::unordered_map<std::string, std::deque<std::chrono::steady_clock::time_point>> free_rpm_;
   std::unordered_map<std::string, int> free_inflight_;

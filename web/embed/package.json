@@ -1,6 +1,6 @@
 {
   "name": "@wormhole/embed",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "description": "Wormhole iframe embed component for React/TypeScript and static pages.",
