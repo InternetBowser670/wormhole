@@ -99,3 +99,4 @@ Visitor Browser                  Your Backend Server                 Wormhole C+
 - **Copy working code:** browse the [Code Examples](/docs/examples) for Next.js, Express, Python, Go, Vanilla JS, and `cURL`.
 - **Inspect exact payloads & status codes:** read the [HTTP API Reference](/docs/api).
 - **Run your own C++ instance:** see [Self-Hosting & Deployment](/docs/self-hosting).
+- **Develop locally on Windows?** Follow [Local Development on Windows (WSL)](/docs/wsl).

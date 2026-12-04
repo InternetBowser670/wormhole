@@ -129,6 +129,12 @@ export const DOCS_NAV: readonly DocNavSection[] = [
         shortTitle: "Self-Hosting",
       },
       {
+        slug: "wsl",
+        href: "/docs/wsl",
+        title: "Local Development on Windows (WSL)",
+        shortTitle: "Windows (WSL)",
+      },
+      {
         slug: "roadmap",
         href: "/docs/roadmap",
         title: "Limitations & Roadmap",

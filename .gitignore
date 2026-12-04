@@ -10,3 +10,10 @@ server/src/http/wormhole
 *.sqlite-wal
 *.sqlite-shm
 .vercel
+__pycache__/
+*.pyc
+scripts/oci/cluster.local.json
+scripts/oci/*.env
+scripts/oci/provision-task.log
+scripts/oci/provision.lock
+scripts/oci/provision.done
