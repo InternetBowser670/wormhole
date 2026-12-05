@@ -50,12 +50,16 @@ jobs:
         run: npm ci
       - name: Lint site
         run: npm run lint
+      - name: Test demo tab history
+        run: node --test ../server/tests/demo/demo_history.test.mjs
       - name: Typecheck site
         run: |
           npx next typegen
           npx tsc --noEmit
       - name: Build site
         run: npm run build
+      - name: Test site agent readiness
+        run: npm test
 
   deploy:
     needs: [test, site]

@@ -7,17 +7,19 @@ CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -I.. -I../guard -I../jar -I../r
 LDLIBS := -lpq -lsqlite3 -lws2_32 -lcrypt32 -lssl -lcrypto -pthread
 PY := python
 AUTH_BIN := ../auth/auth_check.exe
+FWD_RUN := $(BUILD)\forwarded_test.exe
 else
 EXE :=
 CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -pipe -I.. -I../guard -I../jar -I../rewriter $(if $(strip $(shell pg_config --includedir 2>/dev/null)),-I$(shell pg_config --includedir 2>/dev/null))
 LDLIBS := -lpq -lsqlite3 -pthread -lssl -lcrypto
 PY := python3
 AUTH_BIN := ../auth/auth_test
+FWD_RUN := ./$(BUILD)/forwarded_test
 endif
 
 vpath %.cpp . ../auth ../proxy ../guard ../jar ../store ../meter ../rewriter ../session
 
-NAMES := main api_http dashboard_http version upstream oauth_http auth proxy guard jar db meter charset css html rewriter url session
+NAMES := main api_http dashboard_http version upstream oauth_http auth proxy forwarded guard jar db meter charset css html rewriter url session
 OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(NAMES)))
 DEPS := $(OBJS:.o=.d)
 RELEASE_FILE := ../../../site/lib/release.ts
@@ -54,13 +56,18 @@ wormhole$(EXE): $(OBJS)
 
 -include $(DEPS)
 
-test: wormhole$(EXE)
+$(BUILD)/forwarded_test$(EXE): $(BUILD)/forwarded.o ../../tests/proxy/forwarded_test.cpp ../proxy/forwarded.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) ../../tests/proxy/forwarded_test.cpp $(BUILD)/forwarded.o -o $@
+
+test: wormhole$(EXE) $(BUILD)/forwarded_test$(EXE)
+	$(FWD_RUN)
 	$(PY) ../../tests/proxy/proxy_test.py wormhole$(EXE)
 	$(MAKE) -C ../auth test
 	$(PY) ../../tests/auth/auth_test.py wormhole$(EXE) $(AUTH_BIN)
 	$(PY) ../../tests/demo/free_demo_test.py wormhole$(EXE) $(AUTH_BIN)
 	$(PY) ../../tests/v1/v1_api_test.py wormhole$(EXE)
 	$(PY) ../../tests/lb/drain_test.py wormhole$(EXE)
+	$(PY) ../../tests/lb/lb_shared_state_test.py wormhole$(EXE)
 
 clean:
 ifeq ($(OS),Windows_NT)

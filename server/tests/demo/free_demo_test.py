@@ -3,6 +3,7 @@
 import argparse
 import http.client
 import json
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -80,6 +81,14 @@ class FixtureHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         with self.lock:
             FixtureHandler.paths.append(path)
+        if path == "/wiki/Web_proxy":
+            wiki_html = (
+                b'<!DOCTYPE html><html><head><title>Proxy server - Wikipedia</title></head>'
+                b'<body><a href="/wiki/Reverse_proxy">Reverse proxy</a>'
+                b'<form action="/search"><input type="text"></form></body></html>'
+            )
+            self.send_fixed(200, "text/html; charset=utf-8", wiki_html)
+            return
         if path == "/chunked":
             html_part1 = b'<!DOCTYPE html><html><body><a href="/next">Next</a>'
             html_part2 = b'<form action="/submit"><input type="text"></form>'
@@ -510,6 +519,30 @@ def test_proxy_policies_and_rewriting(binary, token_port, fixture_port, lines):
             expect(b'const keep="/unchanged"' in ch_body, "script text was modified")
             expect(b'data-wormhole-bridge="1"' in ch_body, "chunked HTML missing navigation bridge")
             expect(b"\\u003c/script\\u003e" in ch_body, "bridge did not escape </script> in document_url")
+
+            # Live bridge script history & replaceState/pushState/loading E2E verification
+            wiki_status, _, wiki_body = http_exchange(host, port, "GET", "/p/%s/http://fixture.test/wiki/Web_proxy" % token)
+            expect(wiki_status == 200, "wiki fixture status %s" % wiki_status)
+            expect(
+                b"replaceState" in wiki_body
+                and b"pushState" in wiki_body
+                and b"popstate" in wiki_body
+                and b"docId" in wiki_body,
+                "bridge missing history/docId trace handling",
+            )
+            node_bin = shutil.which("node")
+            if node_bin:
+                bridge_check = ROOT / "server" / "tests" / "demo" / "bridge_e2e_check.mjs"
+                res = subprocess.run(
+                    [node_bin, str(bridge_check), origin, token, "http://fixture.test/wiki/Web_proxy"],
+                    input=wiki_body,
+                    capture_output=True,
+                )
+                expect(
+                    res.returncode == 0,
+                    "bridge_e2e_check.mjs failed (%s): %s %s"
+                    % (res.returncode, res.stdout.decode("utf-8", "replace"), res.stderr.decode("utf-8", "replace")),
+                )
 
             css_status, _, css_body = http_exchange(host, port, "GET", "/p/%s/http://fixture.test/style.css" % token)
             expect(css_status == 200, "css status %s" % css_status)

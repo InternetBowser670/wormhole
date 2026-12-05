@@ -9,6 +9,8 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -520,6 +522,103 @@ void test_expired_row_pruning() {
   CHECK(count_rows("dashboard_sessions") == 1);
 }
 
+void test_sqlite_wal_and_shared_cookies() {
+  const char* path = "shared_cookies_wal_test.sqlite";
+  std::remove(path);
+  std::remove("shared_cookies_wal_test.sqlite-wal");
+  std::remove("shared_cookies_wal_test.sqlite-shm");
+  [[maybe_unused]] FileCleanup cleanup{path};
+
+  const auto t0 = std::chrono::system_clock::time_point{std::chrono::seconds{1700000000}};
+  {
+    wormhole::store::Db host_a(path);
+    wormhole::store::Db host_b(path);
+
+    // Verify WAL mode and busy_timeout on the SQLite file.
+    SqliteCloser raw;
+    CHECK(sqlite3_open(path, &raw.db) == SQLITE_OK);
+    sqlite3_stmt* jm = nullptr;
+    CHECK(sqlite3_prepare_v2(raw.db, "PRAGMA journal_mode", -1, &jm, nullptr) == SQLITE_OK);
+    CHECK(sqlite3_step(jm) == SQLITE_ROW);
+    CHECK(column_text(jm, 0) == "wal");
+    sqlite3_finalize(jm);
+
+    // Host A stores host-only, Domain, Path, Secure, Expires, and Max-Age cookies.
+    std::vector<wormhole::jar::CookieMutation> batch;
+    auto push_cookie = [&](std::string_view user, std::string_view host, std::string_view line,
+                           std::chrono::system_clock::time_point now) {
+      if (auto parsed = wormhole::jar::parse_set_cookie_header(user, host, line, now)) {
+        batch.push_back(std::move(*parsed));
+      }
+    };
+    push_cookie("alice", "www.example.com", "host=h", t0);
+    push_cookie("alice", "www.example.com", "dom=d; Domain=example.com; Path=/", t0);
+    push_cookie("alice", "www.example.com", "deep=p; Domain=example.com; Path=/app", t0);
+    push_cookie("alice", "www.example.com", "sec=s; Secure", t0);
+    push_cookie("alice", "www.example.com", "short=1; Max-Age=10", t0);
+    push_cookie("alice", "www.example.com", "exp=1; Expires=Tue, 14 Nov 2023 22:13:40 GMT", t0);
+    host_a.apply_cookie_mutations("alice", batch, t0);
+
+    // Host B reads them immediately from the shared SQLite WAL store.
+    auto loaded_b = host_b.load_cookies("alice", t0 + std::chrono::seconds{5});
+    CHECK(wormhole::jar::build_cookie_header("http://www.example.com/app/x", loaded_b, t0 + std::chrono::seconds{5}) ==
+          "deep=p; host=h; dom=d; short=1; exp=1");
+    CHECK(wormhole::jar::build_cookie_header("https://www.example.com/app/x", loaded_b, t0 + std::chrono::seconds{5}) ==
+          "deep=p; host=h; dom=d; sec=s; short=1; exp=1");
+    CHECK(wormhole::jar::build_cookie_header("https://api.example.com/app/x", loaded_b, t0 + std::chrono::seconds{5}) ==
+          "deep=p; dom=d");
+    CHECK(host_b.load_cookies("bob", t0).empty());
+
+    // Reading at t0 + 15s deletes expired cookies (short expired at t0+10, keep exp until t0+20).
+    auto after_short = host_b.load_cookies("alice", t0 + std::chrono::seconds{15});
+    CHECK(wormhole::jar::build_cookie_header("http://www.example.com/", after_short, t0 + std::chrono::seconds{15}) ==
+          "host=h; dom=d; exp=1");
+    // Deleted on read: an earlier clock does NOT resurrect `short`.
+    auto earlier = host_a.load_cookies("alice", t0 + std::chrono::seconds{2});
+    CHECK(wormhole::jar::build_cookie_header("http://www.example.com/", earlier, t0 + std::chrono::seconds{2}) ==
+          "host=h; dom=d; exp=1");
+
+    // Host B deletes `dom` with Max-Age=0 and updates `host` value preserving creation order.
+    std::vector<wormhole::jar::CookieMutation> updates;
+    updates.push_back(*wormhole::jar::parse_set_cookie_header("alice", "www.example.com", "dom=; Domain=example.com; Max-Age=0", t0 + std::chrono::seconds{16}));
+    updates.push_back(*wormhole::jar::parse_set_cookie_header("alice", "www.example.com", "host=h2", t0 + std::chrono::seconds{16}));
+    host_b.apply_cookie_mutations("alice", updates, t0 + std::chrono::seconds{16});
+
+    auto after_del = host_a.load_cookies("alice", t0 + std::chrono::seconds{16});
+    CHECK(wormhole::jar::build_cookie_header("http://www.example.com/", after_del, t0 + std::chrono::seconds{16}) ==
+          "host=h2; exp=1");
+
+    // Concurrent WAL writes + reads across separate connections sharing one SQLite file.
+    host_a.seed_embedder("wal-emb", 10000);
+    host_a.seed_user("wal-usr", "wal-emb", 10000);
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+      workers.emplace_back([&, t] {
+        wormhole::store::Db conn(path);
+        for (int i = 0; i < 25; ++i) {
+          conn.apply_bytes("wal-usr", "wal-emb", 10, 15);
+          std::vector<wormhole::jar::CookieMutation> cm;
+          cm.push_back(*wormhole::jar::parse_set_cookie_header(
+              "wal-usr", "example.com", "k" + std::to_string(t) + "=" + std::to_string(i), t0));
+          conn.apply_cookie_mutations("wal-usr", cm, t0);
+          (void)conn.load_cookies("wal-usr", t0);
+        }
+      });
+    }
+    for (auto& w : workers) w.join();
+
+    auto b = host_a.budgets("wal-usr", "wal-emb");
+    CHECK(b.user_remaining == 10000 - 4 * 25 * 25);
+    CHECK(b.embedder_remaining == 10000 - 4 * 25 * 25);
+    auto u = host_b.get_user("wal-usr");
+    CHECK(u && u->consumed == 4 * 25 * 25);
+    auto final_cookies = host_b.load_cookies("wal-usr", t0);
+    CHECK(final_cookies.size() == 4);
+  }
+  std::remove("shared_cookies_wal_test.sqlite-wal");
+  std::remove("shared_cookies_wal_test.sqlite-shm");
+}
+
 }  // namespace
 
 int main() {
@@ -533,6 +632,7 @@ int main() {
   test_free_demo_quotas();
   test_v1_embedder_controls_and_users();
   test_expired_row_pruning();
+  test_sqlite_wal_and_shared_cookies();
   if (g_failures != 0) {
     std::cerr << "store_test: " << g_failures << " failed\n";
     return 1;

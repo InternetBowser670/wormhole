@@ -3,12 +3,18 @@
 # Every backend must pass GET /status (200). A backend that received SIGTERM answers 503
 # and is pulled from the pool while it finishes in-flight fetches (see --drain-seconds).
 #
-# With every backend on the same hosted PostgreSQL (--db postgres://... or WORMHOLE_DB_URL) the ledger,
-# sessions and balances are shared, so traffic can be spread. The cookie jar is still per host, so
-# ip_hash keeps one visitor on one backend. With private SQLite files per host, use `lb_policy first`.
+# Pass --trust-proxy <caddy-cidr-or-ip> on each Wormhole backend so X-Forwarded-For,
+# X-Forwarded-Proto, and X-Forwarded-Host from Caddy are honored (untrusted peers are stripped).
+#
+# With every backend on a shared store (hosted PostgreSQL via --db postgres://... / WORMHOLE_DB_URL,
+# or single-host SQLite WAL), the ledger, sessions, balances, and per-user cookie jar are all shared,
+# so sticky ip_hash is no longer required and round_robin spreads traffic across every active node.
+# You may optionally switch to `lb_policy ip_hash` (or session-affinity hashing) if you want
+# per-session in-flight caps and free-demo burst RPM counters to stay local to one backend.
+# With private per-host SQLite files, use `lb_policy first`.
 your.host {
 	reverse_proxy 10.0.0.10:8080 10.0.0.11:8080 {
-		lb_policy ip_hash
+		lb_policy round_robin
 		lb_try_duration 3s
 		health_uri /status
 		health_interval 5s

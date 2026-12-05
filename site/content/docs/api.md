@@ -5,8 +5,25 @@ eyebrow: Reference & Operations
 ---
 
 **Default hosted base URL:** `https://wormhole-api.internetbowser.com`
+**OpenAPI 3.1 specification:** `https://wormhole.internetbowser.com/openapi.json`
+**RFC 9727 API catalog:** `https://wormhole.internetbowser.com/.well-known/api-catalog`
 
 All `/v1/*` and `/dashboard/*` responses return `Cache-Control: no-store`.
+
+## Structured JSON Errors
+
+All JSON API error responses (across `https://wormhole-api.internetbowser.com/v1/*`, `/status`, and `https://wormhole.internetbowser.com/api/*`) return `Content-Type: application/json; charset=utf-8` with machine-readable error codes, messages, and resolution hints:
+
+```json title="401 Unauthorized"
+{
+  "error": "unauthorized",
+  "code": "UNAUTHORIZED",
+  "message": "Missing embedder API secret.",
+  "hint": "Pass Authorization: Bearer <whk_...> or X-Wormhole-Secret: <whk_...>. Generate or rotate your secret at https://wormhole.internetbowser.com/dashboard.",
+  "status": 401,
+  "docs": "https://wormhole.internetbowser.com/docs/api"
+}
+```
 
 ## Authentication
 
@@ -15,13 +32,7 @@ Server-to-server `/v1/*` endpoints authenticate with your embedder API secret (`
 - Preferred: `Authorization: Bearer whk_...`
 - Alternative: `X-Wormhole-Secret: whk_...`
 
-Missing, malformed, rotated, or unknown secrets return `401 Unauthorized`:
-
-```json title="401 Unauthorized"
-{
-  "error": "unauthorized"
-}
-```
+Missing, malformed, rotated, or unknown secrets return `401 Unauthorized` with `code: "UNAUTHORIZED"`.
 
 ## `POST /v1/users`
 

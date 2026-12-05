@@ -1,5 +1,7 @@
 #pragma once
 
+#include "jar/jar.hpp"
+
 #include <chrono>
 #include <cstdint>
 #include <optional>
@@ -184,6 +186,17 @@ class Db {
   // Deletes all free_demo_sessions for embedder_id (used on sign-out).
   void revoke_free_demo_sessions(std::string_view embedder_id);
 
+  // Per-user, per-site shared cookie jar (backed by SQLite WAL or PostgreSQL).
+  // Applies all cookie upserts and deletes (Max-Age<=0 / past Expires) and prunes expired
+  // cookies for user_id in a single atomic transaction.
+  void apply_cookie_mutations(std::string_view user_id, const std::vector<jar::CookieMutation>& mutations,
+                              std::chrono::system_clock::time_point now);
+
+  // Loads all non-expired cookies for user_id as of now.
+  // Deletes any expired persistent cookies encountered for user_id from the store.
+  std::vector<jar::CookieRecord> load_cookies(std::string_view user_id,
+                                              std::chrono::system_clock::time_point now);
+
  private:
   Conn* db_ = nullptr;
 
@@ -201,6 +214,7 @@ class Db {
   mutable sqlite3_stmt* stmt_get_embedder_ = nullptr;
   mutable sqlite3_stmt* stmt_lookup_embedder_secret_ = nullptr;
   mutable sqlite3_stmt* stmt_lookup_dash_session_ = nullptr;
+  mutable sqlite3_stmt* stmt_load_cookies_ = nullptr;
 
   void close_connection() noexcept;
   void finalize_statements() noexcept;

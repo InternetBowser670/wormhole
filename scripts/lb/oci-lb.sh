@@ -2,12 +2,15 @@
 # Creates an Oracle Always Free flexible load balancer (10 Mbps) in front of Wormhole backends.
 # Usage: scripts/lb/oci-lb.sh <compartment-ocid> <public-subnet-ocid> <backend-ip> [<backend-ip>...]
 # Set SHARED_DB=1 when every backend uses the same hosted PostgreSQL: all backends are then active with
-# IP_HASH affinity (the cookie jar is per host). Otherwise the first backend is active and the rest are
-# "backup", because each host owns a private SQLite ledger. Health check: GET /status must return 200.
+# ROUND_ROBIN by default because the ledger, sessions, balances, and cookie jar are all shared (set
+# LB_POLICY=IP_HASH if you prefer sticky affinity for local per-session in-flight/RPM caps). Otherwise
+# the first backend is active and the rest are "backup", because each host owns a private SQLite ledger.
+# Configure --trust-proxy <vcn-subnet-cidr> on each backend so OCI LB forwarded headers are honored.
+# Health check: GET /status must return 200.
 set -euo pipefail
 C=$1; SUBNET=$2; shift 2
 FIRST=$1
-POLICY=ROUND_ROBIN; [ "${SHARED_DB:-}" = 1 ] && POLICY=IP_HASH
+POLICY=${LB_POLICY:-ROUND_ROBIN}
 BACKENDS=$(python3 - "$@" <<'P'
 import json, os, sys
 shared = os.environ.get('SHARED_DB') == '1'

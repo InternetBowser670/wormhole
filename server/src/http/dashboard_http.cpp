@@ -120,9 +120,9 @@ std::string read_limited(const std::string& path, std::size_t cap) {
   return data;
 }
 
-std::string fetch_id_token(const AuthContext& auth, std::string_view code) {
+std::string fetch_id_token(const AuthContext& auth, std::string_view redirect_uri, std::string_view code) {
   const std::string body = "grant_type=authorization_code&code=" + form_encode(code) +
-                           "&redirect_uri=" + form_encode(auth.config.redirect_uri) +
+                           "&redirect_uri=" + form_encode(redirect_uri) +
                            "&client_id=" + form_encode(auth.config.client_id) +
                            "&client_secret=" + form_encode(auth.config.client_secret);
   const HttpResult response = http_request(auth.token_url, "POST", "application/x-www-form-urlencoded", body);
@@ -156,9 +156,20 @@ bool wants_json(const proxy::Headers& headers) {
 
 bool is_https_origin(std::string_view origin) { return origin.rfind("https://", 0) == 0; }
 
-std::string cookie_attrs(const AuthContext& auth, int max_age) {
+std::string effective_public_origin(const AuthContext& auth, const Incoming& incoming) {
+  return incoming.effective_origin.empty() ? auth.public_origin : incoming.effective_origin;
+}
+
+std::string effective_dashboard_origin(const AuthContext& auth, const Incoming& incoming) {
+  if (auth.dashboard_origin_explicit) return auth.dashboard_origin;
+  const std::string pub = effective_public_origin(auth, incoming);
+  if (pub == auth.public_origin) return auth.dashboard_origin;
+  return derive_dashboard_origin(pub);
+}
+
+std::string cookie_attrs(const AuthContext& auth, const Incoming& incoming, int max_age) {
   std::string attrs = "; HttpOnly; Path=/; SameSite=Lax; Max-Age=" + std::to_string(max_age);
-  if (is_https_origin(auth.public_origin)) attrs += "; Secure";
+  if (is_https_origin(effective_public_origin(auth, incoming))) attrs += "; Secure";
   return attrs;
 }
 
@@ -168,27 +179,31 @@ std::string safe_next_path(std::string_view next) {
   return "/dashboard";
 }
 
-std::string dashboard_redirect_url(const AuthContext& auth, std::string_view next_path = "/dashboard") {
-  if (!auth.dashboard_origin.empty()) return auth.dashboard_origin + safe_next_path(next_path);
+std::string dashboard_redirect_url(const AuthContext& auth, const Incoming& incoming,
+                                   std::string_view next_path = "/dashboard") {
+  const std::string dash = effective_dashboard_origin(auth, incoming);
+  if (!dash.empty()) return dash + safe_next_path(next_path);
   return "/dashboard/";
 }
 
-bool origin_allowed_for_cors(const AuthContext& auth, std::string_view req_origin) {
+bool origin_allowed_for_cors(const AuthContext& auth, const Incoming& incoming, std::string_view req_origin) {
   if (req_origin.empty()) return false;
-  if (!auth.dashboard_origin.empty() && req_origin == auth.dashboard_origin) return true;
-  if (!auth.public_origin.empty() && req_origin == auth.public_origin) return true;
+  const std::string dash = effective_dashboard_origin(auth, incoming);
+  const std::string pub = effective_public_origin(auth, incoming);
+  if (!dash.empty() && req_origin == dash) return true;
+  if (!pub.empty() && req_origin == pub) return true;
   return false;
 }
 
-bool origin_allowed_for_post(const AuthContext& auth, const proxy::Headers& headers) {
-  const std::string req_origin = header_value(headers, "origin");
+bool origin_allowed_for_post(const AuthContext& auth, const Incoming& incoming) {
+  const std::string req_origin = header_value(incoming.headers, "origin");
   if (req_origin.empty()) return true;
-  return origin_allowed_for_cors(auth, req_origin);
+  return origin_allowed_for_cors(auth, incoming, req_origin);
 }
 
-void append_cors_headers(const AuthContext& auth, const proxy::Headers& req_headers, proxy::Headers& out) {
-  const std::string req_origin = header_value(req_headers, "origin");
-  if (origin_allowed_for_cors(auth, req_origin)) {
+void append_cors_headers(const AuthContext& auth, const Incoming& incoming, proxy::Headers& out) {
+  const std::string req_origin = header_value(incoming.headers, "origin");
+  if (origin_allowed_for_cors(auth, incoming, req_origin)) {
     out.emplace_back("Access-Control-Allow-Origin", req_origin);
     out.emplace_back("Access-Control-Allow-Credentials", "true");
     out.emplace_back("Vary", "Origin");
@@ -408,7 +423,7 @@ HttpResponse make_dashboard_error(const AuthContext& auth, const Incoming& incom
   if (wants_json(incoming.headers)) {
     proxy::Headers extra;
     extra.emplace_back("Cache-Control", "no-store");
-    append_cors_headers(auth, incoming.headers, extra);
+    append_cors_headers(auth, incoming, extra);
     const std::string body = "{\"ok\":false,\"error\":" + js_quote(message) + "}\n";
     return make_response(status, "application/json; charset=utf-8", std::move(extra), body, head);
   }
@@ -417,18 +432,18 @@ HttpResponse make_dashboard_error(const AuthContext& auth, const Incoming& incom
 
 HttpResponse handle_dashboard_options(const AuthContext& auth, const Incoming& incoming) {
   const std::string req_origin = header_value(incoming.headers, "origin");
-  if (!origin_allowed_for_cors(auth, req_origin)) {
+  if (!origin_allowed_for_cors(auth, incoming, req_origin)) {
     return make_response(403, "text/html; charset=utf-8", {}, html_page("Origin not allowed."), false);
   }
   proxy::Headers extra;
-  append_cors_headers(auth, incoming.headers, extra);
+  append_cors_headers(auth, incoming, extra);
   extra.emplace_back("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   extra.emplace_back("Access-Control-Allow-Headers", "Content-Type, Accept");
   extra.emplace_back("Access-Control-Max-Age", "600");
   return make_response(204, "text/plain; charset=utf-8", std::move(extra), "", true);
 }
 
-HttpResponse handle_google_start(AuthContext& auth, std::string_view query, bool head) {
+HttpResponse handle_google_start(AuthContext& auth, const Incoming& incoming, std::string_view query, bool head) {
   if (auth.config.client_id.empty()) {
     return make_response(503, "text/html; charset=utf-8", {}, html_page("Google sign-in is not configured."), head);
   }
@@ -439,16 +454,19 @@ HttpResponse handle_google_start(AuthContext& auth, std::string_view query, bool
       next_path = safe_next_path(*next);
     }
   }
+  auth::Config req_config = auth.config;
+  req_config.redirect_uri = effective_public_origin(auth, incoming) + "/auth/google/callback";
   auth::BeginResult started;
   {
     std::lock_guard<std::mutex> lock(auth.db_mutex);
-    started = auth::begin_sign_in(*auth.db, auth.config, std::chrono::system_clock::now());
+    started = auth::begin_sign_in(*auth.db, req_config, std::chrono::system_clock::now());
   }
+  const std::string dash = effective_dashboard_origin(auth, incoming);
   proxy::Headers extra;
   extra.emplace_back("Location", started.location);
-  extra.emplace_back("Set-Cookie", "wh_oauth_state=" + started.state + cookie_attrs(auth, 600));
-  if (!auth.dashboard_origin.empty()) {
-    extra.emplace_back("Set-Cookie", "wh_oauth_next=" + next_path + cookie_attrs(auth, 600));
+  extra.emplace_back("Set-Cookie", "wh_oauth_state=" + started.state + cookie_attrs(auth, incoming, 600));
+  if (!dash.empty()) {
+    extra.emplace_back("Set-Cookie", "wh_oauth_next=" + next_path + cookie_attrs(auth, incoming, 600));
   }
   return make_response(302, "text/html; charset=utf-8", std::move(extra), html_page("Redirecting to Google."), head);
 }
@@ -457,14 +475,18 @@ HttpResponse handle_google_callback(AuthContext& auth, const Incoming& incoming,
   if (auth.config.client_id.empty()) {
     return make_response(503, "text/html; charset=utf-8", {}, html_page("Google sign-in is not configured."), head);
   }
+  const std::string pub = effective_public_origin(auth, incoming);
+  const std::string dash = effective_dashboard_origin(auth, incoming);
+  auth::Config req_config = auth.config;
+  req_config.redirect_uri = pub + "/auth/google/callback";
   std::vector<std::pair<std::string, std::string>> fields;
   const std::string err_next = cookie_value(incoming.headers, "wh_oauth_next") == "/demo" ? "/demo" : "/dashboard";
   if (!parse_form(query, fields)) {
-    if (!auth.dashboard_origin.empty()) {
+    if (!dash.empty()) {
       proxy::Headers extra;
-      extra.emplace_back("Location", auth.dashboard_origin + err_next + "?auth_error=malformed");
-      extra.emplace_back("Set-Cookie", "wh_oauth_state=" + cookie_attrs(auth, 0));
-      extra.emplace_back("Set-Cookie", "wh_oauth_next=" + cookie_attrs(auth, 0));
+      extra.emplace_back("Location", dash + err_next + "?auth_error=malformed");
+      extra.emplace_back("Set-Cookie", "wh_oauth_state=" + cookie_attrs(auth, incoming, 0));
+      extra.emplace_back("Set-Cookie", "wh_oauth_next=" + cookie_attrs(auth, incoming, 0));
       return make_response(302, "text/html; charset=utf-8", std::move(extra), html_page("Sign-in failed."), head);
     }
     return make_response(400, "text/html; charset=utf-8", {}, html_page("auth_result=malformed"), head);
@@ -477,23 +499,23 @@ HttpResponse handle_google_callback(AuthContext& auth, const Incoming& incoming,
   std::string id_token;
   std::string jwks;
   if (match) {
-    if (code != nullptr && !code->empty()) id_token = fetch_id_token(auth, *code);
+    if (code != nullptr && !code->empty()) id_token = fetch_id_token(auth, req_config.redirect_uri, *code);
     if (!id_token.empty()) jwks = load_jwks(auth);
   }
   auth::FinishResult finished;
   {
     std::lock_guard<std::mutex> lock(auth.db_mutex);
-    finished = auth::finish_sign_in(*auth.db, auth.config, cookie, query_state_text, id_token, jwks,
+    finished = auth::finish_sign_in(*auth.db, req_config, cookie, query_state_text, id_token, jwks,
                                     std::chrono::system_clock::now());
   }
   if (finished.code != auth::Code::ok) {
     std::cerr << "oauth callback rejected: " << auth::code_name(finished.code) << '\n';
-    if (!auth.dashboard_origin.empty()) {
+    if (!dash.empty()) {
       proxy::Headers extra;
       extra.emplace_back(
-          "Location", auth.dashboard_origin + err_next + "?auth_error=" + std::string(auth::code_name(finished.code)));
-      extra.emplace_back("Set-Cookie", "wh_oauth_state=" + cookie_attrs(auth, 0));
-      extra.emplace_back("Set-Cookie", "wh_oauth_next=" + cookie_attrs(auth, 0));
+          "Location", dash + err_next + "?auth_error=" + std::string(auth::code_name(finished.code)));
+      extra.emplace_back("Set-Cookie", "wh_oauth_state=" + cookie_attrs(auth, incoming, 0));
+      extra.emplace_back("Set-Cookie", "wh_oauth_next=" + cookie_attrs(auth, incoming, 0));
       return make_response(302, "text/html; charset=utf-8", std::move(extra), html_page("Sign-in failed."), head);
     }
     return make_response(400, "text/html; charset=utf-8", {},
@@ -501,11 +523,11 @@ HttpResponse handle_google_callback(AuthContext& auth, const Incoming& incoming,
   }
   const std::string next_path = safe_next_path(cookie_value(incoming.headers, "wh_oauth_next"));
   proxy::Headers extra;
-  extra.emplace_back("Location", dashboard_redirect_url(auth, next_path));
-  extra.emplace_back("Set-Cookie", "wh_dashboard=" + finished.session_token + cookie_attrs(auth, 43200));
-  extra.emplace_back("Set-Cookie", "wh_oauth_state=" + cookie_attrs(auth, 0));
-  if (!auth.dashboard_origin.empty()) {
-    extra.emplace_back("Set-Cookie", "wh_oauth_next=" + cookie_attrs(auth, 0));
+  extra.emplace_back("Location", dashboard_redirect_url(auth, incoming, next_path));
+  extra.emplace_back("Set-Cookie", "wh_dashboard=" + finished.session_token + cookie_attrs(auth, incoming, 43200));
+  extra.emplace_back("Set-Cookie", "wh_oauth_state=" + cookie_attrs(auth, incoming, 0));
+  if (!dash.empty()) {
+    extra.emplace_back("Set-Cookie", "wh_oauth_next=" + cookie_attrs(auth, incoming, 0));
   }
   return make_response(302, "text/html; charset=utf-8", std::move(extra), html_page("Signed in."), head);
 }
@@ -530,12 +552,12 @@ HttpResponse handle_dashboard_session(AuthContext& auth, const Incoming& incomin
   }
   proxy::Headers extra;
   extra.emplace_back("Cache-Control", "no-store");
-  append_cors_headers(auth, incoming.headers, extra);
+  append_cors_headers(auth, incoming, extra);
   return make_response(200, "application/json; charset=utf-8", std::move(extra), std::move(body), head);
 }
 
 HttpResponse handle_dashboard_logout(AuthContext& auth, const Incoming& incoming, bool head) {
-  if (!origin_allowed_for_post(auth, incoming.headers)) {
+  if (!origin_allowed_for_post(auth, incoming)) {
     return make_dashboard_error(auth, incoming, 403, "Origin not allowed.", head);
   }
   const std::string token = cookie_value(incoming.headers, "wh_dashboard");
@@ -557,22 +579,23 @@ HttpResponse handle_dashboard_logout(AuthContext& auth, const Incoming& incoming
   }
   proxy::Headers extra;
   extra.emplace_back("Cache-Control", "no-store");
-  extra.emplace_back("Set-Cookie", "wh_dashboard=" + cookie_attrs(auth, 0));
-  append_cors_headers(auth, incoming.headers, extra);
+  extra.emplace_back("Set-Cookie", "wh_dashboard=" + cookie_attrs(auth, incoming, 0));
+  append_cors_headers(auth, incoming, extra);
   if (wants_json(incoming.headers)) {
     const std::string body =
         dashboard_state_json(false, !auth.config.client_id.empty(), nullptr, "", false, {}, {}, {}, {}, true);
     return make_response(200, "application/json; charset=utf-8", std::move(extra), body, head);
   }
-  extra.emplace_back("Location", dashboard_redirect_url(auth));
+  extra.emplace_back("Location", dashboard_redirect_url(auth, incoming));
   return make_response(302, "text/html; charset=utf-8", std::move(extra), html_page("Signed out."), head);
 }
 
 HttpResponse handle_dashboard(AuthContext& auth, const Incoming& incoming, StaticCache& static_cache,
                               std::string_view path, bool head) {
-  if (!auth.dashboard_origin.empty()) {
+  const std::string dash = effective_dashboard_origin(auth, incoming);
+  if (!dash.empty()) {
     proxy::Headers extra;
-    extra.emplace_back("Location", auth.dashboard_origin + "/dashboard");
+    extra.emplace_back("Location", dash + "/dashboard");
     return make_response(302, "text/html; charset=utf-8", std::move(extra), html_page("Moved to the dashboard."), head);
   }
   std::string html;
@@ -593,7 +616,7 @@ HttpResponse handle_dashboard(AuthContext& auth, const Incoming& incoming, Stati
 }
 
 HttpResponse handle_grant(AuthContext& auth, const Incoming& incoming, bool head) {
-  if (!origin_allowed_for_post(auth, incoming.headers)) {
+  if (!origin_allowed_for_post(auth, incoming)) {
     return make_dashboard_error(auth, incoming, 403, "Origin not allowed.", head);
   }
   std::vector<std::pair<std::string, std::string>> fields;
@@ -644,14 +667,14 @@ HttpResponse handle_grant(AuthContext& auth, const Incoming& incoming, bool head
   if (json) {
     proxy::Headers extra;
     extra.emplace_back("Cache-Control", "no-store");
-    append_cors_headers(auth, incoming.headers, extra);
+    append_cors_headers(auth, incoming, extra);
     return make_response(200, "application/json; charset=utf-8", std::move(extra), std::move(response_body), head);
   }
   return make_response(200, "text/html; charset=utf-8", {}, std::move(response_body), head);
 }
 
 HttpResponse handle_user_remaining(AuthContext& auth, const Incoming& incoming, bool head) {
-  if (!origin_allowed_for_post(auth, incoming.headers)) {
+  if (!origin_allowed_for_post(auth, incoming)) {
     return make_dashboard_error(auth, incoming, 403, "Origin not allowed.", head);
   }
   std::vector<std::pair<std::string, std::string>> fields;
@@ -702,14 +725,14 @@ HttpResponse handle_user_remaining(AuthContext& auth, const Incoming& incoming, 
   if (json) {
     proxy::Headers extra;
     extra.emplace_back("Cache-Control", "no-store");
-    append_cors_headers(auth, incoming.headers, extra);
+    append_cors_headers(auth, incoming, extra);
     return make_response(200, "application/json; charset=utf-8", std::move(extra), std::move(response_body), head);
   }
   return make_response(200, "text/html; charset=utf-8", {}, std::move(response_body), head);
 }
 
 HttpResponse handle_admin(AuthContext& auth, const Incoming& incoming, bool head) {
-  if (!origin_allowed_for_post(auth, incoming.headers)) {
+  if (!origin_allowed_for_post(auth, incoming)) {
     return make_dashboard_error(auth, incoming, 403, "Origin not allowed.", head);
   }
   std::vector<std::pair<std::string, std::string>> fields;
@@ -761,14 +784,14 @@ HttpResponse handle_admin(AuthContext& auth, const Incoming& incoming, bool head
   if (json) {
     proxy::Headers extra;
     extra.emplace_back("Cache-Control", "no-store");
-    append_cors_headers(auth, incoming.headers, extra);
+    append_cors_headers(auth, incoming, extra);
     return make_response(200, "application/json; charset=utf-8", std::move(extra), std::move(response_body), head);
   }
   return make_response(200, "text/html; charset=utf-8", {}, std::move(response_body), head);
 }
 
 HttpResponse handle_embedder_balance(AuthContext& auth, const Incoming& incoming, bool head) {
-  if (!origin_allowed_for_post(auth, incoming.headers)) {
+  if (!origin_allowed_for_post(auth, incoming)) {
     return make_dashboard_error(auth, incoming, 403, "Origin not allowed.", head);
   }
   std::vector<std::pair<std::string, std::string>> fields;
@@ -814,7 +837,7 @@ HttpResponse handle_embedder_balance(AuthContext& auth, const Incoming& incoming
   if (json) {
     proxy::Headers extra;
     extra.emplace_back("Cache-Control", "no-store");
-    append_cors_headers(auth, incoming.headers, extra);
+    append_cors_headers(auth, incoming, extra);
     return make_response(200, "application/json; charset=utf-8", std::move(extra), std::move(response_body), head);
   }
   proxy::Headers extra;
@@ -824,7 +847,7 @@ HttpResponse handle_embedder_balance(AuthContext& auth, const Incoming& incoming
 }
 
 HttpResponse handle_embedder_secret(AuthContext& auth, const Incoming& incoming, bool head) {
-  if (!origin_allowed_for_post(auth, incoming.headers)) {
+  if (!origin_allowed_for_post(auth, incoming)) {
     return make_dashboard_error(auth, incoming, 403, "Origin not allowed.", head);
   }
   std::vector<std::pair<std::string, std::string>> fields;
@@ -866,7 +889,7 @@ HttpResponse handle_embedder_secret(AuthContext& auth, const Incoming& incoming,
   proxy::Headers extra;
   extra.emplace_back("Cache-Control", "no-store");
   if (json) {
-    append_cors_headers(auth, incoming.headers, extra);
+    append_cors_headers(auth, incoming, extra);
     std::string body = "{\"secret\":";
     body += js_quote(raw_secret);
     body += ",\"secretPrefix\":";
@@ -921,12 +944,12 @@ HttpResponse handle_demo_status(AuthContext& auth, const Incoming& incoming, boo
   }
   proxy::Headers extra;
   extra.emplace_back("Cache-Control", "no-store");
-  append_cors_headers(auth, incoming.headers, extra);
+  append_cors_headers(auth, incoming, extra);
   return make_response(200, "application/json; charset=utf-8", std::move(extra), std::move(body), head);
 }
 
 HttpResponse handle_demo_session(AuthContext& auth, const Incoming& incoming, bool head) {
-  if (!origin_allowed_for_post(auth, incoming.headers)) {
+  if (!origin_allowed_for_post(auth, incoming)) {
     return make_dashboard_error(auth, incoming, 403, "Origin not allowed.", head);
   }
   std::vector<std::pair<std::string, std::string>> fields;
@@ -970,12 +993,12 @@ HttpResponse handle_demo_session(AuthContext& auth, const Incoming& incoming, bo
   const int rpm = auth.service != nullptr ? auth.service->free_demo_requests_last_minute(who->subject) : 0;
   const std::int64_t expires_sec =
       std::chrono::duration_cast<std::chrono::seconds>(expiry.time_since_epoch()).count();
-  const std::string proxy_base = auth.public_origin + "/p/" + raw_token + "/";
+  const std::string proxy_base = effective_public_origin(auth, incoming) + "/p/" + raw_token + "/";
   std::string body = demo_status_json(true, configured, &(*who), session_csrf, limits, &quota, rpm, raw_token,
                                       expires_sec, ttl_seconds, proxy_base);
   proxy::Headers extra;
   extra.emplace_back("Cache-Control", "no-store");
-  append_cors_headers(auth, incoming.headers, extra);
+  append_cors_headers(auth, incoming, extra);
   return make_response(200, "application/json; charset=utf-8", std::move(extra), std::move(body), head);
 }
 

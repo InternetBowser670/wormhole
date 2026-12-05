@@ -6,6 +6,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 namespace wormhole::store {
 
@@ -535,14 +536,32 @@ Db::Db(std::string_view path) {
       exec("SELECT pg_advisory_lock(7770421)");
     } else {
       sqlite3_busy_timeout(db_->lite, 5000);
-      // WAL mode enables concurrent reads/writes and removes per-commit fsync overhead.
+      // WAL mode enables concurrent reads/writes across processes and removes per-commit fsync overhead.
+      // Switching a brand-new file from rollback journal to WAL can hit an immediate SQLITE_BUSY
+      // lock-upgrade error when multiple processes start simultaneously, so retry briefly with backoff.
       // On ":memory:" databases journal_mode=WAL is a harmless no-op.
-      exec(
-          "PRAGMA journal_mode = WAL;"
-          "PRAGMA synchronous = NORMAL;"
-          "PRAGMA temp_store = MEMORY;"
-          "PRAGMA cache_size = -8000;");
+      for (int attempt = 0;; ++attempt) {
+        char* err = nullptr;
+        const int rc = sqlite3_exec(
+            db_->lite,
+            "PRAGMA journal_mode = WAL;"
+            "PRAGMA synchronous = NORMAL;"
+            "PRAGMA temp_store = MEMORY;"
+            "PRAGMA cache_size = -8000;",
+            nullptr, nullptr, &err);
+        if (rc == SQLITE_OK) break;
+        const std::string msg = err != nullptr ? err : sqlite3_errmsg(db_->lite);
+        sqlite3_free(err);
+        if ((rc == SQLITE_BUSY || rc == SQLITE_LOCKED) && attempt < 40) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10 + (attempt % 7) * 15));
+          continue;
+        }
+        throw std::runtime_error(msg);
+      }
     }
+    // Serialize DDL across concurrent processes starting against a fresh SQLite database.
+    std::optional<Transaction> lite_schema_tx;
+    if (!postgres) lite_schema_tx.emplace(db_);
     exec(
         "CREATE TABLE IF NOT EXISTS embedders ("
         "  id TEXT PRIMARY KEY NOT NULL,"
@@ -583,6 +602,20 @@ Db::Db(std::string_view path) {
         "  token_hash TEXT PRIMARY KEY NOT NULL,"
         "  embedder_id TEXT NOT NULL,"
         "  expiry_ns INTEGER NOT NULL"
+        ");"
+        "CREATE TABLE IF NOT EXISTS cookies ("
+        "  user_id TEXT NOT NULL,"
+        "  name TEXT NOT NULL,"
+        "  value TEXT NOT NULL,"
+        "  domain TEXT NOT NULL,"
+        "  path TEXT NOT NULL,"
+        "  host_only INTEGER NOT NULL,"
+        "  secure INTEGER NOT NULL,"
+        "  persistent INTEGER NOT NULL,"
+        "  expiry_ns INTEGER NOT NULL,"
+        "  created_ns INTEGER NOT NULL,"
+        "  seq INTEGER NOT NULL,"
+        "  PRIMARY KEY (user_id, name, domain, path)"
         ");");
     // Older files have only id and balance. Named seed INSERTs rely on defaults.
     auto ensure_column = [&](const char* table, const char* column, const char* ddl) {
@@ -604,7 +637,10 @@ Db::Db(std::string_view path) {
         "CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expiry_ns);"
         "CREATE INDEX IF NOT EXISTS idx_oauth_states_expiry ON oauth_states(expiry_ns);"
         "CREATE INDEX IF NOT EXISTS idx_dashboard_sessions_expiry ON dashboard_sessions(expiry_ns);"
-        "CREATE INDEX IF NOT EXISTS idx_free_demo_sessions_expiry ON free_demo_sessions(expiry_ns);");
+        "CREATE INDEX IF NOT EXISTS idx_free_demo_sessions_expiry ON free_demo_sessions(expiry_ns);"
+        "CREATE INDEX IF NOT EXISTS idx_cookies_user ON cookies(user_id);"
+        "CREATE INDEX IF NOT EXISTS idx_cookies_expiry ON cookies(user_id, persistent, expiry_ns);");
+    if (lite_schema_tx) lite_schema_tx->commit();
     if (postgres) exec("SELECT pg_advisory_unlock(7770421)");
   } catch (...) {
     close_connection();
@@ -628,7 +664,7 @@ void Db::finalize_statements() noexcept {
       &stmt_lookup_session_, &stmt_lookup_session_budgets_, &stmt_budgets_user_, &stmt_budgets_embedder_,
       &stmt_begin_,          &stmt_commit_,                 &stmt_rollback_,     &stmt_apply_user_sel_,
       &stmt_apply_emb_sel_,  &stmt_apply_user_upd_,         &stmt_apply_emb_upd_, &stmt_get_embedder_,
-      &stmt_lookup_embedder_secret_, &stmt_lookup_dash_session_,
+      &stmt_lookup_embedder_secret_, &stmt_lookup_dash_session_, &stmt_load_cookies_,
   };
   for (sqlite3_stmt** slot : all) {
     if (*slot != nullptr) {
@@ -1377,7 +1413,7 @@ Db::FreeDemoQuota Db::record_free_demo_usage(std::string_view embedder_id,
   {
     Statement stmt(db_,
                    "SELECT window_start_ns, bytes_used, requests_used "
-                   "FROM free_demo_quotas WHERE embedder_id = ?");
+                   "FROM free_demo_quotas WHERE embedder_id = ? /*lock*/");
     stmt.bind_text(1, embedder_id);
     const int rc = stmt.step();
     if (rc == SQLITE_ROW) {
@@ -1476,6 +1512,108 @@ void Db::revoke_free_demo_sessions(std::string_view embedder_id) {
   if (stmt.step() != SQLITE_DONE) {
     throw std::runtime_error(std::string("revoke_free_demo_sessions: ") + errmsg(db_));
   }
+}
+
+void Db::apply_cookie_mutations(std::string_view user_id, const std::vector<jar::CookieMutation>& mutations,
+                                std::chrono::system_clock::time_point now) {
+  if (mutations.empty()) return;
+  const std::int64_t now_ns = to_ns(now);
+  Transaction tx(db_);
+  {
+    Statement prune(db_, "DELETE FROM cookies WHERE user_id = ? AND persistent = 1 AND expiry_ns <= ?");
+    prune.bind_text(1, user_id);
+    prune.bind_int64(2, now_ns);
+    if (prune.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("apply_cookie_mutations prune: ") + errmsg(db_));
+    }
+  }
+  for (const jar::CookieMutation& m : mutations) {
+    if (m.remove) {
+      Statement del(db_, "DELETE FROM cookies WHERE user_id = ? AND name = ? AND domain = ? AND path = ?");
+      del.bind_text(1, user_id);
+      del.bind_text(2, m.cookie.name);
+      del.bind_text(3, m.cookie.domain);
+      del.bind_text(4, m.cookie.path);
+      if (del.step() != SQLITE_DONE) {
+        throw std::runtime_error(std::string("apply_cookie_mutations delete: ") + errmsg(db_));
+      }
+    } else {
+      Statement upsert(
+          db_,
+          "INSERT INTO cookies "
+          "(user_id, name, value, domain, path, host_only, secure, persistent, expiry_ns, created_ns, seq) "
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(seq) FROM cookies WHERE user_id = ?), 0) + 1) "
+          "ON CONFLICT(user_id, name, domain, path) DO UPDATE SET "
+          "value = excluded.value, "
+          "host_only = excluded.host_only, "
+          "secure = excluded.secure, "
+          "persistent = excluded.persistent, "
+          "expiry_ns = excluded.expiry_ns");
+      upsert.bind_text(1, user_id);
+      upsert.bind_text(2, m.cookie.name);
+      upsert.bind_text(3, m.cookie.value);
+      upsert.bind_text(4, m.cookie.domain);
+      upsert.bind_text(5, m.cookie.path);
+      upsert.bind_int64(6, m.cookie.host_only ? 1 : 0);
+      upsert.bind_int64(7, m.cookie.secure ? 1 : 0);
+      upsert.bind_int64(8, m.cookie.persistent ? 1 : 0);
+      upsert.bind_int64(9, m.cookie.expiry_ns);
+      upsert.bind_int64(10, m.cookie.created_ns);
+      upsert.bind_text(11, user_id);
+      if (upsert.step() != SQLITE_DONE) {
+        throw std::runtime_error(std::string("apply_cookie_mutations upsert: ") + errmsg(db_));
+      }
+    }
+  }
+  tx.commit();
+}
+
+std::vector<jar::CookieRecord> Db::load_cookies(std::string_view user_id,
+                                                std::chrono::system_clock::time_point now) {
+  const std::int64_t now_ns = to_ns(now);
+  std::vector<jar::CookieRecord> live;
+  bool saw_expired = false;
+  {
+    CachedStmt stmt(db_, stmt_load_cookies_,
+                    "SELECT name, value, domain, path, host_only, secure, persistent, expiry_ns, created_ns, seq "
+                    "FROM cookies WHERE user_id = ?");
+    stmt.bind_text(1, user_id);
+    for (;;) {
+      const int rc = stmt.step();
+      if (rc == SQLITE_DONE) break;
+      if (rc != SQLITE_ROW) {
+        throw std::runtime_error(std::string("load_cookies: ") + errmsg(db_));
+      }
+      jar::CookieRecord rec;
+      rec.user_id.assign(user_id);
+      rec.name = stmt.text(0);
+      rec.value = stmt.text(1);
+      rec.domain = stmt.text(2);
+      rec.path = stmt.text(3);
+      rec.host_only = stmt.i64(4) != 0;
+      rec.secure = stmt.i64(5) != 0;
+      rec.persistent = stmt.i64(6) != 0;
+      rec.expiry_ns = stmt.i64(7);
+      rec.created_ns = stmt.i64(8);
+      rec.seq = stmt.i64(9);
+      if (rec.persistent && rec.expiry_ns <= now_ns) {
+        saw_expired = true;
+      } else {
+        live.push_back(std::move(rec));
+      }
+    }
+  }
+  if (saw_expired) {
+    Transaction tx(db_);
+    Statement prune(db_, "DELETE FROM cookies WHERE user_id = ? AND persistent = 1 AND expiry_ns <= ?");
+    prune.bind_text(1, user_id);
+    prune.bind_int64(2, now_ns);
+    if (prune.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("load_cookies prune: ") + errmsg(db_));
+    }
+    tx.commit();
+  }
+  return live;
 }
 
 }  // namespace wormhole::store

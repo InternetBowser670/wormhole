@@ -25,8 +25,25 @@ HttpResponse make_json(int status, std::string body, bool head, proxy::Headers e
   return res;
 }
 
-HttpResponse make_json_error(int status, std::string_view message, bool head, proxy::Headers extra = {}) {
-  return make_json(status, "{\"error\":" + js_quote(message) + "}\n", head, std::move(extra));
+constexpr std::string_view k_api_docs_url = "https://wormhole.internetbowser.com/docs/api";
+
+HttpResponse make_json_error(int status, std::string_view error, std::string_view code,
+                             std::string_view message, std::string_view hint, bool head,
+                             proxy::Headers extra = {}) {
+  std::string body = "{\"error\":";
+  body += js_quote(error);
+  body += ",\"code\":";
+  body += js_quote(code);
+  body += ",\"message\":";
+  body += js_quote(message);
+  body += ",\"hint\":";
+  body += js_quote(hint);
+  body += ",\"status\":";
+  body += std::to_string(status);
+  body += ",\"docs\":";
+  body += js_quote(k_api_docs_url);
+  body += "}\n";
+  return make_json(status, std::move(body), head, std::move(extra));
 }
 
 std::string_view trim_ows(std::string_view text) {
@@ -321,11 +338,19 @@ HttpResponse handle_create_user(AuthContext& auth, const store::EmbedderIdentity
     Json root;
     JsonParser parser(trimmed);
     if (!parser.parse(root) || root.type != Json::Type::Object) {
-      return make_json_error(400, "request body must be a JSON object", head);
+      return make_json_error(
+          400, "request body must be a JSON object", "INVALID_JSON_BODY",
+          "Request body must be a valid JSON object.",
+          "Send Content-Type: application/json with an object such as {\"remainingBytes\": 1048576}, or an empty body to use the 1 MiB default.",
+          head);
     }
     if (const Json* rem = root.find("remainingBytes")) {
       if (!parse_json_nonneg_int64(*rem, remaining_bytes)) {
-        return make_json_error(400, "remainingBytes must be a non-negative integer", head);
+        return make_json_error(
+            400, "remainingBytes must be a non-negative integer", "INVALID_REMAINING_BYTES",
+            "Field remainingBytes must be a non-negative integer.",
+            "Pass a non-negative integer byte cap such as {\"remainingBytes\": 1048576}.",
+            head);
       }
     }
   }
@@ -337,7 +362,11 @@ HttpResponse handle_create_user(AuthContext& auth, const store::EmbedderIdentity
     created = auth.db->create_user(user_id, embedder.subject, remaining_bytes);
   }
   if (!created) {
-    return make_json_error(500, "could not create user", head);
+    return make_json_error(
+        500, "could not create user", "INTERNAL_ERROR",
+        "The server could not persist the new end user.",
+        "Retry the request or check /status if the failure persists.",
+        head);
   }
 
   std::string body = "{\"id\":";
@@ -354,21 +383,37 @@ HttpResponse handle_create_session(AuthContext& auth, const store::EmbedderIdent
                                    const Incoming& incoming, bool head) {
   const std::string_view trimmed = trim_ows(incoming.body);
   if (trimmed.empty()) {
-    return make_json_error(400, "request body must be a JSON object", head);
+    return make_json_error(
+        400, "request body must be a JSON object", "INVALID_JSON_BODY",
+        "Request body must be a non-empty JSON object containing userId.",
+        "Send {\"userId\": \"usr_...\", \"ttlSeconds\": 3600} with Content-Type: application/json.",
+        head);
   }
   Json root;
   JsonParser parser(trimmed);
   if (!parser.parse(root) || root.type != Json::Type::Object) {
-    return make_json_error(400, "request body must be a JSON object", head);
+    return make_json_error(
+        400, "request body must be a JSON object", "INVALID_JSON_BODY",
+        "Request body must be a valid JSON object.",
+        "Send {\"userId\": \"usr_...\", \"ttlSeconds\": 3600} with Content-Type: application/json.",
+        head);
   }
   const Json* user_field = root.find("userId");
   if (user_field == nullptr || user_field->type != Json::Type::String || user_field->text.empty()) {
-    return make_json_error(400, "userId must be a non-empty string", head);
+    return make_json_error(
+        400, "userId must be a non-empty string", "INVALID_USER_ID",
+        "Field userId must be a non-empty string.",
+        "Create an end user via POST /v1/users first and supply the returned id as userId.",
+        head);
   }
   std::int64_t ttl_seconds = 3600;
   if (const Json* ttl_field = root.find("ttlSeconds")) {
     if (!parse_json_nonneg_int64(*ttl_field, ttl_seconds) || ttl_seconds < 60 || ttl_seconds > 86400) {
-      return make_json_error(400, "ttlSeconds must be an integer between 60 and 86400", head);
+      return make_json_error(
+          400, "ttlSeconds must be an integer between 60 and 86400", "INVALID_TTL_SECONDS",
+          "Field ttlSeconds must be an integer between 60 and 86400 seconds.",
+          "Omit ttlSeconds to use the 3600s default, or choose an integer in [60, 86400].",
+          head);
     }
   }
 
@@ -378,7 +423,11 @@ HttpResponse handle_create_session(AuthContext& auth, const store::EmbedderIdent
     std::lock_guard<std::mutex> lock(auth.db_mutex);
     const std::optional<store::UserAccount> user = auth.db->get_user(user_field->text);
     if (!user || user->embedder_id != embedder.subject) {
-      return make_json_error(404, "user not found", head);
+      return make_json_error(
+          404, "user not found", "USER_NOT_FOUND",
+          "No end user with the supplied userId exists under this embedder account.",
+          "Create an end user with POST /v1/users using this embedder secret and pass the returned id as userId.",
+          head);
     }
     raw_token = session::generate_browse_token();
     const auto now = std::chrono::system_clock::now();
@@ -387,7 +436,8 @@ HttpResponse handle_create_session(AuthContext& auth, const store::EmbedderIdent
   }
 
   const std::string expires_at = session::format_iso8601_utc(expiry);
-  const std::string iframe_url = session::build_iframe_url(auth.public_origin, raw_token);
+  const std::string& origin = incoming.effective_origin.empty() ? auth.public_origin : incoming.effective_origin;
+  const std::string iframe_url = session::build_iframe_url(origin, raw_token);
 
   std::string body = "{\"token\":";
   body += js_quote(raw_token);
@@ -414,17 +464,36 @@ HttpResponse handle_api_v1(AuthContext& auth, const Incoming& incoming, std::str
   const bool is_sessions = path == "/v1/sessions";
   if (!is_users && !is_sessions) {
     // Keep POST /v1/topup and any other unmounted /v1/* routes returning 404.
-    return make_json_error(404, "not found", head);
+    if (path == "/v1/topup") {
+      return make_json_error(
+          404, "not found", "TOPUP_UNMOUNTED",
+          "POST /v1/topup is intentionally unmounted in Wormhole v1.",
+          "Wormhole v1 is free and does not bill. Use POST /v1/users and POST /v1/sessions; x402 top-up starts in v2.",
+          head);
+    }
+    return make_json_error(
+        404, "not found", "ENDPOINT_NOT_FOUND",
+        "No Wormhole v1 API endpoint exists at this path.",
+        "Available v1 endpoints are POST /v1/users and POST /v1/sessions. See https://wormhole.internetbowser.com/openapi.json.",
+        head);
   }
   if (incoming.method != "POST") {
     proxy::Headers extra;
     extra.emplace_back("Allow", "POST");
-    return make_json_error(405, "method not allowed", head, std::move(extra));
+    return make_json_error(
+        405, "method not allowed", "METHOD_NOT_ALLOWED",
+        "This v1 API endpoint only accepts HTTP POST requests.",
+        "Retry using POST with Content-Type: application/json and Authorization: Bearer <whk_...>.",
+        head, std::move(extra));
   }
 
   const std::string secret = extract_secret(incoming.headers);
   if (secret.empty()) {
-    return make_json_error(401, "unauthorized", head);
+    return make_json_error(
+        401, "unauthorized", "UNAUTHORIZED",
+        "Missing embedder API secret.",
+        "Pass Authorization: Bearer <whk_...> or X-Wormhole-Secret: <whk_...>. Generate or rotate your secret at https://wormhole.internetbowser.com/dashboard.",
+        head);
   }
   std::optional<store::EmbedderIdentity> embedder;
   {
@@ -432,7 +501,11 @@ HttpResponse handle_api_v1(AuthContext& auth, const Incoming& incoming, std::str
     embedder = auth.db->lookup_embedder_by_secret(secret);
   }
   if (!embedder) {
-    return make_json_error(401, "unauthorized", head);
+    return make_json_error(
+        401, "unauthorized", "UNAUTHORIZED",
+        "Invalid or rotated embedder API secret.",
+        "Verify your secret or rotate a new one at https://wormhole.internetbowser.com/dashboard.",
+        head);
   }
 
   if (is_users) {

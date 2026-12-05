@@ -64,7 +64,7 @@ export function EmbedDialog() {
             </DialogTrigger>
             <DialogBackdrop />
             <DialogContent initialFocus="#copy-embed-button">
-              <DialogTitle render={<h1 className="dialog-title" />}>
+              <DialogTitle render={<h2 className="dialog-title" />}>
                 Embed snippet
               </DialogTitle>
               <DialogDescription>

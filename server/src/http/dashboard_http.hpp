@@ -18,6 +18,7 @@ struct AuthContext {
   auth::Config config;
   std::string public_origin;
   std::string dashboard_origin;
+  bool dashboard_origin_explicit = false;
   std::string token_url;
   std::string jwks_url;
   std::string jwks_file;
@@ -27,7 +28,7 @@ bool dashboard_path(std::string_view path);
 bool dashboard_api_path(std::string_view path);
 
 HttpResponse handle_dashboard_options(const AuthContext& auth, const Incoming& incoming);
-HttpResponse handle_google_start(AuthContext& auth, std::string_view query, bool head);
+HttpResponse handle_google_start(AuthContext& auth, const Incoming& incoming, std::string_view query, bool head);
 HttpResponse handle_google_callback(AuthContext& auth, const Incoming& incoming, std::string_view query, bool head);
 HttpResponse handle_dashboard_session(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_dashboard_logout(AuthContext& auth, const Incoming& incoming, bool head);

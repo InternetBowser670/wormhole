@@ -1,0 +1,333 @@
+import { SITE_ORIGIN } from "@/lib/api-error";
+import { normalizePathname } from "@/lib/agent-negotiation";
+import { backendOrigin, DEFAULT_BACKEND_ORIGIN } from "@/lib/dashboard";
+import { DEFAULT_DEMO_LIMITS, formatBytes } from "@/lib/demo";
+import { DOCS_NAV, getDocPage } from "@/lib/docs";
+import { EMBED_SNIPPET, releases, VERSION } from "@/lib/release";
+import { checkApiStatus } from "@/lib/status";
+
+export type RenderedMarkdownPage = {
+  status: number;
+  markdown: string;
+  cacheControl: string;
+};
+
+function sanitizePathForMarkdown(pathname: string): string {
+  return pathname.replace(/[\r\n`]/g, "");
+}
+
+export function buildNotFoundMarkdown(requestedPath: string): string {
+  const safePath = sanitizePathForMarkdown(requestedPath || "/");
+  return [
+    "# 404 — Page Not Found",
+    "",
+    `The requested path \`${safePath}\` does not exist on Wormhole (${SITE_ORIGIN}).`,
+    "",
+    "## Available Resources",
+    "",
+    `- [Homepage](${SITE_ORIGIN}/) — Wormhole v${VERSION} overview, limits, and embed snippet`,
+    `- [Documentation](${SITE_ORIGIN}/docs) — Setup guides, code examples, AI agent prompts, and API reference`,
+    `- [llms.txt](${SITE_ORIGIN}/llms.txt) — Concise machine-readable documentation index`,
+    `- [llms-full.txt](${SITE_ORIGIN}/llms-full.txt) — Complete concatenated documentation for agents`,
+    `- [OpenAPI Specification](${SITE_ORIGIN}/openapi.json) — OpenAPI 3.1 HTTP API schema`,
+    `- [API Catalog (RFC 9727)](${SITE_ORIGIN}/.well-known/api-catalog) — Machine-readable API linkset`,
+    `- [Sitemap](${SITE_ORIGIN}/sitemap.xml) — XML index of public pages`,
+    `- [API Status](${SITE_ORIGIN}/status) — Live reachability and version of the C++20 proxy server`,
+    "",
+  ].join("\n");
+}
+
+function buildHomepageMarkdown(): string {
+  const apiOrigin = backendOrigin() || DEFAULT_BACKEND_ORIGIN;
+  const docLinks = DOCS_NAV.flatMap((section) =>
+    section.items.map((item) => `- [${item.title}](${SITE_ORIGIN}${item.href})`),
+  );
+
+  return [
+    `# Wormhole (v${VERSION})`,
+    "",
+    "> A window through to another website. Wormhole is a hosted C++20 web proxy that fetches an `http` or `https` page, rewrites the document and its styles, and serves that page in an iframe on its own origin.",
+    "",
+    "The embedder is who pays. End users do not pay and do not get a password. Payment is not in v1 (`POST /v1/topup` is unmounted). Embedder dashboard sign-in uses Google OAuth.",
+    "",
+    "## How a Session Works",
+    "",
+    "1. **Embed**: An embedder adds a React component (`<WormholeFrame>`). The component renders an iframe on Wormhole's origin. The visitor's browser receives a session URL and nothing else.",
+    "2. **Fetch**: A visitor opens an `http` or `https` URL in that frame. Wormhole fetches the page through an SSRF address guard (with pinned DNS IP dialing) and serves subresources through the same session.",
+    "3. **Rewrite**: Documents (`text/html`, `application/xhtml+xml`) and stylesheets (`text/css`) are rewritten on the server: URL attributes, `<base>`, `meta` refresh, CSS `url()` and `@import`, and redirect `Location` headers. Script source is left unchanged.",
+    "",
+    "## v1 Limits",
+    "",
+    "- **Scripts are not rewritten**: Script source is left unchanged. A page that builds URLs in JavaScript leaves the proxy.",
+    "- **Cookies stay on the server**: Cookies stay in a server-side jar per end user and target site. They are not handed to the visitor's browser.",
+    "- **The meter stops the next fetch**: The meter counts the upstream request body plus the upstream response body. The next fetch returns HTTP `403` when either budget reaches `0`.",
+    "- **The public demo is not an open proxy**: The anonymous `demo` token only opens `https://fixture.local/page` and its linked follow-up page. Arbitrary URLs are blocked.",
+    "",
+    "## Embed Snippet",
+    "",
+    "```tsx",
+    EMBED_SNIPPET,
+    "```",
+    "",
+    "## Quick HTTP API Summary",
+    "",
+    `- **API Base URL**: \`${apiOrigin}\``,
+    "- **Authentication**: `Authorization: Bearer whk_...` or `X-Wormhole-Secret: whk_...` (generate/rotate secrets in `/dashboard`).",
+    "- **Create end user**: `POST /v1/users` with optional `{\"remainingBytes\": 1048576}` → `201 Created`.",
+    "- **Mint browse session**: `POST /v1/sessions` with `{\"userId\": \"usr_...\", \"ttlSeconds\": 3600}` → `201 Created` returning `token`, `expiresAt`, `expiresIn`, and `iframeUrl`.",
+    "- **Health probe**: `GET /status` → `200 OK` `{\"ok\": true, \"version\": \"...\"}` (or `503` while draining).",
+    "",
+    "## Machine-Readable Discovery",
+    "",
+    `- [OpenAPI 3.1 Specification](${SITE_ORIGIN}/openapi.json)`,
+    `- [API Catalog (RFC 9727)](${SITE_ORIGIN}/.well-known/api-catalog)`,
+    `- [llms.txt](${SITE_ORIGIN}/llms.txt)`,
+    `- [llms-full.txt](${SITE_ORIGIN}/llms-full.txt)`,
+    `- [Site API Index](${SITE_ORIGIN}/api)`,
+    `- [Live API Status JSON](${SITE_ORIGIN}/api/status)`,
+    `- [Sitemap](${SITE_ORIGIN}/sitemap.xml)`,
+    "",
+    "## Key Pages",
+    "",
+    `- [Embedder Dashboard](${SITE_ORIGIN}/dashboard) — Google OAuth sign-in, API secret rotation, and end-user summary`,
+    `- [Demo](${SITE_ORIGIN}/demo) — Built-in fixture demo and account-gated Free-Tier Browser Demo`,
+    `- [Status](${SITE_ORIGIN}/status) — Live reachability, latency, and version of the C++20 API server`,
+    `- [Changelog](${SITE_ORIGIN}/changelog) — Release history from v0.1.0 to v${VERSION}`,
+    "",
+    "## Documentation",
+    "",
+    ...docLinks,
+    "",
+  ].join("\n");
+}
+
+function buildDashboardMarkdown(): string {
+  const apiOrigin = backendOrigin() || DEFAULT_BACKEND_ORIGIN;
+  return [
+    "# Embedder Dashboard",
+    "",
+    "> Embedders sign in with Google to manage their API secret, view their end users, and check their remaining byte balance. Visitors are not accounts and do not get a password.",
+    "",
+    `- **Google OAuth sign-in**: ${apiOrigin}/auth/google`,
+    `- **Session endpoint**: \`GET ${apiOrigin}/dashboard/session\` (credentialed cookie session)`,
+    `- **Rotate API secret**: \`POST ${apiOrigin}/dashboard/secret\` (generates \`whk_...\` stored SHA-256 hashed)`,
+    "",
+    "## v1 Integration Workflow",
+    "",
+    "1. Sign in with Google on `/dashboard` and generate a server-side Bearer API secret (`whk_...`).",
+    `2. Create an end user from your backend with \`POST ${apiOrigin}/v1/users\`.`,
+    `3. Mint a short-lived browse session with \`POST ${apiOrigin}/v1/sessions\`.`,
+    `4. Render \`${EMBED_SNIPPET}\` in your frontend.`,
+    "",
+    "## Resources",
+    "",
+    `- [AI Agent Setup & Prompts](${SITE_ORIGIN}/docs/agent-prompts)`,
+    `- [Manual Setup Guide](${SITE_ORIGIN}/docs/quickstart)`,
+    `- [HTTP API Reference](${SITE_ORIGIN}/docs/api)`,
+    `- [OpenAPI Specification](${SITE_ORIGIN}/openapi.json)`,
+    `- [Free-Tier Browser Demo](${SITE_ORIGIN}/demo)`,
+    "",
+  ].join("\n");
+}
+
+function buildDemoMarkdown(): string {
+  const apiOrigin = backendOrigin() || DEFAULT_BACKEND_ORIGIN;
+  const limits = DEFAULT_DEMO_LIMITS;
+  const ttlMinutes = Math.max(1, Math.round(limits.sessionTtlSeconds / 60));
+
+  return [
+    "# Wormhole Demo",
+    "",
+    "> Try the built-in fixture demo immediately without signing in, or sign in with a Google embed account to unlock the metered multi-tab Free-Tier Browser Demo.",
+    "",
+    "## Built-in Fixture Demo (No Sign-in Required)",
+    "",
+    `- **Backend**: \`${apiOrigin}\``,
+    "- **Allowlisted fixture URL**: `https://fixture.local/page` (plus `https://fixture.local/next` and `https://fixture.local/style.css`)",
+    `- **Proxy URL**: \`${apiOrigin}/p/demo/https://fixture.local/page\``,
+    "- The anonymous `demo` token is strictly locked to the built-in fixture and is not an open proxy.",
+    "",
+    "## Account-Gated Free-Tier Browser Demo",
+    "",
+    `Sign in with Google at ${apiOrigin}/auth/google?next=%2Fdemo to browse with DuckDuckGo HTML (default) or Google Search across up to ${limits.maxTabs} concurrent tabs with live server-side HTML/CSS rewriting.`,
+    "",
+    "| Limit | Free-Tier Cap |",
+    "| --- | --- |",
+    `| Daily byte cap | ${formatBytes(limits.dailyBytes)} / 24h |`,
+    `| Daily request cap | ${limits.dailyRequests} requests / 24h |`,
+    `| Burst rate cap | ${limits.requestsPerMinute} requests / minute |`,
+    `| Max response size | ${formatBytes(limits.maxBodyBytes)} / response |`,
+    `| Concurrency | ${limits.inflightCap} in-flight fetches |`,
+    `| Browser tabs | ${limits.maxTabs} tabs max |`,
+    `| Session lifetime | ${ttlMinutes} minutes |`,
+    `| Allowed methods | ${limits.methods.join(", ")} only |`,
+    "| Media & binaries | Audio, video & binary blocked |",
+    "| Address guard | SSRF & private IPs refused per hop |",
+    "| Rewriter scope | HTML & CSS only (scripts unchanged) |",
+    "",
+    "Saved admin accounts are exempt from usage limits while counters still record and the SSRF address guard remains active.",
+    "",
+    "## Links",
+    "",
+    `- [Embedder Dashboard](${SITE_ORIGIN}/dashboard)`,
+    `- [Documentation](${SITE_ORIGIN}/docs)`,
+    `- [OpenAPI Specification](${SITE_ORIGIN}/openapi.json)`,
+    "",
+  ].join("\n");
+}
+
+function buildChangelogMarkdown(): string {
+  const lines: string[] = [
+    "# Wormhole Changelog",
+    "",
+    `Current version: **v${VERSION}**. Versioning starts at 0.1.0. Payment is not in v1.`,
+    "",
+  ];
+
+  for (const release of releases) {
+    lines.push(`## v${release.version} (${release.displayDate})`);
+    lines.push("");
+    lines.push(release.summary);
+    lines.push("");
+    for (const note of release.notes) {
+      lines.push(`### ${note.title}`);
+      lines.push("");
+      lines.push(note.body);
+      lines.push("");
+    }
+  }
+
+  return lines.join("\n");
+}
+
+async function buildStatusMarkdown(): Promise<string> {
+  const snapshot = await checkApiStatus();
+  const lines: string[] = [
+    "# Wormhole API Status",
+    "",
+    `- **Status**: ${snapshot.status}`,
+    `- **API Origin**: ${snapshot.origin || "not configured"}`,
+    `- **Probed Endpoint**: ${snapshot.endpoint || "none"}`,
+    `- **API Version**: ${snapshot.apiVersion ?? "unavailable"}`,
+    `- **Website Version**: ${snapshot.siteVersion}`,
+    `- **Version Match**: ${snapshot.versionMatch}`,
+    `- **HTTP Status**: ${snapshot.httpStatus ?? "none"}`,
+    `- **Latency**: ${snapshot.latencyMs !== null ? `${snapshot.latencyMs} ms` : "unavailable"}`,
+    `- **Checked At**: ${snapshot.checkedAt}`,
+    `- **Detail**: ${snapshot.detail}`,
+    "",
+    `JSON status endpoint: ${SITE_ORIGIN}/api/status`,
+    "",
+  ];
+
+  if (snapshot.nodes.length > 0) {
+    lines.push("## Backend VMs");
+    lines.push("");
+    lines.push("| Node | Host | Status | Version | Latency | Detail |");
+    lines.push("| --- | --- | --- | --- | --- | --- |");
+    for (const node of snapshot.nodes) {
+      const latency = node.latencyMs !== null ? `${node.latencyMs} ms` : "—";
+      lines.push(
+        `| ${node.name} | \`${node.host}\` | ${node.status} | ${node.apiVersion ?? "—"} | ${latency} | ${node.detail} |`,
+      );
+    }
+    lines.push("");
+  }
+
+  return lines.join("\n");
+}
+
+function buildAdminMarkdown(): string {
+  return [
+    "# Admin Dashboard (Restricted)",
+    "",
+    "The Wormhole admin dashboard is restricted to accounts listed in the server's `admins` table.",
+    "",
+    `- [Embedder Dashboard](${SITE_ORIGIN}/dashboard)`,
+    `- [Documentation](${SITE_ORIGIN}/docs)`,
+    `- [OpenAPI Specification](${SITE_ORIGIN}/openapi.json)`,
+    "",
+  ].join("\n");
+}
+
+export async function renderPageMarkdown(
+  rawPathname: string,
+): Promise<RenderedMarkdownPage> {
+  const pathname = normalizePathname(rawPathname);
+
+  if (pathname === "/") {
+    return {
+      status: 200,
+      markdown: buildHomepageMarkdown(),
+      cacheControl: "public, max-age=300",
+    };
+  }
+
+  if (pathname === "/dashboard") {
+    return {
+      status: 200,
+      markdown: buildDashboardMarkdown(),
+      cacheControl: "public, max-age=300",
+    };
+  }
+
+  if (pathname === "/demo") {
+    return {
+      status: 200,
+      markdown: buildDemoMarkdown(),
+      cacheControl: "public, max-age=300",
+    };
+  }
+
+  if (pathname === "/changelog") {
+    return {
+      status: 200,
+      markdown: buildChangelogMarkdown(),
+      cacheControl: "public, max-age=300",
+    };
+  }
+
+  if (pathname === "/status") {
+    return {
+      status: 200,
+      markdown: await buildStatusMarkdown(),
+      cacheControl: "no-store",
+    };
+  }
+
+  if (pathname === "/admin") {
+    return {
+      status: 200,
+      markdown: buildAdminMarkdown(),
+      cacheControl: "no-store",
+    };
+  }
+
+  if (pathname === "/docs" || pathname.startsWith("/docs/")) {
+    const slug = pathname === "/docs" ? "index" : pathname.slice("/docs/".length);
+    if (!slug.includes("/")) {
+      const page = await getDocPage(slug);
+      if (page) {
+        const lines: string[] = [
+          `# ${page.title}`,
+          "",
+        ];
+        if (page.description) {
+          lines.push(`> ${page.description}`, "");
+        }
+        lines.push(`Source: ${SITE_ORIGIN}${page.href}`, "", page.rawMarkdown, "");
+        return {
+          status: 200,
+          markdown: lines.join("\n"),
+          cacheControl: "public, max-age=300",
+        };
+      }
+    }
+  }
+
+  return {
+    status: 404,
+    markdown: buildNotFoundMarkdown(pathname),
+    cacheControl: "no-store",
+  };
+}

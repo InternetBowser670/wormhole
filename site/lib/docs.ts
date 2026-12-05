@@ -8,21 +8,10 @@ import remarkParse from "remark-parse";
 import remarkRehype from "remark-rehype";
 import rehypeShiki from "@shikijs/rehype";
 import { unified } from "unified";
+import { DOCS_NAV, type DocNavItem, type DocNavSection } from "@/lib/docs-nav";
 import { VERSION } from "@/lib/release";
 
-export type DocNavItem = {
-  slug: string;
-  href: string;
-  title: string;
-  shortTitle?: string;
-  badge?: string;
-};
-
-export type DocNavSection = {
-  id: string;
-  title: string;
-  items: DocNavItem[];
-};
+export { DOCS_NAV, type DocNavItem, type DocNavSection };
 
 export type DocHeading = {
   id: string;
@@ -54,95 +43,6 @@ export type DocPage = {
   prev: DocNavItem | null;
   next: DocNavItem | null;
 };
-
-export const DOCS_NAV: readonly DocNavSection[] = [
-  {
-    id: "getting-started",
-    title: "Getting Started",
-    items: [
-      {
-        slug: "index",
-        href: "/docs",
-        title: "Overview & v1 Scope",
-        shortTitle: "Overview",
-        badge: `v${VERSION}`,
-      },
-      {
-        slug: "agent-prompts",
-        href: "/docs/agent-prompts",
-        title: "AI Agent Setup & Prompts",
-        shortTitle: "AI Agent Setup",
-        badge: "Fastest",
-      },
-      {
-        slug: "quickstart",
-        href: "/docs/quickstart",
-        title: "Manual Setup Guide",
-        shortTitle: "Manual Setup",
-      },
-    ],
-  },
-  {
-    id: "integration",
-    title: "Integration & Code",
-    items: [
-      {
-        slug: "examples",
-        href: "/docs/examples",
-        title: "Code Examples",
-        shortTitle: "Code Examples",
-      },
-      {
-        slug: "react-embed",
-        href: "/docs/react-embed",
-        title: "<WormholeFrame> & Iframe Shell",
-        shortTitle: "React & Iframe Shell",
-      },
-      {
-        slug: "static-sites",
-        href: "/docs/static-sites",
-        title: "Static Sites & Serverless Backends",
-        shortTitle: "Static Sites",
-      },
-    ],
-  },
-  {
-    id: "reference",
-    title: "Reference & Operations",
-    items: [
-      {
-        slug: "api",
-        href: "/docs/api",
-        title: "HTTP API Reference",
-        shortTitle: "API Reference",
-      },
-      {
-        slug: "concepts",
-        href: "/docs/concepts",
-        title: "Metering, Cookies & Security",
-        shortTitle: "Metering & Security",
-      },
-      {
-        slug: "self-hosting",
-        href: "/docs/self-hosting",
-        title: "Self-Hosting & Deployment",
-        shortTitle: "Self-Hosting",
-      },
-      {
-        slug: "wsl",
-        href: "/docs/wsl",
-        title: "Local Development on Windows (WSL)",
-        shortTitle: "Windows (WSL)",
-      },
-      {
-        slug: "roadmap",
-        href: "/docs/roadmap",
-        title: "Limitations & Roadmap",
-        shortTitle: "Roadmap",
-      },
-    ],
-  },
-];
 
 const CONTENT_DIR = path.join(process.cwd(), "content", "docs");
 
@@ -495,7 +395,14 @@ export async function buildLlmsTxt(): Promise<string> {
     "",
     "> Wormhole is a hosted C++20 web proxy for site operators. Embedders create end users (`POST /v1/users`), mint short-lived browse sessions (`POST /v1/sessions`), and render `<WormholeFrame sessionUrl={session.iframeUrl} title=\"Browse\" />`. v1 is free (`POST /v1/topup` is unmounted) and rewrites HTML and CSS on the server (leaving JavaScript untouched).",
     "",
-    "Full concatenated documentation for coding agents: https://wormhole.internetbowser.com/llms-full.txt",
+    "## Machine-Readable Discovery",
+    "",
+    "- [OpenAPI Specification](https://wormhole.internetbowser.com/openapi.json): OpenAPI 3.1 schema for the Wormhole HTTP API (`/v1/users`, `/v1/sessions`, `/p/{token}/{targetUrl}`, `/status`, `/api/status`).",
+    "- [API Catalog (RFC 9727)](https://wormhole.internetbowser.com/.well-known/api-catalog): Linkset describing Wormhole service endpoints, docs, and status probes.",
+    "- [Complete Documentation](https://wormhole.internetbowser.com/llms-full.txt): Single concatenated Markdown document with all guides, code examples, and AI agent prompts.",
+    "- [Live Status API](https://wormhole.internetbowser.com/api/status): JSON reachability and version probe for the hosted C++20 API server.",
+    "- [Sitemap](https://wormhole.internetbowser.com/sitemap.xml): XML index of public Wormhole pages.",
+    "- Markdown content negotiation: send `Accept: text/markdown` to any page on `https://wormhole.internetbowser.com/` (including 404 responses) to receive `text/markdown` with `Vary: Accept`.",
     "",
   ];
 
@@ -520,6 +427,8 @@ export async function buildLlmsFullTxt(): Promise<string> {
     `# Wormhole Complete Documentation (v${VERSION})`,
     "",
     "Source: https://wormhole.internetbowser.com/docs",
+    "OpenAPI: https://wormhole.internetbowser.com/openapi.json",
+    "API Catalog: https://wormhole.internetbowser.com/.well-known/api-catalog",
     "Status: v1 release. v1 is free and does not mount POST /v1/topup.",
     "",
   ];

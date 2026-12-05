@@ -644,8 +644,19 @@ bool parse_i64(std::string_view text, std::int64_t& out) {
   return true;
 }
 
+std::int64_t to_ns_clamped(time_point tp) {
+  const auto dur = tp.time_since_epoch();
+  constexpr auto kMaxSecs =
+      std::chrono::seconds{std::numeric_limits<std::int64_t>::max() / 1000000000LL - 1};
+  constexpr auto kMinSecs =
+      std::chrono::seconds{std::numeric_limits<std::int64_t>::min() / 1000000000LL + 1};
+  if (dur >= kMaxSecs) return std::numeric_limits<std::int64_t>::max();
+  if (dur <= kMinSecs) return std::numeric_limits<std::int64_t>::min();
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(dur).count();
+}
+
 std::int64_t to_ns(time_point tp) {
-  return std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
+  return to_ns_clamped(tp);
 }
 
 time_point from_ns(std::int64_t ns) {
@@ -660,6 +671,111 @@ void append_len(std::string& out, std::string_view bytes) {
 }
 
 }  // namespace
+
+std::optional<CookieMutation> parse_set_cookie_header(std::string_view user_id, std::string_view from_host,
+                                                      std::string_view set_cookie_line, time_point now) {
+  const auto parsed = parse_set_cookie(set_cookie_line, now);
+  if (!parsed) {
+    return std::nullopt;
+  }
+  const std::string host = canonical_host(from_host);
+  if (host.empty()) {
+    return std::nullopt;
+  }
+
+  CookieMutation out;
+  out.cookie.user_id.assign(user_id);
+  out.cookie.name = parsed->name;
+  out.cookie.value = parsed->value;
+  out.cookie.path = parsed->path;
+  out.cookie.secure = parsed->secure;
+  out.cookie.created_ns = to_ns_clamped(now);
+
+  if (parsed->saw_domain) {
+    if (!domain_matches(host, parsed->domain)) {
+      return std::nullopt;
+    }
+    out.cookie.host_only = false;
+    out.cookie.domain = parsed->domain;
+  } else {
+    out.cookie.host_only = true;
+    out.cookie.domain = host;
+  }
+
+  if (parsed->saw_max_age) {
+    out.cookie.persistent = true;
+    out.cookie.expiry_ns = to_ns_clamped(parsed->max_age_expiry);
+    out.remove = parsed->max_age_expiry <= now;
+  } else if (parsed->saw_expires) {
+    out.cookie.persistent = true;
+    out.cookie.expiry_ns = to_ns_clamped(parsed->expires_expiry);
+    out.remove = parsed->expires_expiry <= now;
+  } else {
+    out.cookie.persistent = false;
+    out.cookie.expiry_ns = 0;
+    out.remove = false;
+  }
+  return out;
+}
+
+std::string build_cookie_header(std::string_view target_url, const std::vector<CookieRecord>& cookies,
+                                time_point now) {
+  const auto url = parse_url(target_url);
+  if (!url) {
+    return {};
+  }
+  const bool secure_url = url->scheme == "https";
+  const std::int64_t now_ns = to_ns_clamped(now);
+
+  struct Item {
+    std::string_view name;
+    std::string_view value;
+    std::size_t path_len = 0;
+    std::int64_t created_ns = 0;
+    std::int64_t seq = 0;
+  };
+  std::vector<Item> items;
+  items.reserve(cookies.size());
+  for (const CookieRecord& cookie : cookies) {
+    if (cookie.persistent && cookie.expiry_ns <= now_ns) {
+      continue;
+    }
+    if (cookie.host_only) {
+      if (cookie.domain != url->host) {
+        continue;
+      }
+    } else if (!domain_matches(url->host, cookie.domain)) {
+      continue;
+    }
+    if (!path_matches(url->path, cookie.path)) {
+      continue;
+    }
+    if (cookie.secure && !secure_url) {
+      continue;
+    }
+    items.push_back(Item{cookie.name, cookie.value, cookie.path.size(), cookie.created_ns, cookie.seq});
+  }
+  std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+    if (a.path_len != b.path_len) {
+      return a.path_len > b.path_len;
+    }
+    if (a.created_ns != b.created_ns) {
+      return a.created_ns < b.created_ns;
+    }
+    return a.seq < b.seq;
+  });
+
+  std::string out;
+  for (std::size_t i = 0; i < items.size(); ++i) {
+    if (i != 0) {
+      out += "; ";
+    }
+    out += items[i].name;
+    out += '=';
+    out += items[i].value;
+  }
+  return out;
+}
 
 void Jar::evict_expired(time_point now) {
   // Lifetime has elapsed at the expiry instant (expiry <= now).

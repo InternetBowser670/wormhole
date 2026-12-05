@@ -238,18 +238,6 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
               dashboard to a Wormhole server.
             </p>
           </section>
-        ) : loading ? (
-          <section className="surface-card restricted-card" aria-live="polite">
-            <div className="card-head">
-              <h2>Account session</h2>
-              <span className="status-chip" data-tone="muted">
-                Checking session…
-              </span>
-            </div>
-            <p className="aside">
-              Contacting <code>{origin}</code> to check your dashboard session.
-            </p>
-          </section>
         ) : error ? (
           <section className="surface-card restricted-card" role="alert">
             <div className="card-head">
@@ -569,34 +557,120 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
             </section>
           </>
         ) : (
-          <section
-            className="surface-card restricted-card"
-            aria-labelledby="sign-in-heading"
-          >
-            <div className="card-head">
-              <h2 id="sign-in-heading">Sign in</h2>
-              <span
-                className="status-chip"
-                data-tone={session?.googleConfigured === false ? "warn" : "on"}
-              >
+          <>
+            <section
+              className="surface-card restricted-card"
+              aria-labelledby="sign-in-heading"
+              aria-live="polite"
+            >
+              <div className="card-head">
+                <h2 id="sign-in-heading">Sign in</h2>
+                <span
+                  className="status-chip"
+                  data-tone={
+                    loading
+                      ? "muted"
+                      : session?.googleConfigured === false
+                        ? "warn"
+                        : "on"
+                  }
+                >
+                  {loading
+                    ? "Checking session…"
+                    : session?.googleConfigured === false
+                      ? "OAuth not configured"
+                      : "Google OAuth"}
+                </span>
+              </div>
+              <p className="aside">
                 {session?.googleConfigured === false
-                  ? "OAuth not configured"
-                  : "Google OAuth"}
-              </span>
-            </div>
-            <p className="aside">
-              {session?.googleConfigured === false
-                ? "Google OAuth is not configured on this Wormhole server yet."
-                : "Sign in with Google to view your embedder identity and manage your Wormhole account directly on this domain."}
-            </p>
-            <div className="card-actions">
-              <GoogleSignIn
-                origin={origin}
-                nextPath="/dashboard"
-                disabled={session?.googleConfigured === false}
-              />
-            </div>
-          </section>
+                  ? "Google OAuth is not configured on this Wormhole server yet."
+                  : "Sign in with Google to view your embedder identity, rotate your server-side API secret, and manage your Wormhole account directly on this domain."}
+              </p>
+              <div className="card-actions">
+                <GoogleSignIn
+                  origin={origin}
+                  nextPath="/dashboard"
+                  disabled={session?.googleConfigured === false}
+                />
+              </div>
+            </section>
+
+            <section
+              className="surface-card"
+              aria-labelledby="dashboard-overview-heading"
+            >
+              <div className="card-head">
+                <h2 id="dashboard-overview-heading">
+                  How embedder integration works
+                </h2>
+                <span className="status-chip" data-tone="muted">
+                  v{VERSION} API
+                </span>
+              </div>
+              <p className="aside">
+                Wormhole separates operator management from visitor browsing.
+                Your backend authenticates to <code>{origin}</code> with a
+                hashed Bearer secret (<code>whk_…</code>), creates metered end
+                users, and mints short-lived 256-bit browse tokens for{" "}
+                <code>&lt;WormholeFrame&gt;</code>. Visitors never hold your API
+                secret or receive a Wormhole password.
+              </p>
+              <div className="demo-gate-columns">
+                <div className="demo-gate-box">
+                  <h3>What you manage here</h3>
+                  <ul className="demo-feature-list">
+                    <li>
+                      Generate or rotate a 192-bit server-side API secret stored
+                      SHA-256 hashed on the C++20 ledger
+                    </li>
+                    <li>
+                      Inspect end users created via <code>POST /v1/users</code>,
+                      including consumed and remaining byte budgets
+                    </li>
+                    <li>
+                      Check your embedder balance and unlimited-embed status
+                      while v1 remains free (<code>POST /v1/topup</code>{" "}
+                      unmounted)
+                    </li>
+                    <li>
+                      Launch the account-gated Free-Tier Browser Demo at{" "}
+                      <Link href="/demo">/demo</Link> with DuckDuckGo and Google
+                      search
+                    </li>
+                  </ul>
+                </div>
+                <div className="demo-gate-box">
+                  <h3>Server-side v1 workflow</h3>
+                  <div className="code-card">
+                    <div className="code-card-head">
+                      <span className="code-card-label">Quick start · v1 API</span>
+                    </div>
+                    <pre className="code-card-pre">
+                      <code>{buildQuickStartSnippet(origin)}</code>
+                    </pre>
+                  </div>
+                </div>
+              </div>
+              <div className="actions">
+                <Link className="button primary" href="/docs/agent-prompts">
+                  AI agent setup
+                </Link>
+                <Link className="button" href="/docs/quickstart">
+                  Manual setup guide
+                </Link>
+                <Link className="button" href="/docs/api">
+                  HTTP API reference
+                </Link>
+                <a className="button" href="/openapi.json">
+                  OpenAPI spec
+                </a>
+                <Link className="button" href="/demo">
+                  Open demo
+                </Link>
+              </div>
+            </section>
+          </>
         )}
       </article>
     </div>

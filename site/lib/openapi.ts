@@ -1,0 +1,585 @@
+import { DEFAULT_BACKEND_ORIGIN } from "@/lib/dashboard";
+import { VERSION } from "@/lib/release";
+import { OPENAPI_URL, SITE_ORIGIN } from "@/lib/api-error";
+
+export function buildOpenApiSpec() {
+  const apiOrigin = DEFAULT_BACKEND_ORIGIN;
+
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "Wormhole HTTP API",
+      version: VERSION,
+      summary: "Hosted C++20 web proxy API for creating end users, minting browse sessions, proxying rewritten HTML/CSS pages, and probing service health.",
+      description:
+        "Wormhole is a hosted web proxy for site operators. Embedders create end users (POST /v1/users), mint short-lived browse sessions (POST /v1/sessions), and embed <WormholeFrame sessionUrl={session.iframeUrl} title=\"Browse\" />. Wormhole v1 is free and does not mount POST /v1/topup (billing begins in v2).",
+      license: {
+        name: "PolyForm Strict License 1.0.0",
+        url: "https://github.com/InternetBowser670/wormhole/blob/HEAD/LICENSE",
+      },
+    },
+    externalDocs: {
+      description: "Wormhole Documentation and Machine-Readable Reference",
+      url: `${SITE_ORIGIN}/docs/api`,
+    },
+    servers: [
+      {
+        url: apiOrigin,
+        description: "Hosted Wormhole C++20 proxy and embedder API server",
+      },
+      {
+        url: SITE_ORIGIN,
+        description: "Wormhole main website, OpenAPI catalog, and status aggregation API",
+      },
+    ],
+    tags: [
+      { name: "Users", description: "Manage metered end users owned by an embedder." },
+      { name: "Sessions", description: "Mint short-lived browse tokens for iframe embedding." },
+      { name: "Proxy", description: "Metered HTML/CSS rewriting proxy data plane." },
+      { name: "Status", description: "Service health, drain readiness, and version probes." },
+      { name: "Discovery", description: "Machine-readable API discovery endpoints." },
+    ],
+    paths: {
+      "/v1/users": {
+        post: {
+          tags: ["Users"],
+          operationId: "createEndUser",
+          summary: "Create a metered end user",
+          description:
+            "Creates a new end user owned by the authenticated embedder with an optional starting remaining byte budget (defaults to 1048576 bytes / 1 MiB).",
+          security: [{ BearerAuth: [] }, { WormholeSecretHeader: [] }],
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/CreateUserRequest" },
+              },
+            },
+          },
+          responses: {
+            "201": {
+              description: "End user created.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/UserAccount" },
+                },
+              },
+            },
+            "400": {
+              description: "Malformed JSON body or invalid remainingBytes.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            "401": {
+              description: "Missing, invalid, or rotated embedder API secret.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            "405": {
+              description: "Unsupported HTTP method (only POST is allowed).",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            "500": {
+              description: "Server error while storing the user.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/v1/sessions": {
+        post: {
+          tags: ["Sessions"],
+          operationId: "createBrowseSession",
+          summary: "Mint a browse session token",
+          description:
+            "Mints a 256-bit cryptographic browse token bound to the authenticated embedder and an owned end user, stored SHA-256 hashed in the ledger.",
+          security: [{ BearerAuth: [] }, { WormholeSecretHeader: [] }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: { $ref: "#/components/schemas/CreateSessionRequest" },
+              },
+            },
+          },
+          responses: {
+            "201": {
+              description: "Browse session minted.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/BrowseSession" },
+                },
+              },
+            },
+            "400": {
+              description: "Malformed JSON body, missing userId, or ttlSeconds out of range (60..86400).",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            "401": {
+              description: "Missing, invalid, or rotated embedder API secret.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            "404": {
+              description: "End user does not exist or does not belong to the authenticated embedder.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            "405": {
+              description: "Unsupported HTTP method (only POST is allowed).",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/p/{token}/{targetUrl}": {
+        get: {
+          tags: ["Proxy"],
+          operationId: "proxyGet",
+          summary: "Proxy an upstream resource via GET",
+          description:
+            "Fetches an http or https target through the SSRF address guard and per-user cookie jar, rewrites HTML and CSS documents, and bills upstream request + response body bytes.",
+          parameters: [
+            {
+              name: "token",
+              in: "path",
+              required: true,
+              description: "Browse session token returned by POST /v1/sessions (or 'demo' for the built-in fixture).",
+              schema: { type: "string" },
+            },
+            {
+              name: "targetUrl",
+              in: "path",
+              required: true,
+              description: "Absolute http or https target URL.",
+              schema: { type: "string", format: "uri" },
+            },
+          ],
+          responses: {
+            "200": {
+              description: "Proxied upstream response (HTML/CSS rewritten; other media streamed through).",
+              content: {
+                "text/html": { schema: { type: "string" } },
+                "text/css": { schema: { type: "string" } },
+                "application/octet-stream": { schema: { type: "string", format: "binary" } },
+              },
+            },
+            "302": {
+              description: "Upstream redirect with SSRF-checked, proxy-rewritten Location header.",
+            },
+            "400": { description: "Missing or malformed target URL." },
+            "401": { description: "Missing, unknown, or expired browse token." },
+            "403": { description: "Byte budget exhausted, SSRF address guard refusal, or disallowed target." },
+            "502": { description: "Upstream connection failure or response exceeded max body cap." },
+            "503": { description: "Per-session in-flight fetch concurrency cap reached." },
+          },
+        },
+      },
+      "/status": {
+        get: {
+          tags: ["Status"],
+          operationId: "getServerStatus",
+          summary: "Check C++ API server health and version",
+          description:
+            "Returns HTTP 200 with ok: true and the running server version when healthy, or HTTP 503 with status: draining during graceful shutdown.",
+          responses: {
+            "200": {
+              description: "Server is healthy and accepting traffic.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/HealthStatus" },
+                },
+              },
+            },
+            "405": {
+              description: "Unsupported HTTP method (only GET and HEAD are allowed).",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            "503": {
+              description: "Server is draining in-flight requests prior to shutdown.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/DrainingStatus" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api": {
+        get: {
+          tags: ["Discovery"],
+          operationId: "getSiteApiIndex",
+          summary: "List Wormhole API discovery links",
+          description:
+            "Served on https://wormhole.internetbowser.com/api. Returns links to the OpenAPI specification, RFC 9727 API catalog, documentation, status endpoint, and hosted C++ API origin.",
+          servers: [
+            {
+              url: SITE_ORIGIN,
+              description: "Wormhole main website origin",
+            },
+          ],
+          responses: {
+            "200": {
+              description: "API discovery index.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ApiIndex" },
+                },
+              },
+            },
+            "405": {
+              description: "Unsupported HTTP method.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/api/status": {
+        get: {
+          tags: ["Status"],
+          operationId: "getAggregatedApiStatus",
+          summary: "Probe live API reachability and configured backend VMs",
+          description:
+            "Served on https://wormhole.internetbowser.com/api/status. Probes the configured Wormhole API server and backend VMs and returns an aggregated status snapshot.",
+          servers: [
+            {
+              url: SITE_ORIGIN,
+              description: "Wormhole main website origin",
+            },
+          ],
+          responses: {
+            "200": {
+              description: "Live API status snapshot.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ApiStatusSnapshot" },
+                },
+              },
+            },
+            "405": {
+              description: "Unsupported HTTP method (only GET and HEAD are allowed).",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+    components: {
+      securitySchemes: {
+        BearerAuth: {
+          type: "http",
+          scheme: "bearer",
+          bearerFormat: "whk_...",
+          description: "Embedder API secret generated or rotated on https://wormhole.internetbowser.com/dashboard.",
+        },
+        WormholeSecretHeader: {
+          type: "apiKey",
+          in: "header",
+          name: "X-Wormhole-Secret",
+          description: "Alternative header carrying the embedder API secret (whk_...).",
+        },
+      },
+      schemas: {
+        CreateUserRequest: {
+          type: "object",
+          additionalProperties: false,
+          properties: {
+            remainingBytes: {
+              type: "integer",
+              minimum: 0,
+              default: 1048576,
+              description: "Initial remaining byte cap for the new end user (defaults to 1048576 bytes / 1 MiB).",
+            },
+          },
+        },
+        UserAccount: {
+          type: "object",
+          required: ["id", "embedderId", "remainingBytes", "consumedBytes"],
+          properties: {
+            id: {
+              type: "string",
+              description: "Generated end-user identifier (prefix usr_).",
+              example: "usr_7f9a3d02b1c4e8a91234567890abcdef",
+            },
+            embedderId: {
+              type: "string",
+              description: "Owning embedder Google subject identifier.",
+            },
+            remainingBytes: {
+              type: "integer",
+              minimum: 0,
+              description: "Remaining byte budget for this end user.",
+            },
+            consumedBytes: {
+              type: "integer",
+              minimum: 0,
+              description: "Cumulative upstream bytes consumed by this end user.",
+            },
+          },
+        },
+        CreateSessionRequest: {
+          type: "object",
+          required: ["userId"],
+          additionalProperties: false,
+          properties: {
+            userId: {
+              type: "string",
+              minLength: 1,
+              description: "End-user identifier returned by POST /v1/users.",
+            },
+            ttlSeconds: {
+              type: "integer",
+              minimum: 60,
+              maximum: 86400,
+              default: 3600,
+              description: "Browse session lifetime in seconds (60 to 86400, default 3600).",
+            },
+          },
+        },
+        BrowseSession: {
+          type: "object",
+          required: ["token", "userId", "expiresAt", "expiresIn", "iframeUrl"],
+          properties: {
+            token: {
+              type: "string",
+              description: "64-character lowercase hexadecimal 256-bit browse token.",
+            },
+            userId: {
+              type: "string",
+              description: "End-user identifier bound to this session.",
+            },
+            expiresAt: {
+              type: "string",
+              format: "date-time",
+              description: "UTC ISO-8601 expiration timestamp.",
+            },
+            expiresIn: {
+              type: "integer",
+              minimum: 60,
+              maximum: 86400,
+              description: "Session lifetime in seconds.",
+            },
+            iframeUrl: {
+              type: "string",
+              format: "uri",
+              description: "URL to pass as sessionUrl into <WormholeFrame />.",
+            },
+          },
+        },
+        HealthStatus: {
+          type: "object",
+          required: ["ok", "version"],
+          properties: {
+            ok: { type: "boolean", const: true },
+            version: { type: "string", example: VERSION },
+          },
+        },
+        DrainingStatus: {
+          type: "object",
+          required: ["ok", "status", "version"],
+          properties: {
+            ok: { type: "boolean", const: false },
+            status: { type: "string", const: "draining" },
+            version: { type: "string", example: VERSION },
+          },
+        },
+        BackendNodeStatus: {
+          type: "object",
+          required: ["id", "name", "host", "status", "apiVersion", "httpStatus", "latencyMs", "detail", "checkedAt"],
+          properties: {
+            id: { type: "string" },
+            name: { type: "string" },
+            region: { type: "string" },
+            host: { type: "string" },
+            status: { type: "string", enum: ["online", "draining", "degraded", "offline", "unconfigured"] },
+            apiVersion: { type: ["string", "null"] },
+            httpStatus: { type: ["integer", "null"] },
+            latencyMs: { type: ["integer", "null"] },
+            detail: { type: "string" },
+            checkedAt: { type: "string", format: "date-time" },
+          },
+        },
+        ApiStatusSnapshot: {
+          type: "object",
+          required: [
+            "status",
+            "origin",
+            "endpoint",
+            "apiVersion",
+            "siteVersion",
+            "versionMatch",
+            "httpStatus",
+            "latencyMs",
+            "checkedAt",
+            "detail",
+            "source",
+            "nodes",
+          ],
+          properties: {
+            status: { type: "string", enum: ["online", "draining", "degraded", "offline", "unconfigured"] },
+            origin: { type: "string" },
+            endpoint: { type: "string" },
+            apiVersion: { type: ["string", "null"] },
+            siteVersion: { type: "string" },
+            versionMatch: { type: "string", enum: ["match", "mismatch", "unknown"] },
+            httpStatus: { type: ["integer", "null"] },
+            latencyMs: { type: ["integer", "null"] },
+            checkedAt: { type: "string", format: "date-time" },
+            detail: { type: "string" },
+            source: { type: "string", enum: ["status", "fallback", "none"] },
+            nodes: {
+              type: "array",
+              items: { $ref: "#/components/schemas/BackendNodeStatus" },
+            },
+          },
+        },
+        ApiIndex: {
+          type: "object",
+          required: ["name", "version", "apiOrigin", "openapi", "apiCatalog", "docs", "llmsTxt", "endpoints"],
+          properties: {
+            name: { type: "string" },
+            version: { type: "string" },
+            apiOrigin: { type: "string", format: "uri" },
+            openapi: { type: "string", format: "uri" },
+            apiCatalog: { type: "string", format: "uri" },
+            docs: { type: "string", format: "uri" },
+            llmsTxt: { type: "string", format: "uri" },
+            endpoints: {
+              type: "object",
+              additionalProperties: { type: "string" },
+            },
+          },
+        },
+        ErrorResponse: {
+          type: "object",
+          required: ["error", "code", "message", "hint", "status", "docs"],
+          properties: {
+            error: {
+              type: "string",
+              description: "Short machine-readable error identifier.",
+              example: "unauthorized",
+            },
+            code: {
+              type: "string",
+              description: "Normalized uppercase error code.",
+              example: "UNAUTHORIZED",
+            },
+            message: {
+              type: "string",
+              description: "Human- and agent-readable explanation of the error.",
+            },
+            hint: {
+              type: "string",
+              description: "Actionable guidance for resolving the error.",
+            },
+            status: {
+              type: "integer",
+              description: "HTTP status code.",
+              example: 401,
+            },
+            docs: {
+              type: "string",
+              format: "uri",
+              description: "URL to relevant API documentation or OpenAPI specification.",
+              example: OPENAPI_URL,
+            },
+          },
+        },
+      },
+    },
+  };
+}
+
+export function buildApiCatalog() {
+  return {
+    linkset: [
+      {
+        anchor: DEFAULT_BACKEND_ORIGIN,
+        "service-desc": [
+          {
+            href: OPENAPI_URL,
+            type: "application/openapi+json",
+          },
+        ],
+        "service-doc": [
+          {
+            href: `${SITE_ORIGIN}/docs/api`,
+            type: "text/html",
+          },
+          {
+            href: `${SITE_ORIGIN}/llms.txt`,
+            type: "text/plain",
+          },
+        ],
+        status: [
+          {
+            href: `${DEFAULT_BACKEND_ORIGIN}/status`,
+            type: "application/json",
+          },
+        ],
+      },
+      {
+        anchor: `${SITE_ORIGIN}/api`,
+        "service-desc": [
+          {
+            href: OPENAPI_URL,
+            type: "application/openapi+json",
+          },
+        ],
+        "service-doc": [
+          {
+            href: `${SITE_ORIGIN}/docs/api`,
+            type: "text/html",
+          },
+        ],
+        status: [
+          {
+            href: `${SITE_ORIGIN}/api/status`,
+            type: "application/json",
+          },
+        ],
+      },
+    ],
+  };
+}

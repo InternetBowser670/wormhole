@@ -29,7 +29,7 @@ else git clone -q --branch "$REF" https://github.com/InternetBowser670/wormhole 
 make -C /opt/wormhole/server/src/http
 mkdir -p /var/lib/wormhole
 # Flags live in an env file so you can change them without editing the unit.
-[ -f /etc/wormhole.env ] || echo "WORMHOLE_FLAGS=--demo --public-origin $ORIGIN $EXTRA" > /etc/wormhole.env
+[ -f /etc/wormhole.env ] || echo "WORMHOLE_FLAGS=--demo --public-origin $ORIGIN --trust-proxy $CIDR $EXTRA" > /etc/wormhole.env
 # A hosted PostgreSQL URL goes in the env file (mode 600), never on the command line.
 if [ -n "$DBURL" ]; then
   sed -i '/^WORMHOLE_DB_URL=/d' /etc/wormhole.env; echo "WORMHOLE_DB_URL=$DBURL" >> /etc/wormhole.env

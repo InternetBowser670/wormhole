@@ -3,7 +3,7 @@
 #include "http_wire.hpp"
 #include "upstream.hpp"
 
-#include "jar/jar.hpp"
+#include "proxy/forwarded.hpp"
 #include "proxy/proxy.hpp"
 #include "store/db.hpp"
 
@@ -158,6 +158,30 @@ std::string js_quote(std::string_view text) {
   }
   out.push_back('"');
   return out;
+}
+
+std::string derive_dashboard_origin(std::string_view public_origin) {
+  const auto scheme_end = public_origin.find("://");
+  if (scheme_end == std::string_view::npos) return {};
+  const std::string_view scheme = public_origin.substr(0, scheme_end + 3);
+  const std::string_view rest = public_origin.substr(scheme_end + 3);
+  if (rest.empty() || rest.front() == '[' || rest.find('/') != std::string_view::npos) return {};
+  const auto colon = rest.rfind(':');
+  const std::string_view host = colon == std::string_view::npos ? rest : rest.substr(0, colon);
+  const std::string_view port = colon == std::string_view::npos ? std::string_view{} : rest.substr(colon);
+  const auto dot = host.find('.');
+  if (dot == std::string_view::npos || dot == 0 || dot + 1 >= host.size()) return {};
+  const std::string_view label = host.substr(0, dot);
+  const std::string_view parent = host.substr(dot + 1);
+  if (parent.find('.') == std::string_view::npos) return {};
+  if (label == "api") {
+    return std::string(scheme) + std::string(parent) + std::string(port);
+  }
+  if (label.size() > 4 && label.substr(label.size() - 4) == "-api") {
+    return std::string(scheme) + std::string(label.substr(0, label.size() - 4)) + "." + std::string(parent) +
+           std::string(port);
+  }
+  return {};
 }
 
 namespace {
@@ -430,8 +454,8 @@ struct Options {
   bool dashboard_origin_set = false;
   std::string db_path = "wormhole.sqlite";
   std::string web = "web";
-  std::string jar_path;
   std::string fixture_upstream;
+  proxy::TrustedProxyList trusted_proxies;
   std::vector<std::string> allow;
   struct Seed {
     std::string token;
@@ -474,13 +498,14 @@ void usage() {
       << "  --max-body BYTES\n"
       << "  --inflight N\n"
       << "  --drain-seconds N       on SIGTERM, /status returns 503 and the process waits up to N s (default 10) for in-flight requests\n"
+      << "  --trust-proxy CIDR|IP   repeatable (or comma-separated) trusted reverse-proxy CIDRs/IPs for X-Forwarded-* headers\n"
       << "  --free-demo-bytes BYTES           default 5242880 (5 MiB / 24h)\n"
       << "  --free-demo-requests N            default 60 / 24h\n"
       << "  --free-demo-rpm N                 default 15 / min\n"
       << "  --free-demo-max-body BYTES        default 524288 (512 KiB)\n"
       << "  --free-demo-ttl SECONDS           default 600 (10 min)\n"
       << "  --free-demo-inflight N            default 2\n"
-      << "  --jar FILE              defaults to the database path plus .jar\n"
+      << "  --jar FILE              deprecated no-op (cookies are stored in --db)\n"
       << "  --google-client-id ID\n"
       << "  --google-client-secret SECRET\n"
       << "  --dashboard-origin ORIGIN         optional main-site origin for /dashboard (self disables auto-detect)\n"
@@ -513,30 +538,6 @@ bool parse_host_port(std::string_view spec, std::string& host, int& port) {
   }
 }
 
-std::string derive_dashboard_origin(std::string_view public_origin) {
-  const auto scheme_end = public_origin.find("://");
-  if (scheme_end == std::string_view::npos) return {};
-  const std::string_view scheme = public_origin.substr(0, scheme_end + 3);
-  const std::string_view rest = public_origin.substr(scheme_end + 3);
-  if (rest.empty() || rest.front() == '[' || rest.find('/') != std::string_view::npos) return {};
-  const auto colon = rest.rfind(':');
-  const std::string_view host = colon == std::string_view::npos ? rest : rest.substr(0, colon);
-  const std::string_view port = colon == std::string_view::npos ? std::string_view{} : rest.substr(colon);
-  const auto dot = host.find('.');
-  if (dot == std::string_view::npos || dot == 0 || dot + 1 >= host.size()) return {};
-  const std::string_view label = host.substr(0, dot);
-  const std::string_view parent = host.substr(dot + 1);
-  if (parent.find('.') == std::string_view::npos) return {};
-  if (label == "api") {
-    return std::string(scheme) + std::string(parent) + std::string(port);
-  }
-  if (label.size() > 4 && label.substr(label.size() - 4) == "-api") {
-    return std::string(scheme) + std::string(label.substr(0, label.size() - 4)) + "." + std::string(parent) +
-           std::string(port);
-  }
-  return {};
-}
-
 Options parse_args(int argc, char** argv) {
   Options options;
   for (int i = 1; i < argc; ++i) {
@@ -557,7 +558,13 @@ Options parse_args(int argc, char** argv) {
     } else if (arg == "--web") {
       options.web = need(arg);
     } else if (arg == "--jar") {
-      options.jar_path = need(arg);
+      // Deprecated no-op: cookies are stored in the shared SQLite/PostgreSQL database.
+      (void)need(arg);
+    } else if (arg == "--trust-proxy") {
+      const std::string spec = need(arg);
+      if (!options.trusted_proxies.add(spec)) {
+        fail("--trust-proxy must be a valid IPv4/IPv6 address or CIDR (comma-separated allowed): " + spec);
+      }
     } else if (arg == "--fixture-upstream") {
       options.fixture_upstream = need(arg);
     } else if (arg == "--allow") {
@@ -679,8 +686,6 @@ Options parse_args(int argc, char** argv) {
     // Keep database passwords out of the process list: WORMHOLE_DB_URL supplies a postgres:// URL.
     if (const char* env_db = std::getenv("WORMHOLE_DB_URL"); env_db != nullptr && *env_db != '\0') options.db_path = env_db;
   }
-  const bool hosted_db = options.db_path.rfind("postgres://", 0) == 0 || options.db_path.rfind("postgresql://", 0) == 0;
-  if (options.jar_path.empty()) options.jar_path = hosted_db ? "wormhole.jar" : options.db_path + ".jar";
   std::string host;
   int port = 0;
   if (!parse_host_port(options.listen, host, port)) fail("--listen must be host:port or [ipv6]:port");
@@ -714,36 +719,6 @@ void seed_sessions(store::Db& db, const std::vector<Options::Seed>& sessions) {
     }
   }
 }
-
-jar::Jar load_jar(const std::string& path) {
-  std::string blob;
-  if (!read_file_fast(path, blob) || blob.empty()) return {};
-  return jar::Jar::import_state(blob);
-}
-
-struct JarWriter {
-  std::string path;
-  std::mutex mu;
-  std::uint64_t last_seq = 0;
-
-  void write(std::uint64_t seq, const std::string& blob) {
-    std::lock_guard<std::mutex> lock(mu);
-    if (seq <= last_seq) return;
-    const std::string tmp_path = path + ".tmp";
-    {
-      std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-      if (!out) return;
-      out.write(blob.data(), static_cast<std::streamsize>(blob.size()));
-      out.flush();
-      if (!out.good()) return;
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp_path, path, ec);
-    if (!ec) {
-      last_seq = seq;
-    }
-  }
-};
 
 std::vector<guard::Address> resolve_name(std::string_view host) {
   std::vector<guard::Address> found;
@@ -962,9 +937,12 @@ struct ServerResources {
   proxy::Service& service;
   StaticCache& static_cache;
   AuthContext* auth = nullptr;
+  std::string public_origin;
+  std::string dashboard_origin;
+  bool dashboard_origin_explicit = false;
+  proxy::TrustedProxyList trusted_proxies;
   std::string status_body;
   std::string status_draining_body;
-  std::string backend_js_body;
 };
 
 HttpResponse make_simple_response(int status, std::string content_type, proxy::Headers extra, std::string body,
@@ -997,7 +975,9 @@ std::optional<HttpResponse> try_fast_path(const Incoming& incoming, const Server
     return make_simple_response(200, "application/json; charset=utf-8", std::move(extra), res.status_body, head);
   }
   if (path == "/backend.js") {
-    return make_simple_response(200, "text/javascript; charset=utf-8", {}, res.backend_js_body, head);
+    const std::string& origin = incoming.effective_origin.empty() ? res.public_origin : incoming.effective_origin;
+    return make_simple_response(200, "text/javascript; charset=utf-8", {},
+                                "export const backendOrigin = " + js_quote(origin) + ";\n", head);
   }
   if (path.rfind("/p/", 0) == 0 || path.rfind("/auth/", 0) == 0 || api_v1_path(path) ||
       dashboard_path(path) || dashboard_api_path(path)) {
@@ -1024,6 +1004,13 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
     request.target = std::move(incoming.target);
     request.headers = std::move(incoming.headers);
     request.body = std::move(incoming.body);
+    request.public_origin = incoming.effective_origin.empty() ? res.public_origin : incoming.effective_origin;
+    request.dashboard_origin = res.dashboard_origin_explicit
+                                   ? res.dashboard_origin
+                                   : (request.public_origin == res.public_origin
+                                          ? res.dashboard_origin
+                                          : derive_dashboard_origin(request.public_origin));
+    request.client_ip = std::move(incoming.client_ip);
     proxy::Response response;
     try {
       response = res.service.handle(request, fetch_upstream);
@@ -1048,7 +1035,7 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
     if (!read_method) {
       return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
     }
-    return handle_google_start(*auth, query, head);
+    return handle_google_start(*auth, incoming, query, head);
   }
   if (auth != nullptr && path == "/auth/google/callback") {
     if (!read_method) {
@@ -1117,20 +1104,32 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
     return handle_dashboard(*auth, incoming, res.static_cache, path, head);
   }
 
-  if (!read_method) {
-    return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
-  }
   if (path == "/status") {
     proxy::Headers extra;
     extra.emplace_back("Cache-Control", "no-store");
     extra.emplace_back("Access-Control-Allow-Origin", "*");
+    if (!read_method) {
+      extra.emplace_back("Allow", "GET, HEAD");
+      return make_simple_response(
+          405, "application/json; charset=utf-8", std::move(extra),
+          "{\"error\":\"method not allowed\",\"code\":\"METHOD_NOT_ALLOWED\","
+          "\"message\":\"/status only accepts GET and HEAD requests.\","
+          "\"hint\":\"Use GET /status or HEAD /status to check server health and version.\","
+          "\"status\":405,\"docs\":\"https://wormhole.internetbowser.com/docs/api\"}\n",
+          false);
+    }
     if (shutting_down()) {
       return make_simple_response(503, "application/json; charset=utf-8", std::move(extra), res.status_draining_body, head);
     }
     return make_simple_response(200, "application/json; charset=utf-8", std::move(extra), res.status_body, head);
   }
+  if (!read_method) {
+    return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+  }
   if (path == "/backend.js") {
-    return make_simple_response(200, "text/javascript; charset=utf-8", {}, res.backend_js_body, head);
+    const std::string& origin = incoming.effective_origin.empty() ? res.public_origin : incoming.effective_origin;
+    return make_simple_response(200, "text/javascript; charset=utf-8", {},
+                                "export const backendOrigin = " + js_quote(origin) + ";\n", head);
   }
   StaticHit file = res.static_cache.serve(path, query);
   proxy::Headers extra;
@@ -1290,6 +1289,7 @@ struct Connection {
 
   Socket fd = k_bad;
   std::uint64_t id = 0;
+  std::string peer_ip;
   State state = State::Reading;
   std::string read_buf;
   std::size_t header_scan_pos = 0;
@@ -1496,9 +1496,27 @@ class Reactor {
     return true;
   }
 
+  static std::string format_peer_ip(const sockaddr_storage& addr) {
+    char numeric[INET6_ADDRSTRLEN] = {};
+    if (addr.ss_family == AF_INET) {
+      const auto* sin = reinterpret_cast<const sockaddr_in*>(&addr);
+      if (inet_ntop(AF_INET, &sin->sin_addr, numeric, sizeof numeric) != nullptr) {
+        return std::string(numeric);
+      }
+    } else if (addr.ss_family == AF_INET6) {
+      const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(&addr);
+      if (inet_ntop(AF_INET6, &sin6->sin6_addr, numeric, sizeof numeric) != nullptr) {
+        return std::string(numeric);
+      }
+    }
+    return {};
+  }
+
   void accept_available() {
     for (int batch = 0; batch < 256; ++batch) {
-      const Socket accepted = ::accept(listen_fd_, nullptr, nullptr);
+      sockaddr_storage peer{};
+      socklen_t peer_len = sizeof peer;
+      const Socket accepted = ::accept(listen_fd_, reinterpret_cast<sockaddr*>(&peer), &peer_len);
       if (accepted == k_bad) {
 #ifndef _WIN32
         if (errno == EINTR) continue;
@@ -1520,6 +1538,7 @@ class Reactor {
       auto conn = std::make_unique<Connection>();
       conn->fd = accepted;
       conn->id = ++next_conn_id_;
+      conn->peer_ip = format_peer_ip(peer);
       conn->last_active = std::chrono::steady_clock::now();
 #ifndef _WIN32
       conn->epoll_events = EPOLLIN;
@@ -1640,6 +1659,34 @@ class Reactor {
 
       Incoming req = std::move(conn.incoming);
       conn.incoming = Incoming{};
+      req.peer_ip = conn.peer_ip;
+
+      bool bad_host = false;
+      for (const auto& h : req.headers) {
+        if (ascii_iequal(h.first, "host")) {
+          std::string normalized;
+          if (!proxy::normalize_host_port(h.second, normalized)) {
+            bad_host = true;
+            break;
+          }
+        }
+      }
+      if (bad_host) {
+        send_error_and_close(conn, 400, html_page("Invalid Host header."));
+        return;
+      }
+
+      proxy::ForwardedResult fwd =
+          proxy::resolve_forwarded(req.peer_ip, req.headers, resources_.trusted_proxies, resources_.public_origin);
+      if (fwd.bad_forwarded_header) {
+        send_error_and_close(conn, 400, html_page("Invalid forwarded header."));
+        return;
+      }
+      req.trusted_proxy = fwd.trusted_peer;
+      req.client_ip = std::move(fwd.client_ip);
+      req.effective_origin = std::move(fwd.effective_origin);
+      req.effective_host = std::move(fwd.host);
+      req.effective_proto = std::move(fwd.proto);
 
       if (auto fast = try_fast_path(req, resources_)) {
         begin_write(conn, std::move(*fast));
@@ -1880,7 +1927,6 @@ int run(int argc, char** argv) {
     seed_sessions(db, options.sessions);
     // Auth uses its own connection so a token fetch never shares the proxy lock.
     store::Db auth_db(options.db_path);
-    jar::Jar jar = load_jar(options.jar_path);
     Bound bound = bind_listen(options.listen);
     if (requested_port == 0) rewrite_origin_port(options.public_origin, bound.port);
 
@@ -1892,16 +1938,15 @@ int run(int argc, char** argv) {
     auth_context.config.issuer = options.oauth_issuer;
     auth_context.public_origin = options.public_origin;
     auth_context.dashboard_origin = options.dashboard_origin;
+    auth_context.dashboard_origin_explicit = options.dashboard_origin_set;
     auth_context.token_url = options.oauth_token_url;
     auth_context.jwks_url = options.oauth_jwks_url;
     auth_context.jwks_file = options.oauth_jwks_file;
 
-    auto jar_writer = std::make_shared<JarWriter>();
-    jar_writer->path = options.jar_path;
-    auto persist = [jar_writer](std::uint64_t seq, std::string blob) { jar_writer->write(seq, blob); };
     proxy::Settings settings;
     settings.public_origin = options.public_origin;
     settings.dashboard_origin = options.dashboard_origin;
+    settings.dashboard_origin_explicit = options.dashboard_origin_set;
     settings.allow = options.allow;
     settings.fixture_upstream = options.fixture_upstream;
     settings.max_body = options.max_body;
@@ -1915,7 +1960,7 @@ int run(int argc, char** argv) {
     settings.free_demo.max_body = options.free_demo_max_body;
     settings.free_demo.session_ttl_seconds = options.free_demo_ttl;
     settings.free_demo.inflight_cap = options.free_demo_inflight;
-    proxy::Service service(db, jar, std::move(settings), persist, resolve_name);
+    proxy::Service service(db, std::move(settings), resolve_name);
     auth_context.service = &service;
     StaticCache static_cache(std::filesystem::path(options.web));
 
@@ -1923,9 +1968,12 @@ int run(int argc, char** argv) {
         service,
         static_cache,
         &auth_context,
+        options.public_origin,
+        options.dashboard_origin,
+        options.dashboard_origin_set,
+        options.trusted_proxies,
         "{\"ok\":true,\"version\":" + js_quote(server_version()) + "}\n",
         "{\"ok\":false,\"status\":\"draining\",\"version\":" + js_quote(server_version()) + "}\n",
-        "export const backendOrigin = " + js_quote(options.public_origin) + ";\n",
     };
 
     const std::size_t hw = std::thread::hardware_concurrency();

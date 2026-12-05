@@ -212,13 +212,13 @@ std::string host_of(std::string_view url) {
   return parts.host;
 }
 
-std::string proxy_url(const Settings& settings, std::string_view token, std::string_view absolute) {
+std::string proxy_url(std::string_view public_origin, std::string_view token, std::string_view absolute) {
   const std::string_view bare = without_fragment_view(absolute);
   const auto hash = absolute.find('#');
   const std::string_view fragment = hash == std::string_view::npos ? std::string_view{} : absolute.substr(hash);
   std::string out;
-  out.reserve(settings.public_origin.size() + 4 + token.size() + bare.size() + fragment.size());
-  out += settings.public_origin;
+  out.reserve(public_origin.size() + 4 + token.size() + bare.size() + fragment.size());
+  out += public_origin;
   out += "/p/";
   out += token;
   out.push_back('/');
@@ -457,7 +457,7 @@ std::string build_free_demo_bridge_script(std::string_view proxy_base, std::stri
                                           std::string_view dashboard_origin, bool xhtml) {
   const std::string target_origin = dashboard_origin.empty() ? std::string("*") : std::string(dashboard_origin);
   std::string js;
-  js.reserve(4096);
+  js.reserve(6144);
   js += "<script data-wormhole-bridge=\"1\">";
   if (xhtml) js += "//<![CDATA[\n";
   js += "(function(){if(window.__whBridgeInstalled)return;window.__whBridgeInstalled=true;";
@@ -466,11 +466,24 @@ std::string build_free_demo_bridge_script(std::string_view proxy_base, std::stri
   js += "var TARGET_ORIGIN=" + js_string_literal_safe(target_origin) + ";";
   js +=
       "var SELF_ORIGIN=window.location.origin;"
+      "var PROXY_PATH=PROXY_BASE;try{PROXY_PATH=new URL(PROXY_BASE).pathname;}catch(e){}"
+      "var DOC_ID=String(Date.now())+'-'+Math.random().toString(36).slice(2,10);"
+      "function stripHash(u){var i=u.indexOf('#');return i===-1?u:u.slice(0,i);}"
+      "var currentDocUrl=stripHash(DOC_URL);"
       "var inFrame=false;try{inFrame=!!(window.parent&&window.parent!==window);}catch(e){}"
       "var saved=typeof WeakMap==='function'?new WeakMap():null;"
       "function post(m){if(!inFrame)return;try{window.parent.postMessage(m,TARGET_ORIGIN);}catch(e){}}"
       "function restoreSlash(u){if(/^https:\\/[^/]/i.test(u))return 'https://'+u.slice(7);"
       "if(/^http:\\/[^/]/i.test(u))return 'http://'+u.slice(6);return u;}"
+      "function currentFullUrl(){return currentDocUrl+(window.location.hash||'');}"
+      "function extractFromProxyHref(href){if(typeof href!=='string')return null;"
+      "if(href.indexOf(PROXY_BASE)===0)return restoreSlash(href.slice(PROXY_BASE.length));"
+      "if(SELF_ORIGIN&&href.indexOf(SELF_ORIGIN+'/p/')===0){"
+      "var ap=href.slice((SELF_ORIGIN+'/p/').length);var sl=ap.indexOf('/');"
+      "if(sl>0)return restoreSlash(ap.slice(sl+1));}"
+      "if(href.indexOf('/p/')===0){var ap2=href.slice(3);var sl2=ap2.indexOf('/');"
+      "if(sl2>0)return restoreSlash(ap2.slice(sl2+1));}"
+      "return null;}"
       "function isGoogleHost(h){h=(h||'').toLowerCase();var r='';"
       "if(h.indexOf('google.')===0)r=h.slice(7);"
       "else{var i=h.indexOf('.google.');if(i===-1)return false;r=h.slice(i+8);}"
@@ -491,21 +504,49 @@ std::string build_free_demo_bridge_script(std::string_view proxy_base, std::stri
       "if(c&&/^https?:\\/\\//i.test(c)){var inner=new URL(c);"
       "if((inner.protocol==='http:'||inner.protocol==='https:')&&inner.hostname)return inner.toString();}"
       "}catch(e){}return u;}"
+      "function baseDocUrl(){try{var b=document.querySelector('base[href]');"
+      "if(b){var bh=b.getAttribute('href');if(bh){var ex=extractFromProxyHref(bh);"
+      "if(ex)return ex;return new URL(bh,currentDocUrl).toString();}}}catch(e){}return currentDocUrl;}"
       "function resolveUrl(raw){if(typeof raw!=='string')return null;var s=raw.trim();"
       "if(!s||s.charAt(0)==='#')return null;"
       "if(/^(javascript|mailto|tel|data|blob|about):/i.test(s))return null;"
-      "var target=null;"
-      "if(s.indexOf(PROXY_BASE)===0){target=restoreSlash(s.slice(PROXY_BASE.length));}"
-      "else if(SELF_ORIGIN&&s.indexOf(SELF_ORIGIN+'/p/')===0){"
-      "var ap=s.slice((SELF_ORIGIN+'/p/').length);var sl=ap.indexOf('/');"
-      "if(sl>0)target=restoreSlash(ap.slice(sl+1));}"
-      "else if(SELF_ORIGIN&&s.indexOf(SELF_ORIGIN+'/')===0){"
-      "try{target=new URL(s.slice(SELF_ORIGIN.length),DOC_URL).toString();}catch(e){return null;}}"
-      "else{try{target=new URL(s,DOC_URL).toString();}catch(e){return null;}}"
+      "var base=baseDocUrl();var target=extractFromProxyHref(s);"
+      "if(!target){"
+      "if(SELF_ORIGIN&&s.indexOf(SELF_ORIGIN+'/')===0){"
+      "try{target=new URL(s.slice(SELF_ORIGIN.length),base).toString();}catch(e){return null;}}"
+      "else{try{target=new URL(s,base).toString();}catch(e){return null;}}}"
       "if(!target)return null;try{var parsed=new URL(target);"
       "if(parsed.protocol!=='http:'&&parsed.protocol!=='https:')return null;"
       "var ft=unwrapSearch(parsed.toString());"
       "return{targetUrl:ft,proxiedUrl:PROXY_BASE+ft};}catch(e){return null;}}"
+      "function resolveStateUrl(raw){if(raw==null)return null;var s=String(raw).trim();"
+      "if(!s)return null;var target=extractFromProxyHref(s);"
+      "if(!target){try{target=new URL(s,currentFullUrl()).toString();}catch(e){return null;}}"
+      "try{var parsed=new URL(target);"
+      "if(parsed.protocol!=='http:'&&parsed.protocol!=='https:')return null;"
+      "var docOrigin=new URL(currentDocUrl).origin;"
+      "if(parsed.origin!==docOrigin)return null;"
+      "var ft=parsed.toString();"
+      "return{targetUrl:ft,proxiedPath:PROXY_PATH+ft};}catch(e){return null;}}"
+      "function notify(mode,overrideUrl){post({type:'wormhole:navigated',"
+      "url:overrideUrl||currentFullUrl(),title:document.title||'',docId:DOC_ID,mode:mode||'load'});}"
+      "try{if(window.history){"
+      "var origReplace=window.history.replaceState;"
+      "var origPush=window.history.pushState;"
+      "if(typeof origReplace==='function'){"
+      "window.history.replaceState=function(state,title,url){"
+      "if(arguments.length<3||url==null||String(url).trim()===''){return origReplace.apply(this,arguments);}"
+      "var res=resolveStateUrl(url);if(!res)return;"
+      "var out=origReplace.call(this,state,title,res.proxiedPath);"
+      "currentDocUrl=stripHash(res.targetUrl);notify('replace',res.targetUrl);return out;};}"
+      "if(typeof origPush==='function'){"
+      "window.history.pushState=function(state,title,url){"
+      "if(arguments.length<3||url==null||String(url).trim()===''){"
+      "return (inFrame?origReplace:origPush).apply(this,arguments);}"
+      "var res=resolveStateUrl(url);if(!res)return;"
+      "var out=(inFrame?origReplace:origPush).call(this,state,title,res.proxiedPath);"
+      "currentDocUrl=stripHash(res.targetUrl);notify('push',res.targetUrl);return out;};}"
+      "}}catch(e){}"
       "function closestLink(n){var el=n&&n.nodeType===1?n:n&&n.parentElement;"
       "return el&&el.closest?el.closest('a[href],area[href],a[xlink\\\\:href]'):null;}"
       "function getLinkRes(link){var raw=link.getAttribute('href');"
@@ -516,16 +557,17 @@ std::string build_free_demo_bridge_script(std::string_view proxy_base, std::stri
       "if(b)t=(b.getAttribute('target')||'').trim().toLowerCase();}return t;}"
       "function linkTitle(el){var t=(el.getAttribute('title')||el.textContent||'').replace(/\\s+/g,' ').trim();"
       "return t.length>80?t.slice(0,80):t;}"
-      "function stripHash(u){var i=u.indexOf('#');return i===-1?u:u.slice(0,i);}"
       "function openNewTab(res,title,activate,fallbackCurrent){"
       "if(inFrame){post({type:'wormhole:open-tab',url:res.targetUrl,title:title||'',"
       "activate:!!activate,fallbackCurrentTab:!!fallbackCurrent});}"
       "else{window.location.assign(res.proxiedUrl);}}"
-      "function navigateCurrent(res){var hi=res.targetUrl.indexOf('#');"
-      "if(hi!==-1&&stripHash(res.targetUrl)===stripHash(DOC_URL)){"
-      "window.location.hash=res.targetUrl.slice(hi);return;}"
-      "post({type:'wormhole:loading',url:res.targetUrl});"
-      "window.location.assign(res.proxiedUrl);}"
+      "function navigateCurrent(res,title){var hi=res.targetUrl.indexOf('#');"
+      "if(hi!==-1&&stripHash(res.targetUrl)===stripHash(currentDocUrl)){"
+      "if(inFrame)window.location.replace(res.targetUrl.slice(hi));"
+      "else window.location.hash=res.targetUrl.slice(hi);return;}"
+      "post({type:'wormhole:loading',url:res.targetUrl,title:title||'',docId:DOC_ID});"
+      "if(inFrame)window.location.replace(res.proxiedUrl);"
+      "else window.location.assign(res.proxiedUrl);}"
       "window.addEventListener('mousedown',function(e){"
       "var link=closestLink(e.target);if(!link)return;"
       "var res=getLinkRes(link);if(!res)return;"
@@ -540,33 +582,45 @@ std::string build_free_demo_bridge_script(std::string_view proxy_base, std::stri
       "openNewTab(res,linkTitle(link),false,false);}"
       "},true);"
       "window.addEventListener('click',function(e){"
-      "if(e.button!==0)return;var link=closestLink(e.target);if(!link)return;"
+      "if(e.defaultPrevented||e.button!==0)return;var link=closestLink(e.target);if(!link)return;"
       "var res=(saved&&saved.get(link))||getLinkRes(link);"
       "if(saved)saved.delete(link);if(!res)return;"
       "var modBg=e.ctrlKey||e.metaKey;var modFg=e.shiftKey;var tgt=effTarget(link);"
       "var wantsNew=modBg||modFg||(tgt!==''&&tgt!=='_self'&&tgt!=='_top'&&tgt!=='_parent');"
       "if(wantsNew){if(inFrame){e.preventDefault();e.stopImmediatePropagation();"
       "openNewTab(res,linkTitle(link),!modBg,!modBg&&!modFg);}return;}"
-      "e.preventDefault();e.stopImmediatePropagation();navigateCurrent(res);"
-      "},true);"
+      "e.preventDefault();e.stopImmediatePropagation();navigateCurrent(res,linkTitle(link));"
+      "},false);"
       "window.addEventListener('submit',function(e){"
       "var form=e.target;if(!form||!form.tagName||form.tagName.toLowerCase()!=='form')return;"
       "var sub=e.submitter||null;"
-      "var raw=(sub&&sub.getAttribute&&sub.getAttribute('formaction'))||form.getAttribute('action')||DOC_URL;"
+      "var raw=(sub&&sub.getAttribute&&sub.getAttribute('formaction'))||form.getAttribute('action')||currentDocUrl;"
       "var res=resolveUrl(raw);"
       "if(res){if(sub&&sub.hasAttribute&&sub.hasAttribute('formaction'))sub.setAttribute('formaction',res.proxiedUrl);"
       "else form.setAttribute('action',res.proxiedUrl);}"
       "var ft=((sub&&sub.getAttribute&&sub.getAttribute('formtarget'))||form.getAttribute('target')||'').trim().toLowerCase();"
       "if(ft&&ft!=='_self'){if(sub&&sub.hasAttribute&&sub.hasAttribute('formtarget'))sub.setAttribute('formtarget','_self');"
       "else form.setAttribute('target','_self');}"
-      "post({type:'wormhole:loading',url:res?res.targetUrl:DOC_URL});"
       "},true);"
+      "window.addEventListener('submit',function(e){"
+      "if(e.defaultPrevented)return;"
+      "var form=e.target;if(!form||!form.tagName||form.tagName.toLowerCase()!=='form')return;"
+      "var sub=e.submitter||null;"
+      "var raw=(sub&&sub.getAttribute&&sub.getAttribute('formaction'))||form.getAttribute('action')||currentDocUrl;"
+      "var res=resolveUrl(raw);"
+      "post({type:'wormhole:loading',url:res?res.targetUrl:currentDocUrl,title:'',docId:DOC_ID});"
+      "},false);"
       "try{window.open=function(u){if(u!=null&&String(u).trim()!==''){"
       "var res=resolveUrl(String(u));if(res){openNewTab(res,'',true,true);return null;}}return null;};}catch(e){}"
-      "function notify(){post({type:'wormhole:navigated',url:DOC_URL+(window.location.hash||''),title:document.title||''});}"
-      "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',notify,{once:true});else notify();"
-      "window.addEventListener('load',notify);window.addEventListener('pageshow',notify);"
-      "window.addEventListener('hashchange',notify);"
+      "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',function(){notify('load');},{once:true});"
+      "else notify('load');"
+      "window.addEventListener('load',function(){notify('update');});"
+      "window.addEventListener('pageshow',function(e){"
+      "if(e&&e.persisted){var lt=extractFromProxyHref(window.location.href);"
+      "if(lt)currentDocUrl=stripHash(lt);notify('popstate');}else{notify('update');}});"
+      "window.addEventListener('hashchange',function(){notify('hash');});"
+      "window.addEventListener('popstate',function(){var lt=extractFromProxyHref(window.location.href);"
+      "if(lt)currentDocUrl=stripHash(lt);notify('popstate');});"
       "})();";
   if (xhtml) js += "\n//]]>";
   js += "</script>";
@@ -637,12 +691,10 @@ const char k_builtin_style[] =
 
 }  // namespace
 
-Service::Service(store::Db& db, jar::Jar& jar, Settings settings, PersistJar persist_jar, guard::Resolver resolver)
+Service::Service(store::Db& db, Settings settings, guard::Resolver resolver)
     : db_(db),
-      jar_(jar),
       settings_(std::move(settings)),
       inflight_(settings_.inflight_cap),
-      persist_jar_(std::move(persist_jar)),
       resolver_(std::move(resolver)) {}
 
 int Service::free_demo_requests_last_minute(std::string_view embedder_id) {
@@ -706,6 +758,11 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     return page(405, "Free tier allows GET and HEAD requests only.");
   }
 
+  const std::string& effective_origin =
+      request.public_origin.empty() ? settings_.public_origin : request.public_origin;
+  const std::string& effective_dashboard_origin =
+      request.dashboard_origin.empty() ? settings_.dashboard_origin : request.dashboard_origin;
+
   const std::string_view bare_target = without_fragment_view(target);
   const bool is_allowed = allowed(settings_, target);
   const bool operator_upstream = is_allowed && !settings_.fixture_upstream.empty();
@@ -737,7 +794,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
       }
       Response redirect;
       redirect.status = 302;
-      redirect.headers.emplace_back("Location", proxy_url(settings_, token, *unwrapped));
+      redirect.headers.emplace_back("Location", proxy_url(effective_origin, token, *unwrapped));
       return redirect;
     }
   }
@@ -823,8 +880,13 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   const std::string jar_key = free_demo ? ("free-demo:" + embedder) : user;
   std::string cookie;
   if (!builtin) {
-    std::lock_guard lock(jar_mu_);
-    cookie = jar_.cookie_header(jar_key, bare_target, std::chrono::system_clock::now());
+    const auto jar_now = std::chrono::system_clock::now();
+    std::vector<jar::CookieRecord> stored;
+    {
+      std::lock_guard lock(db_mu_);
+      stored = db_.load_cookies(jar_key, jar_now);
+    }
+    cookie = jar::build_cookie_header(bare_target, stored, jar_now);
   }
 
   UpstreamReply upstream;
@@ -890,31 +952,20 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   }
 
   if (!builtin) {
-    bool has_set_cookie = false;
+    std::vector<jar::CookieMutation> mutations;
+    const auto jar_now = std::chrono::system_clock::now();
+    std::string target_host;
     for (const auto& header : upstream.headers) {
       if (ascii_iequal(header.first, "set-cookie")) {
-        has_set_cookie = true;
-        break;
+        if (target_host.empty()) target_host = host_of(target);
+        if (auto parsed = jar::parse_set_cookie_header(jar_key, target_host, header.second, jar_now)) {
+          mutations.push_back(std::move(*parsed));
+        }
       }
     }
-    if (has_set_cookie) {
-      const std::string target_host = host_of(target);
-      const auto jar_now = std::chrono::system_clock::now();
-      std::string snapshot;
-      std::uint64_t seq = 0;
-      {
-        std::lock_guard lock(jar_mu_);
-        for (const auto& header : upstream.headers) {
-          if (ascii_iequal(header.first, "set-cookie")) {
-            jar_.store(jar_key, target_host, header.second, jar_now);
-          }
-        }
-        if (persist_jar_) {
-          snapshot = jar_.export_state();
-          seq = ++jar_persist_seq_;
-        }
-      }
-      if (persist_jar_) persist_jar_(seq, std::move(snapshot));
+    if (!mutations.empty()) {
+      std::lock_guard lock(db_mu_);
+      db_.apply_cookie_mutations(jar_key, mutations, jar_now);
     }
   }
 
@@ -929,7 +980,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
         record_usage(static_cast<std::int64_t>(request.body.size()), upstream.bytes_read);
         return page(403, "address refused");
       }
-      response.headers.emplace_back("Location", proxy_url(settings_, token, absolute));
+      response.headers.emplace_back("Location", proxy_url(effective_origin, token, absolute));
     }
   } else {
     const std::string_view content_type = header_value_view(upstream.headers, "content-type");
@@ -944,7 +995,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     input.content_type = type;
     input.charset = charset;
     input.browse_token = token;
-    input.public_origin = settings_.public_origin;
+    input.public_origin = effective_origin;
     input.document_url = document_url;
     rewriter::Result rewritten = rewriter::rewrite(input);
     response.body = rewritten.passthrough ? std::move(upstream.body) : std::move(rewritten.body);
@@ -952,9 +1003,9 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     const bool utf16_charset = charset.find("utf-16") != std::string::npos;
     if (free_demo && method != "HEAD" && response.status >= 200 && response.status < 300 && html_doc &&
         !rewritten.passthrough && !utf16_charset) {
-      const std::string proxy_base = settings_.public_origin + "/p/" + std::string(token) + "/";
+      const std::string proxy_base = effective_origin + "/p/" + std::string(token) + "/";
       inject_free_demo_bridge(response.body, type == "application/xhtml+xml", proxy_base, document_url,
-                              settings_.dashboard_origin);
+                              effective_dashboard_origin);
     }
     if (!content_type.empty()) response.content_type.assign(content_type);
   }

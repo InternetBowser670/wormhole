@@ -14,6 +14,78 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "1.3.0",
+    date: "2026-12-05",
+    displayDate: "5 December 2026",
+    summary:
+      "Wormhole v1.3.0 completes the v1.x load-balancing milestone with --trust-proxy forwarded-header handling, a shared SQLite WAL / PostgreSQL cookie jar, and stateless round-robin load balancer configs.",
+    notes: [
+      {
+        id: "v1-3-trust-proxy",
+        title: "Trusted forwarded headers (--trust-proxy)",
+        body: "Added the repeatable --trust-proxy CLI option accepting IPv4 and IPv6 addresses and CIDRs. X-Forwarded-For, X-Forwarded-Proto, and X-Forwarded-Host are honored only when the direct socket peer matches --trust-proxy and are stripped from untrusted peers, driving right-to-left client IP resolution, per-request public origin derivation, OAuth redirect/cookie flags, and CORS/Origin validation.",
+      },
+      {
+        id: "v1-3-shared-cookie-jar-wal",
+        title: "Shared cookie jar in SQLite WAL and PostgreSQL",
+        body: "Moved the per-user, per-site cookie jar out of per-process local *.jar files into the shared cookies table in server/src/store/ for both SQLite (configured with WAL mode, a 5000 ms busy timeout, and atomic BEGIN IMMEDIATE transactions) and PostgreSQL while preserving Domain, Path, Expires, Max-Age, Secure, and expired-cookie cleanup on read.",
+      },
+      {
+        id: "v1-3-lb-routing",
+        title: "Updated load balancer routing in scripts/lb/",
+        body: "Updated scripts/lb/Caddyfile, scripts/lb/oci-lb.sh, and scripts/lb/add-backend.sh so shared-store clusters default to stateless round_robin (with optional session-affinity routing for local in-flight/RPM caps) and configure --trust-proxy for the load balancer subnet.",
+      },
+    ],
+  },
+  {
+    version: "1.2.2",
+    date: "2026-12-05",
+    displayDate: "5 December 2026",
+    summary:
+      "Wormhole v1.2.2 improves agent readiness across the website and HTTP API: OpenAPI 3.1 spec and RFC 9727 API catalog, structured JSON error responses with codes and hints, Accept: text/markdown negotiation with Vary: Accept and Markdown 404s, and full JS-free SSR content on /dashboard and /demo.",
+    notes: [
+      {
+        id: "v1-2-2-openapi-and-catalog",
+        title: "OpenAPI 3.1 spec, RFC 9727 API catalog, and sitemap",
+        body: "Published /openapi.json, /.well-known/api-catalog, /api, /sitemap.xml, and /robots.txt on the main site, linked them from /llms.txt, /llms-full.txt, and homepage Link headers, and derived the OpenAPI version automatically from site/lib/release.ts.",
+      },
+      {
+        id: "v1-2-2-structured-json-errors",
+        title: "Structured JSON error responses with codes and hints",
+        body: "Upgraded C++ /v1/* and /status error responses alongside Next.js /api/* and /v1/* handlers to return structured JSON payloads containing error, code, message, hint, status, and docs while keeping existing error strings backward-compatible.",
+      },
+      {
+        id: "v1-2-2-markdown-negotiation-and-404",
+        title: "Markdown content negotiation and agent-friendly 404s",
+        body: "Added RFC 9110 Accept: text/markdown negotiation via Next.js proxy.ts across /, /docs/*, /dashboard, /demo, /status, /changelog, and unknown paths (returning HTTP 404 with Content-Type: text/markdown, Vary: Accept, and links to /docs, /llms.txt, /openapi.json, and /sitemap.xml) while continuing to serve HTML with Vary: Accept for browsers.",
+      },
+      {
+        id: "v1-2-2-ssr-inner-pages",
+        title: "Full JS-free SSR content on /dashboard and /demo",
+        body: "Rendered the embedder sign-in card, v1 integration workflow overview, built-in fixture demo, and free-tier specification grid directly in initial SSR HTML on /dashboard and /demo so crawlers and agents without JavaScript receive complete page content.",
+      },
+    ],
+  },
+  {
+    version: "1.2.1",
+    date: "2026-12-05",
+    displayDate: "5 December 2026",
+    summary:
+      "Fixed free-tier browser demo tab history traces, history.replaceState/pushState URL handling, and Back/Forward navigation skipping.",
+    notes: [
+      {
+        id: "v1-2-1-demo-bridge-history",
+        title: "Proxied history.replaceState and history.pushState in the demo bridge",
+        body: "Wrapped history.replaceState and history.pushState in the injected free-demo bridge script so client-side canonical redirects (such as Wikipedia's Web_proxy redirect to Proxy_server#Web_proxy_servers) keep window.location under /p/<token>/, report the true canonical URL with explicit navigation modes and per-document IDs, and avoid mangled URLs or outer browser history pollution.",
+      },
+      {
+        id: "v1-2-1-demo-back-forward",
+        title: "Reliable Back/Forward tab traces without skipped sites",
+        body: "Extracted the /demo tab history state machine into pure transitions in site/lib/demo.ts, recorded pending link/form navigations immediately on wormhole:loading (so Back does not skip the previous page on 413/403/502 error pages or mid-load), prevented iframe onLoad and lifecycle updates from truncating forward history, and added unit and live-server E2E tests.",
+      },
+    ],
+  },
+  {
     version: "1.2.0",
     date: "2026-12-03",
     displayDate: "3 December 2026",

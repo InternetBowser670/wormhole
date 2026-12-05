@@ -314,10 +314,20 @@ def test_v1_end_to_end(binary, token_port, fixture_port):
             expect(st == 200, "admin secret failed: %s" % st)
             admin_secret = json.loads(body.decode("utf-8"))["secret"]
 
-            # 2. 401 on missing / old / bad secret for /v1/users and /v1/sessions
+            # 2. 401 on missing / old / bad secret for /v1/users and /v1/sessions (structured JSON errors)
             for path, payload in (("/v1/users", "{}"), ("/v1/sessions", '{"userId":"usr_fake"}')):
                 s1, _, b1 = http_exchange(host, port, "POST", path, body=payload.encode("utf-8"))
-                expect(s1 == 401 and json.loads(b1)["error"] == "unauthorized", "missing auth %s -> %s %r" % (path, s1, b1))
+                err1 = json.loads(b1)
+                expect(
+                    s1 == 401
+                    and err1["error"] == "unauthorized"
+                    and err1["code"] == "UNAUTHORIZED"
+                    and err1["status"] == 401
+                    and isinstance(err1.get("message"), str) and len(err1["message"]) >= 10
+                    and isinstance(err1.get("hint"), str) and len(err1["hint"]) >= 10
+                    and isinstance(err1.get("docs"), str) and err1["docs"].startswith("https://"),
+                    "missing auth %s -> %s %r" % (path, s1, b1),
+                )
                 s2, _, b2 = http_exchange(
                     host, port, "POST", path, body=payload.encode("utf-8"),
                     headers={"Authorization": "Bearer " + old_secret},
@@ -328,18 +338,37 @@ def test_v1_end_to_end(binary, token_port, fixture_port):
                     headers={"Authorization": "Bearer whk_not_valid"},
                 )
                 expect(s3 == 401, "bad secret accepted on %s: %s" % (path, s3))
-                s4, _, _ = http_exchange(
+                s4, _, b4 = http_exchange(
                     host, port, "GET", path, headers={"Authorization": "Bearer " + member_secret}
                 )
-                expect(s4 == 405, "GET %s should be 405, got %s" % (path, s4))
+                err4 = json.loads(b4)
+                expect(
+                    s4 == 405 and err4["code"] == "METHOD_NOT_ALLOWED" and err4["status"] == 405,
+                    "GET %s should be 405 structured JSON, got %s %r" % (path, s4, b4),
+                )
 
-            # Verify POST /v1/topup stays unmounted (404)
-            t1, _, _ = http_exchange(host, port, "POST", "/v1/topup")
-            t2, _, _ = http_exchange(
+            # Verify POST /status returns 405 structured JSON error
+            st_405, st_405_hdr, st_405_body = http_exchange(host, port, "POST", "/status")
+            st_405_json = json.loads(st_405_body)
+            expect(
+                st_405 == 405
+                and st_405_json["code"] == "METHOD_NOT_ALLOWED"
+                and st_405_json["status"] == 405
+                and header_values(st_405_hdr, "Allow") == ["GET, HEAD"],
+                "POST /status expected 405 structured JSON, got %s %r" % (st_405, st_405_body),
+            )
+
+            # Verify POST /v1/topup stays unmounted (404 structured JSON)
+            t1, _, t1_body = http_exchange(host, port, "POST", "/v1/topup")
+            t2, _, t2_body = http_exchange(
                 host, port, "POST", "/v1/topup",
                 headers={"Authorization": "Bearer " + member_secret},
             )
-            expect(t1 == 404 and t2 == 404, "POST /v1/topup must return 404, got %s and %s" % (t1, t2))
+            t1_json = json.loads(t1_body)
+            expect(
+                t1 == 404 and t2 == 404 and t1_json["code"] == "TOPUP_UNMOUNTED" and t1_json["status"] == 404,
+                "POST /v1/topup must return 404 structured JSON, got %s %r and %s %r" % (t1, t1_body, t2, t2_body),
+            )
 
             # 3. POST /v1/users validation and happy paths (Bearer + X-Wormhole-Secret)
             bad_users = [b"{bad json", b"[]", b'{"remainingBytes":-1}', b'{"remainingBytes":"100"}', b'{"remainingBytes":1.5}']

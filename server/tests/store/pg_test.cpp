@@ -77,6 +77,41 @@ int main() {
   q = b.record_free_demo_usage("emb", 1, 1, now, seconds(3600));
   check(q.bytes_used == 302 && q.requests_used == 2, "quota accumulates across hosts");
 
+  // Shared cookie jar across PostgreSQL hosts: Domain, Path, Secure, Max-Age, expiry cleanup.
+  const auto ct0 = system_clock::time_point{seconds{1700000000}};
+  std::vector<wormhole::jar::CookieMutation> cm;
+  cm.push_back(*wormhole::jar::parse_set_cookie_header("usr", "www.example.com", "host=h", ct0));
+  cm.push_back(*wormhole::jar::parse_set_cookie_header("usr", "www.example.com", "dom=d; Domain=example.com; Path=/app", ct0));
+  cm.push_back(*wormhole::jar::parse_set_cookie_header("usr", "www.example.com", "sec=s; Secure", ct0));
+  cm.push_back(*wormhole::jar::parse_set_cookie_header("usr", "www.example.com", "tmp=1; Max-Age=10", ct0));
+  a.apply_cookie_mutations("usr", cm, ct0);
+
+  auto from_b = b.load_cookies("usr", ct0 + seconds(5));
+  check(wormhole::jar::build_cookie_header("https://www.example.com/app/x", from_b, ct0 + seconds(5)) ==
+            "dom=d; host=h; sec=s; tmp=1",
+        "pg shared cookies visible on host B over https");
+  check(wormhole::jar::build_cookie_header("http://www.example.com/app/x", from_b, ct0 + seconds(5)) ==
+            "dom=d; host=h; tmp=1",
+        "pg Secure cookie omitted on http");
+  check(wormhole::jar::build_cookie_header("https://api.example.com/app/x", from_b, ct0 + seconds(5)) == "dom=d",
+        "pg Domain cookie matches subdomain");
+
+  // Expire tmp on read from host B, verify deleted on host A even with earlier clock.
+  auto after_exp = b.load_cookies("usr", ct0 + seconds(15));
+  check(wormhole::jar::build_cookie_header("http://www.example.com/", after_exp, ct0 + seconds(15)) == "host=h",
+        "pg expired cookie dropped on read");
+  auto back_a = a.load_cookies("usr", ct0 + seconds(2));
+  check(wormhole::jar::build_cookie_header("http://www.example.com/", back_a, ct0 + seconds(2)) == "host=h",
+        "pg expired cookie deleted in shared store");
+
+  // Delete host cookie via Max-Age=0 on host B, verify gone on host A.
+  std::vector<wormhole::jar::CookieMutation> del;
+  del.push_back(*wormhole::jar::parse_set_cookie_header("usr", "www.example.com", "host=; Max-Age=0", ct0 + seconds(16)));
+  b.apply_cookie_mutations("usr", del, ct0 + seconds(16));
+  auto after_del = a.load_cookies("usr", ct0 + seconds(16));
+  check(wormhole::jar::build_cookie_header("http://www.example.com/", after_del, ct0 + seconds(16)) == "",
+        "pg Max-Age=0 deletion visible on host A");
+
   if (failures == 0) std::cout << "pg_test ok\n";
   return failures == 0 ? 0 : 1;
 }

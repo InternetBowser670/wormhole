@@ -307,6 +307,8 @@ export function resolveNavigatedUrl(
   }
 }
 
+export type BridgeNavMode = "load" | "update" | "replace" | "push" | "hash" | "popstate";
+
 export type DemoBridgeMessage =
   | {
       type: "wormhole:open-tab";
@@ -319,11 +321,35 @@ export type DemoBridgeMessage =
       type: "wormhole:navigated";
       url: string;
       title: string;
+      docId: string | null;
+      mode: BridgeNavMode;
     }
   | {
       type: "wormhole:loading";
       url: string;
+      title: string;
+      docId: string | null;
     };
+
+function parseBridgeNavMode(raw: unknown): BridgeNavMode {
+  switch (raw) {
+    case "load":
+    case "update":
+    case "replace":
+    case "push":
+    case "hash":
+    case "popstate":
+      return raw;
+    default:
+      return "load";
+  }
+}
+
+function parseDocId(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed.length <= 64 ? trimmed : null;
+}
 
 export function parseDemoBridgeMessage(raw: unknown): DemoBridgeMessage | null {
   if (typeof raw !== "object" || raw === null) return null;
@@ -346,15 +372,397 @@ export function parseDemoBridgeMessage(raw: unknown): DemoBridgeMessage | null {
       type: "wormhole:navigated",
       url: resolved.url,
       title: typeof r.title === "string" ? r.title.replace(/\s+/g, " ").trim().slice(0, 80) : "",
+      docId: parseDocId(r.docId),
+      mode: parseBridgeNavMode(r.mode),
     };
   }
   if (r.type === "wormhole:loading") {
     return {
       type: "wormhole:loading",
       url: resolved.url,
+      title: typeof r.title === "string" ? r.title.replace(/\s+/g, " ").trim().slice(0, 80) : "",
+      docId: parseDocId(r.docId),
     };
   }
   return null;
+}
+
+export type TabHistoryEntry =
+  | { kind: "home"; url: ""; label: "New Tab" }
+  | { kind: "search"; url: string; label: string; query: string }
+  | { kind: "url"; url: string; label: string };
+
+export type BrowserTab = {
+  id: string;
+  history: TabHistoryEntry[];
+  historyIndex: number;
+  renderedSrc: string | null;
+  reloadKey: number;
+  loading: boolean;
+  pendingNav: boolean;
+  currentDocId: string | null;
+  pendingFromDocId: string | null;
+};
+
+function stripUrlHash(url: string): string {
+  const idx = url.indexOf("#");
+  return idx === -1 ? url : url.slice(0, idx);
+}
+
+export function resolutionToHistoryEntry(
+  resolution: OmniboxResolution,
+): Exclude<TabHistoryEntry, { kind: "home" }> {
+  return resolution.kind === "search"
+    ? {
+        kind: "search",
+        url: resolution.url,
+        label: resolution.label,
+        query: resolution.query,
+      }
+    : {
+        kind: "url",
+        url: resolution.url,
+        label: resolution.label,
+      };
+}
+
+export function createHomeTab(id: string): BrowserTab {
+  return {
+    id,
+    history: [{ kind: "home", url: "", label: "New Tab" }],
+    historyIndex: 0,
+    renderedSrc: null,
+    reloadKey: 0,
+    loading: false,
+    pendingNav: false,
+    currentDocId: null,
+    pendingFromDocId: null,
+  };
+}
+
+export function createProxiedTab(
+  id: string,
+  resolution: OmniboxResolution,
+  proxyBase: string,
+): BrowserTab {
+  const nextEntry = resolutionToHistoryEntry(resolution);
+  return {
+    id,
+    history: [{ kind: "home", url: "", label: "New Tab" }, nextEntry],
+    historyIndex: 1,
+    renderedSrc: buildProxiedTabUrl(proxyBase, resolution.url),
+    reloadKey: 1,
+    loading: true,
+    pendingNav: true,
+    currentDocId: null,
+    pendingFromDocId: null,
+  };
+}
+
+export function currentTabEntry(tab: BrowserTab): TabHistoryEntry {
+  return tab.history[tab.historyIndex] ?? tab.history[0];
+}
+
+export function entryToOmniboxValue(entry: TabHistoryEntry): string {
+  return entry.kind === "home" ? "" : entry.url;
+}
+
+export function shellNavigateTab(
+  tab: BrowserTab,
+  resolution: OmniboxResolution,
+  proxyBase: string,
+): BrowserTab {
+  const nextEntry = resolutionToHistoryEntry(resolution);
+  const current = currentTabEntry(tab);
+  const proxiedSrc = buildProxiedTabUrl(proxyBase, resolution.url);
+
+  if (current.kind !== "home" && current.url === nextEntry.url) {
+    return {
+      ...tab,
+      renderedSrc: proxiedSrc,
+      reloadKey: tab.reloadKey + 1,
+      loading: true,
+      pendingNav: true,
+      currentDocId: null,
+      pendingFromDocId: null,
+    };
+  }
+
+  const truncated = tab.history.slice(0, tab.historyIndex + 1);
+  const updatedHistory = [...truncated, nextEntry];
+  return {
+    ...tab,
+    history: updatedHistory,
+    historyIndex: updatedHistory.length - 1,
+    renderedSrc: proxiedSrc,
+    reloadKey: tab.reloadKey + 1,
+    loading: true,
+    pendingNav: true,
+    currentDocId: null,
+    pendingFromDocId: null,
+  };
+}
+
+export function stepTabHistory(
+  tab: BrowserTab,
+  delta: -1 | 1,
+  proxyBase: string,
+): BrowserTab {
+  const targetIdx = tab.historyIndex + delta;
+  if (targetIdx < 0 || targetIdx >= tab.history.length) return tab;
+  const targetEntry = tab.history[targetIdx];
+  if (!targetEntry) return tab;
+
+  if (targetEntry.kind === "home") {
+    return {
+      ...tab,
+      historyIndex: targetIdx,
+      renderedSrc: null,
+      loading: false,
+      pendingNav: false,
+      currentDocId: null,
+      pendingFromDocId: null,
+    };
+  }
+
+  const proxiedSrc = buildProxiedTabUrl(proxyBase, targetEntry.url);
+  return {
+    ...tab,
+    historyIndex: targetIdx,
+    renderedSrc: proxiedSrc,
+    reloadKey: tab.reloadKey + 1,
+    loading: true,
+    pendingNav: true,
+    currentDocId: null,
+    pendingFromDocId: null,
+  };
+}
+
+export function reloadTabEntry(tab: BrowserTab, proxyBase: string): BrowserTab {
+  const current = currentTabEntry(tab);
+  if (current.kind === "home") return tab;
+  return {
+    ...tab,
+    renderedSrc: buildProxiedTabUrl(proxyBase, current.url),
+    reloadKey: tab.reloadKey + 1,
+    loading: true,
+    pendingNav: true,
+    currentDocId: null,
+    pendingFromDocId: null,
+  };
+}
+
+export function navigateTabHome(tab: BrowserTab): BrowserTab {
+  const current = currentTabEntry(tab);
+  if (current.kind === "home") return tab;
+  const truncated = tab.history.slice(0, tab.historyIndex + 1);
+  const updatedHistory: TabHistoryEntry[] = [
+    ...truncated,
+    { kind: "home", url: "", label: "New Tab" },
+  ];
+  return {
+    ...tab,
+    history: updatedHistory,
+    historyIndex: updatedHistory.length - 1,
+    renderedSrc: null,
+    loading: false,
+    pendingNav: false,
+    currentDocId: null,
+    pendingFromDocId: null,
+  };
+}
+
+export function applyIframeLoad(tab: BrowserTab, loadedReloadKey: number): BrowserTab {
+  if (tab.reloadKey !== loadedReloadKey || !tab.loading) return tab;
+  return { ...tab, loading: false };
+}
+
+function replaceHistoryAt(
+  history: TabHistoryEntry[],
+  index: number,
+  nextEntry: Exclude<TabHistoryEntry, { kind: "home" }>,
+  hasTitle: boolean,
+): TabHistoryEntry[] {
+  return history.map((item, i) => {
+    if (i !== index) return item;
+    if (!hasTitle && item.kind !== "home") {
+      if (item.url === nextEntry.url) return item;
+      if (stripUrlHash(item.url) === stripUrlHash(nextEntry.url)) {
+        return { ...nextEntry, label: item.label };
+      }
+    }
+    return nextEntry;
+  });
+}
+
+export function applyBridgeLoading(
+  tab: BrowserTab,
+  msg: Extract<DemoBridgeMessage, { type: "wormhole:loading" }>,
+): BrowserTab {
+  const current = currentTabEntry(tab);
+  if (current.kind === "home") return tab;
+
+  const resolution = resolveNavigatedUrl(msg.url, msg.title);
+  if (!resolution) {
+    return tab.loading ? tab : { ...tab, loading: true };
+  }
+  const nextEntry = resolutionToHistoryEntry(resolution);
+
+  if (current.url === nextEntry.url) {
+    return {
+      ...tab,
+      loading: true,
+      pendingNav: true,
+      currentDocId: null,
+      pendingFromDocId: msg.docId,
+    };
+  }
+
+  if (
+    tab.pendingNav &&
+    tab.pendingFromDocId !== null &&
+    msg.docId !== null &&
+    tab.pendingFromDocId === msg.docId
+  ) {
+    return {
+      ...tab,
+      history: replaceHistoryAt(tab.history, tab.historyIndex, nextEntry, msg.title.length > 0),
+      loading: true,
+      pendingNav: true,
+      currentDocId: null,
+      pendingFromDocId: msg.docId,
+    };
+  }
+
+  const truncated = tab.history.slice(0, tab.historyIndex + 1);
+  const updatedHistory = [...truncated, nextEntry];
+  return {
+    ...tab,
+    history: updatedHistory,
+    historyIndex: updatedHistory.length - 1,
+    loading: true,
+    pendingNav: true,
+    currentDocId: null,
+    pendingFromDocId: msg.docId,
+  };
+}
+
+export function applyBridgeNavigated(
+  tab: BrowserTab,
+  msg: Extract<DemoBridgeMessage, { type: "wormhole:navigated" }>,
+): BrowserTab {
+  const current = currentTabEntry(tab);
+  if (current.kind === "home") return tab;
+
+  const resolution = resolveNavigatedUrl(msg.url, msg.title);
+  if (!resolution) return tab;
+
+  const nextEntry = resolutionToHistoryEntry(resolution);
+  const hasTitle = msg.title.length > 0;
+  const sameDoc =
+    tab.currentDocId !== null && msg.docId !== null && tab.currentDocId === msg.docId;
+
+  const replaceCurrent = (nextDocId: string | null): BrowserTab => ({
+    ...tab,
+    history: replaceHistoryAt(tab.history, tab.historyIndex, nextEntry, hasTitle),
+    loading: false,
+    pendingNav: false,
+    currentDocId: nextDocId,
+    pendingFromDocId: null,
+  });
+
+  const appendNew = (nextDocId: string | null): BrowserTab => {
+    const truncated = tab.history.slice(0, tab.historyIndex + 1);
+    const updatedHistory = [...truncated, nextEntry];
+    return {
+      ...tab,
+      history: updatedHistory,
+      historyIndex: updatedHistory.length - 1,
+      loading: false,
+      pendingNav: false,
+      currentDocId: nextDocId,
+      pendingFromDocId: null,
+    };
+  };
+
+  if (msg.mode === "replace") {
+    return replaceCurrent(msg.docId ?? tab.currentDocId);
+  }
+
+  if (msg.mode === "update") {
+    if (
+      sameDoc ||
+      tab.pendingNav ||
+      current.url === nextEntry.url ||
+      stripUrlHash(current.url) === stripUrlHash(nextEntry.url)
+    ) {
+      return replaceCurrent(msg.docId ?? tab.currentDocId);
+    }
+    return tab;
+  }
+
+  if (msg.mode === "popstate") {
+    if (current.url === nextEntry.url) {
+      return replaceCurrent(msg.docId ?? tab.currentDocId);
+    }
+    if (tab.historyIndex > 0) {
+      const prevEntry = tab.history[tab.historyIndex - 1];
+      if (prevEntry && prevEntry.kind !== "home" && prevEntry.url === nextEntry.url) {
+        const targetIdx = tab.historyIndex - 1;
+        return {
+          ...tab,
+          history: replaceHistoryAt(tab.history, targetIdx, nextEntry, hasTitle),
+          historyIndex: targetIdx,
+          loading: false,
+          pendingNav: false,
+          currentDocId: msg.docId ?? tab.currentDocId,
+          pendingFromDocId: null,
+        };
+      }
+    }
+    if (tab.historyIndex < tab.history.length - 1) {
+      const fwdEntry = tab.history[tab.historyIndex + 1];
+      if (fwdEntry && fwdEntry.kind !== "home" && fwdEntry.url === nextEntry.url) {
+        const targetIdx = tab.historyIndex + 1;
+        return {
+          ...tab,
+          history: replaceHistoryAt(tab.history, targetIdx, nextEntry, hasTitle),
+          historyIndex: targetIdx,
+          loading: false,
+          pendingNav: false,
+          currentDocId: msg.docId ?? tab.currentDocId,
+          pendingFromDocId: null,
+        };
+      }
+    }
+    if (sameDoc || tab.pendingNav) {
+      return replaceCurrent(msg.docId ?? tab.currentDocId);
+    }
+    return appendNew(msg.docId);
+  }
+
+  if (msg.mode === "push" || msg.mode === "hash") {
+    if (current.url === nextEntry.url) {
+      return replaceCurrent(msg.docId ?? tab.currentDocId);
+    }
+    if (
+      msg.mode === "hash" &&
+      tab.pendingNav &&
+      stripUrlHash(current.url) === stripUrlHash(nextEntry.url)
+    ) {
+      return replaceCurrent(msg.docId ?? tab.currentDocId);
+    }
+    return appendNew(msg.docId ?? tab.currentDocId);
+  }
+
+  // mode === "load" (initial DOMContentLoaded of a new document, or legacy bridge message)
+  if (tab.pendingNav || sameDoc || current.url === nextEntry.url) {
+    return replaceCurrent(msg.docId ?? tab.currentDocId);
+  }
+  if (msg.docId === null && stripUrlHash(current.url) === stripUrlHash(nextEntry.url)) {
+    return replaceCurrent(null);
+  }
+  return appendNew(msg.docId);
 }
 
 export function formatBytes(bytes: number): string {

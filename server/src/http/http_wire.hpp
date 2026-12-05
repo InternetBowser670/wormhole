@@ -19,6 +19,12 @@ struct Incoming {
   proxy::Headers headers;
   std::string body;
   bool keep_alive = false;
+  std::string peer_ip;
+  std::string client_ip;
+  std::string effective_origin;
+  std::string effective_host;
+  std::string effective_proto;
+  bool trusted_proxy = false;
 };
 
 struct HttpResponse {
@@ -65,5 +71,6 @@ std::string html_page(std::string_view text);
 std::string html_escape(std::string_view text);
 std::string js_quote(std::string_view text);
 bool percent_decode(std::string_view in, std::string& out);
+std::string derive_dashboard_origin(std::string_view public_origin);
 
 }  // namespace wormhole::http

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -316,8 +317,14 @@ def test_cookie_jar_atomic_persist_and_user_agent(binary):
                     conn.close()
                 expect(st == 200, "set-cookie fetch got %s" % st)
                 expect(hdr.get("Set-Cookie") is None, "Set-Cookie leaked to client")
-                expect(os.path.isfile(jar_path), "jar file was not written")
+                expect(not os.path.exists(jar_path), "legacy .jar sidecar file should not be created")
                 expect(not os.path.exists(jar_path + ".tmp"), "leftover .tmp jar file")
+                con = sqlite3.connect(db_path)
+                try:
+                    rows = con.execute("SELECT name, value FROM cookies WHERE user_id = ?", ("jar-user",)).fetchall()
+                finally:
+                    con.close()
+                expect(rows == [("sid", "jar_persist_ok")], "cookie missing from shared sqlite store: %r" % rows)
                 with FixtureHandler.lock:
                     expected_ua = "Wormhole/" + release_version()
                     expect(
