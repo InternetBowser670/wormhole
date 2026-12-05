@@ -21,10 +21,13 @@ struct Incoming {
   bool keep_alive = false;
   std::string peer_ip;
   std::string client_ip;
+  std::string raw_host;
+  std::string request_host;
   std::string effective_origin;
   std::string effective_host;
   std::string effective_proto;
   bool trusted_proxy = false;
+  bool has_forwarded_host = false;
 };
 
 struct HttpResponse {

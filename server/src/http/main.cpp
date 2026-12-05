@@ -3,6 +3,7 @@
 #include "http_wire.hpp"
 #include "upstream.hpp"
 
+#include "proxy/custom_domain.hpp"
 #include "proxy/forwarded.hpp"
 #include "proxy/proxy.hpp"
 #include "store/db.hpp"
@@ -483,6 +484,9 @@ struct Options {
   std::string oauth_token_url = "https://oauth2.googleapis.com/token";
   std::string oauth_jwks_url = "https://www.googleapis.com/oauth2/v3/certs";
   std::string oauth_jwks_file;
+  std::string verify_dns_file;
+  std::string verify_http_origin;
+  std::string tls_check_token;
 };
 
 void fail(const std::string& message) { throw std::runtime_error(message); }
@@ -512,7 +516,10 @@ void usage() {
       << "  --oauth-issuer ISSUER             empty means https://accounts.google.com\n"
       << "  --oauth-token-url URL             default https://oauth2.googleapis.com/token\n"
       << "  --oauth-jwks-url URL              default https://www.googleapis.com/oauth2/v3/certs\n"
-      << "  --oauth-jwks-file FILE            optional; skips the JWKS fetch\n";
+      << "  --oauth-jwks-file FILE            optional; skips the JWKS fetch\n"
+      << "  --verify-dns-file FILE            optional; local TXT fixture file for custom-domain DNS verification\n"
+      << "  --verify-http-origin URL          optional; local HTTP origin for custom-domain challenge verification\n"
+      << "  --tls-check-token TOKEN           optional; bearer/query token authorizing /internal/tls-check\n";
 }
 
 bool parse_host_port(std::string_view spec, std::string& host, int& port) {
@@ -643,6 +650,12 @@ Options parse_args(int argc, char** argv) {
       options.oauth_jwks_url = need(arg);
     } else if (arg == "--oauth-jwks-file") {
       options.oauth_jwks_file = need(arg);
+    } else if (arg == "--verify-dns-file") {
+      options.verify_dns_file = need(arg);
+    } else if (arg == "--verify-http-origin") {
+      options.verify_http_origin = need(arg);
+    } else if (arg == "--tls-check-token") {
+      options.tls_check_token = need(arg);
     } else if (arg == "--demo") {
       options.demo = true;
     } else {
@@ -833,7 +846,9 @@ const char* reason_phrase(int status) {
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
+    case 409: return "Conflict";
     case 413: return "Payload Too Large";
+    case 422: return "Unprocessable Content";
     case 429: return "Too Many Requests";
     case 500: return "Internal Server Error";
     case 502: return "Bad Gateway";
@@ -938,6 +953,7 @@ struct ServerResources {
   StaticCache& static_cache;
   AuthContext* auth = nullptr;
   std::string public_origin;
+  std::string primary_host;
   std::string dashboard_origin;
   bool dashboard_origin_explicit = false;
   proxy::TrustedProxyList trusted_proxies;
@@ -957,10 +973,91 @@ HttpResponse make_simple_response(int status, std::string content_type, proxy::H
   return res;
 }
 
+std::string query_param(std::string_view query, std::string_view key) {
+  std::size_t pos = 0;
+  while (pos < query.size()) {
+    auto amp = query.find('&', pos);
+    if (amp == std::string_view::npos) amp = query.size();
+    const std::string_view part = query.substr(pos, amp - pos);
+    const auto eq = part.find('=');
+    const std::string_view k = eq == std::string_view::npos ? part : part.substr(0, eq);
+    const std::string_view v = eq == std::string_view::npos ? std::string_view{} : part.substr(eq + 1);
+    std::string k_dec;
+    if (percent_decode(k, k_dec) && k_dec == key) {
+      std::string v_dec;
+      if (percent_decode(v, v_dec)) return v_dec;
+      return {};
+    }
+    if (amp == query.size()) break;
+    pos = amp + 1;
+  }
+  return {};
+}
+
+bool is_loopback_ip(std::string_view ip) {
+  return ip == "127.0.0.1" || ip.rfind("127.", 0) == 0 || ip == "::1";
+}
+
+bool path_has_prefix_segment(std::string_view path, std::string_view prefix) {
+  if (prefix.empty()) return false;
+  if (path == prefix) return true;
+  return path.size() > prefix.size() && path.compare(0, prefix.size(), prefix) == 0 && path[prefix.size()] == '/';
+}
+
+HttpResponse handle_tls_check(AuthContext& auth, const Incoming& incoming, std::string_view query,
+                              const ServerResources& res, bool head) {
+  proxy::Headers extra;
+  extra.emplace_back("Cache-Control", "no-store");
+  if (incoming.method != "GET" && incoming.method != "HEAD") {
+    extra.emplace_back("Allow", "GET, HEAD");
+    return make_simple_response(405, "application/json; charset=utf-8", std::move(extra),
+                                "{\"allowed\":false,\"error\":\"method not allowed\"}\n", false);
+  }
+  const bool direct_loopback = is_loopback_ip(incoming.peer_ip) && is_loopback_ip(incoming.client_ip) &&
+                               !incoming.has_forwarded_host &&
+                               header_value(incoming.headers, "x-forwarded-for").empty();
+  bool token_ok = false;
+  if (!auth.tls_check_token.empty()) {
+    const std::string auth_hdr = header_value(incoming.headers, "authorization");
+    if (auth_hdr.size() > 7 && ascii_iequal(std::string_view(auth_hdr).substr(0, 7), "bearer ") &&
+        std::string_view(auth_hdr).substr(7) == auth.tls_check_token) {
+      token_ok = true;
+    } else if (query_param(query, "token") == auth.tls_check_token) {
+      token_ok = true;
+    }
+  }
+  if (!direct_loopback && !token_ok) {
+    return make_simple_response(403, "application/json; charset=utf-8", std::move(extra),
+                                "{\"allowed\":false,\"error\":\"forbidden\"}\n", head);
+  }
+
+  const std::string raw_domain = query_param(query, "domain");
+  std::string normalized;
+  if (!proxy::normalize_host_port(raw_domain, normalized)) {
+    return make_simple_response(400, "application/json; charset=utf-8", std::move(extra),
+                                "{\"allowed\":false,\"error\":\"invalid domain\"}\n", head);
+  }
+  const std::string domain = proxy::bare_hostname(normalized);
+  bool allowed = (domain == proxy::bare_hostname(res.primary_host));
+  if (!allowed && auth.db != nullptr) {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    allowed = auth.db->is_verified_subdomain_host(domain);
+  }
+  if (!allowed) {
+    return make_simple_response(403, "application/json; charset=utf-8", std::move(extra),
+                                "{\"allowed\":false}\n", head);
+  }
+  return make_simple_response(200, "application/json; charset=utf-8", std::move(extra),
+                              "{\"allowed\":true,\"domain\":" + js_quote(domain) + "}\n", head);
+}
+
 // Handles immutable/cached read-only endpoints directly on the reactor thread with zero context switches.
 std::optional<HttpResponse> try_fast_path(const Incoming& incoming, const ServerResources& res) {
   const bool head = incoming.method == "HEAD";
   if (!head && incoming.method != "GET") return std::nullopt;
+  if (!incoming.request_host.empty() && incoming.request_host != res.primary_host) {
+    return std::nullopt;
+  }
   const auto query_at = incoming.target.find('?');
   const std::string_view path =
       query_at == std::string::npos ? std::string_view(incoming.target) : std::string_view(incoming.target).substr(0, query_at);
@@ -979,7 +1076,8 @@ std::optional<HttpResponse> try_fast_path(const Incoming& incoming, const Server
     return make_simple_response(200, "text/javascript; charset=utf-8", {},
                                 "export const backendOrigin = " + js_quote(origin) + ";\n", head);
   }
-  if (path.rfind("/p/", 0) == 0 || path.rfind("/auth/", 0) == 0 || api_v1_path(path) ||
+  if (path.rfind("/p/", 0) == 0 || path.rfind("/auth/", 0) == 0 || path == "/frame" || path == "/frame/" ||
+      path == "/frame/index.html" || path == "/internal/tls-check" || api_v1_path(path) ||
       dashboard_path(path) || dashboard_api_path(path)) {
     return std::nullopt;
   }
@@ -989,42 +1087,150 @@ std::optional<HttpResponse> try_fast_path(const Incoming& incoming, const Server
   return std::nullopt;
 }
 
+HttpResponse dispatch_proxy(Incoming incoming, const ServerResources& res, const std::string& primary_host, bool head) {
+  proxy::Request request;
+  request.method = std::move(incoming.method);
+  request.target = std::move(incoming.target);
+  request.headers = std::move(incoming.headers);
+  request.body = std::move(incoming.body);
+  request.public_origin = incoming.effective_origin.empty() ? res.public_origin : incoming.effective_origin;
+  request.dashboard_origin = res.dashboard_origin_explicit
+                                 ? res.dashboard_origin
+                                 : (request.public_origin == res.public_origin
+                                        ? res.dashboard_origin
+                                        : derive_dashboard_origin(request.public_origin));
+  request.client_ip = std::move(incoming.client_ip);
+  request.request_host = std::move(incoming.request_host);
+  request.primary_host = primary_host;
+  proxy::Response response;
+  try {
+    response = res.service.handle(request, fetch_upstream);
+  } catch (const std::exception& ex) {
+    response.status = 500;
+    response.content_type = "text/html; charset=utf-8";
+    response.headers.clear();
+    response.body = html_page(ex.what());
+  }
+  return make_simple_response(response.status, std::move(response.content_type), std::move(response.headers),
+                              std::move(response.body), head);
+}
+
 HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
   const bool head = incoming.method == "HEAD";
-  const auto query_at = incoming.target.find('?');
-  const std::string_view path =
-      query_at == std::string::npos ? std::string_view(incoming.target) : std::string_view(incoming.target).substr(0, query_at);
-  const std::string_view query =
-      query_at == std::string::npos ? std::string_view{} : std::string_view(incoming.target).substr(query_at + 1);
   const bool read_method = incoming.method == "GET" || head;
+  auto split_target = [&]() -> std::pair<std::string_view, std::string_view> {
+    const auto q = incoming.target.find('?');
+    if (q == std::string::npos) return {std::string_view(incoming.target), std::string_view{}};
+    return {std::string_view(incoming.target).substr(0, q), std::string_view(incoming.target).substr(q + 1)};
+  };
+  auto [path, query] = split_target();
+  AuthContext* auth = res.auth;
 
-  if (path.rfind("/p/", 0) == 0) {
-    proxy::Request request;
-    request.method = std::move(incoming.method);
-    request.target = std::move(incoming.target);
-    request.headers = std::move(incoming.headers);
-    request.body = std::move(incoming.body);
-    request.public_origin = incoming.effective_origin.empty() ? res.public_origin : incoming.effective_origin;
-    request.dashboard_origin = res.dashboard_origin_explicit
-                                   ? res.dashboard_origin
-                                   : (request.public_origin == res.public_origin
-                                          ? res.dashboard_origin
-                                          : derive_dashboard_origin(request.public_origin));
-    request.client_ip = std::move(incoming.client_ip);
-    proxy::Response response;
-    try {
-      response = res.service.handle(request, fetch_upstream);
-    } catch (const std::exception& ex) {
-      response.status = 500;
-      response.content_type = "text/html; charset=utf-8";
-      response.headers.clear();
-      response.body = html_page(ex.what());
-    }
-    return make_simple_response(response.status, std::move(response.content_type), std::move(response.headers),
-                                std::move(response.body), head);
+  // Internal Caddy on-demand TLS check (loopback-only or --tls-check-token).
+  if (auth != nullptr && path == "/internal/tls-check") {
+    return handle_tls_check(*auth, incoming, query, res, head);
   }
 
-  AuthContext* auth = res.auth;
+  // Check whether this request targets a registered embedder custom domain.
+  std::optional<store::EmbedderIdentity> custom_owner;
+  if (auth != nullptr && !incoming.request_host.empty() && incoming.request_host != res.primary_host) {
+    std::lock_guard<std::mutex> lock(auth->db_mutex);
+    custom_owner = auth->db->lookup_embedder_by_custom_domain_host(incoming.request_host);
+  }
+
+  if (custom_owner) {
+    if (!custom_owner->custom_domain.active()) {
+      return make_simple_response(403, "text/html; charset=utf-8", {},
+                                  html_page("Custom domain is not verified."), head);
+    }
+    const store::CustomDomain& cd = custom_owner->custom_domain;
+    if (!cd.prefix.empty() && path_has_prefix_segment(path, cd.prefix)) {
+      incoming.target.erase(0, cd.prefix.size());
+      if (incoming.target.empty() || incoming.target.front() == '?') {
+        incoming.target.insert(incoming.target.begin(), '/');
+      }
+      std::tie(path, query) = split_target();
+    }
+
+    if (path.rfind("/p/", 0) == 0) {
+      return dispatch_proxy(std::move(incoming), res, res.primary_host, head);
+    }
+    if (path == "/frame") {
+      if (!read_method) {
+        return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+      }
+      std::string loc = cd.prefix + "/frame/";
+      if (!query.empty()) {
+        loc.push_back('?');
+        loc.append(query);
+      }
+      proxy::Headers extra;
+      extra.emplace_back("Location", std::move(loc));
+      return make_simple_response(302, "text/html; charset=utf-8", std::move(extra), html_page("Moved."), head);
+    }
+    if (path == "/frame/" || path == "/frame/index.html") {
+      if (!read_method) {
+        return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+      }
+      const std::string tok = query_param(query, "token");
+      bool allowed_session = false;
+      if (!tok.empty() && tok != "demo" && auth != nullptr) {
+        std::lock_guard<std::mutex> lock(auth->db_mutex);
+        const auto sess = auth->db->lookup_session(tok, std::chrono::system_clock::now());
+        allowed_session = sess.has_value() && sess->embedder_id == custom_owner->subject;
+      }
+      if (!allowed_session) {
+        return make_simple_response(403, "text/html; charset=utf-8", {},
+                                    html_page("Host does not match this browse session."), head);
+      }
+      StaticHit file = res.static_cache.serve("/frame/index.html", query);
+      return make_simple_response(file.status, std::move(file.content_type), {}, std::move(file.body), head);
+    }
+    if (path == "/frame/frame.css" || path == "/frame/frame.js" || path == "/url.js") {
+      if (!read_method) {
+        return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+      }
+      StaticHit file = res.static_cache.serve(path, query);
+      return make_simple_response(file.status, std::move(file.content_type), {}, std::move(file.body), head);
+    }
+    if (path == "/backend.js") {
+      if (!read_method) {
+        return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+      }
+      return make_simple_response(200, "text/javascript; charset=utf-8", {},
+                                  "export const backendOrigin = " + js_quote(cd.public_base()) + ";\n", head);
+    }
+    if (api_v1_path(path)) {
+      proxy::Headers extra;
+      extra.emplace_back("Cache-Control", "no-store");
+      return make_simple_response(
+          403, "application/json; charset=utf-8", std::move(extra),
+          "{\"error\":\"forbidden\",\"code\":\"CUSTOM_DOMAIN_FORBIDDEN\","
+          "\"message\":\"Custom domains serve only the iframe shell and proxy routes.\","
+          "\"hint\":\"Call /v1/* endpoints on Wormhole's primary API origin instead.\","
+          "\"status\":403,\"docs\":\"https://wormhole.internetbowser.com/docs/api\"}\n",
+          head);
+    }
+    return make_simple_response(403, "text/html; charset=utf-8", {},
+                                html_page("Custom domains serve only the iframe shell and proxy routes."), head);
+  }
+
+  const std::string effective_primary_host = incoming.has_forwarded_host ? incoming.effective_host : res.primary_host;
+
+  // Reject direct access to dashboard/admin/OAuth routes when Host is an unregistered non-primary domain.
+  if (!incoming.has_forwarded_host && !incoming.request_host.empty() && incoming.request_host != res.primary_host &&
+      !proxy::is_loopback_host(incoming.request_host)) {
+    if (dashboard_path(path) || dashboard_api_path(path) || path == "/admin" || path.rfind("/admin/", 0) == 0 ||
+        path.rfind("/auth/", 0) == 0) {
+      return make_simple_response(403, "text/html; charset=utf-8", {},
+                                  html_page("This route is only available on Wormhole's primary origin."), head);
+    }
+  }
+
+  if (path.rfind("/p/", 0) == 0) {
+    return dispatch_proxy(std::move(incoming), res, effective_primary_host, head);
+  }
+
   if (auth != nullptr && api_v1_path(path)) {
     return handle_api_v1(*auth, incoming, path, head);
   }
@@ -1085,6 +1291,18 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
     }
     return handle_embedder_secret(*auth, incoming, false);
   }
+  if (auth != nullptr && path == "/dashboard/domain") {
+    if (incoming.method != "POST") {
+      return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
+    }
+    return handle_embedder_domain(*auth, incoming, false);
+  }
+  if (auth != nullptr && path == "/dashboard/domain/verify") {
+    if (incoming.method != "POST") {
+      return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
+    }
+    return handle_embedder_domain_verify(*auth, incoming, false);
+  }
   if (auth != nullptr && path == "/dashboard/demo/status") {
     if (!read_method) {
       return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
@@ -1102,6 +1320,29 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
       return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
     }
     return handle_dashboard(*auth, incoming, res.static_cache, path, head);
+  }
+
+  if (path == "/frame/" || path == "/frame/index.html") {
+    if (!read_method) {
+      return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
+    }
+    const std::string tok = query_param(query, "token");
+    if (!tok.empty() && tok != "demo" && auth != nullptr) {
+      std::optional<store::Db::SessionWithBudgets> found;
+      {
+        std::lock_guard<std::mutex> lock(auth->db_mutex);
+        found = auth->db->lookup_session_with_budgets(tok, std::chrono::system_clock::now());
+      }
+      if (found && found->custom_domain.active()) {
+        return make_simple_response(403, "text/html; charset=utf-8", {},
+                                    html_page("Host does not match this browse session."), head);
+      }
+      if (!incoming.request_host.empty() && !effective_primary_host.empty() &&
+          incoming.request_host != effective_primary_host) {
+        return make_simple_response(403, "text/html; charset=utf-8", {},
+                                    html_page("Host does not match this browse session."), head);
+      }
+    }
   }
 
   if (path == "/status") {
@@ -1662,13 +1903,17 @@ class Reactor {
       req.peer_ip = conn.peer_ip;
 
       bool bad_host = false;
+      int host_count = 0;
+      std::string raw_host;
       for (const auto& h : req.headers) {
         if (ascii_iequal(h.first, "host")) {
+          ++host_count;
           std::string normalized;
-          if (!proxy::normalize_host_port(h.second, normalized)) {
+          if (host_count > 1 || !proxy::normalize_host_port(h.second, normalized)) {
             bad_host = true;
             break;
           }
+          raw_host = std::move(normalized);
         }
       }
       if (bad_host) {
@@ -1683,10 +1928,19 @@ class Reactor {
         return;
       }
       req.trusted_proxy = fwd.trusted_peer;
+      req.has_forwarded_host = fwd.has_forwarded_host;
+      req.raw_host = std::move(raw_host);
       req.client_ip = std::move(fwd.client_ip);
       req.effective_origin = std::move(fwd.effective_origin);
       req.effective_host = std::move(fwd.host);
       req.effective_proto = std::move(fwd.proto);
+      if (req.has_forwarded_host) {
+        req.request_host = req.effective_host;
+      } else if (!req.raw_host.empty()) {
+        req.request_host = proxy::canonical_host(req.raw_host, req.effective_proto);
+      } else {
+        req.request_host = req.effective_host;
+      }
 
       if (auto fast = try_fast_path(req, resources_)) {
         begin_write(conn, std::move(*fast));
@@ -1942,6 +2196,10 @@ int run(int argc, char** argv) {
     auth_context.token_url = options.oauth_token_url;
     auth_context.jwks_url = options.oauth_jwks_url;
     auth_context.jwks_file = options.oauth_jwks_file;
+    auth_context.domain_verify.verify_dns_file = options.verify_dns_file;
+    auth_context.domain_verify.verify_http_origin = options.verify_http_origin;
+    auth_context.resolver = resolve_name;
+    auth_context.tls_check_token = options.tls_check_token;
 
     proxy::Settings settings;
     settings.public_origin = options.public_origin;
@@ -1969,6 +2227,7 @@ int run(int argc, char** argv) {
         static_cache,
         &auth_context,
         options.public_origin,
+        proxy::origin_host(options.public_origin),
         options.dashboard_origin,
         options.dashboard_origin_set,
         options.trusted_proxies,

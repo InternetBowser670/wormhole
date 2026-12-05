@@ -839,7 +839,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                   <h3>What is unlocked</h3>
                   <ul className="demo-feature-list">
                     <li>
-                      DuckDuckGo HTML (default) &amp; Google search from the
+                      DuckDuckGo (default) &amp; Google search from the
                       start screen or omnibox
                     </li>
                     <li>

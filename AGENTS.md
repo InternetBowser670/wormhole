@@ -27,7 +27,7 @@ Without `--demo`, pass at least one `--allow` and one `--session token,user,embe
 Build remaining milestones in this order. Start a later step only when the earlier step's tests pass against the code that step ships.
 
 1. ~~v1.x load balancing and shared state~~ (**shipped in 1.1.0–1.3.0**): `/status` health/drain readiness and graceful shutdown (`--drain-seconds`) + `scripts/lb/` configs in 1.1.0; PostgreSQL hosted ledger (`--db postgres://...` / `WORMHOLE_DB_URL`), `wormhole-lb` CLI, and multi-VM `/status` tracking in 1.2.0; trusted forwarded-header handling (`--trust-proxy`), shared cookie jar in `server/src/store/` (SQLite WAL with busy timeout + PostgreSQL), and updated `scripts/lb/` routing in 1.3.0.
-2. Custom-domain serving: declarative host path-rewrite bases with configurable neutral prefixes and encoded target segments, plus verified embedder subdomains (shared-IP edge or Caddy on-demand TLS).
+2. ~~Custom-domain serving~~ (**shipped in 1.4.0**): per-embedder verified custom proxy base (`path_rewrite` with neutral prefix or dedicated `subdomain`), DNS TXT / HTTP challenge verification (`POST /dashboard/domain`, `POST /dashboard/domain/verify`), unpadded base64url encoded target-URL path segments (`/p/<token>/e/<base64url>`), strict session-to-host enforcement, primary-origin restriction for `/dashboard*`, `/admin*`, `/auth/*`, `/v1/*`, and loopback-gated `GET /internal/tls-check` for Caddy on-demand TLS.
 3. Egress IP rotation: configurable IPv4/IPv6 outbound source-address pools and per-session/per-request rotation in the C++ dialer.
 4. C++ x402 top-up (`POST /v1/topup`): quote, verify, credit, settle, replay refusal (v2 billing).
 5. v2 encrypted tunnel, script rewriting, WebSockets, and in-proxy OAuth sign-in.
@@ -51,6 +51,7 @@ server/src/store/       SQLite / shared transactional ledger, accounts, and sess
 server/src/http/        Accept loop, static files, and the upstream HTTP client.
 server/tests/           Tests linked to those libraries.
 docs/embedders.md       Embedder integration guide for v1.
+cli/                    Official zero-dependency Wormhole CLI (@internetbowser/wormhole-cli).
 web/embed/              <WormholeFrame> (TypeScript component and package metadata).
 web/frame/              Document loaded inside the iframe (fixture demo and live URL-bar browse shell).
 web/dashboard/          Google sign-in, synced identity, admin account directory.
@@ -95,10 +96,11 @@ CSS:
 Proxy URL shape:
 
 ```
-https://<wormhole-origin>/p/<token>/<absolute-target-url>
+https://<public-base>/p/<token>/<absolute-target-url>
+https://<public-base>/p/<token>/e/<base64url-target-url>
 ```
 
-The target URL is the absolute `http` or `https` URL, including query. Preserve the fragment on the proxy URL. Protocol-relative URLs (`//host/path`) take the target document's scheme.
+`<public-base>` defaults to Wormhole's `--public-origin` (and switches to the session embedder's verified custom proxy base `<scheme>://<host>[<prefix>]` when active). In cleartext mode, the target URL is the absolute `http` or `https` URL, including query. In encoded mode (`/e/<base64url>`), the target URL without fragment is encoded with unpadded RFC 4648 §5 base64url so target hostnames do not appear in cleartext and reverse-proxy rewrites do not collapse `://` or alter query strings (any extra `?query` appended by HTML `<form method="GET">` is merged onto the decoded target). Preserve the fragment on the outer proxy URL in both modes. Protocol-relative URLs (`//host/path`) take the target document's scheme.
 
 Leave these URLs unchanged: `data:`, `blob:`, `javascript:`, `mailto:`, and fragment-only links (`#id`).
 
@@ -151,6 +153,19 @@ Implement trusted proxy matching and forwarded-header resolution in `server/src/
   - Validate `X-Forwarded-Proto` (`http` or `https`, rightmost non-empty token) and `X-Forwarded-Host` (strict RFC `host[:port]`, rightmost non-empty token, normalizing default ports `:80`/`:443`). Reject malformed `Host` or trusted `X-Forwarded-Proto` / `X-Forwarded-Host` values with HTTP 400.
   - Derive the per-request effective public origin (`<proto>://<host>`) and use it for `/backend.js`, HTML/CSS rewriting, redirect `Location` headers, `/v1/sessions` `iframeUrl`, `/dashboard/demo/session` `proxyBase`, Google OAuth `redirect_uri`, `Secure` cookie attributes, and dashboard CORS/POST `Origin` validation (auto-deriving the sibling dashboard origin when `--dashboard-origin` is not explicitly fixed).
 
+## Custom-domain serving
+
+Implement pure custom-domain input validation and normalization in `server/src/proxy/custom_domain.hpp` / `custom_domain.cpp` (no sockets) and DNS TXT / HTTP challenge checks in `server/src/http/domain_verify.hpp` / `domain_verify.cpp`.
+
+- Store optional per-embedder custom-domain columns on `embedders` in `server/src/store/` (SQLite WAL and PostgreSQL): `custom_domain_mode` (`""`, `"path_rewrite"`, or `"subdomain"`), `custom_domain_scheme` (`"https"` or `"http"`), `custom_domain_host`, `custom_domain_prefix` (empty or `/segment` without trailing slash; required for `path_rewrite` and rejected on reserved routes), `custom_domain_verified`, `custom_domain_verify_token` (`whv_` + 128-bit random hex), and `custom_domain_encode_targets`. Reject hosts that collide with Wormhole's primary or dashboard origin, IP literals, single-label hosts, or hosts already verified by another embedder (`409`).
+- Expose `POST /dashboard/domain` (save/clear) and `POST /dashboard/domain/verify` (DNS TXT `_wormhole-verify.<host>` or HTTP `/.well-known/wormhole-verify.txt`, supporting `--verify-dns-file` and `--verify-http-origin` overrides in tests) with CSRF + strict dashboard CORS + HTML form fallback, and surface the configuration and trade-off warnings in both `site/app/dashboard` and self-hosted `/dashboard/`.
+- In `POST /v1/sessions`, emit `iframeUrl` under the embedder's verified custom proxy base (`<public_base>/frame/?token=<token>[&enc=1]`). In `web/frame/frame.js` and `web/url.js`, derive the active proxy base from `location.origin` + path prefix before `/frame` and encode targets when `&enc=1` is present.
+- Enforce host isolation in `main.cpp` and `proxy::Service`:
+  - Custom domains may serve ONLY the iframe shell (`/frame/*`, `/url.js`, `/backend.js`, with or without the embedder's path prefix) and proxy routes (`/p/*`, with or without the prefix). Reject `/dashboard*`, `/admin*`, `/auth/*`, `/v1/*`, `/internal/*`, and all other non-frame/proxy paths on custom domains with HTTP `403`.
+  - On `/p/<token>/*` and `/frame/?token=<token>`, validate the incoming `Host` (or trusted `X-Forwarded-Host`) against the session embedder's expected host (its verified `custom_domain_host` when active, else Wormhole's primary origin host). Reject mismatched hosts with HTTP `403` before any upstream fetch or billing.
+  - Keep incoming `Cookie` and `Authorization` headers stripped before every upstream fetch even under same-domain path rewrites.
+- Expose `GET /internal/tls-check?domain=<host>` for Caddy `on_demand_tls` (`ask`): allow only direct loopback peers (with no forwarded headers) or callers presenting `--tls-check-token`, returning `200` only for Wormhole's primary host or a verified `subdomain`-mode host in the ledger, and `403` otherwise.
+
 ## Meter
 
 Bill two integers, measured on the upstream exchange, before rewrite:
@@ -198,7 +213,7 @@ Store the embedder API secret as a hash. There is no embedder password. The dash
 - Signed-in embedders generate or rotate an API secret (`whk_...`, 192-bit random) via `POST /dashboard/secret`. Secrets are stored SHA-256 hashed in SQLite, shown only once on creation/rotation, and surfaced as a 12-character `secretPrefix` thereafter.
 - `POST /v1/users` (authenticated via `Authorization: Bearer <secret>` or `X-Wormhole-Secret: <secret>`) creates an end user owned by that embedder (optional `{"remainingBytes": <non-negative int>}`, default `1048576` = 1 MiB) and returns `201` JSON with `Cache-Control: no-store`: `{"id":"usr_...","embedderId":"...","remainingBytes":1048576,"consumedBytes":0}`.
 - `POST /v1/sessions` (authenticated via `Authorization: Bearer <secret>` or `X-Wormhole-Secret: <secret>`) takes `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, default 3600s, allowed range `60..86400`), verifies `userId` belongs to the authenticated embedder (`404` otherwise), mints a 256-bit cryptographic browse token stored SHA-256 hashed in SQLite (`unrestricted = 1`), and returns `201` JSON with `Cache-Control: no-store`: `{"token":"...","userId":"...","expiresAt":"YYYY-MM-DDTHH:MM:SSZ","expiresIn":3600,"iframeUrl":"<public_origin>/frame/?token=<token>"}`. Expired `sessions`, `oauth_states`, and `dashboard_sessions` rows are pruned on insert.
-- JSON API error responses on `/v1/*` and `/status` (plus Next.js `/api/*` and `/v1/*`) emit structured JSON with `error`, `code`, `message`, `hint`, `status`, and `docs` (keeping `error` backward-compatible). The Next.js site also exposes `/openapi.json`, `/.well-known/api-catalog`, `/api`, `/sitemap.xml`, `/robots.txt`, full JS-free SSR content on `/dashboard` and `/demo`, and `Accept: text/markdown` content negotiation with `Vary: Accept` (including HTTP 404 Markdown responses) via `site/proxy.ts` and `site/app/api/markdown/route.ts`.
+- JSON API error responses on `/v1/*` and `/status` (plus Next.js `/api/*` and `/v1/*`) emit structured JSON with `error`, `code`, `message`, `hint`, `status`, and `docs` (keeping `error` backward-compatible). The Next.js site also exposes `/openapi.json`, `/.well-known/api-catalog`, `/api`, `/sitemap.xml`, `/robots.txt`, `/llms.txt` and `/llms-full.txt` (with explicit `When to Use Wormhole` agent guidance), `/agent-instructions.md`, dedicated `/cli` and `/sdk` pages, Schema.org `SoftwareApplication` + `WebAPI` JSON-LD and `<meta name="keywords">` on `/`, full JS-free SSR content on `/dashboard` and `/demo`, and `Accept: text/markdown` content negotiation with `Vary: Accept` (including HTTP 404 Markdown responses) via `site/proxy.ts` and `site/app/api/markdown/route.ts`.
 - `POST /dashboard/users` sets remaining bytes on an end user who is already stored. It does not create a user (`404` on missing user). `POST /dashboard/balance` lets a saved admin edit remaining bytes on a stored embedder and does not insert a missing embedder (`404`).
 - A browse token is 256 bits from a cryptographic generator, stored SHA-256 hashed, bound to one embedder and one end user, and defaults to a one-hour lifetime.
 - Dashboard sessions are separate hashed cookies, not browse tokens.
@@ -233,7 +248,7 @@ The demo is two pages. `web/demo` is static and mounts the frame with `web/embed
 The anonymous `--demo` token remains strictly locked to the built-in `https://fixture.local/*` fixture (shown directly on `/demo` for signed-out visitors as well as `/#demo`). For signed-in embedders, the Next.js site hosts an account-gated **Embedder Free-Tier Browser Demo** at `/demo` (linked from `/dashboard` and `/#demo`; Google OAuth accepts `next=/demo`):
 
 - Backed by `GET /dashboard/demo/status` and `POST /dashboard/demo/session` (strict CORS + `wh_dashboard` cookie + CSRF on `POST`), minting a hashed 256-bit free-tier browse token stored in SQLite `free_demo_sessions` (revoked on logout), with rolling 24-hour quotas in SQLite `free_demo_quotas`.
-- Supports DuckDuckGo HTML (default), Google Search, and URLs across up to 3 tabs with an omnibox search/address bar, using the same HTML/CSS rewriter (upstream scripts unchanged) and full SSRF address guard on targets and redirects.
+- Supports DuckDuckGo (default), Google Search, and URLs across up to 3 tabs with an omnibox search/address bar, using the same HTML/CSS rewriter (upstream scripts unchanged) and full SSRF address guard on targets and redirects.
 - For free-demo requests, `proxy::Service` unwraps Google `/url?q=...` / `/url?url=...` and DuckDuckGo `/l/?uddg=...` click-redirects directly into SSRF-checked proxied 302 redirects (bypassing unrewritten JS redirector pages) and injects a lightweight pure-ASCII `<script data-wormhole-bridge="1">` navigation bridge into 2xx HTML/XHTML responses. Combined with `sandbox="allow-same-origin allow-scripts allow-forms"` and origin-checked `postMessage` handling in `/demo`, search result clicks, `target="_blank"`/`_top`/`_parent` links, `window.open`, and middle-click/Ctrl-click open cleanly inside `/demo`'s proxy tabs instead of leaving the proxy or opening real browser tabs, and keep tab history/titles/omnibox synced.
 - Strict server-enforced free-tier limits for non-admin embedders (overridable via `--free-demo-bytes`, `--free-demo-requests`, `--free-demo-rpm`, `--free-demo-max-body`, `--free-demo-ttl`, `--free-demo-inflight`): 5 MiB / 24h bytes, 60 requests / 24h, 15 requests / minute (HTTP 429 + `Retry-After`), 512 KiB max single response (HTTP 413), 2 in-flight fetches per embedder (HTTP 503), 10-minute session TTL, `GET`/`HEAD` only (HTTP 405), and audio/video/binary content types blocked (HTTP 403).
 - Saved admin accounts (`admins` table) have no usage limits on either the browser demo or normal proxy sessions (exempt from byte, request, burst rate, response size, concurrency, tab, HTTP method, and media/binary caps, with an extended 12-hour demo session TTL; usage counters still record and the SSRF address guard remains active).

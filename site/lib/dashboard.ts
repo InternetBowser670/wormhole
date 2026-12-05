@@ -10,6 +10,20 @@ export function canAccessAdminDashboard() {
   return process.env.WORMHOLE_ADMIN_PREVIEW === "1";
 }
 
+export type CustomDomainConfig = {
+  mode: "" | "path_rewrite" | "subdomain";
+  scheme: string;
+  host: string;
+  prefix: string;
+  publicBase: string;
+  verified: boolean;
+  encodeTargets: boolean;
+  verifyToken?: string;
+  txtRecordName: string;
+  txtRecordValue?: string;
+  challengeUrl: string;
+};
+
 export type EmbedderAccount = {
   name: string;
   email: string;
@@ -19,6 +33,7 @@ export type EmbedderAccount = {
   balance: number;
   hasSecret?: boolean;
   secretPrefix?: string;
+  customDomain?: CustomDomainConfig;
 };
 
 export type UserAccount = {
@@ -140,6 +155,27 @@ export function authStartUrl(
   return `${clean}/auth/google`;
 }
 
+function parseCustomDomain(raw: unknown): CustomDomainConfig | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const cd = raw as Record<string, unknown>;
+  const mode =
+    cd.mode === "path_rewrite" || cd.mode === "subdomain" ? cd.mode : "";
+  return {
+    mode,
+    scheme: typeof cd.scheme === "string" && cd.scheme ? cd.scheme : "https",
+    host: typeof cd.host === "string" ? cd.host : "",
+    prefix: typeof cd.prefix === "string" ? cd.prefix : "",
+    publicBase: typeof cd.publicBase === "string" ? cd.publicBase : "",
+    verified: cd.verified === true,
+    encodeTargets: cd.encodeTargets === true,
+    verifyToken: typeof cd.verifyToken === "string" ? cd.verifyToken : undefined,
+    txtRecordName: typeof cd.txtRecordName === "string" ? cd.txtRecordName : "",
+    txtRecordValue:
+      typeof cd.txtRecordValue === "string" ? cd.txtRecordValue : undefined,
+    challengeUrl: typeof cd.challengeUrl === "string" ? cd.challengeUrl : "",
+  };
+}
+
 function parseEmbedderAccount(raw: unknown): EmbedderAccount | null {
   if (typeof raw !== "object" || raw === null) return null;
   const emb = raw as Record<string, unknown>;
@@ -162,6 +198,7 @@ function parseEmbedderAccount(raw: unknown): EmbedderAccount | null {
     balance: emb.balance,
     hasSecret: typeof emb.hasSecret === "boolean" ? emb.hasSecret : false,
     secretPrefix: typeof emb.secretPrefix === "string" ? emb.secretPrefix : "",
+    customDomain: parseCustomDomain(emb.customDomain),
   };
 }
 
@@ -257,6 +294,8 @@ export async function postDashboardAction(
     | "/dashboard/admin"
     | "/dashboard/users"
     | "/dashboard/balance"
+    | "/dashboard/domain"
+    | "/dashboard/domain/verify"
     | "/dashboard/logout",
   fields: Record<string, string>,
 ): Promise<DashboardActionResult> {

@@ -1,4 +1,5 @@
 #include "rewriter.hpp"
+#include "url.hpp"
 
 #include <cstdio>
 #include <string>
@@ -501,6 +502,76 @@ int main() {
   {
     const auto out = rewrite(doc("<a href=\"https:foo?x=1#f\"></a>"));
     EXPECT_EQ(out.body, "<a href=\"" + proxy("https://example.com/dir/foo?x=1") + "#f\"></a>");
+  }
+
+  // Custom-domain base (origin + neutral prefix) and encoded target-URL path segments.
+  {
+    using wormhole::rewriter::decode_proxy_target;
+    using wormhole::rewriter::decode_target_url;
+    using wormhole::rewriter::encode_target_url;
+    using wormhole::rewriter::format_proxy_url;
+
+    const std::string target = "https://secret-site.example/path?a=1&b=two";
+    const std::string enc = encode_target_url(target);
+    EXPECT(enc.find("secret-site") == std::string::npos);
+    EXPECT(enc.find('=') == std::string::npos);
+    EXPECT(enc.find('+') == std::string::npos);
+    EXPECT(enc.find('/') == std::string::npos);
+    const auto dec = decode_target_url(enc);
+    EXPECT(dec.has_value());
+    if (dec) EXPECT_EQ(*dec, target);
+
+    // Malformed base64url inputs are rejected.
+    EXPECT(!decode_target_url("").has_value());
+    EXPECT(!decode_target_url("a").has_value());
+    EXPECT(!decode_target_url("abc$").has_value());
+    EXPECT(!decode_proxy_target("e/!!!bad!!!").has_value());
+
+    // Extra GET form query appended after encoded segment merges cleanly onto decoded URL.
+    const auto merged1 = decode_proxy_target("e/" + encode_target_url("https://example.com/search") + "?q=wormhole");
+    EXPECT(merged1.has_value());
+    if (merged1) EXPECT_EQ(*merged1, "https://example.com/search?q=wormhole");
+
+    const auto merged2 =
+        decode_proxy_target("e/" + encode_target_url("https://example.com/search?lang=en") + "?q=wormhole");
+    EXPECT(merged2.has_value());
+    if (merged2) EXPECT_EQ(*merged2, "https://example.com/search?lang=en&q=wormhole");
+
+    // Standard cleartext target restores reverse-proxy-collapsed scheme slash.
+    const auto collapsed = decode_proxy_target("https:/example.com/x");
+    EXPECT(collapsed.has_value());
+    if (collapsed) EXPECT_EQ(*collapsed, "https://example.com/x");
+
+    // HTML rewrite under custom path-rewrite base with encoded targets preserves fragments outside base64url
+    // and leaves zero cleartext target hostnames in the rewritten URLs.
+    auto in = doc(
+        "<base href=\"https://cdn.hidden.example/assets/\">"
+        "<a href=\"/page?x=1#top\">go</a>"
+        "<img src=\"pic.png\" srcset=\"a.png 1x, b.png 2x\">"
+        "<meta http-equiv=\"refresh\" content=\"0; url=https://other.hidden.example/next#f\">"
+        "<style>.bg{background:url(bg.png)}@import 'theme.css';</style>");
+    in.public_origin = "https://embedder.example/portal";
+    in.encode_target = true;
+    const auto out = rewrite(in);
+    EXPECT(!out.passthrough);
+    EXPECT(out.body.find("hidden.example") == std::string::npos);
+    const std::string want_link =
+        format_proxy_url("https://embedder.example/portal", "/p", "tok", "https://cdn.hidden.example/page?x=1#top", true);
+    EXPECT(out.body.find("href=\"" + want_link + "\"") != std::string::npos);
+    const std::string want_css =
+        format_proxy_url("https://embedder.example/portal", "/p", "tok", "https://cdn.hidden.example/assets/bg.png", true);
+    EXPECT(out.body.find(want_css) != std::string::npos);
+
+    // External CSS rewrite under custom base with encoded targets.
+    auto css_in = doc("body{background:url('/img/hero.png#hash')}@import \"sub/font.css\";", "text/css");
+    css_in.public_origin = "https://embedder.example/portal";
+    css_in.encode_target = true;
+    const auto css_out = rewrite(css_in);
+    EXPECT(!css_out.passthrough);
+    EXPECT(css_out.body.find("example.com") == std::string::npos);
+    const std::string want_hero =
+        format_proxy_url("https://embedder.example/portal", "/p", "tok", "https://example.com/img/hero.png#hash", true);
+    EXPECT(css_out.body.find(want_hero) != std::string::npos);
   }
 
   if (g_failed != 0) {

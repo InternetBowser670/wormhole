@@ -38,10 +38,11 @@ Result rewrite_checked(const Input& in) {
   }
   if (kind == Kind::Css) {
     const DocumentBase base = parse_document_base(in.document_url);
-    decoded->utf8 = rewrite_css(decoded->utf8, base, in.public_origin, in.browse_token);
+    decoded->utf8 = rewrite_css(decoded->utf8, base, in.public_origin, in.browse_token, in.proxy_prefix,
+                                in.encode_target);
   } else {
     decoded->utf8 = rewrite_html(decoded->utf8, in.document_url, in.public_origin, in.browse_token,
-                                 kind == Kind::Xhtml);
+                                 kind == Kind::Xhtml, in.proxy_prefix, in.encode_target);
   }
   result.passthrough = false;
   result.body = encode_body(decoded->utf8, *decoded, kind == Kind::Css ? TextKind::Css : TextKind::Html);

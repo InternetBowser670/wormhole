@@ -1,6 +1,7 @@
 import { methodNotAllowedResponse, OPENAPI_URL, SITE_ORIGIN } from "@/lib/api-error";
 import { backendOrigin } from "@/lib/dashboard";
 import { VERSION } from "@/lib/release";
+import { GITHUB_ORG_URL, GITHUB_REPO_URL } from "@/lib/structured-data";
 
 const HEADERS = {
   "Content-Type": "application/json; charset=utf-8",
@@ -17,7 +18,12 @@ export function GET() {
     openapi: OPENAPI_URL,
     apiCatalog: `${SITE_ORIGIN}/.well-known/api-catalog`,
     docs: `${SITE_ORIGIN}/docs/api`,
+    cli: `${SITE_ORIGIN}/cli`,
+    sdk: `${SITE_ORIGIN}/sdk`,
     llmsTxt: `${SITE_ORIGIN}/llms.txt`,
+    agentInstructions: `${SITE_ORIGIN}/agent-instructions.md`,
+    githubOrg: GITHUB_ORG_URL,
+    githubRepo: GITHUB_REPO_URL,
     endpoints: {
       siteStatus: `${SITE_ORIGIN}/api/status`,
       apiStatus: `${apiOrigin}/status`,

@@ -43,6 +43,12 @@ export function EmbedDialog() {
           <Link className="button primary" href="/docs/agent-prompts">
             Set up with an AI agent
           </Link>
+          <Link className="button" href="/sdk">
+            Wormhole SDK
+          </Link>
+          <Link className="button" href="/cli">
+            Wormhole CLI
+          </Link>
           <a className="button" href="/llms-full.txt">
             /llms-full.txt
           </a>

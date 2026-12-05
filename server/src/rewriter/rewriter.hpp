@@ -12,8 +12,10 @@ struct Input {
   std::string_view content_type;  // media type only, no parameters, lowercase
   std::string_view charset;       // empty means UTF-8
   std::string_view browse_token;
-  std::string_view public_origin;  // no trailing slash
+  std::string_view public_origin;  // public base (origin + optional path prefix), no trailing slash
   std::string_view document_url;   // absolute URL of the target document
+  std::string_view proxy_prefix = "/p";  // proxy route segment, default "/p"
+  bool encode_target = false;      // true: emit /e/<base64url> target segment
 };
 
 struct Result {

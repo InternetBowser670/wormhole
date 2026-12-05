@@ -567,6 +567,7 @@ ForwardedResult resolve_forwarded(std::string_view peer_ip, Headers& headers,
     std::string normalized;
     if (normalize_host_port(host_tokens.back(), normalized)) {
       out.host = std::move(normalized);
+      out.has_forwarded_host = true;
     } else {
       out.bad_forwarded_header = true;
     }

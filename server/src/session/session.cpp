@@ -58,6 +58,8 @@ std::string generate_user_id() { return "usr_" + random_hex(16); }
 
 std::string generate_browse_token() { return random_hex(32); }
 
+std::string generate_domain_verify_token() { return "whv_" + random_hex(16); }
+
 std::string sha256_hex(std::string_view input) {
   EvpMdCtxPtr ctx(EVP_MD_CTX_new());
   if (!ctx) {
@@ -100,15 +102,18 @@ std::string format_iso8601_utc(std::chrono::system_clock::time_point tp) {
   return std::string(buf, static_cast<std::size_t>(written));
 }
 
-std::string build_iframe_url(std::string_view public_base, std::string_view raw_token) {
+std::string build_iframe_url(std::string_view public_base, std::string_view raw_token, bool encode_targets) {
   while (!public_base.empty() && public_base.back() == '/') {
     public_base.remove_suffix(1);
   }
   std::string out;
-  out.reserve(public_base.size() + 14 + raw_token.size());
+  out.reserve(public_base.size() + 20 + raw_token.size());
   out.append(public_base);
   out.append("/frame/?token=");
   out.append(raw_token);
+  if (encode_targets) {
+    out.append("&enc=1");
+  }
   return out;
 }
 

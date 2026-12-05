@@ -3,7 +3,17 @@ import { SITE_ORIGIN } from "@/lib/api-error";
 import { DOCS_NAV } from "@/lib/docs";
 
 export default function sitemap(): MetadataRoute.Sitemap {
-  const staticPaths = ["/", "/docs", "/demo", "/dashboard", "/status", "/changelog"];
+  const staticPaths = [
+    "/",
+    "/docs",
+    "/cli",
+    "/sdk",
+    "/demo",
+    "/dashboard",
+    "/status",
+    "/changelog",
+    "/agent-instructions.md",
+  ];
   const docPaths = DOCS_NAV.flatMap((section) =>
     section.items.map((item) => item.href),
   );

@@ -437,7 +437,13 @@ HttpResponse handle_create_session(AuthContext& auth, const store::EmbedderIdent
 
   const std::string expires_at = session::format_iso8601_utc(expiry);
   const std::string& origin = incoming.effective_origin.empty() ? auth.public_origin : incoming.effective_origin;
-  const std::string iframe_url = session::build_iframe_url(origin, raw_token);
+  std::string public_base = origin;
+  bool encode_targets = false;
+  if (embedder.custom_domain.active()) {
+    public_base = embedder.custom_domain.public_base();
+    encode_targets = embedder.custom_domain.encode_targets;
+  }
+  const std::string iframe_url = session::build_iframe_url(public_base, raw_token, encode_targets);
 
   std::string body = "{\"token\":";
   body += js_quote(raw_token);

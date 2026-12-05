@@ -5,14 +5,17 @@ export function parseFrameParams(search) {
   const params = new URLSearchParams(search || "");
   const rawToken = (params.get("token") || "").trim();
   const isLiveSession = rawToken !== "" && rawToken !== "demo";
+  const rawEnc = (params.get("enc") || "").trim().toLowerCase();
+  const encodeTarget = rawEnc === "1" || rawEnc === "true";
   return {
     token: isLiveSession ? rawToken : "demo",
     isLiveSession,
     initialUrl: params.get("url") || "",
+    encodeTarget,
   };
 }
 
-export function resolveProxyOrigin(loc, fallbackOrigin = backendOrigin) {
+export function resolveProxyBase(loc, fallbackOrigin = backendOrigin) {
   if (
     loc &&
     (loc.protocol === "http:" || loc.protocol === "https:") &&
@@ -20,9 +23,17 @@ export function resolveProxyOrigin(loc, fallbackOrigin = backendOrigin) {
     loc.origin &&
     loc.origin !== "null"
   ) {
-    return loc.origin.replace(/\/+$/, "");
+    const baseOrigin = loc.origin.replace(/\/+$/, "");
+    const pathname = typeof loc.pathname === "string" ? loc.pathname : "";
+    const match = /^(.*)\/frame(?:\/.*)?$/.exec(pathname);
+    const prefix = match && match[1] ? match[1].replace(/\/+$/, "") : "";
+    return baseOrigin + prefix;
   }
   return (typeof fallbackOrigin === "string" ? fallbackOrigin.trim() : "").replace(/\/+$/, "");
+}
+
+export function resolveProxyOrigin(loc, fallbackOrigin = backendOrigin) {
+  return resolveProxyBase(loc, fallbackOrigin);
 }
 
 export function formatSessionError(reason) {
@@ -41,7 +52,7 @@ export function formatSessionError(reason) {
 }
 
 function initFrame() {
-  const { token, isLiveSession, initialUrl } = parseFrameParams(location.search);
+  const { token, isLiveSession, initialUrl, encodeTarget } = parseFrameParams(location.search);
   const demoSection = document.querySelector("#demo-mode");
   const sessionSection = document.querySelector("#session-mode");
   const result = document.querySelector("#result");
@@ -69,13 +80,13 @@ function initFrame() {
   if (demoSection) demoSection.hidden = true;
   if (sessionSection) sessionSection.hidden = false;
 
-  const origin = resolveProxyOrigin(location, backendOrigin);
+  const proxyBase = resolveProxyBase(location, backendOrigin);
   const form = document.querySelector("#browse-form");
   const input = document.querySelector("#target-url");
 
   if (input && initialUrl) {
     input.value = initialUrl;
-    const precheck = buildSessionProxyUrl(origin, token, initialUrl);
+    const precheck = buildSessionProxyUrl(proxyBase, token, initialUrl, { encodeTarget });
     if (!precheck.ok) {
       result.textContent = formatSessionError(precheck.reason);
     } else {
@@ -86,7 +97,7 @@ function initFrame() {
   if (form && input) {
     form.addEventListener("submit", (event) => {
       event.preventDefault();
-      const call = buildSessionProxyUrl(origin, token, input.value);
+      const call = buildSessionProxyUrl(proxyBase, token, input.value, { encodeTarget });
       if (!call.ok) {
         result.textContent = formatSessionError(call.reason);
         return;

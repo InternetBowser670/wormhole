@@ -14,6 +14,68 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "1.4.0",
+    date: "2026-12-05",
+    displayDate: "5 December 2026",
+    summary:
+      "Wormhole v1.4.0 ships custom-domain serving (Milestone 2): zero-code same-domain path rewrites with neutral prefixes and base64url-encoded target segments, verified dedicated subdomains with DNS TXT / HTTP challenge checks, strict session-to-host isolation, and an internal Caddy on-demand TLS check endpoint.",
+    notes: [
+      {
+        id: "v1-4-custom-domain-model-and-verify",
+        title: "Per-embedder custom proxy base & domain verification",
+        body: "Added custom proxy base fields (path_rewrite vs. subdomain mode, hostname, optional neutral path prefix, encoded-target toggle, verification token, and verified status) to the SQLite/PostgreSQL embedders table, backed by POST /dashboard/domain and POST /dashboard/domain/verify (DNS TXT _wormhole-verify.<host> and HTTP /.well-known/wormhole-verify.txt) and surfaced in both the main-site /dashboard UI (with explicit path-rewrite trade-off warnings) and self-hosted /dashboard/.",
+      },
+      {
+        id: "v1-4-encoded-targets-and-prefix-routing",
+        title: "Neutral path prefixes and base64url-encoded target segments",
+        body: "Extended the HTML/CSS rewriter, redirect Location handler, POST /v1/sessions iframeUrl, and web/frame/ shell to emit URLs under each embedder's verified proxy base (handling both prefix-stripped and prefix-preserving reverse proxies) and to support unpadded base64url encoded target segments (/p/<token>/e/<base64url>[#fragment]) so target hostnames do not have to appear in cleartext while keeping <WormholeFrame sessionUrl> unchanged.",
+      },
+      {
+        id: "v1-4-host-isolation-and-tls-check",
+        title: "Strict host enforcement, primary-origin dashboard isolation, and Caddy TLS check",
+        body: "Validated incoming Host / trusted X-Forwarded-Host against the session embedder on /p/* and /frame/* to block cross-embedder spoofing, restricted custom domains strictly to the iframe shell and proxy routes (blocking /dashboard*, /admin*, /auth/*, and /v1/* with HTTP 403), kept incoming Cookie and Authorization headers stripped before every upstream fetch, and added loopback-gated GET /internal/tls-check?domain=<host> for self-hosted Caddy on-demand TLS.",
+      },
+    ],
+  },
+  {
+    version: "1.3.2",
+    date: "2026-12-05",
+    displayDate: "5 December 2026",
+    summary:
+      "Wormhole v1.3.2 improves search and AI agent readiness with Schema.org JSON-LD on the homepage, dedicated /cli and /sdk tool pages, the official @internetbowser/wormhole-cli package, explicit when-to-use guidance in /llms.txt and /agent-instructions.md, and product-qualified docs titles and GitHub links.",
+    notes: [
+      {
+        id: "v1-3-2-structured-data-and-brand-discovery",
+        title: "Homepage JSON-LD structured data, keywords, and GitHub links",
+        body: "Added Schema.org SoftwareApplication and WebAPI JSON-LD scripts, explicit meta keywords, canonical/OpenGraph metadata, product-qualified title and H1 copy, and visible GitHub organization/repository links (https://github.com/InternetBowser670) on the homepage.",
+      },
+      {
+        id: "v1-3-2-cli-and-tool-pages",
+        title: "Official Wormhole CLI and dedicated /cli, /sdk, and /docs/api titles",
+        body: "Added the zero-dependency @internetbowser/wormhole-cli package in cli/ (status, users create, sessions create, proxy-url, and lb commands), published dedicated /cli and /sdk pages with Markdown negotiation and sitemap entries, and qualified /docs and /docs/api titles and H1 headings with both Wormhole and API.",
+      },
+      {
+        id: "v1-3-2-agent-when-to-use",
+        title: "When-to-use agent guidance in /llms.txt and /agent-instructions.md",
+        body: "Added an explicit When to Use Wormhole section (best-fit iframe proxy jobs, v1 non-goals, and exact calling steps) to /llms.txt, /llms-full.txt, homepage Markdown, and a dedicated /agent-instructions.md endpoint.",
+      },
+    ],
+  },
+  {
+    version: "1.3.1",
+    date: "2026-12-05",
+    displayDate: "5 December 2026",
+    summary:
+      "Wormhole v1.3.1 switches the /demo browser search default from DuckDuckGo HTML to standard DuckDuckGo.",
+    notes: [
+      {
+        id: "v1-3-1-ddg-default",
+        title: "Default /demo search to DuckDuckGo instead of DuckDuckGo HTML",
+        body: "Updated the /demo omnibox and start-screen DuckDuckGo search builder in site/lib/demo.ts to use https://duckduckgo.com/?q=... instead of https://html.duckduckgo.com/html/?q=..., and updated navigated-URL search detection to recognize both DuckDuckGo endpoints.",
+      },
+    ],
+  },
+  {
     version: "1.3.0",
     date: "2026-12-05",
     displayDate: "5 December 2026",

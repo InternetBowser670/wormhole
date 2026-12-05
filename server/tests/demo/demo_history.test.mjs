@@ -11,6 +11,7 @@ import {
   navigateTabHome,
   parseDemoBridgeMessage,
   reloadTabEntry,
+  resolveNavigatedUrl,
   resolveOmniboxInput,
   shellNavigateTab,
   stepTabHistory,
@@ -192,7 +193,7 @@ test("Back does not skip previous site when a clicked link fails with 413/403/50
     tab,
     navMsg({
       type: "wormhole:navigated",
-      url: "https://html.duckduckgo.com/html/?q=Wormhole%20proxy",
+      url: "https://duckduckgo.com/?q=Wormhole%20proxy",
       title: "Wormhole proxy at DuckDuckGo",
       docId: "ddg-1",
       mode: "load",
@@ -235,7 +236,7 @@ test("Back does not skip previous site when a clicked link fails with 413/403/50
 
   assert.deepEqual(historyUrls(tab), [
     "<home>",
-    "https://html.duckduckgo.com/html/?q=Wormhole%20proxy",
+    "https://duckduckgo.com/?q=Wormhole%20proxy",
     "https://example.com/article",
     "https://example.com/huge-page",
   ]);
@@ -504,4 +505,30 @@ test("Submitting the same URL in omnibox reloads in place without duplicating hi
   assert.equal(tab.reloadKey, key1 + 1);
   assert.deepEqual(historyUrls(tab), ["<home>", "https://example.com/"]);
   assert.equal(tab.historyIndex, 1);
+});
+
+test("Default DuckDuckGo search uses duckduckgo.com and navigated URL detection matches both ddg and ddg-html", () => {
+  const defaultSearch = resolveOmniboxInput("Wormhole proxy");
+  assert.deepEqual(defaultSearch, {
+    kind: "search",
+    query: "Wormhole proxy",
+    url: "https://duckduckgo.com/?q=Wormhole%20proxy",
+    label: "Wormhole proxy — DuckDuckGo",
+  });
+
+  const ddgNav = resolveNavigatedUrl("https://duckduckgo.com/?q=Wormhole+proxy", "Wormhole proxy at DuckDuckGo");
+  assert.deepEqual(ddgNav, {
+    kind: "search",
+    query: "Wormhole proxy",
+    url: "https://duckduckgo.com/?q=Wormhole+proxy",
+    label: "Wormhole proxy at DuckDuckGo",
+  });
+
+  const ddgHtmlNav = resolveNavigatedUrl("https://html.duckduckgo.com/html/?q=Wormhole+proxy");
+  assert.deepEqual(ddgHtmlNav, {
+    kind: "search",
+    query: "Wormhole proxy",
+    url: "https://html.duckduckgo.com/html/?q=Wormhole+proxy",
+    label: "Wormhole proxy — DuckDuckGo",
+  });
 });

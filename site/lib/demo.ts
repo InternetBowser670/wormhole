@@ -80,7 +80,7 @@ export const SEARCH_ENGINES: Record<
     label: "DuckDuckGo",
     shortLabel: "DDG",
     buildUrl: (query: string) =>
-      `https://html.duckduckgo.com/html/?q=${encodeURIComponent(query)}`,
+      `https://duckduckgo.com/?q=${encodeURIComponent(query)}`,
   },
   google: {
     id: "google",
@@ -286,7 +286,10 @@ export function resolveNavigatedUrl(
         };
       }
     }
-    if (isDuckDuckGoHost(parsed.hostname) && parsed.pathname.startsWith("/html")) {
+    if (
+      isDuckDuckGoHost(parsed.hostname) &&
+      (parsed.pathname === "/" || parsed.pathname.startsWith("/html"))
+    ) {
       const q = (parsed.searchParams.get("q") ?? "").trim();
       if (q) {
         return {

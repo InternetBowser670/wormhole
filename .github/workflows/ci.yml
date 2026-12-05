@@ -23,6 +23,8 @@ jobs:
         run: sh scripts/start.sh test
       - name: Test wormhole-lb CLI
         run: npm --prefix scripts/lb test
+      - name: Test official Wormhole CLI
+        run: npm --prefix cli test
       - name: Install the React demo packages
         working-directory: web/react
         run: npm ci

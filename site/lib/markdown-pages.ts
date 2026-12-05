@@ -5,6 +5,7 @@ import { DEFAULT_DEMO_LIMITS, formatBytes } from "@/lib/demo";
 import { DOCS_NAV, getDocPage } from "@/lib/docs";
 import { EMBED_SNIPPET, releases, VERSION } from "@/lib/release";
 import { checkApiStatus } from "@/lib/status";
+import { GITHUB_ORG_URL, GITHUB_REPO_URL } from "@/lib/structured-data";
 
 export type RenderedMarkdownPage = {
   status: number;
@@ -44,11 +45,17 @@ function buildHomepageMarkdown(): string {
   );
 
   return [
-    `# Wormhole (v${VERSION})`,
+    `# Wormhole (v${VERSION}) — Hosted Web Proxy & Iframe API`,
     "",
-    "> A window through to another website. Wormhole is a hosted C++20 web proxy that fetches an `http` or `https` page, rewrites the document and its styles, and serves that page in an iframe on its own origin.",
+    "> A window through to another website. Wormhole is a hosted C++20 web proxy that fetches an `http` or `https` page, rewrites HTML and CSS on the server, and serves that page in an isolated iframe on its own origin.",
     "",
     "The embedder is who pays. End users do not pay and do not get a password. Payment is not in v1 (`POST /v1/topup` is unmounted). Embedder dashboard sign-in uses Google OAuth.",
+    "",
+    "## When to Use Wormhole",
+    "",
+    "- **Embed third-party web pages in an isolated iframe**: Use Wormhole when your app needs a sandboxed browser-in-a-page (`<WormholeFrame sessionUrl={session.iframeUrl} title=\"Browse\" />`) without sharing cookies or `localStorage` with your domain.",
+    "- **Enforce SSRF protection, cookie isolation, and byte budgets**: Wormhole pins resolved public IPs (blocking private/loopback/link-local ranges), keeps target cookies in a per-user server jar, and meters upstream request + response bytes atomically.",
+    "- **Skip v1 for JS-heavy SPAs or scraping**: v1 rewrites HTML and CSS only (leaving `<script>` unchanged) and does not provide WebSockets or headless browser scraping.",
     "",
     "## How a Session Works",
     "",
@@ -83,16 +90,21 @@ function buildHomepageMarkdown(): string {
     `- [API Catalog (RFC 9727)](${SITE_ORIGIN}/.well-known/api-catalog)`,
     `- [llms.txt](${SITE_ORIGIN}/llms.txt)`,
     `- [llms-full.txt](${SITE_ORIGIN}/llms-full.txt)`,
+    `- [Agent Instructions](${SITE_ORIGIN}/agent-instructions.md)`,
     `- [Site API Index](${SITE_ORIGIN}/api)`,
     `- [Live API Status JSON](${SITE_ORIGIN}/api/status)`,
     `- [Sitemap](${SITE_ORIGIN}/sitemap.xml)`,
     "",
-    "## Key Pages",
+    "## Developer Tools & Key Pages",
     "",
+    `- [Wormhole CLI](${SITE_ORIGIN}/cli) — Official CLI (\`@internetbowser/wormhole-cli\`) for \`status\`, \`users create\`, \`sessions create\`, \`proxy-url\`, and \`lb\``,
+    `- [Wormhole SDK & React Embed](${SITE_ORIGIN}/sdk) — \`<WormholeFrame>\` TypeScript/React component and static DOM embed`,
     `- [Embedder Dashboard](${SITE_ORIGIN}/dashboard) — Google OAuth sign-in, API secret rotation, and end-user summary`,
     `- [Demo](${SITE_ORIGIN}/demo) — Built-in fixture demo and account-gated Free-Tier Browser Demo`,
     `- [Status](${SITE_ORIGIN}/status) — Live reachability, latency, and version of the C++20 API server`,
     `- [Changelog](${SITE_ORIGIN}/changelog) — Release history from v0.1.0 to v${VERSION}`,
+    `- [GitHub Organization (InternetBowser670)](${GITHUB_ORG_URL})`,
+    `- [GitHub Repository](${GITHUB_REPO_URL})`,
     "",
     "## Documentation",
     "",
@@ -149,7 +161,7 @@ function buildDemoMarkdown(): string {
     "",
     "## Account-Gated Free-Tier Browser Demo",
     "",
-    `Sign in with Google at ${apiOrigin}/auth/google?next=%2Fdemo to browse with DuckDuckGo HTML (default) or Google Search across up to ${limits.maxTabs} concurrent tabs with live server-side HTML/CSS rewriting.`,
+    `Sign in with Google at ${apiOrigin}/auth/google?next=%2Fdemo to browse with DuckDuckGo (default) or Google Search across up to ${limits.maxTabs} concurrent tabs with live server-side HTML/CSS rewriting.`,
     "",
     "| Limit | Free-Tier Cap |",
     "| --- | --- |",
@@ -250,6 +262,78 @@ function buildAdminMarkdown(): string {
   ].join("\n");
 }
 
+function buildCliMarkdown(): string {
+  const apiOrigin = backendOrigin() || DEFAULT_BACKEND_ORIGIN;
+  return [
+    `# Wormhole CLI (v${VERSION})`,
+    "",
+    "> Official zero-dependency Node.js CLI (`@internetbowser/wormhole-cli`) for probing Wormhole health, creating metered end users, minting browse sessions, building `/p/<token>/` proxy URLs, and provisioning cluster backends.",
+    "",
+    "## Run from Repository Checkout",
+    "",
+    "```bash",
+    `git clone ${GITHUB_REPO_URL}.git`,
+    "cd wormhole",
+    "npm --prefix cli link",
+    "wormhole --help",
+    "```",
+    "",
+    "## Environment Variables",
+    "",
+    `- \`WORMHOLE_API_ORIGIN\`: API origin (default \`${apiOrigin}\`)`,
+    "- `WORMHOLE_API_SECRET`: Server-only embedder Bearer secret (`whk_...`) from `/dashboard`",
+    "",
+    "## Commands",
+    "",
+    "- `wormhole status [--origin <url>] [--json]` — Probe `GET /status`",
+    "- `wormhole users create [--remaining-bytes <bytes>] [--json]` — Call `POST /v1/users`",
+    "- `wormhole sessions create --user <usr_...> [--ttl <seconds>] [--json]` — Call `POST /v1/sessions`",
+    "- `wormhole proxy-url --token <token> [--origin <url>] [--json] <target-url>` — Construct a `/p/<token>/<target-url>` proxy URL",
+    "- `wormhole lb <args...>` — Provision or inspect load-balanced backend VMs via `wormhole-lb`",
+    "",
+    "## Links",
+    "",
+    `- [Wormhole HTTP API Reference](${SITE_ORIGIN}/docs/api)`,
+    `- [Wormhole SDK & React Embed](${SITE_ORIGIN}/sdk)`,
+    `- [OpenAPI 3.1 Specification](${SITE_ORIGIN}/openapi.json)`,
+    `- [GitHub CLI Source](${GITHUB_REPO_URL}/tree/main/cli)`,
+    "",
+  ].join("\n");
+}
+
+function buildSdkMarkdown(): string {
+  return [
+    `# Wormhole SDK & React Embed (v${VERSION})`,
+    "",
+    "> Minimal React/TypeScript (`<WormholeFrame>`) and zero-bundler DOM embed component backed by Wormhole's server-side user and session APIs.",
+    "",
+    "## Component Contract",
+    "",
+    "```tsx",
+    EMBED_SNIPPET,
+    "```",
+    "",
+    "- `sessionUrl`: The `iframeUrl` returned by your backend from `POST /v1/sessions`.",
+    "- `title`: Accessible iframe title attribute (e.g. `\"Browse\"`).",
+    "- Never embeds `whk_...` secrets, never calls `/v1/*` directly from the browser, and never imports payment headers.",
+    "",
+    "## Repository Files",
+    "",
+    "- `web/embed/WormholeFrame.tsx` — React TypeScript component",
+    "- `web/react/WormholeFrame.js` + `web/react/WormholeFrame.d.ts` — Zero-bundler ESM module & declarations",
+    "- `web/embed/wormhole-frame.js` — Vanilla DOM mount helper",
+    "- `web/url.js` — Shared `buildSessionProxyUrl` helper",
+    "",
+    "## Links",
+    "",
+    `- [React & Iframe Shell Guide](${SITE_ORIGIN}/docs/react-embed)`,
+    `- [Code Examples](${SITE_ORIGIN}/docs/examples)`,
+    `- [Wormhole CLI](${SITE_ORIGIN}/cli)`,
+    `- [GitHub Embed Source](${GITHUB_REPO_URL}/tree/main/web/embed)`,
+    "",
+  ].join("\n");
+}
+
 export async function renderPageMarkdown(
   rawPathname: string,
 ): Promise<RenderedMarkdownPage> {
@@ -259,6 +343,22 @@ export async function renderPageMarkdown(
     return {
       status: 200,
       markdown: buildHomepageMarkdown(),
+      cacheControl: "public, max-age=300",
+    };
+  }
+
+  if (pathname === "/cli") {
+    return {
+      status: 200,
+      markdown: buildCliMarkdown(),
+      cacheControl: "public, max-age=300",
+    };
+  }
+
+  if (pathname === "/sdk") {
+    return {
+      status: 200,
+      markdown: buildSdkMarkdown(),
       cacheControl: "public, max-age=300",
     };
   }

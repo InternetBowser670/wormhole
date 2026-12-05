@@ -4,10 +4,11 @@ BUILD := build
 ifeq ($(OS),Windows_NT)
 EXE := .exe
 CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -I.. -I../guard -I../jar -I../rewriter $(if $(strip $(shell pg_config --includedir 2>/dev/null)),-I$(shell pg_config --includedir 2>/dev/null))
-LDLIBS := -lpq -lsqlite3 -lws2_32 -lcrypt32 -lssl -lcrypto -pthread
+LDLIBS := -lpq -lsqlite3 -lws2_32 -lcrypt32 -ldnsapi -lssl -lcrypto -pthread
 PY := python
 AUTH_BIN := ../auth/auth_check.exe
 FWD_RUN := $(BUILD)\forwarded_test.exe
+CD_RUN := $(BUILD)\custom_domain_test.exe
 else
 EXE :=
 CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -pipe -I.. -I../guard -I../jar -I../rewriter $(if $(strip $(shell pg_config --includedir 2>/dev/null)),-I$(shell pg_config --includedir 2>/dev/null))
@@ -15,11 +16,12 @@ LDLIBS := -lpq -lsqlite3 -pthread -lssl -lcrypto
 PY := python3
 AUTH_BIN := ../auth/auth_test
 FWD_RUN := ./$(BUILD)/forwarded_test
+CD_RUN := ./$(BUILD)/custom_domain_test
 endif
 
 vpath %.cpp . ../auth ../proxy ../guard ../jar ../store ../meter ../rewriter ../session
 
-NAMES := main api_http dashboard_http version upstream oauth_http auth proxy forwarded guard jar db meter charset css html rewriter url session
+NAMES := main api_http dashboard_http domain_verify version upstream oauth_http auth proxy forwarded custom_domain guard jar db meter charset css html rewriter url session
 OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(NAMES)))
 DEPS := $(OBJS:.o=.d)
 RELEASE_FILE := ../../../site/lib/release.ts
@@ -59,8 +61,13 @@ wormhole$(EXE): $(OBJS)
 $(BUILD)/forwarded_test$(EXE): $(BUILD)/forwarded.o ../../tests/proxy/forwarded_test.cpp ../proxy/forwarded.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) ../../tests/proxy/forwarded_test.cpp $(BUILD)/forwarded.o -o $@
 
-test: wormhole$(EXE) $(BUILD)/forwarded_test$(EXE)
+$(BUILD)/custom_domain_test$(EXE): $(BUILD)/custom_domain.o $(BUILD)/forwarded.o $(BUILD)/charset.o $(BUILD)/css.o $(BUILD)/html.o $(BUILD)/rewriter.o $(BUILD)/url.o ../../tests/proxy/custom_domain_test.cpp ../proxy/custom_domain.hpp ../rewriter/rewriter.hpp ../rewriter/url.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) ../../tests/proxy/custom_domain_test.cpp $(BUILD)/custom_domain.o $(BUILD)/forwarded.o $(BUILD)/charset.o $(BUILD)/css.o $(BUILD)/html.o $(BUILD)/rewriter.o $(BUILD)/url.o -o $@
+
+test: wormhole$(EXE) $(BUILD)/forwarded_test$(EXE) $(BUILD)/custom_domain_test$(EXE)
 	$(FWD_RUN)
+	$(CD_RUN)
+	$(MAKE) -C ../rewriter test
 	$(PY) ../../tests/proxy/proxy_test.py wormhole$(EXE)
 	$(MAKE) -C ../auth test
 	$(PY) ../../tests/auth/auth_test.py wormhole$(EXE) $(AUTH_BIN)
@@ -68,6 +75,7 @@ test: wormhole$(EXE) $(BUILD)/forwarded_test$(EXE)
 	$(PY) ../../tests/v1/v1_api_test.py wormhole$(EXE)
 	$(PY) ../../tests/lb/drain_test.py wormhole$(EXE)
 	$(PY) ../../tests/lb/lb_shared_state_test.py wormhole$(EXE)
+	$(PY) ../../tests/proxy/custom_domain_test.py wormhole$(EXE)
 
 clean:
 ifeq ($(OS),Windows_NT)

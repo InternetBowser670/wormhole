@@ -58,10 +58,34 @@ class Db {
   std::optional<Session> lookup_session(std::string_view raw_token,
                                         std::chrono::system_clock::time_point now) const;
 
+  struct CustomDomain {
+    std::string mode;               // "", "path_rewrite", "subdomain"
+    std::string scheme = "https";   // "https" or "http"
+    std::string host;               // lowercase normalized host[:port]
+    std::string prefix;             // "" or "/neutral-prefix" (no trailing slash)
+    bool verified = false;
+    std::string verify_token;       // "whv_..."
+    bool encode_targets = false;
+
+    bool configured() const noexcept {
+      return !host.empty() && (mode == "path_rewrite" || mode == "subdomain");
+    }
+    bool active() const noexcept { return verified && configured(); }
+    std::string origin() const {
+      if (host.empty()) return {};
+      return (scheme.empty() ? std::string("https") : scheme) + "://" + host;
+    }
+    std::string public_base() const {
+      if (host.empty()) return {};
+      return origin() + prefix;
+    }
+  };
+
   struct SessionWithBudgets {
     Session session;
     Budgets budgets;
     bool embedder_admin = false;
+    CustomDomain custom_domain;
   };
 
   // Single-query lookup of a live session joined with its user and embedder budgets.
@@ -78,7 +102,10 @@ class Db {
     std::int64_t balance = 0;
     bool has_secret = false;
     std::string secret_prefix;
+    CustomDomain custom_domain;
   };
+
+  enum class CustomDomainWriteResult { ok, missing, conflict };
 
   // id is the Google subject. New row: balance 0, unlimited 0, admin 0.
   // Conflict on id: update email always; update name only when the new name is
@@ -98,6 +125,14 @@ class Db {
   bool set_embedder_secret(std::string_view subject, std::string_view raw_secret, std::string_view prefix);
   // nullopt if raw_secret is empty or not found.
   std::optional<EmbedderIdentity> lookup_embedder_by_secret(std::string_view raw_secret) const;
+
+  // Custom-domain configuration and verification state per embedder.
+  CustomDomainWriteResult set_embedder_custom_domain(std::string_view subject, const CustomDomain& domain);
+  CustomDomainWriteResult mark_custom_domain_verified(std::string_view subject, std::string_view expected_host,
+                                                      std::string_view expected_token);
+  bool clear_embedder_custom_domain(std::string_view subject);
+  std::optional<EmbedderIdentity> lookup_embedder_by_custom_domain_host(std::string_view host) const;
+  bool is_verified_subdomain_host(std::string_view domain) const;
 
   // Admin list. An entry is a Google subject or an email. Emails are matched
   // case-insensitively. This is not a process flag.
@@ -222,6 +257,8 @@ class Db {
 };
 
 using EmbedderIdentity = Db::EmbedderIdentity;
+using CustomDomain = Db::CustomDomain;
+using CustomDomainWriteResult = Db::CustomDomainWriteResult;
 using DashboardSession = Db::DashboardSession;
 using UserAccount = Db::UserAccount;
 using FreeDemoQuota = Db::FreeDemoQuota;

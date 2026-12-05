@@ -337,6 +337,17 @@
     color: var(--muted);
   }
 
+  .footer-links {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.45rem 1.15rem;
+    flex-basis: 100%;
+    padding-block-start: 0.65rem;
+    border-block-start: 1px solid var(--line);
+    font-size: 0.86rem;
+  }
+
   .brand-group {
     display: inline-flex;
     align-items: center;
@@ -1729,6 +1740,47 @@
   .dash-code-card {
     inline-size: 100%;
     margin-block-start: 0.35rem;
+  }
+
+  .dash-form input[type="checkbox"] {
+    inline-size: auto;
+    min-block-size: auto;
+    padding: 0;
+    accent-color: var(--accent-fill);
+  }
+
+  .dash-checkbox {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.9rem;
+    font-weight: 550;
+    color: var(--ink);
+    cursor: pointer;
+  }
+
+  .domain-warning-box {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    inline-size: 100%;
+    padding: 0.95rem 1.1rem;
+    border: 1.5px solid color-mix(in oklab, var(--warn-ink) 45%, var(--line));
+    border-radius: var(--radius-control);
+    background: var(--warn-tint);
+    color: var(--ink);
+    font-size: 0.9rem;
+    line-height: 1.5;
+  }
+
+  .domain-warning-box strong {
+    color: var(--warn-ink);
+  }
+
+  .domain-mode-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
   }
 
   /* Tables */

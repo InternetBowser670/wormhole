@@ -139,7 +139,7 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
   });
 
   test("1. Raw SSR HTML serves meaningful JS-free content and valid heading hierarchy on homepage and inner pages", async () => {
-    const routes = ["/", "/dashboard", "/demo", "/docs", "/changelog"];
+    const routes = ["/", "/dashboard", "/demo", "/docs", "/cli", "/sdk", "/changelog"];
 
     for (const route of routes) {
       const res = await fetch(`${baseUrl}${route}`, {
@@ -240,11 +240,24 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     const llmsTxt = await llmsRes.text();
     assert.match(llmsTxt, /\/openapi\.json/);
     assert.match(llmsTxt, /\/\.well-known\/api-catalog/);
+    assert.match(llmsTxt, /## When to Use Wormhole/);
+    assert.match(llmsTxt, /\/cli/);
+    assert.match(llmsTxt, /\/sdk/);
+    assert.match(llmsTxt, /\/agent-instructions\.md/);
+    assert.match(llmsTxt, /https:\/\/github\.com\/InternetBowser670/);
+
+    const llmsFullRes = await fetch(`${baseUrl}/llms-full.txt`);
+    assert.equal(llmsFullRes.status, 200);
+    const llmsFullTxt = await llmsFullRes.text();
+    assert.match(llmsFullTxt, /## When to Use Wormhole/);
 
     const sitemapRes = await fetch(`${baseUrl}/sitemap.xml`);
     assert.equal(sitemapRes.status, 200);
     const sitemapXml = await sitemapRes.text();
     assert.match(sitemapXml, /https:\/\/wormhole\.internetbowser\.com\/docs/);
+    assert.match(sitemapXml, /https:\/\/wormhole\.internetbowser\.com\/cli/);
+    assert.match(sitemapXml, /https:\/\/wormhole\.internetbowser\.com\/sdk/);
+    assert.match(sitemapXml, /https:\/\/wormhole\.internetbowser\.com\/agent-instructions\.md/);
 
     const robotsRes = await fetch(`${baseUrl}/robots.txt`);
     assert.equal(robotsRes.status, 200);
@@ -335,7 +348,7 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.match(starRes.headers.get("content-type") ?? "", /^text\/html\b/i);
 
     // Inner pages also negotiate Markdown cleanly
-    for (const route of ["/docs", "/docs/api", "/dashboard", "/demo", "/changelog"]) {
+    for (const route of ["/docs", "/docs/api", "/cli", "/sdk", "/dashboard", "/demo", "/changelog"]) {
       const res = await fetch(`${baseUrl}${route}`, {
         headers: { Accept: "text/markdown" },
       });
@@ -346,5 +359,85 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
       assert.ok(text.length >= 200, `${route} Markdown body unexpectedly short`);
       assert.match(text, /^# /m);
     }
+  });
+
+  test("6. Homepage publishes Schema.org JSON-LD, keywords metadata, product title/H1, and GitHub org links", async () => {
+    const res = await fetch(`${baseUrl}/`, {
+      headers: { Accept: "text/html" },
+    });
+    assert.equal(res.status, 200);
+    const html = await res.text();
+
+    const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
+    assert.ok(titleMatch, "Homepage missing <title>");
+    assert.match(titleMatch[1], /Wormhole/i);
+    assert.match(titleMatch[1], /hosted web proxy/i);
+
+    const h1Match = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i);
+    assert.ok(h1Match, "Homepage missing <h1>");
+    assert.match(h1Match[1], /Wormhole/i);
+    assert.match(h1Match[1], /hosted web proxy/i);
+
+    assert.match(html, /<meta[^>]+name="keywords"[^>]+content="[^"]*hosted web proxy/i);
+    assert.match(html, /href="https:\/\/github\.com\/InternetBowser670"/i);
+    assert.match(html, /href="https:\/\/github\.com\/InternetBowser670\/wormhole"/i);
+
+    const ldMatches = Array.from(
+      html.matchAll(/<script[^>]+type="application\/ld\+json"[^>]*>([\s\S]*?)<\/script>/gi),
+    );
+    assert.ok(ldMatches.length >= 2, `Expected at least 2 JSON-LD blocks, found ${ldMatches.length}`);
+
+    const parsedBlocks = ldMatches.map((m) => JSON.parse(m[1]));
+    const softwareApp = parsedBlocks.find((doc) => doc["@type"] === "SoftwareApplication");
+    assert.ok(softwareApp, "Missing SoftwareApplication JSON-LD");
+    assert.equal(softwareApp.name, "Wormhole");
+    assert.equal(softwareApp.url, "https://wormhole.internetbowser.com");
+    assert.ok(typeof softwareApp.description === "string" && softwareApp.description.length >= 40);
+    assert.ok(typeof softwareApp.keywords === "string" && softwareApp.keywords.includes("hosted web proxy"));
+    assert.ok(softwareApp.offers && softwareApp.offers["@type"] === "Offer");
+    assert.ok(Array.isArray(softwareApp.sameAs) && softwareApp.sameAs.includes("https://github.com/InternetBowser670"));
+    assert.ok(softwareApp.author && softwareApp.author["@type"] === "Organization");
+
+    const webApi = parsedBlocks.find((doc) => doc["@type"] === "WebAPI");
+    assert.ok(webApi, "Missing WebAPI JSON-LD");
+    assert.equal(webApi.serviceType, "Hosted Web Proxy API");
+    assert.ok(Array.isArray(webApi.knowsAbout) && webApi.knowsAbout.includes("hosted web proxy"));
+  });
+
+  test("7. Docs, /cli, /sdk, and /agent-instructions.md expose clear titles, headings, and when-to-use guidance", async () => {
+    for (const docPath of ["/docs", "/docs/api"]) {
+      const res = await fetch(`${baseUrl}${docPath}`, { headers: { Accept: "text/html" } });
+      assert.equal(res.status, 200);
+      const html = await res.text();
+      const titleMatch = html.match(/<title>([^<]+)<\/title>/i);
+      assert.ok(titleMatch, `${docPath} missing <title>`);
+      assert.match(titleMatch[1], /Wormhole/i, `${docPath} <title> missing Wormhole`);
+      assert.match(titleMatch[1], /API/i, `${docPath} <title> missing API`);
+
+      const h1Match = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i);
+      assert.ok(h1Match, `${docPath} missing <h1>`);
+      assert.match(h1Match[1], /Wormhole/i, `${docPath} <h1> missing Wormhole`);
+      assert.match(h1Match[1], /API/i, `${docPath} <h1> missing API`);
+    }
+
+    const cliHtml = await (await fetch(`${baseUrl}/cli`, { headers: { Accept: "text/html" } })).text();
+    assert.match(cliHtml, /<title>Wormhole CLI/i);
+    assert.match(cliHtml, /<h1[^>]*>Wormhole CLI<\/h1>/i);
+
+    const sdkHtml = await (await fetch(`${baseUrl}/sdk`, { headers: { Accept: "text/html" } })).text();
+    assert.match(sdkHtml, /<title>Wormhole SDK/i);
+    assert.match(sdkHtml, /<h1[^>]*>Wormhole SDK/i);
+
+    const instRes = await fetch(`${baseUrl}/agent-instructions.md`);
+    assert.equal(instRes.status, 200);
+    assert.match(instRes.headers.get("content-type") ?? "", /^text\/markdown\b/i);
+    const instBody = await instRes.text();
+    assert.match(instBody, /## When to Use Wormhole/);
+    assert.match(instBody, /## When Not to Use Wormhole v1/);
+    assert.match(instBody, /POST https:\/\/wormhole-api\.internetbowser\.com\/v1\/users/);
+
+    const instPostRes = await fetch(`${baseUrl}/agent-instructions.md`, { method: "POST" });
+    assert.equal(instPostRes.status, 405);
+    assertStructuredErrorJson(await instPostRes.json(), 405);
   });
 });

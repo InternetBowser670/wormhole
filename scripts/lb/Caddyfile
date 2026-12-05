@@ -22,3 +22,24 @@ your.host {
 		health_status 200
 	}
 }
+
+# Optional: self-hosted verified custom subdomains with Caddy on-demand TLS.
+# Uncomment the global block and catch-all site block below so Caddy asks Wormhole's
+# internal ledger check (GET /internal/tls-check?domain=<host>) before issuing a cert.
+# Only Wormhole's primary host and verified subdomain-mode embedder hosts return 200.
+#
+# {
+# 	on_demand_tls {
+# 		ask http://127.0.0.1:8080/internal/tls-check
+# 	}
+# }
+#
+# https:// {
+# 	tls {
+# 		on_demand
+# 	}
+# 	reverse_proxy 127.0.0.1:8080 {
+# 		header_up X-Forwarded-Host {host}
+# 		header_up X-Forwarded-Proto {scheme}
+# 	}
+# }

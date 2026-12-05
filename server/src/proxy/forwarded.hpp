@@ -52,6 +52,7 @@ std::string normalize_origin(std::string_view scheme, std::string_view host_port
 struct ForwardedResult {
   bool trusted_peer = false;
   bool bad_forwarded_header = false;
+  bool has_forwarded_host = false;
   std::string peer_ip;
   std::string client_ip;
   std::string proto;

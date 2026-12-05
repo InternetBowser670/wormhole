@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { buildSessionProxyUrl } from "../url.js";
+import {
+  buildSessionProxyUrl,
+  decodeTargetUrl,
+  encodeTargetUrl,
+} from "../url.js";
 import {
   formatSessionError,
   parseFrameParams,
+  resolveProxyBase,
   resolveProxyOrigin,
 } from "./frame.js";
 
@@ -140,11 +145,13 @@ test("parseFrameParams distinguishes demo mode from live session mode", () => {
     token: "demo",
     isLiveSession: false,
     initialUrl: "",
+    encodeTarget: false,
   });
   assert.deepEqual(parseFrameParams("?token=demo"), {
     token: "demo",
     isLiveSession: false,
     initialUrl: "",
+    encodeTarget: false,
   });
   assert.deepEqual(
     parseFrameParams("?token=live_tok_123&url=https%3A%2F%2Fexample.com%2Fstart"),
@@ -152,6 +159,16 @@ test("parseFrameParams distinguishes demo mode from live session mode", () => {
       token: "live_tok_123",
       isLiveSession: true,
       initialUrl: "https://example.com/start",
+      encodeTarget: false,
+    },
+  );
+  assert.deepEqual(
+    parseFrameParams("?token=live_tok_123&enc=1"),
+    {
+      token: "live_tok_123",
+      isLiveSession: true,
+      initialUrl: "",
+      encodeTarget: true,
     },
   );
 });
@@ -159,10 +176,24 @@ test("parseFrameParams distinguishes demo mode from live session mode", () => {
 test("resolveProxyOrigin prefers http(s) location.origin and falls back to backendOrigin", () => {
   assert.equal(
     resolveProxyOrigin(
-      { protocol: "https:", origin: "https://proxy.embedder.example" },
+      { protocol: "https:", origin: "https://proxy.embedder.example", pathname: "/frame/" },
       "https://wormhole-api.internetbowser.com",
     ),
     "https://proxy.embedder.example",
+  );
+  assert.equal(
+    resolveProxyBase(
+      { protocol: "https:", origin: "https://embedder.example", pathname: "/portal/frame/" },
+      "https://wormhole-api.internetbowser.com",
+    ),
+    "https://embedder.example/portal",
+  );
+  assert.equal(
+    resolveProxyBase(
+      { protocol: "https:", origin: "https://embedder.example", pathname: "/a/b/frame/index.html" },
+      "https://wormhole-api.internetbowser.com",
+    ),
+    "https://embedder.example/a/b",
   );
   assert.equal(
     resolveProxyOrigin(
@@ -171,6 +202,27 @@ test("resolveProxyOrigin prefers http(s) location.origin and falls back to backe
     ),
     "https://wormhole-api.internetbowser.com",
   );
+});
+
+test("buildSessionProxyUrl supports path-rewrite prefixes and base64url encoded targets", () => {
+  const target = "https://hidden-site.example/docs?q=1&p=2";
+  const encoded = encodeTargetUrl(target);
+  assert.ok(!encoded.includes("hidden-site"));
+  assert.ok(!encoded.includes("="));
+  assert.equal(decodeTargetUrl(encoded), target);
+  assert.equal(decodeTargetUrl("!!!bad!!!"), null);
+
+  const res = buildSessionProxyUrl(
+    "https://embedder.example/portal",
+    token,
+    target + "#section",
+    { encodeTarget: true },
+  );
+  assert.deepEqual(res, {
+    ok: true,
+    url: `https://embedder.example/portal/p/${token}/e/${encoded}#section`,
+    target: target + "#section",
+  });
 });
 
 test("formatSessionError returns clear messages for every error reason", () => {

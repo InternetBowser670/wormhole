@@ -149,9 +149,10 @@ bool read_quoted_url(std::string_view css, std::size_t& i, char quote, std::stri
 }
 
 void emit_rewritten_url(std::string& out, const AbsoluteUrl& abs, std::string_view origin,
-                        std::string_view token, char quote, std::string_view ws_before,
-                        std::string_view ws_after, std::string_view fn_name) {
-  const std::string proxied = proxy_url(origin, token, abs);
+                        std::string_view token, std::string_view proxy_prefix, bool encode_target,
+                        char quote, std::string_view ws_before, std::string_view ws_after,
+                        std::string_view fn_name) {
+  const std::string proxied = proxy_url(origin, token, abs, proxy_prefix, encode_target);
   out.append(fn_name);
   out.push_back('(');
   out.append(ws_before);
@@ -172,7 +173,8 @@ void emit_rewritten_url(std::string& out, const AbsoluteUrl& abs, std::string_vi
 
 // On success, appends the url() token (rewritten or original) and advances i past ')'.
 bool consume_url(std::string_view css, std::size_t& i, std::string& out, const DocumentBase& base,
-                 std::string_view origin, std::string_view token) {
+                 std::string_view origin, std::string_view token, std::string_view proxy_prefix,
+                 bool encode_target) {
   if (!at_url_fn(css, i)) return false;
   const std::size_t start = i;
   const std::string fn(css.substr(i, 3));
@@ -206,7 +208,7 @@ bool consume_url(std::string_view css, std::size_t& i, std::string& out, const D
   const std::string_view after = css.substr(ws2, (p - 1) - ws2);
 
   if (auto abs = resolve_reference(url, base)) {
-    emit_rewritten_url(out, *abs, origin, token, quote, before, after, fn);
+    emit_rewritten_url(out, *abs, origin, token, proxy_prefix, encode_target, quote, before, after, fn);
   } else {
     out.append(css.substr(start, p - start));
   }
@@ -216,7 +218,8 @@ bool consume_url(std::string_view css, std::size_t& i, std::string& out, const D
 
 bool consume_import_string(std::string_view css, std::size_t& i, std::string& out,
                            const DocumentBase& base, std::string_view origin,
-                           std::string_view token) {
+                           std::string_view token, std::string_view proxy_prefix,
+                           bool encode_target) {
   const char quote = css[i];
   const std::size_t start = i;
   ++i;
@@ -227,7 +230,7 @@ bool consume_import_string(std::string_view css, std::size_t& i, std::string& ou
   }
   if (auto abs = resolve_reference(url, base)) {
     out.push_back(quote);
-    out += css_escape_url(proxy_url(origin, token, *abs), quote);
+    out += css_escape_url(proxy_url(origin, token, *abs, proxy_prefix, encode_target), quote);
     out.push_back(quote);
   } else {
     out.append(css.substr(start, i - start));
@@ -238,7 +241,7 @@ bool consume_import_string(std::string_view css, std::size_t& i, std::string& ou
 }  // namespace
 
 std::string rewrite_css(std::string_view css, const DocumentBase& base, std::string_view origin,
-                        std::string_view token) {
+                        std::string_view token, std::string_view proxy_prefix, bool encode_target) {
   std::string out;
   out.reserve(css.size() + 32);
   bool want_import_string = false;
@@ -258,11 +261,11 @@ std::string rewrite_css(std::string_view css, const DocumentBase& base, std::str
     }
     if (want_import_string && (css[i] == '"' || css[i] == '\'')) {
       want_import_string = false;
-      consume_import_string(css, i, out, base, origin, token);
+      consume_import_string(css, i, out, base, origin, token, proxy_prefix, encode_target);
       continue;
     }
     want_import_string = false;
-    if (consume_url(css, i, out, base, origin, token)) continue;
+    if (consume_url(css, i, out, base, origin, token, proxy_prefix, encode_target)) continue;
     if (at_import(css, i)) {
       out.append(css.substr(i, 7));
       i += 7;

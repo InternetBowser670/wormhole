@@ -11,6 +11,8 @@ export type AcceptRange = {
 const STATIC_PAGES = new Set([
   "/",
   "/docs",
+  "/cli",
+  "/sdk",
   "/dashboard",
   "/demo",
   "/status",
@@ -28,6 +30,7 @@ const BYPASS_EXACT = new Set([
   "/openapi.json",
   "/llms.txt",
   "/llms-full.txt",
+  "/agent-instructions.md",
   "/sitemap.xml",
   "/robots.txt",
   "/icon.svg",

@@ -1,6 +1,6 @@
 ---
-title: Overview & v1 Scope
-description: What Wormhole v1 ({{VERSION}}) includes, how the architecture works, and what is planned for v1.x and v2.
+title: Wormhole API Documentation & v1 Overview
+description: "Official Wormhole API documentation for v1 ({{VERSION}}): architecture, backend session endpoints, React embed SDK, CLI, and v2 roadmap."
 eyebrow: Getting Started
 ---
 
@@ -87,7 +87,7 @@ Visitor Browser                  Your Backend Server                 Wormhole C+
 | Single-transaction SQLite byte metering & per-session in-flight cap (default `16`) | **Live** |
 | SSRF guard blocking private, loopback, link-local, and unspecified IPs on targets & redirects | **Live** |
 | Live iframe URL-bar browse shell (`web/frame/`) & TypeScript `<WormholeFrame>` | **Live** |
-| Free-Tier Browser Demo (`/demo`) with DuckDuckGo HTML, Google Search, and 3 tabs | **Live** |
+| Free-Tier Browser Demo (`/demo`) with DuckDuckGo, Google Search, and 3 tabs | **Live** |
 | Billing / `POST /v1/topup` (x402 v2) | **Unmounted (`404`) — v2** |
 | JavaScript rewriting, WebSockets, in-proxy OAuth | **Planned — v2** |
 

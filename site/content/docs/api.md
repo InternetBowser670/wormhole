@@ -1,6 +1,6 @@
 ---
-title: HTTP API Reference
-description: Exact endpoints, authentication headers, request/response schemas, and HTTP status codes for Wormhole v1 ({{VERSION}}).
+title: Wormhole HTTP API Reference
+description: Exact Wormhole API endpoints, authentication headers, request/response schemas, and HTTP status codes for Wormhole v1 ({{VERSION}}).
 eyebrow: Reference & Operations
 ---
 

@@ -1,8 +1,10 @@
 #pragma once
 
+#include "domain_verify.hpp"
 #include "http_wire.hpp"
 
 #include "auth/auth.hpp"
+#include "guard/guard.hpp"
 #include "store/db.hpp"
 
 #include <mutex>
@@ -22,6 +24,9 @@ struct AuthContext {
   std::string token_url;
   std::string jwks_url;
   std::string jwks_file;
+  DomainVerifyConfig domain_verify;
+  guard::Resolver resolver;
+  std::string tls_check_token;
 };
 
 bool dashboard_path(std::string_view path);
@@ -39,6 +44,8 @@ HttpResponse handle_user_remaining(AuthContext& auth, const Incoming& incoming, 
 HttpResponse handle_admin(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_embedder_balance(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_embedder_secret(AuthContext& auth, const Incoming& incoming, bool head);
+HttpResponse handle_embedder_domain(AuthContext& auth, const Incoming& incoming, bool head);
+HttpResponse handle_embedder_domain_verify(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_demo_status(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_demo_session(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse make_dashboard_error(const AuthContext& auth, const Incoming& incoming, int status,

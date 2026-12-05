@@ -172,7 +172,8 @@ struct Tag {
 };
 
 std::string rewrite_srcset(std::string_view input, const DocumentBase& base, std::string_view origin,
-                           std::string_view token) {
+                           std::string_view token, std::string_view proxy_prefix,
+                           bool encode_target) {
   std::string out;
   out.reserve(input.size() * 2 + 8);
   std::size_t i = 0;
@@ -190,7 +191,7 @@ std::string rewrite_srcset(std::string_view input, const DocumentBase& base, std
     while (url_end > token_start && input[url_end - 1] == ',') --url_end;
     const bool ended_with_comma = url_end != token_end;
     const std::string url(input.substr(token_start, url_end - token_start));
-    if (auto abs = resolve_reference(url, base)) out += proxy_url(origin, token, *abs);
+    if (auto abs = resolve_reference(url, base)) out += proxy_url(origin, token, *abs, proxy_prefix, encode_target);
     else out += url;
 
     if (ended_with_comma) {
@@ -207,7 +208,8 @@ std::string rewrite_srcset(std::string_view input, const DocumentBase& base, std
 
 // Rewrites the URL inside a meta refresh content value. nullopt leaves the attribute alone.
 std::optional<std::string> rewrite_refresh(std::string_view content, const DocumentBase& base,
-                                           std::string_view origin, std::string_view token) {
+                                           std::string_view origin, std::string_view token,
+                                           std::string_view proxy_prefix, bool encode_target) {
   std::size_t i = 0;
   const std::size_t n = content.size();
   while (i < n && is_html_ws(static_cast<unsigned char>(content[i]))) ++i;
@@ -250,7 +252,7 @@ std::optional<std::string> rewrite_refresh(std::string_view content, const Docum
   std::string rebuilt;
   rebuilt.reserve(content.size() + 64);
   rebuilt.append(content.substr(0, url_start));
-  rebuilt += proxy_url(origin, token, *resolved);
+  rebuilt += proxy_url(origin, token, *resolved, proxy_prefix, encode_target);
   if (q != 0 && url_end < n && content[url_end] == q) {
     rebuilt.push_back(q);
     rebuilt.append(content.substr(url_end + 1));
@@ -263,12 +265,14 @@ std::optional<std::string> rewrite_refresh(std::string_view content, const Docum
 class HtmlRewriter {
  public:
   HtmlRewriter(std::string_view html, std::string_view document_url, std::string_view origin,
-               std::string_view token, bool xml)
+               std::string_view token, bool xml, std::string_view proxy_prefix, bool encode_target)
       : html_(html),
         document_base_(parse_document_base(document_url)),
         current_base_(document_base_),
         origin_(origin),
         token_(token),
+        proxy_prefix_(proxy_prefix),
+        encode_target_(encode_target),
         xml_(xml) {}
 
   std::string run() {
@@ -309,7 +313,7 @@ class HtmlRewriter {
       const std::size_t content_end = end_at == std::string_view::npos ? html_.size() : end_at;
       if (tag.name == "style") {
         const std::string_view body = html_.substr(content_begin, content_end - content_begin);
-        std::string css = rewrite_css(body, current_base_, origin_, token_);
+        std::string css = rewrite_css(body, current_base_, origin_, token_, proxy_prefix_, encode_target_);
         if (css != body) edits_.push_back(Edit{content_begin, content_end, std::move(css)});
       }
       if (end_at == std::string_view::npos) {
@@ -329,6 +333,8 @@ class HtmlRewriter {
   DocumentBase current_base_;
   std::string_view origin_;
   std::string_view token_;
+  std::string_view proxy_prefix_;
+  bool encode_target_ = false;
   bool xml_ = false;
   bool seen_base_ = false;
   std::vector<Edit> edits_;
@@ -444,21 +450,22 @@ class HtmlRewriter {
       const DocumentBase& base_for = base_href ? document_base_ : current_base_;
       if (attr.name == "style") {
         const std::string decoded = decode_entities(raw);
-        const std::string css = rewrite_css(decoded, base_for, origin_, token_);
+        const std::string css = rewrite_css(decoded, base_for, origin_, token_, proxy_prefix_, encode_target_);
         if (css != decoded) add_value_edit(attr, format_attr(css, attr.quote));
       } else if (is_srcset_attr(attr.name)) {
         const std::string decoded = decode_entities(raw);
-        const std::string rewritten = rewrite_srcset(decoded, base_for, origin_, token_);
+        const std::string rewritten = rewrite_srcset(decoded, base_for, origin_, token_, proxy_prefix_, encode_target_);
         if (rewritten != decoded) add_value_edit(attr, format_attr(rewritten, attr.quote));
       } else if (tag.name == "meta" && attr.name == "content" && refresh) {
         const std::string decoded = decode_entities(raw);
-        if (auto rebuilt = rewrite_refresh(decoded, base_for, origin_, token_)) {
+        if (auto rebuilt = rewrite_refresh(decoded, base_for, origin_, token_, proxy_prefix_, encode_target_)) {
           if (*rebuilt != decoded) add_value_edit(attr, format_attr(*rebuilt, attr.quote));
         }
       } else if (is_plain_url_attr(tag.name, attr.name)) {
         const std::string decoded = decode_entities(raw);
         if (auto resolved = resolve_reference(decoded, base_for)) {
-          add_value_edit(attr, format_attr(proxy_url(origin_, token_, *resolved), attr.quote));
+          add_value_edit(attr,
+                         format_attr(proxy_url(origin_, token_, *resolved, proxy_prefix_, encode_target_), attr.quote));
         }
       }
     }
@@ -502,8 +509,9 @@ class HtmlRewriter {
 }  // namespace
 
 std::string rewrite_html(std::string_view html, std::string_view document_url, std::string_view origin,
-                         std::string_view token, bool xml) {
-  return HtmlRewriter(html, document_url, origin, token, xml).run();
+                         std::string_view token, bool xml, std::string_view proxy_prefix,
+                         bool encode_target) {
+  return HtmlRewriter(html, document_url, origin, token, xml, proxy_prefix, encode_target).run();
 }
 
 }  // namespace wormhole::rewriter

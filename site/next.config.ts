@@ -29,7 +29,7 @@ const nextConfig: NextConfig = {
         ],
       },
       {
-        source: "/:path(docs|docs/.*|dashboard|demo|status|changelog)",
+        source: "/:path(docs|docs/.*|cli|sdk|dashboard|demo|status|changelog)",
         headers: [
           {
             key: "Vary",

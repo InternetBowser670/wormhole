@@ -405,20 +405,159 @@ std::optional<AbsoluteUrl> resolve_reference(std::string_view raw, const Documen
   return resolve_relative(rest, base.url);
 }
 
-std::string proxy_url(std::string_view origin, std::string_view token, const AbsoluteUrl& url) {
+std::string encode_target_url(std::string_view target_url) {
+  static constexpr char k_b64url[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
   std::string out;
-  const std::string target = url.serialize_without_fragment();
-  out.reserve(origin.size() + token.size() + target.size() + url.fragment.size() + 8);
-  out.append(origin);
-  out.append("/p/");
-  out.append(token);
-  out.push_back('/');
-  out.append(target);
-  if (url.has_fragment) {
-    out.push_back('#');
-    out.append(url.fragment);
+  out.reserve(((target_url.size() + 2) / 3) * 4);
+  std::size_t i = 0;
+  const std::size_t n = target_url.size();
+  while (i + 3 <= n) {
+    const std::uint32_t v = (std::uint32_t(static_cast<unsigned char>(target_url[i])) << 16) |
+                            (std::uint32_t(static_cast<unsigned char>(target_url[i + 1])) << 8) |
+                            std::uint32_t(static_cast<unsigned char>(target_url[i + 2]));
+    out.push_back(k_b64url[(v >> 18) & 0x3Fu]);
+    out.push_back(k_b64url[(v >> 12) & 0x3Fu]);
+    out.push_back(k_b64url[(v >> 6) & 0x3Fu]);
+    out.push_back(k_b64url[v & 0x3Fu]);
+    i += 3;
+  }
+  const std::size_t rem = n - i;
+  if (rem == 1) {
+    const std::uint32_t v = std::uint32_t(static_cast<unsigned char>(target_url[i])) << 16;
+    out.push_back(k_b64url[(v >> 18) & 0x3Fu]);
+    out.push_back(k_b64url[(v >> 12) & 0x3Fu]);
+  } else if (rem == 2) {
+    const std::uint32_t v = (std::uint32_t(static_cast<unsigned char>(target_url[i])) << 16) |
+                            (std::uint32_t(static_cast<unsigned char>(target_url[i + 1])) << 8);
+    out.push_back(k_b64url[(v >> 18) & 0x3Fu]);
+    out.push_back(k_b64url[(v >> 12) & 0x3Fu]);
+    out.push_back(k_b64url[(v >> 6) & 0x3Fu]);
   }
   return out;
+}
+
+std::optional<std::string> decode_target_url(std::string_view encoded) {
+  if (encoded.empty()) return std::nullopt;
+  auto b64_val = [](unsigned char c) -> int {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '-') return 62;
+    if (c == '_') return 63;
+    return -1;
+  };
+  const std::size_t rem = encoded.size() % 4;
+  if (rem == 1) return std::nullopt;
+  std::string out;
+  out.reserve((encoded.size() / 4) * 3 + 2);
+  std::size_t i = 0;
+  while (i + 4 <= encoded.size()) {
+    const int a = b64_val(static_cast<unsigned char>(encoded[i]));
+    const int b = b64_val(static_cast<unsigned char>(encoded[i + 1]));
+    const int c = b64_val(static_cast<unsigned char>(encoded[i + 2]));
+    const int d = b64_val(static_cast<unsigned char>(encoded[i + 3]));
+    if (a < 0 || b < 0 || c < 0 || d < 0) return std::nullopt;
+    const std::uint32_t v = (std::uint32_t(a) << 18) | (std::uint32_t(b) << 12) |
+                            (std::uint32_t(c) << 6) | std::uint32_t(d);
+    out.push_back(static_cast<char>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<char>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<char>(v & 0xFFu));
+    i += 4;
+  }
+  if (rem == 2) {
+    const int a = b64_val(static_cast<unsigned char>(encoded[i]));
+    const int b = b64_val(static_cast<unsigned char>(encoded[i + 1]));
+    if (a < 0 || b < 0 || (b & 0x0F) != 0) return std::nullopt;
+    out.push_back(static_cast<char>((a << 2) | (b >> 4)));
+  } else if (rem == 3) {
+    const int a = b64_val(static_cast<unsigned char>(encoded[i]));
+    const int b = b64_val(static_cast<unsigned char>(encoded[i + 1]));
+    const int c = b64_val(static_cast<unsigned char>(encoded[i + 2]));
+    if (a < 0 || b < 0 || c < 0 || (c & 0x03) != 0) return std::nullopt;
+    out.push_back(static_cast<char>((a << 2) | (b >> 4)));
+    out.push_back(static_cast<char>(((b & 0x0F) << 4) | (c >> 2)));
+  }
+  for (unsigned char ch : out) {
+    if (ch < 0x20 || ch == 0x7F) return std::nullopt;
+  }
+  return out;
+}
+
+std::optional<std::string> decode_proxy_target(std::string_view raw_target) {
+  if (raw_target.size() >= 2 && raw_target[0] == 'e' && raw_target[1] == '/') {
+    std::string_view rest = raw_target.substr(2);
+    const auto hash = rest.find('#');
+    if (hash != std::string_view::npos) rest = rest.substr(0, hash);
+    std::string_view extra_query;
+    bool has_extra_query = false;
+    const auto qpos = rest.find('?');
+    if (qpos != std::string_view::npos) {
+      has_extra_query = true;
+      extra_query = rest.substr(qpos + 1);
+      rest = rest.substr(0, qpos);
+    }
+    auto decoded = decode_target_url(rest);
+    if (!decoded) return std::nullopt;
+    if (has_extra_query) {
+      const auto decoded_hash = decoded->find('#');
+      if (decoded_hash != std::string::npos) decoded->resize(decoded_hash);
+      decoded->push_back(decoded->find('?') == std::string::npos ? '?' : '&');
+      decoded->append(extra_query);
+    }
+    return decoded;
+  }
+  std::string out(raw_target);
+  if (starts_with_ci(out, "https:/") && out.size() > 7 && out[7] != '/') {
+    out.insert(7, 1, '/');
+  } else if (starts_with_ci(out, "http:/") && out.size() > 6 && out[6] != '/') {
+    out.insert(6, 1, '/');
+  }
+  return out;
+}
+
+std::string format_proxy_url(std::string_view public_base, std::string_view proxy_prefix,
+                             std::string_view token, std::string_view absolute_url,
+                             bool encode_target) {
+  while (!public_base.empty() && public_base.back() == '/') public_base.remove_suffix(1);
+  if (proxy_prefix.empty()) proxy_prefix = "/p";
+  while (proxy_prefix.size() > 1 && proxy_prefix.back() == '/') proxy_prefix.remove_suffix(1);
+  const auto hash = absolute_url.find('#');
+  const std::string_view bare = hash == std::string_view::npos ? absolute_url : absolute_url.substr(0, hash);
+  const std::string_view fragment = hash == std::string_view::npos ? std::string_view{} : absolute_url.substr(hash);
+  std::string out;
+  if (encode_target) {
+    const std::string encoded = encode_target_url(bare);
+    out.reserve(public_base.size() + proxy_prefix.size() + token.size() + encoded.size() + fragment.size() + 6);
+    out.append(public_base);
+    if (proxy_prefix.front() != '/') out.push_back('/');
+    out.append(proxy_prefix);
+    out.push_back('/');
+    out.append(token);
+    out.append("/e/");
+    out.append(encoded);
+  } else {
+    out.reserve(public_base.size() + proxy_prefix.size() + token.size() + bare.size() + fragment.size() + 4);
+    out.append(public_base);
+    if (proxy_prefix.front() != '/') out.push_back('/');
+    out.append(proxy_prefix);
+    out.push_back('/');
+    out.append(token);
+    out.push_back('/');
+    out.append(bare);
+  }
+  out.append(fragment);
+  return out;
+}
+
+std::string proxy_url(std::string_view origin, std::string_view token, const AbsoluteUrl& url,
+                      std::string_view proxy_prefix, bool encode_target) {
+  const std::string target = url.serialize_without_fragment();
+  std::string full = target;
+  if (url.has_fragment) {
+    full.push_back('#');
+    full.append(url.fragment);
+  }
+  return format_proxy_url(origin, proxy_prefix, token, full, encode_target);
 }
 
 }  // namespace wormhole::rewriter

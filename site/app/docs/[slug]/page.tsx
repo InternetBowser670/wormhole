@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { DocsShell } from "@/components/docs/docs-shell";
+import { SITE_ORIGIN } from "@/lib/api-error";
 import { DOCS_NAV, getAllDocSlugs, getDocPage, getDocsSearchIndex } from "@/lib/docs";
 
 export function generateStaticParams() {
@@ -15,11 +16,14 @@ export async function generateMetadata({
   const { slug } = await params;
   const page = await getDocPage(slug);
   if (!page) {
-    return { title: "Docs" };
+    return { title: "Wormhole API Docs" };
   }
   return {
     title: `${page.title} · Docs`,
     description: page.description,
+    alternates: {
+      canonical: `${SITE_ORIGIN}${page.href}`,
+    },
   };
 }
 

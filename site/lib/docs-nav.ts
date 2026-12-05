@@ -22,7 +22,7 @@ export const DOCS_NAV: readonly DocNavSection[] = [
       {
         slug: "index",
         href: "/docs",
-        title: "Overview & v1 Scope",
+        title: "Wormhole API Documentation & v1 Overview",
         shortTitle: "Overview",
         badge: `v${VERSION}`,
       },
@@ -63,6 +63,13 @@ export const DOCS_NAV: readonly DocNavSection[] = [
         title: "Static Sites & Serverless Backends",
         shortTitle: "Static Sites",
       },
+      {
+        slug: "custom-domains",
+        href: "/docs/custom-domains",
+        title: "Custom-Domain Serving",
+        shortTitle: "Custom Domains",
+        badge: "New",
+      },
     ],
   },
   {
@@ -72,7 +79,7 @@ export const DOCS_NAV: readonly DocNavSection[] = [
       {
         slug: "api",
         href: "/docs/api",
-        title: "HTTP API Reference",
+        title: "Wormhole HTTP API Reference",
         shortTitle: "API Reference",
       },
       {

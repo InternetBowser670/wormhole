@@ -23,13 +23,18 @@ std::string generate_user_id();
 // Browse session token: 32 random bytes (256 bits) in lowercase URL-safe hex.
 std::string generate_browse_token();
 
+// Custom-domain verification token: "whv_" + 16 random bytes (128 bits) in lowercase hex.
+std::string generate_domain_verify_token();
+
 // SHA-256 digest of input encoded as 64 lowercase hex characters (via OpenSSL EVP).
 std::string sha256_hex(std::string_view input);
 
 // UTC ISO-8601 timestamp formatted as "YYYY-MM-DDTHH:MM:SSZ".
 std::string format_iso8601_utc(std::chrono::system_clock::time_point tp);
 
-// Strips trailing '/' from public_base and returns "<public_base>/frame/?token=<raw_token>".
-std::string build_iframe_url(std::string_view public_base, std::string_view raw_token);
+// Strips trailing '/' from public_base and returns "<public_base>/frame/?token=<raw_token>"
+// (or "...&enc=1" when encode_targets is true).
+std::string build_iframe_url(std::string_view public_base, std::string_view raw_token,
+                             bool encode_targets = false);
 
 }  // namespace wormhole::session

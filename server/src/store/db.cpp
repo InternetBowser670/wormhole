@@ -504,6 +504,14 @@ Db::EmbedderIdentity read_embedder(const Stmt& stmt) {
   out.admin = stmt.i64(5) != 0;
   out.has_secret = stmt.i64(6) != 0;
   out.secret_prefix = stmt.text(7);
+  out.custom_domain.mode = stmt.text(8);
+  out.custom_domain.scheme = stmt.text(9);
+  if (out.custom_domain.scheme.empty()) out.custom_domain.scheme = "https";
+  out.custom_domain.host = stmt.text(10);
+  out.custom_domain.prefix = stmt.text(11);
+  out.custom_domain.verified = stmt.i64(12) != 0;
+  out.custom_domain.verify_token = stmt.text(13);
+  out.custom_domain.encode_targets = stmt.i64(14) != 0;
   return out;
 }
 
@@ -631,9 +639,17 @@ Db::Db(std::string_view path) {
     ensure_column("embedders", "admin", "INTEGER NOT NULL DEFAULT 0");
     ensure_column("embedders", "secret_hash", "TEXT NOT NULL DEFAULT ''");
     ensure_column("embedders", "secret_prefix", "TEXT NOT NULL DEFAULT ''");
+    ensure_column("embedders", "custom_domain_mode", "TEXT NOT NULL DEFAULT ''");
+    ensure_column("embedders", "custom_domain_scheme", "TEXT NOT NULL DEFAULT 'https'");
+    ensure_column("embedders", "custom_domain_host", "TEXT NOT NULL DEFAULT ''");
+    ensure_column("embedders", "custom_domain_prefix", "TEXT NOT NULL DEFAULT ''");
+    ensure_column("embedders", "custom_domain_verified", "INTEGER NOT NULL DEFAULT 0");
+    ensure_column("embedders", "custom_domain_verify_token", "TEXT NOT NULL DEFAULT ''");
+    ensure_column("embedders", "custom_domain_encode_targets", "INTEGER NOT NULL DEFAULT 0");
     ensure_column("sessions", "unrestricted", "INTEGER NOT NULL DEFAULT 0");
     exec(
         "CREATE INDEX IF NOT EXISTS idx_embedders_secret_hash ON embedders(secret_hash);"
+        "CREATE INDEX IF NOT EXISTS idx_embedders_custom_domain_host ON embedders(custom_domain_host);"
         "CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions(expiry_ns);"
         "CREATE INDEX IF NOT EXISTS idx_oauth_states_expiry ON oauth_states(expiry_ns);"
         "CREATE INDEX IF NOT EXISTS idx_dashboard_sessions_expiry ON dashboard_sessions(expiry_ns);"
@@ -861,7 +877,9 @@ std::optional<Db::SessionWithBudgets> Db::lookup_session_with_budgets(
   const std::string hash = sha256_hex(raw_token);
   CachedStmt stmt(db_, stmt_lookup_session_budgets_, "SELECT s.embedder_id, s.user_id, s.expiry_ns, u.remaining, e.balance, e.unlimited, "
                      "EXISTS(SELECT 1 FROM admins WHERE entry = e.id OR (e.email <> '' AND entry = lower(e.email))), "
-                     "s.unrestricted, s.token_hash "
+                     "s.unrestricted, s.token_hash, "
+                     "e.custom_domain_mode, e.custom_domain_scheme, e.custom_domain_host, e.custom_domain_prefix, "
+                     "e.custom_domain_verified, e.custom_domain_verify_token, e.custom_domain_encode_targets "
                      "FROM sessions s "
                      "LEFT JOIN users u ON u.id = s.user_id "
                      "LEFT JOIN embedders e ON e.id = s.embedder_id "
@@ -891,6 +909,14 @@ std::optional<Db::SessionWithBudgets> Db::lookup_session_with_budgets(
   out.budgets.embedder_remaining = stmt.i64(4);
   out.budgets.embedder_unlimited = stmt.i64(5) != 0;
   out.embedder_admin = stmt.i64(6) != 0;
+  out.custom_domain.mode = stmt.text(9);
+  out.custom_domain.scheme = stmt.text(10);
+  if (out.custom_domain.scheme.empty()) out.custom_domain.scheme = "https";
+  out.custom_domain.host = stmt.text(11);
+  out.custom_domain.prefix = stmt.text(12);
+  out.custom_domain.verified = stmt.i64(13) != 0;
+  out.custom_domain.verify_token = stmt.text(14);
+  out.custom_domain.encode_targets = stmt.i64(15) != 0;
   return out;
 }
 
@@ -922,7 +948,9 @@ std::optional<Db::EmbedderIdentity> Db::get_embedder(std::string_view subject) c
   CachedStmt stmt(db_, stmt_get_embedder_, "SELECT id, email, name, unlimited, balance, "
                      "EXISTS(SELECT 1 FROM admins WHERE entry = embedders.id "
                      "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
-                     "(secret_hash <> ''), secret_prefix "
+                     "(secret_hash <> ''), secret_prefix, "
+                     "custom_domain_mode, custom_domain_scheme, custom_domain_host, custom_domain_prefix, "
+                     "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets "
                      "FROM embedders WHERE id = ?");
   stmt.bind_text(1, subject);
   const int rc = stmt.step();
@@ -941,7 +969,9 @@ std::vector<Db::EmbedderIdentity> Db::list_embedders() const {
                  "SELECT id, email, name, unlimited, balance, "
                  "EXISTS(SELECT 1 FROM admins WHERE entry = embedders.id "
                  "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
-                 "(secret_hash <> ''), secret_prefix "
+                 "(secret_hash <> ''), secret_prefix, "
+                 "custom_domain_mode, custom_domain_scheme, custom_domain_host, custom_domain_prefix, "
+                 "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets "
                  "FROM embedders ORDER BY email, id");
   for (;;) {
     const int rc = stmt.step();
@@ -1148,7 +1178,9 @@ std::optional<Db::EmbedderIdentity> Db::lookup_embedder_by_secret(std::string_vi
   CachedStmt stmt(db_, stmt_lookup_embedder_secret_, "SELECT id, email, name, unlimited, balance, "
                      "EXISTS(SELECT 1 FROM admins WHERE entry = embedders.id "
                      "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
-                     "(secret_hash <> ''), secret_prefix "
+                     "(secret_hash <> ''), secret_prefix, "
+                     "custom_domain_mode, custom_domain_scheme, custom_domain_host, custom_domain_prefix, "
+                     "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets "
                      "FROM embedders WHERE secret_hash = ? AND secret_hash <> ''");
   stmt.bind_text(1, hash);
   const int rc = stmt.step();
@@ -1159,6 +1191,160 @@ std::optional<Db::EmbedderIdentity> Db::lookup_embedder_by_secret(std::string_vi
     throw std::runtime_error(std::string("lookup_embedder_by_secret: ") + errmsg(db_));
   }
   return read_embedder(stmt);
+}
+
+Db::CustomDomainWriteResult Db::set_embedder_custom_domain(std::string_view subject, const CustomDomain& domain) {
+  if (subject.empty()) return CustomDomainWriteResult::missing;
+  const std::string lower_host = ascii_lower(domain.host);
+  const std::string scheme = domain.scheme.empty() ? std::string("https") : ascii_lower(domain.scheme);
+  Transaction tx(db_);
+  {
+    Statement stmt(db_, "SELECT id FROM embedders WHERE id = ?");
+    stmt.bind_text(1, subject);
+    const int rc = stmt.step();
+    if (rc == SQLITE_DONE) return CustomDomainWriteResult::missing;
+    if (rc != SQLITE_ROW) {
+      throw std::runtime_error(std::string("set_embedder_custom_domain: ") + errmsg(db_));
+    }
+  }
+  if (!lower_host.empty()) {
+    Statement chk(db_,
+                  "SELECT id FROM embedders WHERE custom_domain_host = ? AND custom_domain_verified = 1 "
+                  "AND id <> ? LIMIT 1");
+    chk.bind_text(1, lower_host);
+    chk.bind_text(2, subject);
+    const int rc = chk.step();
+    if (rc == SQLITE_ROW) return CustomDomainWriteResult::conflict;
+    if (rc != SQLITE_DONE) {
+      throw std::runtime_error(std::string("set_embedder_custom_domain conflict check: ") + errmsg(db_));
+    }
+  }
+  {
+    Statement stmt(db_,
+                   "UPDATE embedders SET "
+                   "custom_domain_mode = ?, custom_domain_scheme = ?, custom_domain_host = ?, "
+                   "custom_domain_prefix = ?, custom_domain_verified = ?, custom_domain_verify_token = ?, "
+                   "custom_domain_encode_targets = ? "
+                   "WHERE id = ?");
+    stmt.bind_text(1, domain.mode);
+    stmt.bind_text(2, scheme);
+    stmt.bind_text(3, lower_host);
+    stmt.bind_text(4, domain.prefix);
+    stmt.bind_int64(5, domain.verified ? 1 : 0);
+    stmt.bind_text(6, domain.verify_token);
+    stmt.bind_int64(7, domain.encode_targets ? 1 : 0);
+    stmt.bind_text(8, subject);
+    if (stmt.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("set_embedder_custom_domain update: ") + errmsg(db_));
+    }
+  }
+  tx.commit();
+  return CustomDomainWriteResult::ok;
+}
+
+Db::CustomDomainWriteResult Db::mark_custom_domain_verified(std::string_view subject,
+                                                            std::string_view expected_host,
+                                                            std::string_view expected_token) {
+  if (subject.empty() || expected_host.empty() || expected_token.empty()) {
+    return CustomDomainWriteResult::missing;
+  }
+  const std::string lower_host = ascii_lower(expected_host);
+  Transaction tx(db_);
+  {
+    Statement stmt(db_,
+                   "SELECT custom_domain_host, custom_domain_verify_token FROM embedders WHERE id = ? /*lock*/");
+    stmt.bind_text(1, subject);
+    const int rc = stmt.step();
+    if (rc == SQLITE_DONE) return CustomDomainWriteResult::missing;
+    if (rc != SQLITE_ROW) {
+      throw std::runtime_error(std::string("mark_custom_domain_verified: ") + errmsg(db_));
+    }
+    if (stmt.text(0) != lower_host || stmt.text(1) != expected_token) {
+      return CustomDomainWriteResult::missing;
+    }
+  }
+  {
+    Statement chk(db_,
+                  "SELECT id FROM embedders WHERE custom_domain_host = ? AND custom_domain_verified = 1 "
+                  "AND id <> ? LIMIT 1");
+    chk.bind_text(1, lower_host);
+    chk.bind_text(2, subject);
+    const int rc = chk.step();
+    if (rc == SQLITE_ROW) return CustomDomainWriteResult::conflict;
+    if (rc != SQLITE_DONE) {
+      throw std::runtime_error(std::string("mark_custom_domain_verified conflict: ") + errmsg(db_));
+    }
+  }
+  {
+    Statement upd(db_, "UPDATE embedders SET custom_domain_verified = 1 WHERE id = ?");
+    upd.bind_text(1, subject);
+    if (upd.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("mark_custom_domain_verified update: ") + errmsg(db_));
+    }
+  }
+  tx.commit();
+  return CustomDomainWriteResult::ok;
+}
+
+bool Db::clear_embedder_custom_domain(std::string_view subject) {
+  if (subject.empty()) return false;
+  Transaction tx(db_);
+  {
+    Statement stmt(db_, "SELECT id FROM embedders WHERE id = ?");
+    stmt.bind_text(1, subject);
+    const int rc = stmt.step();
+    if (rc == SQLITE_DONE) return false;
+    if (rc != SQLITE_ROW) {
+      throw std::runtime_error(std::string("clear_embedder_custom_domain: ") + errmsg(db_));
+    }
+  }
+  {
+    Statement upd(db_,
+                  "UPDATE embedders SET custom_domain_mode = '', custom_domain_scheme = 'https', "
+                  "custom_domain_host = '', custom_domain_prefix = '', custom_domain_verified = 0, "
+                  "custom_domain_verify_token = '', custom_domain_encode_targets = 0 WHERE id = ?");
+    upd.bind_text(1, subject);
+    if (upd.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("clear_embedder_custom_domain update: ") + errmsg(db_));
+    }
+  }
+  tx.commit();
+  return true;
+}
+
+std::optional<Db::EmbedderIdentity> Db::lookup_embedder_by_custom_domain_host(std::string_view host) const {
+  if (host.empty()) return std::nullopt;
+  const std::string lower_host = ascii_lower(host);
+  Statement stmt(db_,
+                 "SELECT id, email, name, unlimited, balance, "
+                 "EXISTS(SELECT 1 FROM admins WHERE entry = embedders.id "
+                 "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
+                 "(secret_hash <> ''), secret_prefix, "
+                 "custom_domain_mode, custom_domain_scheme, custom_domain_host, custom_domain_prefix, "
+                 "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets "
+                 "FROM embedders WHERE custom_domain_host = ? AND custom_domain_host <> '' "
+                 "ORDER BY custom_domain_verified DESC, id ASC LIMIT 1");
+  stmt.bind_text(1, lower_host);
+  const int rc = stmt.step();
+  if (rc == SQLITE_DONE) return std::nullopt;
+  if (rc != SQLITE_ROW) {
+    throw std::runtime_error(std::string("lookup_embedder_by_custom_domain_host: ") + errmsg(db_));
+  }
+  return read_embedder(stmt);
+}
+
+bool Db::is_verified_subdomain_host(std::string_view domain) const {
+  if (domain.empty()) return false;
+  const std::string lower_domain = ascii_lower(domain);
+  Statement stmt(db_,
+                 "SELECT 1 FROM embedders "
+                 "WHERE custom_domain_mode = 'subdomain' AND custom_domain_verified = 1 "
+                 "AND custom_domain_host = ? LIMIT 1");
+  stmt.bind_text(1, lower_domain);
+  const int rc = stmt.step();
+  if (rc == SQLITE_ROW) return true;
+  if (rc == SQLITE_DONE) return false;
+  throw std::runtime_error(std::string("is_verified_subdomain_host: ") + errmsg(db_));
 }
 
 void Db::remember_admin(std::string_view entry) {

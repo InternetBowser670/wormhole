@@ -77,6 +77,8 @@ struct Request {
   std::string public_origin;
   std::string dashboard_origin;
   std::string client_ip;
+  std::string request_host;
+  std::string primary_host;
 };
 
 struct Response {

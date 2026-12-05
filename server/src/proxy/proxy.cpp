@@ -1,7 +1,9 @@
 #include "proxy.hpp"
 
 #include "guard/guard.hpp"
+#include "proxy/custom_domain.hpp"
 #include "rewriter/rewriter.hpp"
+#include "rewriter/url.hpp"
 
 #include <cctype>
 #include <chrono>
@@ -123,14 +125,6 @@ std::string_view without_fragment_view(std::string_view url) {
   return url.substr(0, hash);
 }
 
-void restore_scheme_slash(std::string& url) {
-  if (ascii_istarts_with(url, "https:/") && url.size() > 7 && url[7] != '/') {
-    url.insert(7, 1, '/');
-  } else if (ascii_istarts_with(url, "http:/") && url.size() > 6 && url[6] != '/') {
-    url.insert(6, 1, '/');
-  }
-}
-
 bool http_scheme(std::string_view url) {
   return ascii_istarts_with(url, "http://") || ascii_istarts_with(url, "https://");
 }
@@ -212,19 +206,9 @@ std::string host_of(std::string_view url) {
   return parts.host;
 }
 
-std::string proxy_url(std::string_view public_origin, std::string_view token, std::string_view absolute) {
-  const std::string_view bare = without_fragment_view(absolute);
-  const auto hash = absolute.find('#');
-  const std::string_view fragment = hash == std::string_view::npos ? std::string_view{} : absolute.substr(hash);
-  std::string out;
-  out.reserve(public_origin.size() + 4 + token.size() + bare.size() + fragment.size());
-  out += public_origin;
-  out += "/p/";
-  out += token;
-  out.push_back('/');
-  out += bare;
-  out += fragment;
-  return out;
+std::string proxy_url(std::string_view public_base, std::string_view token, std::string_view absolute,
+                      bool encode_target = false) {
+  return rewriter::format_proxy_url(public_base, "/p", token, absolute, encode_target);
 }
 
 std::string resolve_location(std::string_view base, std::string_view location) {
@@ -720,8 +704,12 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     return page(400, "The proxy URL is missing a target.");
   }
   const std::string_view token = rest.substr(0, slash);
-  std::string target(rest.substr(slash + 1));
-  restore_scheme_slash(target);
+  const std::string_view raw_target = rest.substr(slash + 1);
+  auto decoded_target = rewriter::decode_proxy_target(raw_target);
+  if (!decoded_target) {
+    return page(400, "The encoded proxy target is invalid.");
+  }
+  std::string target = std::move(*decoded_target);
   if (!http_scheme(target)) {
     return page(403, "address refused");
   }
@@ -729,6 +717,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   std::string embedder;
   std::string user;
   std::string session_key;
+  store::CustomDomain custom_domain;
   bool free_demo = false;
   bool unrestricted = false;
   bool is_admin = false;
@@ -743,6 +732,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
       user = found->session.user_id;
       unrestricted = found->session.unrestricted;
       session_key = found->session.token_hash;
+      custom_domain = found->custom_domain;
     } else {
       const auto demo_found = db_.lookup_free_demo_session(token, now);
       if (!demo_found) return page(401, "session");
@@ -762,6 +752,22 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
       request.public_origin.empty() ? settings_.public_origin : request.public_origin;
   const std::string& effective_dashboard_origin =
       request.dashboard_origin.empty() ? settings_.dashboard_origin : request.dashboard_origin;
+
+  const bool use_custom_domain = !free_demo && custom_domain.active();
+  const std::string effective_base = use_custom_domain ? custom_domain.public_base() : effective_origin;
+  const bool encode_targets = use_custom_domain && custom_domain.encode_targets;
+  const std::string expected_host =
+      use_custom_domain
+          ? canonical_host(custom_domain.host, custom_domain.scheme)
+          : (request.primary_host.empty() ? origin_host(effective_origin) : canonical_host(request.primary_host));
+  if (!request.request_host.empty() && !expected_host.empty()) {
+    const std::string actual_host =
+        use_custom_domain ? canonical_host(request.request_host, custom_domain.scheme)
+                          : canonical_host(request.request_host);
+    if (actual_host != expected_host) {
+      return page(403, "Host does not match this browse session.");
+    }
+  }
 
   const std::string_view bare_target = without_fragment_view(target);
   const bool is_allowed = allowed(settings_, target);
@@ -794,7 +800,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
       }
       Response redirect;
       redirect.status = 302;
-      redirect.headers.emplace_back("Location", proxy_url(effective_origin, token, *unwrapped));
+      redirect.headers.emplace_back("Location", proxy_url(effective_base, token, *unwrapped, encode_targets));
       return redirect;
     }
   }
@@ -980,7 +986,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
         record_usage(static_cast<std::int64_t>(request.body.size()), upstream.bytes_read);
         return page(403, "address refused");
       }
-      response.headers.emplace_back("Location", proxy_url(effective_origin, token, absolute));
+      response.headers.emplace_back("Location", proxy_url(effective_base, token, absolute, encode_targets));
     }
   } else {
     const std::string_view content_type = header_value_view(upstream.headers, "content-type");
@@ -995,15 +1001,17 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     input.content_type = type;
     input.charset = charset;
     input.browse_token = token;
-    input.public_origin = effective_origin;
+    input.public_origin = effective_base;
     input.document_url = document_url;
+    input.proxy_prefix = "/p";
+    input.encode_target = encode_targets;
     rewriter::Result rewritten = rewriter::rewrite(input);
     response.body = rewritten.passthrough ? std::move(upstream.body) : std::move(rewritten.body);
     const bool html_doc = (type == "text/html" || type == "application/xhtml+xml");
     const bool utf16_charset = charset.find("utf-16") != std::string::npos;
     if (free_demo && method != "HEAD" && response.status >= 200 && response.status < 300 && html_doc &&
         !rewritten.passthrough && !utf16_charset) {
-      const std::string proxy_base = effective_origin + "/p/" + std::string(token) + "/";
+      const std::string proxy_base = effective_base + "/p/" + std::string(token) + "/";
       inject_free_demo_bridge(response.body, type == "application/xhtml+xml", proxy_base, document_url,
                               effective_dashboard_origin);
     }
