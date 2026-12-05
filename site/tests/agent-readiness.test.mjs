@@ -139,7 +139,7 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
   });
 
   test("1. Raw SSR HTML serves meaningful JS-free content and valid heading hierarchy on homepage and inner pages", async () => {
-    const routes = ["/", "/dashboard", "/demo", "/docs", "/cli", "/sdk", "/changelog"];
+    const routes = ["/", "/dashboard", "/demo", "/docs", "/docs/custom-domains", "/cli", "/sdk", "/changelog"];
 
     for (const route of routes) {
       const res = await fetch(`${baseUrl}${route}`, {
@@ -221,6 +221,8 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.ok(typeof spec.info.version === "string" && spec.info.version.length > 0);
     assert.ok(spec.paths["/v1/users"]?.post);
     assert.ok(spec.paths["/v1/sessions"]?.post);
+    assert.ok(spec.paths["/p/{token}/e/{encodedTarget}"]?.get);
+    assert.ok(spec.paths["/internal/tls-check"]?.get);
     assert.ok(spec.paths["/status"]?.get);
     assert.ok(spec.paths["/api/status"]?.get);
     assert.ok(spec.components?.schemas?.ErrorResponse);
@@ -243,6 +245,7 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.match(llmsTxt, /## When to Use Wormhole/);
     assert.match(llmsTxt, /\/cli/);
     assert.match(llmsTxt, /\/sdk/);
+    assert.match(llmsTxt, /\/docs\/custom-domains/);
     assert.match(llmsTxt, /\/agent-instructions\.md/);
     assert.match(llmsTxt, /https:\/\/github\.com\/InternetBowser670/);
 
@@ -250,11 +253,14 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.equal(llmsFullRes.status, 200);
     const llmsFullTxt = await llmsFullRes.text();
     assert.match(llmsFullTxt, /## When to Use Wormhole/);
+    assert.match(llmsFullTxt, /Custom-Domain Serving/);
+    assert.match(llmsFullTxt, /\/internal\/tls-check/);
 
     const sitemapRes = await fetch(`${baseUrl}/sitemap.xml`);
     assert.equal(sitemapRes.status, 200);
     const sitemapXml = await sitemapRes.text();
     assert.match(sitemapXml, /https:\/\/wormhole\.internetbowser\.com\/docs/);
+    assert.match(sitemapXml, /https:\/\/wormhole\.internetbowser\.com\/docs\/custom-domains/);
     assert.match(sitemapXml, /https:\/\/wormhole\.internetbowser\.com\/cli/);
     assert.match(sitemapXml, /https:\/\/wormhole\.internetbowser\.com\/sdk/);
     assert.match(sitemapXml, /https:\/\/wormhole\.internetbowser\.com\/agent-instructions\.md/);
@@ -348,7 +354,7 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.match(starRes.headers.get("content-type") ?? "", /^text\/html\b/i);
 
     // Inner pages also negotiate Markdown cleanly
-    for (const route of ["/docs", "/docs/api", "/cli", "/sdk", "/dashboard", "/demo", "/changelog"]) {
+    for (const route of ["/docs", "/docs/api", "/docs/custom-domains", "/cli", "/sdk", "/dashboard", "/demo", "/changelog"]) {
       const res = await fetch(`${baseUrl}${route}`, {
         headers: { Accept: "text/markdown" },
       });
@@ -435,6 +441,8 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.match(instBody, /## When to Use Wormhole/);
     assert.match(instBody, /## When Not to Use Wormhole v1/);
     assert.match(instBody, /POST https:\/\/wormhole-api\.internetbowser\.com\/v1\/users/);
+    assert.match(instBody, /\/docs\/custom-domains/);
+    assert.match(instBody, /\/internal\/tls-check/);
 
     const instPostRes = await fetch(`${baseUrl}/agent-instructions.md`, { method: "POST" });
     assert.equal(instPostRes.status, 405);

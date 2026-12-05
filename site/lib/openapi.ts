@@ -81,6 +81,14 @@ export function buildOpenApiSpec() {
                 },
               },
             },
+            "403": {
+              description: "Request sent to a custom proxy domain instead of Wormhole's primary API origin (CUSTOM_DOMAIN_FORBIDDEN).",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
             "405": {
               description: "Unsupported HTTP method (only POST is allowed).",
               content: {
@@ -135,6 +143,14 @@ export function buildOpenApiSpec() {
             },
             "401": {
               description: "Missing, invalid, or rotated embedder API secret.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            "403": {
+              description: "Request sent to a custom proxy domain instead of Wormhole's primary API origin (CUSTOM_DOMAIN_FORBIDDEN).",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },
@@ -197,9 +213,91 @@ export function buildOpenApiSpec() {
             },
             "400": { description: "Missing or malformed target URL." },
             "401": { description: "Missing, unknown, or expired browse token." },
-            "403": { description: "Byte budget exhausted, SSRF address guard refusal, or disallowed target." },
+            "403": {
+              description:
+                "Byte budget exhausted, SSRF address guard refusal, disallowed target, or request Host / trusted X-Forwarded-Host does not match the session embedder's expected host.",
+            },
             "502": { description: "Upstream connection failure or response exceeded max body cap." },
             "503": { description: "Per-session in-flight fetch concurrency cap reached." },
+          },
+        },
+      },
+      "/p/{token}/e/{encodedTarget}": {
+        get: {
+          tags: ["Proxy"],
+          operationId: "proxyGetEncoded",
+          summary: "Proxy an upstream resource using a base64url-encoded target segment",
+          description:
+            "Same proxy data plane as /p/{token}/{targetUrl}, accepting an unpadded RFC 4648 §5 base64url-encoded absolute http/https target URL so target hostnames do not appear in cleartext (also available under an embedder's verified neutral path-rewrite prefix). Extra GET form query parameters appended after the encoded segment are merged onto the decoded target URL before SSRF checks.",
+          parameters: [
+            {
+              name: "token",
+              in: "path",
+              required: true,
+              description: "Browse session token returned by POST /v1/sessions.",
+              schema: { type: "string" },
+            },
+            {
+              name: "encodedTarget",
+              in: "path",
+              required: true,
+              description: "Unpadded RFC 4648 §5 base64url encoding of the absolute http/https target URL (without fragment).",
+              schema: { type: "string" },
+            },
+          ],
+          responses: {
+            "200": {
+              description: "Proxied upstream response (HTML/CSS rewritten under the session's resolved public base).",
+            },
+            "302": {
+              description: "Upstream redirect with SSRF-checked, proxy-rewritten Location header.",
+            },
+            "400": { description: "Malformed base64url target segment." },
+            "401": { description: "Missing, unknown, or expired browse token." },
+            "403": {
+              description:
+                "Byte budget exhausted, SSRF address guard refusal, or request Host / trusted X-Forwarded-Host does not match the session embedder's expected host.",
+            },
+            "502": { description: "Upstream connection failure or response exceeded max body cap." },
+            "503": { description: "Per-session in-flight fetch concurrency cap reached." },
+          },
+        },
+      },
+      "/internal/tls-check": {
+        get: {
+          tags: ["Status"],
+          operationId: "checkOnDemandTlsDomain",
+          summary: "Internal Caddy on-demand TLS domain allowlist check",
+          description:
+            "Loopback-only (or authorized via --tls-check-token) endpoint for Caddy on_demand_tls. Returns HTTP 200 only when domain matches Wormhole's primary host or a verified subdomain-mode embedder custom domain in the ledger; returns HTTP 403 otherwise.",
+          parameters: [
+            {
+              name: "domain",
+              in: "query",
+              required: true,
+              description: "DNS hostname Caddy is asking to issue a TLS certificate for.",
+              schema: { type: "string" },
+            },
+          ],
+          responses: {
+            "200": {
+              description: "Domain is allowed for on-demand TLS certificate issuance.",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    required: ["allowed", "domain"],
+                    properties: {
+                      allowed: { type: "boolean", const: true },
+                      domain: { type: "string" },
+                    },
+                  },
+                },
+              },
+            },
+            "400": { description: "Missing or invalid domain query parameter." },
+            "403": { description: "Caller not authorized (non-loopback without --tls-check-token) or domain not a verified subdomain/primary host." },
+            "405": { description: "Unsupported HTTP method (only GET and HEAD are allowed)." },
           },
         },
       },
@@ -403,7 +501,8 @@ export function buildOpenApiSpec() {
             iframeUrl: {
               type: "string",
               format: "uri",
-              description: "URL to pass as sessionUrl into <WormholeFrame />.",
+              description:
+                "Opaque URL to pass verbatim as sessionUrl into <WormholeFrame />. Defaults to <public_origin>/frame/?token=<token>, and automatically uses the embedder's verified custom proxy base (<scheme>://<host>[<prefix>]/frame/?token=<token>[&enc=1]) when active.",
             },
           },
         },

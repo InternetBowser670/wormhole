@@ -523,3 +523,12 @@ Point `SESSION_ENDPOINT` to either `/api/wormhole-session` (same-origin on Cloud
 - **Keep `whk_...` in platform secrets only:** Never commit `WORMHOLE_API_SECRET` in `wrangler.toml`, `netlify.toml`, or `.env` files pushed to GitHub.
 - **Protect public endpoints from bots:** Because any visitor can trigger `POST /api/wormhole-session`, add Cloudflare Rate Limiting, Cloudflare Turnstile, or your own site login before minting sessions on high-traffic public sites so bots cannot drain your embedder balance.
 - **Reuse the `wh_end_user` cookie:** Keeping the `usr_...` ID in an `HttpOnly` cookie means returning visitors keep their Wormhole server-side cookies and stay bounded by their per-user `remainingBytes` cap instead of creating a brand-new user on every refresh.
+
+## Serving the proxy on your own custom domain
+
+You can also serve the iframe shell and proxied pages on your own domain without changing your serverless function or `index.html`:
+
+- **GitHub Pages / S3 / pure static hosts:** Register a **dedicated subdomain** (`browse.yourdomain.com`) in `/dashboard`, verify via DNS TXT, and point a `CNAME` record at Wormhole. Pure static hosts cannot run reverse-proxy path rewrites, so dedicated subdomains are the right fit and keep proxied pages isolated from your main site's origin.
+- **Vercel / Netlify / Cloudflare:** You can use either a **dedicated subdomain** or a **same-domain path rewrite** (`vercel.json` `rewrites` or Netlify `_redirects` with a neutral prefix like `/portal` and base64url-encoded targets). Review the same-origin exposure and host proxy limit trade-offs in [Custom-Domain Serving](/docs/custom-domains).
+
+In both modes, your serverless function keeps calling Wormhole's primary API origin (`POST /v1/users`, `POST /v1/sessions`), and `session.iframeUrl` automatically points to your verified custom domain.

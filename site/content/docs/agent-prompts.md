@@ -39,7 +39,7 @@ Follow the exact Wormhole v1 contract strictly:
 - `POST <origin>/v1/sessions`:
   - Headers: `Authorization: Bearer <secret>`, `Content-Type: application/json`
   - Body: `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, 60..86400)
-  - Response: HTTP 201 JSON `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<origin>/frame/?token=<token>"}`
+  - Response: HTTP 201 JSON `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<public-base>/frame/?token=<token>[&enc=1]"}` (treat `iframeUrl` as opaque: if the embedder verifies a custom domain in `/dashboard`, Wormhole automatically switches `iframeUrl` to their custom subdomain or path-rewrite base without code changes)
 - `POST /v1/topup` is NOT mounted in v1 (returns 404). Do not implement billing or top-up UI.
 - v1 rewrites HTML and CSS on the server (JavaScript is untouched; no WebSockets yet).
 
@@ -69,7 +69,7 @@ Wormhole v1 contract (follow strictly):
 - `POST <origin>/v1/sessions`:
   - Headers: `Authorization: Bearer <secret>`, `Content-Type: application/json`
   - Body: `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, 60..86400)
-  - Response: HTTP 201 JSON `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<origin>/frame/?token=<token>"}`
+  - Response: HTTP 201 JSON `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<public-base>/frame/?token=<token>[&enc=1]"}` (treat `iframeUrl` as opaque: if the embedder verifies a custom domain in `/dashboard`, Wormhole automatically switches `iframeUrl` to their custom subdomain or path-rewrite base without code changes)
 - `POST /v1/topup` is NOT mounted in v1 (returns 404). Do not implement billing or top-up UI.
 - v1 rewrites HTML and CSS on the server (leaving JavaScript untouched; no WebSockets).
 
@@ -135,6 +135,7 @@ Check every item and report concrete file:line findings (fix any issues you find
 4. Cross-user isolation: verify one visitor cannot pass another visitor's `userId` to our session-minting endpoint.
 5. Session expiry & error UX: verify the UI handles expired 1-hour tokens, HTTP 403 byte-limit responses, HTTP 503 per-session concurrency responses, and network errors cleanly.
 6. v1 scope honesty: verify no code calls unmounted `POST /v1/topup` or promises client-side JS rewriting / WebSockets / end-to-end encryption in v1.
+7. Custom-domain hygiene (if configured): verify `session.iframeUrl` is passed verbatim to `<WormholeFrame />` (never rewriting its origin in client code), verify app auth cookies are host-only (not scoped to `.embedder.com`) when using a dedicated subdomain, verify same-domain path rewrites use a neutral prefix (not `/proxy`) with encoded targets enabled and iframe sandboxing warnings reviewed, and verify `/v1/*` API calls still target Wormhole's primary API origin (not the custom domain).
 :::
 
 ## 5. Self-host Wormhole on a Linux VPS (systemd + Caddy)
@@ -152,7 +153,8 @@ Verified Wormhole v1 deployment rules:
 - Google OAuth dashboard flags: `--google-client-id` and `--google-client-secret` (loaded from a root-only systemd `EnvironmentFile`, never committed to git).
 - Admin is NOT a CLI flag — after starting once so the SQLite file is initialized, seed an admin with:
   `sqlite3 /var/lib/wormhole/wormhole.sqlite "INSERT INTO admins (entry) VALUES ('you@example.com');"`
-- Backup copies both `/var/lib/wormhole/wormhole.sqlite` and `/var/lib/wormhole/wormhole.sqlite.jar` while `wormhole.service` is stopped.
+- Backup copies `/var/lib/wormhole/wormhole.sqlite` (SQLite WAL — cookies live inside the `cookies` table in the same database, no separate `.jar` file) while `wormhole.service` is stopped.
+- Optional custom-subdomain support: pass `--trust-proxy 127.0.0.1` and configure Caddy `on_demand_tls` with `ask http://127.0.0.1:8080/internal/tls-check`.
 
 Generate:
 1. The exact build & install commands.
@@ -181,4 +183,29 @@ Tasks:
    - Returns ONLY `{ iframeUrl, expiresAt, expiresIn }` with `Cache-Control: no-store`.
 3. Add or update the static HTML page (`index.html` or `browse.html`) to fetch the endpoint with `credentials: "include"`, mount `<iframe src={iframeUrl} title="Browse">` inside a full-height container, and include a "New session" button + error handling.
 4. Print the exact deploy & secret-upload commands (`wrangler secret put WORMHOLE_API_SECRET`, etc.) and verify zero secret values exist in any committed file.
+:::
+
+## 7. Configure a custom domain (path rewrite or dedicated subdomain)
+
+:::prompt title="Add zero-code Wormhole custom-domain serving to this repo" agents="Claude Code · Codex · Cursor · Windsurf · Antigravity"
+Configure zero-code custom-domain serving for Wormhole v1 ({{VERSION}}) in this repository.
+
+Read the custom-domain specification first if you have web access: https://wormhole.internetbowser.com/docs/custom-domains (or https://wormhole.internetbowser.com/llms-full.txt).
+
+Exact Wormhole custom-domain contract:
+- Do NOT change `<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />` or rewrite `session.iframeUrl` in client code. Once verified in `/dashboard`, `POST https://wormhole-api.internetbowser.com/v1/sessions` automatically returns `iframeUrl` under the embedder's verified base (`https://embedder.com/<prefix>/frame/?token=<tok>&enc=1` or `https://<sub.embedder.com>/frame/?token=<tok>`).
+- Backend calls to `POST /v1/users` and `POST /v1/sessions` MUST continue targeting Wormhole's primary API origin (`WORMHOLE_API_ORIGIN`), NEVER the custom domain (custom domains strictly serve only `/frame/*`, `/url.js`, `/backend.js`, and `/p/*`, returning HTTP 403 on `/dashboard*`, `/admin*`, `/auth/*`, and `/v1/*`).
+- Two zero-code modes exist:
+  1. Same-domain path rewrite (`https://embedder.com/<neutral-prefix>`): requires declarative reverse-proxy rewrites (Vercel `vercel.json`, Netlify `_redirects`/`netlify.toml`, Cloudflare Rules, Nginx, or Caddy), a neutral prefix (avoid `/proxy`; reserved segments like `/p`, `/frame`, `/dashboard`, `/admin`, `/auth`, `/v1`, `/internal`, `/.well-known` are rejected), and encoded targets (`/p/<token>/e/<base64url>`). Warn the user clearly about same-origin exposure (non-`HttpOnly` cookies, `localStorage`, same-origin APIs unless sandboxed; Wormhole still strips incoming `Cookie`/`Authorization` before upstream fetches) and host proxy limits (timeouts, payload caps, egress billing, no WebSockets/v2 tunnel; incompatible with pure static hosts like GitHub Pages).
+  2. Dedicated subdomain (`https://<sub.embedder.com>`): works with every host including GitHub Pages via DNS `CNAME`, preserves origin isolation, and supports WebSockets/v2 tunnels. Audit this repo's cookies to make sure main-site auth cookies are host-only (no `Domain=.embedder.com`).
+- Ownership verification uses either DNS TXT `_wormhole-verify.<host>` = `wormhole-verify=<whv_...>` or static HTTP file `/.well-known/wormhole-verify.txt` containing `wormhole-verify=<whv_...>`.
+
+Tasks:
+1. Inspect this repository's hosting platform (Vercel, Netlify, Cloudflare, Nginx/Caddy, or GitHub Pages) and recommend the appropriate mode (or apply the mode I specify).
+2. If using **same-domain path rewrite**:
+   - Add the declarative rewrite rule for a neutral prefix (default `/portal` unless I name another) forwarding to `https://wormhole-api.internetbowser.com/:path*` (keeping existing app routes untouched and forwarding `X-Forwarded-Host`).
+   - Add a placeholder/instructions for `public/.well-known/wormhole-verify.txt` (or the DNS TXT record) and review `<iframe sandbox=...>` isolation if needed.
+3. If using **dedicated subdomain**:
+   - Print the exact DNS `TXT` verification record and `CNAME` record (plus Caddy `on_demand_tls` `/internal/tls-check` snippet if self-hosting), and audit any `Set-Cookie` / session cookie config in this repo to ensure cookies are host-only.
+4. Verify `session.iframeUrl` is passed unmodified to the iframe, verify `/v1/*` still uses `WORMHOLE_API_ORIGIN`, and run the repo's lint/build/tests.
 :::

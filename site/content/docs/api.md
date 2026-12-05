@@ -110,24 +110,31 @@ Content-Type: application/json
 
 | Status | Meaning |
 | --- | --- |
-| `201` | Browse session minted. Pass `iframeUrl` to `<WormholeFrame />`. |
+| `201` | Browse session minted. Pass `iframeUrl` verbatim to `<WormholeFrame />` (automatically uses your verified custom proxy base with optional `&enc=1` when active). |
 | `400` | Malformed JSON, missing `userId`, or `ttlSeconds` outside `60..86400`. |
 | `401` | Missing or invalid embedder secret. |
+| `403` | Sent to a custom proxy domain instead of Wormhole's primary API origin (`CUSTOM_DOMAIN_FORBIDDEN`). |
 | `404` | `userId` does not exist or belongs to a different embedder. |
 | `405` | Non-`POST` HTTP method. |
 
-## `GET | POST /p/<token>/<target-url>`
+## `GET | POST /p/<token>/<target-url>` (and `/p/<token>/e/<base64url>`)
 
-The proxy data plane loaded inside the iframe. Reverse-proxy-collapsed scheme slashes (`https:/` → `https://`, `http:/` → `http://`) are restored before scheme and SSRF checks.
+The proxy data plane loaded inside the iframe (also reachable under an embedder's verified neutral path-rewrite prefix `<prefix>/p/<token>/...`). Reverse-proxy-collapsed scheme slashes (`https:/` → `https://`, `http:/` → `http://`) are restored before scheme and SSRF checks.
+
+In encoded mode (`/p/<token>/e/<base64url>[#fragment]`), the target URL without fragment is encoded with unpadded RFC 4648 §5 base64url so target hostnames do not appear in cleartext; extra `?query` parameters appended by HTML `<form method="GET">` are merged onto the decoded target URL. Incoming `Cookie` and `Authorization` headers are always stripped before upstream fetches.
 
 | Status | Meaning |
 | --- | --- |
-| `2xx` / `3xx` / `4xx` / `5xx` | Upstream response passed through (HTML/CSS rewritten; `Location` rewritten and re-checked; `Set-Cookie` stored in server-side jar and stripped). |
-| `400` | Missing or unusable target URL. |
+| `2xx` / `3xx` / `4xx` / `5xx` | Upstream response passed through (HTML/CSS rewritten under the session's resolved public base; `Location` rewritten and re-checked; `Set-Cookie` stored in server-side jar and stripped). |
+| `400` | Missing, unusable, or malformed base64url target URL. |
 | `401` | Missing, unknown, or expired browse token. |
-| `403` | Budget exhausted (`byte limit`), SSRF address guard refusal (`address refused`), or disallowed target on a `--demo` fixture token (`not allowed`). |
+| `403` | Budget exhausted (`byte limit`), SSRF address guard refusal (`address refused`), disallowed target on a `--demo` fixture token (`not allowed`), or request `Host` / trusted `X-Forwarded-Host` does not match the session embedder's expected host. |
 | `502` | Upstream connection error or response exceeded `--max-body` cap. |
 | `503` | Per-session in-flight concurrency cap reached (`busy`). |
+
+## `GET | HEAD /internal/tls-check?domain=<host>`
+
+Internal Caddy `on_demand_tls` (`ask`) check. Allowed only from direct loopback peers (no forwarded headers) or callers presenting `--tls-check-token` (`Authorization: Bearer <token>` or `?token=<token>`). Returns `200` `{"allowed":true,"domain":"..."}` only when `domain` matches Wormhole's primary host or a verified `subdomain`-mode embedder host in the ledger, and `403` otherwise.
 
 ## `GET | HEAD /status`
 
@@ -146,8 +153,10 @@ These routes authenticate via the `HttpOnly` `wh_dashboard` Google OAuth session
 
 | Method & Path | Who | Purpose |
 | --- | --- | --- |
-| `GET /dashboard/session` | Signed-in / signed-out | Returns session identity, `hasSecret`, `secretPrefix`, `ownUsers`, and (for saved admins only) `admins`, `embedders`, and global `users`. |
+| `GET /dashboard/session` | Signed-in / signed-out | Returns session identity, `hasSecret`, `secretPrefix`, `customDomain`, `ownUsers`, and (for saved admins only) `admins`, `embedders`, and global `users`. |
 | `POST /dashboard/secret` | Signed-in embedder | Generates or rotates the embedder API secret (`whk_...`) and returns it once. |
+| `POST /dashboard/domain` | Signed-in embedder | Saves (`action=save`, with `mode`, `host`, optional `prefix`, `encodeTargets`) or clears (`action=clear`) the embedder's custom proxy base (`409` if already verified by another embedder). |
+| `POST /dashboard/domain/verify` | Signed-in embedder | Verifies ownership of the saved custom domain via DNS TXT (`_wormhole-verify.<host>`) and/or HTTP challenge (`/.well-known/wormhole-verify.txt`), returning `422` if not yet matched. |
 | `POST /dashboard/logout` | Signed-in embedder | Deletes the dashboard session cookie and revokes active free-demo sessions. |
 | `POST /dashboard/balance` | Saved admin | Sets remaining byte balance on a stored embedder (`404` if missing). |
 | `POST /dashboard/users` | Saved admin | Sets remaining bytes on a stored end user (`404` if missing). |

@@ -83,11 +83,36 @@ Listen on `127.0.0.1:8080` only and let Caddy terminate Let's Encrypt TLS on por
 
 ```caddy title="/etc/caddy/Caddyfile"
 proxy.example.com {
-    reverse_proxy 127.0.0.1:8080
+    reverse_proxy 127.0.0.1:8080 {
+        header_up X-Forwarded-Host {host}
+        header_up X-Forwarded-Proto {scheme}
+    }
 }
 ```
 
-Add `https://proxy.example.com/auth/google/callback` as an Authorized Redirect URI in your Google Cloud OAuth client.
+Add `https://proxy.example.com/auth/google/callback` as an Authorized Redirect URI in your Google Cloud OAuth client, and pass `--trust-proxy 127.0.0.1` to `wormhole` so Caddy's forwarded headers are honored.
+
+### Optional: Caddy on-demand TLS for verified custom subdomains
+
+To allow embedders to verify dedicated subdomains (see [Custom-Domain Serving](/docs/custom-domains)) on a self-hosted box, enable Caddy `on_demand_tls` gated by Wormhole's loopback-only `GET /internal/tls-check?domain=<host>` check:
+
+```caddy title="/etc/caddy/Caddyfile (with verified custom subdomains)"
+{
+    on_demand_tls {
+        ask http://127.0.0.1:8080/internal/tls-check
+    }
+}
+
+https:// {
+    tls {
+        on_demand
+    }
+    reverse_proxy 127.0.0.1:8080 {
+        header_up X-Forwarded-Host {host}
+        header_up X-Forwarded-Proto {scheme}
+    }
+}
+```
 
 ## 4. Seed your first admin account
 
@@ -111,22 +136,24 @@ Now sign in at `/dashboard/` with that Google account. You can then:
 | --- | --- |
 | `--listen HOST:PORT` | `127.0.0.1:8080` (keep bound to loopback behind Caddy/Nginx). |
 | `--public-origin ORIGIN` | Required; public visitor origin with **no trailing slash**. |
-| `--db FILE` | Path to the SQLite ledger (`wormhole.sqlite`). |
+| `--db FILE\|postgres://URL` | Path to the SQLite WAL ledger (`wormhole.sqlite`) or hosted PostgreSQL URL (`WORMHOLE_DB_URL`) for multi-host deploys. |
 | `--web DIR` | Path to static `web/` directory (frame shell, demos, single-host dashboard). |
 | `--demo` | Seeds fixture allowlist (`https://fixture.local/*`) and `demo` token (1 MiB balance, 256 KiB response cap, 1 in-flight fetch) while `/v1/sessions` tokens browse public URLs under the SSRF guard with normal limits. |
 | `--max-body BYTES` | Max single upstream response size (default `2097152` = 2 MiB; anonymous `--demo` fixture token uses `262144` unless `--max-body` is set). |
 | `--inflight N` | Per-session concurrent upstream fetch cap (default `16`; anonymous `--demo` fixture token uses `1` unless `--inflight` is set). |
+| `--drain-seconds N` | Graceful drain wait on `SIGTERM`/`SIGINT` while `/status` returns `503` (default `10`). |
+| `--trust-proxy CIDR\|IP` | Repeatable/comma-separated trusted reverse-proxy IPv4/IPv6 addresses or CIDRs whose `X-Forwarded-*` headers are honored (untrusted peers are stripped). |
+| `--tls-check-token TOKEN` | Optional bearer/query token authorizing non-loopback callers to `GET /internal/tls-check` (loopback peers without forwarded headers are allowed by default). |
 | `--dashboard-origin ORIGIN` | Main-site origin for `/dashboard` CORS/redirects; pass `self` to serve `/dashboard/` directly from C++. |
 | `--google-client-id` / `--google-client-secret` | Google OAuth credentials for dashboard sign-in. |
 | `--free-demo-bytes`, `--free-demo-requests`, `--free-demo-rpm`, `--free-demo-max-body`, `--free-demo-ttl`, `--free-demo-inflight` | Optional overrides for the account-gated Free-Tier Browser Demo. |
 
 ## Backups
 
-Stop the service briefly and copy both the SQLite ledger and the adjacent cookie jar file:
+Per-user cookies are stored in the shared `cookies` table inside the same SQLite WAL database (no separate `.jar` file). Stop the service briefly and copy the SQLite file:
 
-```bash title="Backup ledger and cookie jar"
+```bash title="Backup SQLite ledger"
 sudo systemctl stop wormhole
 sudo cp -a /var/lib/wormhole/wormhole.sqlite /var/backups/wormhole.sqlite
-sudo cp -a /var/lib/wormhole/wormhole.sqlite.jar /var/backups/wormhole.sqlite.jar
 sudo systemctl start wormhole
 ```

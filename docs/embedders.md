@@ -3,9 +3,9 @@
 > [!IMPORTANT]
 > **v1 scope notice:** Wormhole v1 is free (`POST /v1/topup` is **not** mounted in v1) and ships the HTML/CSS proxy, `/v1/*` API, cookie jar, SSRF guard, and SQLite byte meter.
 >
-> **Included in v1:** Google OAuth embedder sign-in, hashed embedder API secrets (`whk_...`), `POST /v1/users`, `POST /v1/sessions`, proxying arbitrary public `http` and `https` targets (OpenSSL TLS with SNI/hostname verification and `Transfer-Encoding: chunked` decoding), HTML/CSS/URL/redirect rewriting, per-user server-side cookies, SSRF protection with pinned IP dialing, SQLite byte metering, per-session concurrency caps, the live iframe browse shell (`web/frame/`), and the TypeScript `<WormholeFrame>` component.
+> **Included in v1 (`1.4.0`):** Google OAuth embedder sign-in, hashed embedder API secrets (`whk_...`), `POST /v1/users`, `POST /v1/sessions`, proxying arbitrary public `http` and `https` targets (OpenSSL TLS with SNI/hostname verification and `Transfer-Encoding: chunked` decoding), HTML/CSS/URL/redirect rewriting, shared per-user server-side cookies (SQLite WAL or PostgreSQL), SSRF protection with pinned IP dialing, atomic byte metering, per-session concurrency caps, load-balancing graceful drain & `--trust-proxy`, **zero-code custom-domain serving** (path-rewrite prefixes with base64url-encoded target segments and verified CNAME subdomains with `/internal/tls-check`), the live iframe browse shell (`web/frame/`), and the TypeScript `<WormholeFrame>` component.
 >
-> **Coming in v1.x & v2:** Multi-instance load-balanced shared storage (v1.x), custom-domain serving, egress IP rotation, JavaScript rewriting (SPAs/dynamic URLs), WebSockets, in-proxy OAuth/Google sign-in, the v2 encrypted byte tunnel, and operator billing (`POST /v1/topup`).
+> **Coming next (v1.x & v2):** Egress IP rotation, JavaScript rewriting (SPAs/dynamic URLs), WebSockets, in-proxy OAuth/Google sign-in, the v2 encrypted byte tunnel, and operator billing (`POST /v1/topup`).
 
 ---
 
@@ -238,6 +238,26 @@ v1 does **not** bill. `POST /v1/topup` is intentionally unmounted and returns `4
 
 ---
 
+## Custom-domain serving (zero-code)
+
+Embedders can serve the iframe shell and proxied resources on their own domain without running custom proxy code or changing `<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />`. Configure and verify your custom domain in `/dashboard` (`POST /dashboard/domain` and `POST /dashboard/domain/verify`):
+
+1. **Same-domain path rewrite (`https://embedder.com/<neutral-prefix>`):**
+   - Forward a neutral path prefix (such as `/portal`, avoiding `/proxy` and reserved Wormhole routes) from Vercel (`vercel.json` `rewrites`), Netlify (`_redirects`), Cloudflare Rules, Nginx, or Caddy to Wormhole. Both prefix-stripped and prefix-preserving reverse proxies are supported.
+   - Verify ownership via DNS TXT (`_wormhole-verify.<host>` = `wormhole-verify=<whv_...>`) or static HTTP file (`https://embedder.com/.well-known/wormhole-verify.txt`).
+   - Enable encoded target-URL path segments (`/p/<token>/e/<base64url>[#fragment]`, on by default for path rewrites) so target hostnames do not appear in cleartext.
+   - **Trade-offs:** proxied pages share `embedder.com`'s origin (exposing non-`HttpOnly` cookies, `localStorage`, and same-origin APIs unless sandboxed; incoming `Cookie` and `Authorization` headers are still stripped before every upstream fetch) and traffic is subject to your host's rewrite timeouts, payload limits, egress billing, and lack of WebSockets/v2 tunnel. Pure static hosts without rewrites (such as GitHub Pages) cannot use path rewrites.
+2. **Dedicated subdomain (`https://<sub.embedder.com>`):**
+   - Point a neutral subdomain at Wormhole via `CNAME` and verify ownership via DNS TXT (`_wormhole-verify.<sub.embedder.com>`) or HTTP challenge.
+   - Preserves origin isolation (keep your main site's cookies host-only, without `Domain=.embedder.com`), works with pure static hosts including GitHub Pages, and supports WebSockets and the v2 tunnel. Self-hosted single-box deploys can terminate TLS with Caddy `on_demand_tls` querying `GET /internal/tls-check?domain=<host>`.
+
+**Isolation guarantees:**
+- Once verified, `POST /v1/sessions` automatically emits `iframeUrl` under your custom proxy base (with `&enc=1` when target encoding is on). Keep calling `/v1/*` on Wormhole's primary API origin.
+- Every `/p/<token>/*` and `/frame/?token=<token>` request enforces `Host` / trusted `X-Forwarded-Host` against the session embedder's expected host (`403` on mismatch).
+- Custom domains serve only `/frame/*`, `/url.js`, `/backend.js`, and `/p/*`; `/dashboard*`, `/admin*`, `/auth/*`, `/v1/*`, and `/internal/*` stay strictly on Wormhole's primary origin (`403` on custom domains).
+
+---
+
 ## Current v1 limitations
 
 Be aware of these v1 boundaries before deploying to visitors:
@@ -245,17 +265,19 @@ Be aware of these v1 boundaries before deploying to visitors:
 - **JavaScript is not rewritten:** `<script>` contents and inline event handlers are left unchanged. Sites that construct URLs dynamically in JavaScript (`fetch`, `XMLHttpRequest`, `window.location`, client-side SPA routers) will attempt direct requests and leave the proxy.
 - **No WebSockets or long-lived streams:** v1 proxies individual HTTP/1.1 request/response exchanges only.
 - **No in-proxy OAuth / Google sign-in and iframe framing restrictions:** In-proxy sign-in popups and OAuth flows are not yet supported. Target sites that send `X-Frame-Options` or restrictive CSP `frame-ancestors` may refuse to render inside an iframe.
-- **Single-origin proxy host and single-IP egress:** Custom embedder domains and outbound egress IP rotation are not yet enabled; all proxied traffic uses Wormhole's primary `--public-origin` and the host's default outbound IP.
-- **Single process + single SQLite file:** Multi-instance horizontal scaling with a shared hosted ledger is not yet shipped.
+- **Single-IP egress:** Outbound upstream fetches currently use the host's default outbound IP until egress IP rotation ships.
 
 ---
 
 ## What is coming next (roadmap)
 
-### Upcoming pre-v2 / 1.x milestones
+### Completed v1.x milestones
 
-1. **v1 load balancing and shared state:** `/status` graceful drain (`503` on `SIGTERM`/`SIGINT`, shipped in 1.1.0), hosted PostgreSQL ledger shipped in 1.2.0 (`--db postgres://...`); remaining: trusted forwarded headers (`--trust-proxy`) and a shared cookie jar.
-2. **Custom-domain serving:** Zero-code proxy serving on your own domain via either a declarative same-domain path rewrite (`embedder.com/<prefix>/...` with neutral prefixes and encoded target segments) or a verified CNAME subdomain behind a shared-IP edge / Caddy on-demand TLS.
+1. **v1 load balancing and shared state (shipped in 1.1.0–1.3.0):** `/status` graceful drain (`503` on `SIGTERM`/`SIGINT`), hosted PostgreSQL ledger (`--db postgres://...` / `WORMHOLE_DB_URL`), SQLite WAL with busy timeout, shared `cookies` table across instances, and `--trust-proxy` forwarded-header handling.
+2. **Custom-domain serving (shipped in 1.4.0):** zero-code path-rewrite bases with neutral prefixes and base64url-encoded target segments, verified CNAME subdomains, strict host enforcement, primary-origin dashboard isolation, and Caddy `/internal/tls-check`.
+
+### Upcoming pre-v2 milestone
+
 3. **Egress IP rotation:** Configurable IPv4/IPv6 outbound source-address pools with per-session or per-request rotation in the C++ dialer.
 
 ### v2 (paid product)
