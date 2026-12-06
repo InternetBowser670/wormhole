@@ -2,6 +2,7 @@
 
 #include "ascii.hpp"
 
+#include <array>
 #include <cstdint>
 #include <string>
 
@@ -70,18 +71,21 @@ void consume_css_escape(std::string_view css, std::size_t& i, std::string& decod
 std::string css_escape_url(std::string_view url, char quote) {
   std::string out;
   out.reserve(url.size());
-  for (unsigned char c : url) {
+  std::size_t span = 0;
+  for (std::size_t i = 0; i < url.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(url[i]);
     if (c == '\\' || c == static_cast<unsigned char>(quote) || c == '\n' || c == '\r' || c == '\f') {
+      if (i > span) out.append(url.data() + span, i - span);
       out.push_back('\\');
       if (c == '\n') out.push_back('a');
       else if (c == '\r') out.push_back('d');
       else if (c == '\f') out.push_back('c');
       else out.push_back(static_cast<char>(c));
       if (c == '\n' || c == '\r' || c == '\f') out.push_back(' ');
-    } else {
-      out.push_back(static_cast<char>(c));
+      span = i + 1;
     }
   }
+  if (span < url.size()) out.append(url.data() + span, url.size() - span);
   return out;
 }
 
@@ -111,10 +115,9 @@ bool at_import(std::string_view css, std::size_t i) {
   return true;
 }
 
-// Copies a quoted CSS string, including its quotes, with no URL rewrite.
-void copy_quoted(std::string_view css, std::size_t& i, std::string& out) {
+// Advances i past a quoted CSS string, including its quotes, with no URL rewrite.
+void skip_quoted(std::string_view css, std::size_t& i) {
   const char quote = css[i];
-  const std::size_t start = i;
   ++i;
   while (i < css.size()) {
     if (css[i] == '\\') {
@@ -128,21 +131,36 @@ void copy_quoted(std::string_view css, std::size_t& i, std::string& out) {
     }
     ++i;
   }
-  out.append(css.substr(start, i - start));
 }
 
-bool read_quoted_url(std::string_view css, std::size_t& i, char quote, std::string& url) {
+bool read_quoted_url(std::string_view css, std::size_t& i, char quote, std::string& url,
+                     std::string_view& direct_view) {
+  const std::size_t start = i;
   while (i < css.size()) {
-    if (css[i] == quote) {
+    const char c = css[i];
+    if (c == quote) {
+      direct_view = css.substr(start, i - start);
       ++i;
       return true;
     }
-    if (css[i] == '\\') {
-      ++i;
-      consume_css_escape(css, i, url);
-      continue;
+    if (c == '\\') {
+      url.assign(css.data() + start, i - start);
+      while (i < css.size()) {
+        if (css[i] == quote) {
+          ++i;
+          direct_view = url;
+          return true;
+        }
+        if (css[i] == '\\') {
+          ++i;
+          consume_css_escape(css, i, url);
+          continue;
+        }
+        url.push_back(css[i]);
+        ++i;
+      }
+      return false;
     }
-    url.push_back(css[i]);
     ++i;
   }
   return false;
@@ -171,114 +189,130 @@ void emit_rewritten_url(std::string& out, const AbsoluteUrl& abs, std::string_vi
   out.push_back(')');
 }
 
-// On success, appends the url() token (rewritten or original) and advances i past ')'.
-bool consume_url(std::string_view css, std::size_t& i, std::string& out, const DocumentBase& base,
-                 std::string_view origin, std::string_view token, std::string_view proxy_prefix,
-                 bool encode_target) {
-  if (!at_url_fn(css, i)) return false;
-  const std::size_t start = i;
-  const std::string fn(css.substr(i, 3));
-  std::size_t p = i + 4;  // after '('
-  const std::size_t ws1 = p;
-  while (p < css.size() && is_html_ws(static_cast<unsigned char>(css[p]))) ++p;
-  const std::string_view before = css.substr(ws1, p - ws1);
-  if (p >= css.size()) return false;
-
-  char quote = 0;
-  std::string url;
-  if (css[p] == '"' || css[p] == '\'') {
-    quote = css[p];
-    ++p;
-    if (!read_quoted_url(css, p, quote, url)) return false;
-  } else {
-    while (p < css.size() && css[p] != ')' && !is_html_ws(static_cast<unsigned char>(css[p]))) {
-      if (css[p] == '\\') {
-        ++p;
-        consume_css_escape(css, p, url);
-        continue;
-      }
-      url.push_back(css[p]);
-      ++p;
-    }
-  }
-  const std::size_t ws2 = p;
-  while (p < css.size() && is_html_ws(static_cast<unsigned char>(css[p]))) ++p;
-  if (p >= css.size() || css[p] != ')') return false;
-  ++p;
-  const std::string_view after = css.substr(ws2, (p - 1) - ws2);
-
-  if (auto abs = resolve_reference(url, base)) {
-    emit_rewritten_url(out, *abs, origin, token, proxy_prefix, encode_target, quote, before, after, fn);
-  } else {
-    out.append(css.substr(start, p - start));
-  }
-  i = p;
-  return true;
+// Table of bytes that can start a CSS comment, quoted string, url(), or @import.
+constexpr auto make_css_interesting_table() {
+  std::array<unsigned char, 256> t{};
+  t[static_cast<unsigned char>('/')] = 1;
+  t[static_cast<unsigned char>('"')] = 1;
+  t[static_cast<unsigned char>('\'')] = 1;
+  t[static_cast<unsigned char>('u')] = 1;
+  t[static_cast<unsigned char>('U')] = 1;
+  t[static_cast<unsigned char>('@')] = 1;
+  return t;
 }
-
-bool consume_import_string(std::string_view css, std::size_t& i, std::string& out,
-                           const DocumentBase& base, std::string_view origin,
-                           std::string_view token, std::string_view proxy_prefix,
-                           bool encode_target) {
-  const char quote = css[i];
-  const std::size_t start = i;
-  ++i;
-  std::string url;
-  if (!read_quoted_url(css, i, quote, url)) {
-    out.append(css.substr(start, i - start));
-    return true;
-  }
-  if (auto abs = resolve_reference(url, base)) {
-    out.push_back(quote);
-    out += css_escape_url(proxy_url(origin, token, *abs, proxy_prefix, encode_target), quote);
-    out.push_back(quote);
-  } else {
-    out.append(css.substr(start, i - start));
-  }
-  return true;
-}
+constexpr auto kCssInteresting = make_css_interesting_table();
 
 }  // namespace
 
 std::string rewrite_css(std::string_view css, const DocumentBase& base, std::string_view origin,
                         std::string_view token, std::string_view proxy_prefix, bool encode_target) {
   std::string out;
-  out.reserve(css.size() + 32);
+  std::string url_scratch;
+  std::size_t copy_from = 0;
   bool want_import_string = false;
   std::size_t i = 0;
-  while (i < css.size()) {
+  const std::size_t n = css.size();
+
+  auto flush_to = [&](std::size_t to) {
+    if (out.empty()) out.reserve(n + 64);
+    if (to > copy_from) out.append(css.data() + copy_from, to - copy_from);
+  };
+
+  while (i < n) {
     if (want_import_string && is_html_ws(static_cast<unsigned char>(css[i]))) {
-      out.push_back(css[i]);
       ++i;
       continue;
     }
-    if (css[i] == '/' && i + 1 < css.size() && css[i + 1] == '*') {
+    if (css[i] == '/' && i + 1 < n && css[i + 1] == '*') {
       const auto end = css.find("*/", i + 2);
-      const std::size_t stop = end == std::string_view::npos ? css.size() : end + 2;
-      out.append(css.substr(i, stop - i));
-      i = stop;
+      i = end == std::string_view::npos ? n : end + 2;
       continue;
     }
     if (want_import_string && (css[i] == '"' || css[i] == '\'')) {
       want_import_string = false;
-      consume_import_string(css, i, out, base, origin, token, proxy_prefix, encode_target);
+      const char quote = css[i];
+      const std::size_t start = i;
+      ++i;
+      std::string_view url_view;
+      if (read_quoted_url(css, i, quote, url_scratch, url_view)) {
+        if (auto abs = resolve_reference(url_view, base)) {
+          flush_to(start);
+          out.push_back(quote);
+          out += css_escape_url(proxy_url(origin, token, *abs, proxy_prefix, encode_target), quote);
+          out.push_back(quote);
+          copy_from = i;
+        }
+      }
       continue;
     }
     want_import_string = false;
-    if (consume_url(css, i, out, base, origin, token, proxy_prefix, encode_target)) continue;
+    if (at_url_fn(css, i)) {
+      const std::size_t start = i;
+      const std::string_view fn = css.substr(i, 3);
+      std::size_t p = i + 4;  // after '('
+      const std::size_t ws1 = p;
+      while (p < n && is_html_ws(static_cast<unsigned char>(css[p]))) ++p;
+      const std::string_view before = css.substr(ws1, p - ws1);
+      bool parsed = p < n;
+      char quote = 0;
+      std::string_view url_view;
+      if (parsed) {
+        if (css[p] == '"' || css[p] == '\'') {
+          quote = css[p];
+          ++p;
+          parsed = read_quoted_url(css, p, quote, url_scratch, url_view);
+        } else {
+          const std::size_t ustart = p;
+          bool has_esc = false;
+          while (p < n && css[p] != ')' && !is_html_ws(static_cast<unsigned char>(css[p]))) {
+            if (css[p] == '\\') {
+              has_esc = true;
+              url_scratch.assign(css.data() + ustart, p - ustart);
+              while (p < n && css[p] != ')' && !is_html_ws(static_cast<unsigned char>(css[p]))) {
+                if (css[p] == '\\') {
+                  ++p;
+                  consume_css_escape(css, p, url_scratch);
+                  continue;
+                }
+                url_scratch.push_back(css[p]);
+                ++p;
+              }
+              break;
+            }
+            ++p;
+          }
+          url_view = has_esc ? std::string_view(url_scratch) : css.substr(ustart, p - ustart);
+        }
+      }
+      const std::size_t ws2 = p;
+      while (p < n && is_html_ws(static_cast<unsigned char>(css[p]))) ++p;
+      if (parsed && p < n && css[p] == ')') {
+        const std::string_view after = css.substr(ws2, p - ws2);
+        ++p;
+        if (auto abs = resolve_reference(url_view, base)) {
+          flush_to(start);
+          emit_rewritten_url(out, *abs, origin, token, proxy_prefix, encode_target, quote, before, after, fn);
+          copy_from = p;
+        }
+        i = p;
+        continue;
+      }
+    }
     if (at_import(css, i)) {
-      out.append(css.substr(i, 7));
       i += 7;
       want_import_string = true;
       continue;
     }
     if (css[i] == '"' || css[i] == '\'') {
-      copy_quoted(css, i, out);
+      skip_quoted(css, i);
       continue;
     }
-    out.push_back(css[i]);
     ++i;
+    while (i < n && !kCssInteresting[static_cast<unsigned char>(css[i])]) ++i;
   }
+
+  if (copy_from == 0) return std::string(css);
+  if (copy_from < n) out.append(css.data() + copy_from, n - copy_from);
   return out;
 }
 

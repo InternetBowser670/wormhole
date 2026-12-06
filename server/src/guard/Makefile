@@ -4,7 +4,7 @@ CXX := C:/msys64/ucrt64/bin/g++.exe
 else
 CXX := g++
 endif
-CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -pedantic
+CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -pedantic -O3
 CPPFLAGS := -I.
 
 TARGET := guard_test.exe

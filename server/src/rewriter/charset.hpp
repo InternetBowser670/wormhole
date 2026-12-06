@@ -30,5 +30,6 @@ std::optional<DecodedText> decode_body(std::string_view bytes, Encoding encoding
 
 // Re-encodes UTF-8. Characters that do not fit become numeric (HTML) or hex (CSS) escapes.
 std::string encode_body(std::string_view utf8, const DecodedText& decoded, TextKind kind);
+std::string encode_body(std::string&& utf8, const DecodedText& decoded, TextKind kind);
 
 }  // namespace wormhole::rewriter

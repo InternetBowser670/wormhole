@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cstdint>
 #include <cstring>
@@ -47,6 +48,28 @@ constexpr std::uint64_t rotl64(std::uint64_t x, unsigned n) noexcept {
   return (x << n) | (x >> (64u - n));
 }
 
+inline std::uint64_t load_le64(const std::uint8_t* p) noexcept {
+  std::uint64_t v = 0;
+  std::memcpy(&v, p, sizeof(v));
+  if constexpr (std::endian::native == std::endian::big) {
+    v = ((v & 0x00000000000000FFULL) << 56) | ((v & 0x000000000000FF00ULL) << 40) |
+        ((v & 0x0000000000FF0000ULL) << 24) | ((v & 0x00000000FF000000ULL) << 8) |
+        ((v & 0x000000FF00000000ULL) >> 8)  | ((v & 0x0000FF0000000000ULL) >> 24) |
+        ((v & 0x00FF000000000000ULL) >> 40) | ((v & 0xFF00000000000000ULL) >> 56);
+  }
+  return v;
+}
+
+inline void store_le64(std::uint8_t* p, std::uint64_t v) noexcept {
+  if constexpr (std::endian::native == std::endian::big) {
+    v = ((v & 0x00000000000000FFULL) << 56) | ((v & 0x000000000000FF00ULL) << 40) |
+        ((v & 0x0000000000FF0000ULL) << 24) | ((v & 0x00000000FF000000ULL) << 8) |
+        ((v & 0x000000FF00000000ULL) >> 8)  | ((v & 0x0000FF0000000000ULL) >> 24) |
+        ((v & 0x00FF000000000000ULL) >> 40) | ((v & 0xFF00000000000000ULL) >> 56);
+  }
+  std::memcpy(p, &v, sizeof(v));
+}
+
 void keccak_f1600(std::uint64_t st[25]) noexcept {
   static constexpr std::uint64_t rc[24] = {
       0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
@@ -56,41 +79,131 @@ void keccak_f1600(std::uint64_t st[25]) noexcept {
       0x8000000000008002ULL, 0x8000000000000080ULL, 0x000000000000800aULL, 0x800000008000000aULL,
       0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL,
   };
-  static constexpr unsigned rot[24] = {
-      1,  3,  6,  10, 15, 21, 28, 36, 45, 55, 2,  14,
-      27, 41, 56, 8,  25, 43, 62, 18, 39, 61, 20, 44,
-  };
-  static constexpr unsigned piln[24] = {
-      10, 7,  11, 17, 18, 3, 5,  16, 8,  21, 24, 4,
-      15, 23, 19, 13, 12, 2, 20, 14, 22, 9,  6,  1,
-  };
+
+  std::uint64_t a0 = st[0],   a1 = st[1],   a2 = st[2],   a3 = st[3],   a4 = st[4];
+  std::uint64_t a5 = st[5],   a6 = st[6],   a7 = st[7],   a8 = st[8],   a9 = st[9];
+  std::uint64_t a10 = st[10], a11 = st[11], a12 = st[12], a13 = st[13], a14 = st[14];
+  std::uint64_t a15 = st[15], a16 = st[16], a17 = st[17], a18 = st[18], a19 = st[19];
+  std::uint64_t a20 = st[20], a21 = st[21], a22 = st[22], a23 = st[23], a24 = st[24];
 
   for (int round = 0; round < 24; ++round) {
-    std::uint64_t bc[5];
-    for (int i = 0; i < 5; ++i) {
-      bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
-    }
-    for (int i = 0; i < 5; ++i) {
-      const std::uint64_t t = bc[(i + 4) % 5] ^ rotl64(bc[(i + 1) % 5], 1);
-      for (int j = 0; j < 25; j += 5) st[j + i] ^= t;
-    }
+    const std::uint64_t c0 = a0 ^ a5 ^ a10 ^ a15 ^ a20;
+    const std::uint64_t c1 = a1 ^ a6 ^ a11 ^ a16 ^ a21;
+    const std::uint64_t c2 = a2 ^ a7 ^ a12 ^ a17 ^ a22;
+    const std::uint64_t c3 = a3 ^ a8 ^ a13 ^ a18 ^ a23;
+    const std::uint64_t c4 = a4 ^ a9 ^ a14 ^ a19 ^ a24;
 
-    std::uint64_t t = st[1];
-    for (int i = 0; i < 24; ++i) {
-      const unsigned j = piln[i];
-      const std::uint64_t tmp = st[j];
-      st[j] = rotl64(t, rot[i]);
-      t = tmp;
-    }
+    const std::uint64_t d0 = c4 ^ rotl64(c1, 1);
+    const std::uint64_t d1 = c0 ^ rotl64(c2, 1);
+    const std::uint64_t d2 = c1 ^ rotl64(c3, 1);
+    const std::uint64_t d3 = c2 ^ rotl64(c4, 1);
+    const std::uint64_t d4 = c3 ^ rotl64(c0, 1);
 
-    for (int j = 0; j < 25; j += 5) {
-      for (int i = 0; i < 5; ++i) bc[i] = st[j + i];
-      for (int i = 0; i < 5; ++i) st[j + i] ^= (~bc[(i + 1) % 5]) & bc[(i + 2) % 5];
-    }
+    const std::uint64_t b0  = a0 ^ d0;
+    const std::uint64_t b1  = rotl64(a6  ^ d1, 44);
+    const std::uint64_t b2  = rotl64(a12 ^ d2, 43);
+    const std::uint64_t b3  = rotl64(a18 ^ d3, 21);
+    const std::uint64_t b4  = rotl64(a24 ^ d4, 14);
+    const std::uint64_t b5  = rotl64(a3  ^ d3, 28);
+    const std::uint64_t b6  = rotl64(a9  ^ d4, 20);
+    const std::uint64_t b7  = rotl64(a10 ^ d0, 3);
+    const std::uint64_t b8  = rotl64(a16 ^ d1, 45);
+    const std::uint64_t b9  = rotl64(a22 ^ d2, 61);
+    const std::uint64_t b10 = rotl64(a1  ^ d1, 1);
+    const std::uint64_t b11 = rotl64(a7  ^ d2, 6);
+    const std::uint64_t b12 = rotl64(a13 ^ d3, 25);
+    const std::uint64_t b13 = rotl64(a19 ^ d4, 8);
+    const std::uint64_t b14 = rotl64(a20 ^ d0, 18);
+    const std::uint64_t b15 = rotl64(a4  ^ d4, 27);
+    const std::uint64_t b16 = rotl64(a5  ^ d0, 36);
+    const std::uint64_t b17 = rotl64(a11 ^ d1, 10);
+    const std::uint64_t b18 = rotl64(a17 ^ d2, 15);
+    const std::uint64_t b19 = rotl64(a23 ^ d3, 56);
+    const std::uint64_t b20 = rotl64(a2  ^ d2, 62);
+    const std::uint64_t b21 = rotl64(a8  ^ d3, 55);
+    const std::uint64_t b22 = rotl64(a14 ^ d4, 39);
+    const std::uint64_t b23 = rotl64(a15 ^ d0, 41);
+    const std::uint64_t b24 = rotl64(a21 ^ d1, 2);
 
-    st[0] ^= rc[round];
+    a0  = b0  ^ ((~b1)  & b2)  ^ rc[round];
+    a1  = b1  ^ ((~b2)  & b3);
+    a2  = b2  ^ ((~b3)  & b4);
+    a3  = b3  ^ ((~b4)  & b0);
+    a4  = b4  ^ ((~b0)  & b1);
+    a5  = b5  ^ ((~b6)  & b7);
+    a6  = b6  ^ ((~b7)  & b8);
+    a7  = b7  ^ ((~b8)  & b9);
+    a8  = b8  ^ ((~b9)  & b5);
+    a9  = b9  ^ ((~b5)  & b6);
+    a10 = b10 ^ ((~b11) & b12);
+    a11 = b11 ^ ((~b12) & b13);
+    a12 = b12 ^ ((~b13) & b14);
+    a13 = b13 ^ ((~b14) & b10);
+    a14 = b14 ^ ((~b10) & b11);
+    a15 = b15 ^ ((~b16) & b17);
+    a16 = b16 ^ ((~b17) & b18);
+    a17 = b17 ^ ((~b18) & b19);
+    a18 = b18 ^ ((~b19) & b15);
+    a19 = b19 ^ ((~b15) & b16);
+    a20 = b20 ^ ((~b21) & b22);
+    a21 = b21 ^ ((~b22) & b23);
+    a22 = b22 ^ ((~b23) & b24);
+    a23 = b23 ^ ((~b24) & b20);
+    a24 = b24 ^ ((~b20) & b21);
   }
+
+  st[0] = a0;   st[1] = a1;   st[2] = a2;   st[3] = a3;   st[4] = a4;
+  st[5] = a5;   st[6] = a6;   st[7] = a7;   st[8] = a8;   st[9] = a9;
+  st[10] = a10; st[11] = a11; st[12] = a12; st[13] = a13; st[14] = a14;
+  st[15] = a15; st[16] = a16; st[17] = a17; st[18] = a18; st[19] = a19;
+  st[20] = a20; st[21] = a21; st[22] = a22; st[23] = a23; st[24] = a24;
 }
+
+struct Secp256k1Curve {
+  EcGroupPtr group;
+  BnPtr order;
+  BnPtr half_order;
+  Secp256k1Curve() {
+    group.reset(EC_GROUP_new_by_curve_name(NID_secp256k1));
+    if (!group) return;
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    EC_GROUP_precompute_mult(group.get(), nullptr);
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+    order.reset(BN_new());
+    half_order.reset(BN_new());
+    BnCtxPtr ctx(BN_CTX_new());
+    if (!order || !half_order || !ctx ||
+        EC_GROUP_get_order(group.get(), order.get(), ctx.get()) != 1 ||
+        BN_rshift1(half_order.get(), order.get()) != 1) {
+      group.reset();
+      order.reset();
+      half_order.reset();
+    }
+  }
+};
+
+const Secp256k1Curve* secp256k1_curve() {
+  static const Secp256k1Curve k_curve;
+  return k_curve.group ? &k_curve : nullptr;
+}
+
+BN_CTX* thread_bn_ctx() {
+  thread_local BnCtxPtr ctx(BN_CTX_new());
+  return ctx.get();
+}
+
+struct BnCtxScope {
+  BN_CTX* ctx;
+  explicit BnCtxScope(BN_CTX* c) : ctx(c) { BN_CTX_start(ctx); }
+  ~BnCtxScope() { BN_CTX_end(ctx); }
+  BnCtxScope(const BnCtxScope&) = delete;
+  BnCtxScope& operator=(const BnCtxScope&) = delete;
+};
 
 std::string_view trim_ows(std::string_view s) {
   while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n')) {
@@ -507,11 +620,7 @@ std::array<std::uint8_t, 32> keccak256(std::string_view data) {
   std::size_t len = data.size();
   while (len >= k_rate) {
     for (std::size_t i = 0; i < k_rate / 8; ++i) {
-      std::uint64_t lane = 0;
-      for (int b = 0; b < 8; ++b) {
-        lane |= static_cast<std::uint64_t>(bytes[i * 8 + static_cast<std::size_t>(b)]) << (8 * b);
-      }
-      st[i] ^= lane;
+      st[i] ^= load_le64(bytes + i * 8);
     }
     keccak_f1600(st);
     bytes += k_rate;
@@ -523,19 +632,13 @@ std::array<std::uint8_t, 32> keccak256(std::string_view data) {
   block[len] ^= 0x01u;  // Original Keccak-256 domain separator (Ethereum)
   block[k_rate - 1] ^= 0x80u;
   for (std::size_t i = 0; i < k_rate / 8; ++i) {
-    std::uint64_t lane = 0;
-    for (int b = 0; b < 8; ++b) {
-      lane |= static_cast<std::uint64_t>(block[i * 8 + static_cast<std::size_t>(b)]) << (8 * b);
-    }
-    st[i] ^= lane;
+    st[i] ^= load_le64(block + i * 8);
   }
   keccak_f1600(st);
 
   std::array<std::uint8_t, 32> out{};
   for (std::size_t i = 0; i < 4; ++i) {
-    for (int b = 0; b < 8; ++b) {
-      out[i * 8 + static_cast<std::size_t>(b)] = static_cast<std::uint8_t>((st[i] >> (8 * b)) & 0xFFu);
-    }
+    store_le64(out.data() + i * 8, st[i]);
   }
   return out;
 }
@@ -1130,77 +1233,80 @@ bool recover_signer_address(const std::array<std::uint8_t, 32>& digest, std::str
     return false;
   }
 
-  EcGroupPtr group(EC_GROUP_new_by_curve_name(NID_secp256k1));
-  BnCtxPtr ctx(BN_CTX_new());
-  if (!group || !ctx) {
+  const Secp256k1Curve* curve = secp256k1_curve();
+  BN_CTX* ctx = thread_bn_ctx();
+  if (curve == nullptr || ctx == nullptr) {
     error = "OpenSSL secp256k1 initialization failed";
     return false;
   }
+  const EC_GROUP* group = curve->group.get();
+  const BIGNUM* n = curve->order.get();
+  const BIGNUM* half_n = curve->half_order.get();
+  BnCtxScope bn_scope(ctx);
 
-  BnPtr n(BN_new());
-  BnPtr half_n(BN_new());
-  BnPtr r(BN_bin2bn(sig, 32, nullptr));
-  BnPtr s(BN_bin2bn(sig + 32, 32, nullptr));
-  BnPtr e(BN_bin2bn(digest.data(), 32, nullptr));
-  if (!n || !half_n || !r || !s || !e) {
+  BIGNUM* r = BN_CTX_get(ctx);
+  BIGNUM* s = BN_CTX_get(ctx);
+  BIGNUM* e = BN_CTX_get(ctx);
+  BIGNUM* e_mod = BN_CTX_get(ctx);
+  BIGNUM* neg_e = BN_CTX_get(ctx);
+  BIGNUM* u1 = BN_CTX_get(ctx);
+  BIGNUM* u2 = BN_CTX_get(ctx);
+  BIGNUM* r_inv = BN_CTX_get(ctx);
+  if (!r || !s || !e || !e_mod || !neg_e || !u1 || !u2 || !r_inv) {
     error = "OpenSSL BIGNUM allocation failed";
     return false;
   }
-  if (EC_GROUP_get_order(group.get(), n.get(), ctx.get()) != 1 || BN_rshift1(half_n.get(), n.get()) != 1) {
-    error = "could not read secp256k1 order";
+  if (BN_bin2bn(sig, 32, r) == nullptr || BN_bin2bn(sig + 32, 32, s) == nullptr ||
+      BN_bin2bn(digest.data(), 32, e) == nullptr) {
+    error = "OpenSSL BIGNUM conversion failed";
     return false;
   }
   // Enforce 1 <= r < n and EIP-2 canonical low-S: 1 <= s <= n/2.
-  if (BN_is_zero(r.get()) || BN_cmp(r.get(), n.get()) >= 0 || BN_is_zero(s.get()) || BN_cmp(s.get(), half_n.get()) > 0) {
+  if (BN_is_zero(r) || BN_cmp(r, n) >= 0 || BN_is_zero(s) || BN_cmp(s, half_n) > 0) {
     error = "signature scalar r or s out of canonical range";
     return false;
   }
 
-  EcPointPtr R(EC_POINT_new(group.get()));
-  EcPointPtr Q(EC_POINT_new(group.get()));
+  EcPointPtr R(EC_POINT_new(group));
+  EcPointPtr Q(EC_POINT_new(group));
   if (!R || !Q) {
     error = "OpenSSL EC_POINT allocation failed";
     return false;
   }
-  if (EC_POINT_set_compressed_coordinates(group.get(), R.get(), r.get(), recid, ctx.get()) != 1) {
+  if (EC_POINT_set_compressed_coordinates(group, R.get(), r, recid, ctx) != 1) {
     error = "signature point recovery failed";
     return false;
   }
 
-  BnPtr r_inv(BN_mod_inverse(nullptr, r.get(), n.get(), ctx.get()));
-  BnPtr e_mod(BN_new());
-  BnPtr neg_e(BN_new());
-  BnPtr u1(BN_new());
-  BnPtr u2(BN_new());
-  if (!r_inv || !e_mod || !neg_e || !u1 || !u2) {
+  if (BN_mod_inverse(r_inv, r, n, ctx) == nullptr) {
     error = "OpenSSL modular inversion failed";
     return false;
   }
-  if (BN_nnmod(e_mod.get(), e.get(), n.get(), ctx.get()) != 1) {
+  if (BN_nnmod(e_mod, e, n, ctx) != 1) {
     error = "OpenSSL digest reduction failed";
     return false;
   }
-  if (BN_is_zero(e_mod.get())) {
-    BN_zero(neg_e.get());
-  } else if (BN_sub(neg_e.get(), n.get(), e_mod.get()) != 1) {
+  if (BN_is_zero(e_mod)) {
+    BN_zero(neg_e);
+  } else if (BN_sub(neg_e, n, e_mod) != 1) {
     error = "OpenSSL negation failed";
     return false;
   }
-  if (BN_mod_mul(u1.get(), neg_e.get(), r_inv.get(), n.get(), ctx.get()) != 1 ||
-      BN_mod_mul(u2.get(), s.get(), r_inv.get(), n.get(), ctx.get()) != 1) {
+  if (BN_mod_mul(u1, neg_e, r_inv, n, ctx) != 1 ||
+      BN_mod_mul(u2, s, r_inv, n, ctx) != 1) {
     error = "OpenSSL scalar multiplication prep failed";
     return false;
   }
-  if (EC_POINT_mul(group.get(), Q.get(), u1.get(), R.get(), u2.get(), ctx.get()) != 1) {
+  if (EC_POINT_mul(group, Q.get(), u1, R.get(), u2, ctx) != 1) {
     error = "ECDSA public key recovery failed";
     return false;
   }
-  if (EC_POINT_is_at_infinity(group.get(), Q.get()) != 0 ||
-      EC_POINT_is_on_curve(group.get(), Q.get(), ctx.get()) != 1) {
+  if (EC_POINT_is_at_infinity(group, Q.get()) != 0 ||
+      EC_POINT_is_on_curve(group, Q.get(), ctx) != 1) {
     error = "recovered public key is invalid";
     return false;
   }
-  if (!derive_address_from_point(group.get(), Q.get(), ctx.get(), out_address)) {
+  if (!derive_address_from_point(group, Q.get(), ctx, out_address)) {
     error = "could not derive EVM address from recovered key";
     return false;
   }
@@ -1211,17 +1317,20 @@ std::optional<DevSigner> dev_signer_from_private_key_hex(std::string_view hex) {
   DevSigner signer;
   if (!hex_decode_fixed(hex, signer.private_key.data(), signer.private_key.size())) return std::nullopt;
 
-  EcGroupPtr group(EC_GROUP_new_by_curve_name(NID_secp256k1));
-  BnCtxPtr ctx(BN_CTX_new());
-  BnPtr n(BN_new());
-  BnPtr priv(BN_bin2bn(signer.private_key.data(), 32, nullptr));
-  if (!group || !ctx || !n || !priv) return std::nullopt;
-  if (EC_GROUP_get_order(group.get(), n.get(), ctx.get()) != 1) return std::nullopt;
-  if (BN_is_zero(priv.get()) || BN_cmp(priv.get(), n.get()) >= 0) return std::nullopt;
+  const Secp256k1Curve* curve = secp256k1_curve();
+  BN_CTX* ctx = thread_bn_ctx();
+  if (curve == nullptr || ctx == nullptr) return std::nullopt;
+  const EC_GROUP* group = curve->group.get();
+  const BIGNUM* n = curve->order.get();
+  BnCtxScope bn_scope(ctx);
 
-  EcPointPtr pub(EC_POINT_new(group.get()));
-  if (!pub || EC_POINT_mul(group.get(), pub.get(), priv.get(), nullptr, nullptr, ctx.get()) != 1) return std::nullopt;
-  if (!derive_address_from_point(group.get(), pub.get(), ctx.get(), signer.address)) return std::nullopt;
+  BIGNUM* priv = BN_CTX_get(ctx);
+  if (!priv || BN_bin2bn(signer.private_key.data(), 32, priv) == nullptr) return std::nullopt;
+  if (BN_is_zero(priv) || BN_cmp(priv, n) >= 0) return std::nullopt;
+
+  EcPointPtr pub(EC_POINT_new(group));
+  if (!pub || EC_POINT_mul(group, pub.get(), priv, nullptr, nullptr, ctx) != 1) return std::nullopt;
+  if (!derive_address_from_point(group, pub.get(), ctx, signer.address)) return std::nullopt;
   return signer;
 }
 
@@ -1251,33 +1360,39 @@ bool sign_eip712_authorization(const DevSigner& signer, const PaymentRequirement
   std::array<std::uint8_t, 32> digest{};
   if (!compute_eip712_digest(req, auth, digest, error)) return false;
 
-  EcGroupPtr group(EC_GROUP_new_by_curve_name(NID_secp256k1));
-  BnCtxPtr ctx(BN_CTX_new());
-  BnPtr n(BN_new());
-  BnPtr half_n(BN_new());
-  BnPtr priv(BN_bin2bn(signer.private_key.data(), 32, nullptr));
-  BnPtr e(BN_bin2bn(digest.data(), 32, nullptr));
-  if (!group || !ctx || !n || !half_n || !priv || !e) {
+  const Secp256k1Curve* curve = secp256k1_curve();
+  BN_CTX* ctx = thread_bn_ctx();
+  if (curve == nullptr || ctx == nullptr) {
     error = "OpenSSL signing setup failed";
     return false;
   }
-  if (EC_GROUP_get_order(group.get(), n.get(), ctx.get()) != 1 || BN_rshift1(half_n.get(), n.get()) != 1) {
-    error = "could not read curve order";
+  const EC_GROUP* group = curve->group.get();
+  const BIGNUM* n = curve->order.get();
+  const BIGNUM* half_n = curve->half_order.get();
+  BnCtxScope bn_scope(ctx);
+
+  BIGNUM* priv = BN_CTX_get(ctx);
+  BIGNUM* e = BN_CTX_get(ctx);
+  BIGNUM* rx = BN_CTX_get(ctx);
+  BIGNUM* ry = BN_CTX_get(ctx);
+  BIGNUM* k = BN_CTX_get(ctx);
+  BIGNUM* r = BN_CTX_get(ctx);
+  BIGNUM* s = BN_CTX_get(ctx);
+  BIGNUM* tmp = BN_CTX_get(ctx);
+  BIGNUM* k_inv = BN_CTX_get(ctx);
+  if (!priv || !e || !rx || !ry || !k || !r || !s || !tmp || !k_inv ||
+      BN_bin2bn(signer.private_key.data(), 32, priv) == nullptr ||
+      BN_bin2bn(digest.data(), 32, e) == nullptr) {
+    error = "OpenSSL signing setup failed";
     return false;
   }
-  if (BN_is_zero(priv.get()) || BN_cmp(priv.get(), n.get()) >= 0) {
+  if (BN_is_zero(priv) || BN_cmp(priv, n) >= 0) {
     error = "invalid signing private key";
     return false;
   }
 
-  EcPointPtr R(EC_POINT_new(group.get()));
-  BnPtr rx(BN_new());
-  BnPtr ry(BN_new());
-  BnPtr k(BN_new());
-  BnPtr r(BN_new());
-  BnPtr s(BN_new());
-  BnPtr tmp(BN_new());
-  if (!R || !rx || !ry || !k || !r || !s || !tmp) {
+  EcPointPtr R(EC_POINT_new(group));
+  if (!R) {
     error = "OpenSSL signing allocation failed";
     return false;
   }
@@ -1288,31 +1403,30 @@ bool sign_eip712_authorization(const DevSigner& signer, const PaymentRequirement
       error = "RAND_bytes failed";
       return false;
     }
-    if (BN_bin2bn(k_bytes, sizeof k_bytes, k.get()) == nullptr) return false;
-    if (BN_is_zero(k.get()) || BN_cmp(k.get(), n.get()) >= 0) continue;
+    if (BN_bin2bn(k_bytes, sizeof k_bytes, k) == nullptr) return false;
+    if (BN_is_zero(k) || BN_cmp(k, n) >= 0) continue;
 
-    if (EC_POINT_mul(group.get(), R.get(), k.get(), nullptr, nullptr, ctx.get()) != 1) continue;
-    if (EC_POINT_get_affine_coordinates(group.get(), R.get(), rx.get(), ry.get(), ctx.get()) != 1) continue;
-    if (BN_cmp(rx.get(), n.get()) >= 0) continue;  // Keep recid strictly 0 or 1.
-    if (BN_copy(r.get(), rx.get()) == nullptr || BN_is_zero(r.get())) continue;
+    if (EC_POINT_mul(group, R.get(), k, nullptr, nullptr, ctx) != 1) continue;
+    if (EC_POINT_get_affine_coordinates(group, R.get(), rx, ry, ctx) != 1) continue;
+    if (BN_cmp(rx, n) >= 0) continue;  // Keep recid strictly 0 or 1.
+    if (BN_copy(r, rx) == nullptr || BN_is_zero(r)) continue;
 
-    int recid = BN_is_odd(ry.get()) ? 1 : 0;
-    BnPtr k_inv(BN_mod_inverse(nullptr, k.get(), n.get(), ctx.get()));
-    if (!k_inv) continue;
+    int recid = BN_is_odd(ry) ? 1 : 0;
+    if (BN_mod_inverse(k_inv, k, n, ctx) == nullptr) continue;
 
-    if (BN_mod_mul(tmp.get(), r.get(), priv.get(), n.get(), ctx.get()) != 1) continue;
-    if (BN_mod_add(tmp.get(), tmp.get(), e.get(), n.get(), ctx.get()) != 1) continue;
-    if (BN_mod_mul(s.get(), k_inv.get(), tmp.get(), n.get(), ctx.get()) != 1) continue;
-    if (BN_is_zero(s.get())) continue;
+    if (BN_mod_mul(tmp, r, priv, n, ctx) != 1) continue;
+    if (BN_mod_add(tmp, tmp, e, n, ctx) != 1) continue;
+    if (BN_mod_mul(s, k_inv, tmp, n, ctx) != 1) continue;
+    if (BN_is_zero(s)) continue;
 
     // EIP-2 low-S canonicalization.
-    if (BN_cmp(s.get(), half_n.get()) > 0) {
-      if (BN_sub(s.get(), n.get(), s.get()) != 1) continue;
+    if (BN_cmp(s, half_n) > 0) {
+      if (BN_sub(s, n, s) != 1) continue;
       recid ^= 1;
     }
 
     std::uint8_t sig[65]{};
-    if (BN_bn2binpad(r.get(), sig, 32) != 32 || BN_bn2binpad(s.get(), sig + 32, 32) != 32) continue;
+    if (BN_bn2binpad(r, sig, 32) != 32 || BN_bn2binpad(s, sig + 32, 32) != 32) continue;
     sig[64] = static_cast<std::uint8_t>(27 + recid);
     out_signature_hex = hex_encode(sig, sizeof sig, true);
     return true;
@@ -1412,6 +1526,53 @@ VerifyError validate_payload_against_quote(const PaymentPayload& payload, const 
   return VerifyError::ok;
 }
 
+namespace {
+
+struct CachedEip712Digest {
+  bool valid = false;
+  std::string network;
+  std::string asset;
+  std::string extra_name;
+  std::string extra_version;
+  std::string from;
+  std::string to;
+  std::string value;
+  std::string valid_after;
+  std::string valid_before;
+  std::string nonce;
+  std::array<std::uint8_t, 32> digest{};
+
+  bool matches(const PaymentRequirements& req, const Authorization& auth) const {
+    return valid && network == req.network && asset == req.asset && extra_name == req.extra_name &&
+           extra_version == req.extra_version && from == auth.from && to == auth.to &&
+           value == auth.value && valid_after == auth.valid_after &&
+           valid_before == auth.valid_before && nonce == auth.nonce;
+  }
+
+  void store(const PaymentRequirements& req, const Authorization& auth,
+             const std::array<std::uint8_t, 32>& d) {
+    valid = true;
+    network = req.network;
+    asset = req.asset;
+    extra_name = req.extra_name;
+    extra_version = req.extra_version;
+    from = auth.from;
+    to = auth.to;
+    value = auth.value;
+    valid_after = auth.valid_after;
+    valid_before = auth.valid_before;
+    nonce = auth.nonce;
+    digest = d;
+  }
+};
+
+CachedEip712Digest& thread_last_digest() {
+  thread_local CachedEip712Digest cache;
+  return cache;
+}
+
+}  // namespace
+
 FacilitatorVerifyResult InProcessDevFacilitator::verify(const PaymentPayload& payload, const PaymentRequirements& req,
                                                         std::int64_t now_epoch_sec) {
   FacilitatorVerifyResult out;
@@ -1428,6 +1589,7 @@ FacilitatorVerifyResult InProcessDevFacilitator::verify(const PaymentPayload& pa
     out.code = VerifyError::bad_signature;
     return out;
   }
+  thread_last_digest().store(req, payload.authorization, digest);
 
   std::string recovered;
   if (!recover_signer_address(digest, payload.signature, recovered, out.reason)) {
@@ -1459,11 +1621,16 @@ FacilitatorSettleResult InProcessDevFacilitator::settle(const PaymentPayload& pa
     return out;
   }
   std::array<std::uint8_t, 32> digest{};
-  std::string err;
-  if (!compute_eip712_digest(req, payload.authorization, digest, err)) {
-    out.success = false;
-    out.reason = "settlement digest failed: " + err;
-    return out;
+  auto& cache = thread_last_digest();
+  if (cache.matches(req, payload.authorization)) {
+    digest = cache.digest;
+  } else {
+    std::string err;
+    if (!compute_eip712_digest(req, payload.authorization, digest, err)) {
+      out.success = false;
+      out.reason = "settlement digest failed: " + err;
+      return out;
+    }
   }
   std::string tx_preimage(reinterpret_cast<const char*>(digest.data()), digest.size());
   tx_preimage += normalize_hex_lower(payload.signature);
@@ -1509,16 +1676,9 @@ TopupResult process_topup(std::string_view embedder_id, std::string_view payment
     return res;
   }
 
-  // 4. Reject replayed nonces before calling facilitator.
   const std::string nonce_key = make_nonce_key(quote.network, quote.asset, payload.authorization.nonce);
-  if (ledger.has_nonce(nonce_key)) {
-    res.http_status = 402;
-    res.code = VerifyError::replayed_nonce;
-    res.message = "payment nonce has already been used";
-    return res;
-  }
 
-  // 5. Facilitator verify (real cryptographic EIP-712 + secp256k1 check or remote facilitator /verify).
+  // 4. Facilitator verify (real cryptographic EIP-712 + secp256k1 check or remote facilitator /verify).
   const FacilitatorVerifyResult ver = facilitator.verify(payload, quote, now_epoch_sec);
   if (!ver.valid) {
     res.http_status = 402;
@@ -1528,7 +1688,7 @@ TopupResult process_topup(std::string_view embedder_id, std::string_view payment
   }
   const std::string payer = ver.payer.empty() ? normalize_hex_lower(payload.authorization.from) : ver.payer;
 
-  // 6. Strict ordering: atomically reserve single-use nonce AND credit bytes BEFORE settling.
+  // 5. Strict ordering: atomically reserve single-use nonce AND credit bytes BEFORE settling.
   const std::int64_t now_ns = now_epoch_sec * 1000000000LL;
   std::int64_t updated_balance = 0;
   const NonceReserveStatus reserve =

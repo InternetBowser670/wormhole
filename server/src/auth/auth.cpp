@@ -7,11 +7,13 @@
 #include <openssl/params.h>
 #include <openssl/rand.h>
 
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -280,46 +282,56 @@ bool parse_json(std::string_view text, Json& out) {
   return parser.parse(out);
 }
 
-int b64_value(char ch) {
-  if (ch >= 'A' && ch <= 'Z') return ch - 'A';
-  if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
-  if (ch >= '0' && ch <= '9') return ch - '0' + 52;
-  if (ch == '-') return 62;
-  if (ch == '_') return 63;
-  return -1;
+constexpr std::array<std::int8_t, 256> make_b64url_lut() {
+  std::array<std::int8_t, 256> t{};
+  t.fill(-1);
+  for (int i = 'A'; i <= 'Z'; ++i) t[static_cast<std::size_t>(i)] = static_cast<std::int8_t>(i - 'A');
+  for (int i = 'a'; i <= 'z'; ++i) t[static_cast<std::size_t>(i)] = static_cast<std::int8_t>(i - 'a' + 26);
+  for (int i = '0'; i <= '9'; ++i) t[static_cast<std::size_t>(i)] = static_cast<std::int8_t>(i - '0' + 52);
+  t[static_cast<std::size_t>('-')] = 62;
+  t[static_cast<std::size_t>('_')] = 63;
+  return t;
 }
 
+constexpr auto kB64UrlLut = make_b64url_lut();
+
 std::optional<std::string> base64url_decode(std::string_view in) {
-  std::string filtered;
-  filtered.reserve(in.size());
-  for (std::size_t i = 0; i < in.size(); ++i) {
-    const char ch = in[i];
-    if (ch == '=') {
-      if (in.size() - i > 2) return std::nullopt;
-      for (std::size_t j = i; j < in.size(); ++j) {
-        if (in[j] != '=') return std::nullopt;
-      }
-      break;
-    }
-    if (b64_value(ch) < 0) return std::nullopt;
-    filtered.push_back(ch);
+  std::size_t len = in.size();
+  if (len > 0 && in[len - 1] == '=') {
+    --len;
+    if (len > 0 && in[len - 1] == '=') --len;
   }
-  if (filtered.size() % 4 == 1) return std::nullopt;
+  const std::size_t rem = len % 4;
+  if (rem == 1) return std::nullopt;
+
   std::string out;
-  out.reserve(filtered.size() * 3 / 4);
-  std::uint32_t acc = 0;
-  int bits = 0;
-  for (char ch : filtered) {
-    acc = (acc << 6) | static_cast<std::uint32_t>(b64_value(ch));
-    bits += 6;
-    if (bits >= 8) {
-      bits -= 8;
-      out.push_back(static_cast<char>((acc >> bits) & 0xFFu));
-    }
+  out.reserve((len / 4) * 3 + (rem == 0 ? 0 : rem - 1));
+  std::size_t i = 0;
+  while (i + 4 <= len) {
+    const int a = kB64UrlLut[static_cast<unsigned char>(in[i])];
+    const int b = kB64UrlLut[static_cast<unsigned char>(in[i + 1])];
+    const int c = kB64UrlLut[static_cast<unsigned char>(in[i + 2])];
+    const int d = kB64UrlLut[static_cast<unsigned char>(in[i + 3])];
+    if ((a | b | c | d) < 0) return std::nullopt;
+    const std::uint32_t v = (static_cast<std::uint32_t>(a) << 18) | (static_cast<std::uint32_t>(b) << 12) |
+                            (static_cast<std::uint32_t>(c) << 6) | static_cast<std::uint32_t>(d);
+    out.push_back(static_cast<char>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<char>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<char>(v & 0xFFu));
+    i += 4;
   }
-  if (bits > 0) {
-    const std::uint32_t mask = (1u << bits) - 1u;
-    if ((acc & mask) != 0) return std::nullopt;
+  if (rem == 2) {
+    const int a = kB64UrlLut[static_cast<unsigned char>(in[i])];
+    const int b = kB64UrlLut[static_cast<unsigned char>(in[i + 1])];
+    if ((a | b) < 0 || (b & 0x0F) != 0) return std::nullopt;
+    out.push_back(static_cast<char>((a << 2) | (b >> 4)));
+  } else if (rem == 3) {
+    const int a = kB64UrlLut[static_cast<unsigned char>(in[i])];
+    const int b = kB64UrlLut[static_cast<unsigned char>(in[i + 1])];
+    const int c = kB64UrlLut[static_cast<unsigned char>(in[i + 2])];
+    if ((a | b | c) < 0 || (c & 0x03) != 0) return std::nullopt;
+    out.push_back(static_cast<char>((a << 2) | (b >> 4)));
+    out.push_back(static_cast<char>(((b & 0x0F) << 4) | (c >> 2)));
   }
   return out;
 }
@@ -391,7 +403,68 @@ struct MdCtxFree {
   void operator()(EVP_MD_CTX* p) const { EVP_MD_CTX_free(p); }
 };
 
-using PKeyPtr = std::unique_ptr<EVP_PKEY, PkeyFree>;
+using PKeyPtr = std::shared_ptr<EVP_PKEY>;
+
+struct JwksKeyEntry {
+  std::array<std::uint8_t, 32> jwks_hash{};
+  std::string kid;
+  std::vector<PKeyPtr> pkeys;
+  std::uint64_t stamp = 0;
+};
+
+class JwksKeyCache {
+ public:
+  bool lookup(const std::array<std::uint8_t, 32>& jwks_hash, std::string_view kid,
+              std::vector<PKeyPtr>& out) {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto& entry : entries_) {
+      if (entry.jwks_hash == jwks_hash && entry.kid == kid) {
+        entry.stamp = ++clock_;
+        out = entry.pkeys;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void insert(const std::array<std::uint8_t, 32>& jwks_hash, std::string_view kid,
+              std::vector<PKeyPtr> pkeys) {
+    if (pkeys.empty()) return;
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto& entry : entries_) {
+      if (entry.jwks_hash == jwks_hash && entry.kid == kid) {
+        entry.pkeys = std::move(pkeys);
+        entry.stamp = ++clock_;
+        return;
+      }
+    }
+    if (entries_.size() >= kMaxEntries) {
+      auto oldest = entries_.begin();
+      for (auto it = entries_.begin() + 1; it != entries_.end(); ++it) {
+        if (it->stamp < oldest->stamp) oldest = it;
+      }
+      entries_.erase(oldest);
+    }
+    entries_.push_back(JwksKeyEntry{jwks_hash, std::string(kid), std::move(pkeys), ++clock_});
+  }
+
+ private:
+  static constexpr std::size_t kMaxEntries = 64;
+  std::mutex mu_;
+  std::vector<JwksKeyEntry> entries_;
+  std::uint64_t clock_ = 0;
+};
+
+JwksKeyCache& jwks_key_cache() {
+  static JwksKeyCache cache;
+  return cache;
+}
+
+bool sha256_bytes(std::string_view data, std::array<std::uint8_t, 32>& out) {
+  unsigned int out_len = 0;
+  return EVP_Digest(data.data(), data.size(), out.data(), &out_len, EVP_sha256(), nullptr) == 1 &&
+         out_len == out.size();
+}
 
 PKeyPtr rsa_public_from(std::string_view n_bytes, std::string_view e_bytes) {
   if (n_bytes.empty() || e_bytes.empty()) return nullptr;
@@ -420,7 +493,7 @@ PKeyPtr rsa_public_from(std::string_view n_bytes, std::string_view e_bytes) {
     EVP_PKEY_free(raw);
     return nullptr;
   }
-  return PKeyPtr(raw);
+  return PKeyPtr(raw, PkeyFree{});
 }
 
 bool rs256_verify(EVP_PKEY* key, std::string_view signing_input, std::string_view signature) {
@@ -553,39 +626,62 @@ VerifyResult verify_id_token(const VerifyInput& input) {
   const auto signature = base64url_decode(sig_b64);
   if (!signature) return malformed_result();
 
-  Json jwks;
-  if (!parse_json(input.jwks_json, jwks) || jwks.type != Json::Type::object) return malformed_result();
-  const Json* keys = jwks.find("keys");
-  if (keys == nullptr || keys->type != Json::Type::array) return signature_result();
-
-  const std::string signing_input = std::string(header_b64) + "." + std::string(payload_b64);
+  const std::string_view signing_input(input.jwt.data(), second);
   bool matched = false;
-  for (const Json& key : keys->array) {
-    if (key.type != Json::Type::object) continue;
-    const Json* kty = key.find("kty");
-    if (kty == nullptr || kty->type != Json::Type::string || kty->text != "RSA") continue;
-    const Json* n = key.find("n");
-    const Json* e = key.find("e");
-    if (n == nullptr || e == nullptr || n->type != Json::Type::string || e->type != Json::Type::string ||
-        n->text.empty() || e->text.empty()) {
-      continue;
+  std::array<std::uint8_t, 32> jwks_hash{};
+  const bool have_jwks_hash = sha256_bytes(input.jwks_json, jwks_hash);
+
+  if (header_has_kid && have_jwks_hash) {
+    std::vector<PKeyPtr> cached;
+    if (jwks_key_cache().lookup(jwks_hash, header_kid, cached)) {
+      for (const PKeyPtr& pkey : cached) {
+        if (rs256_verify(pkey.get(), signing_input, *signature)) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) return signature_result();
     }
-    bool has_kid = false;
-    std::string kid;
-    if (const Json* key_kid = key.find("kid")) {
-      if (key_kid->type != Json::Type::string) continue;
-      has_kid = true;
-      kid = key_kid->text;
+  }
+
+  if (!matched) {
+    Json jwks;
+    if (!parse_json(input.jwks_json, jwks) || jwks.type != Json::Type::object) return malformed_result();
+    const Json* keys = jwks.find("keys");
+    if (keys == nullptr || keys->type != Json::Type::array) return signature_result();
+
+    std::vector<PKeyPtr> matched_kid_pkeys;
+    for (const Json& key : keys->array) {
+      if (key.type != Json::Type::object) continue;
+      const Json* kty = key.find("kty");
+      if (kty == nullptr || kty->type != Json::Type::string || kty->text != "RSA") continue;
+      const Json* n = key.find("n");
+      const Json* e = key.find("e");
+      if (n == nullptr || e == nullptr || n->type != Json::Type::string || e->type != Json::Type::string ||
+          n->text.empty() || e->text.empty()) {
+        continue;
+      }
+      bool has_kid = false;
+      std::string kid;
+      if (const Json* key_kid = key.find("kid")) {
+        if (key_kid->type != Json::Type::string) continue;
+        has_kid = true;
+        kid = key_kid->text;
+      }
+      if (header_has_kid && (!has_kid || kid != header_kid)) continue;
+      const auto n_bytes = base64url_decode(n->text);
+      const auto e_bytes = base64url_decode(e->text);
+      if (!n_bytes || !e_bytes || n_bytes->empty() || e_bytes->empty()) continue;
+      const PKeyPtr pkey = rsa_public_from(*n_bytes, *e_bytes);
+      if (!pkey) continue;
+      if (header_has_kid) matched_kid_pkeys.push_back(pkey);
+      if (!matched && rs256_verify(pkey.get(), signing_input, *signature)) {
+        matched = true;
+        if (!header_has_kid) break;
+      }
     }
-    if (header_has_kid && (!has_kid || kid != header_kid)) continue;
-    const auto n_bytes = base64url_decode(n->text);
-    const auto e_bytes = base64url_decode(e->text);
-    if (!n_bytes || !e_bytes || n_bytes->empty() || e_bytes->empty()) continue;
-    const PKeyPtr pkey = rsa_public_from(*n_bytes, *e_bytes);
-    if (!pkey) continue;
-    if (rs256_verify(pkey.get(), signing_input, *signature)) {
-      matched = true;
-      break;
+    if (header_has_kid && have_jwks_hash && !matched_kid_pkeys.empty()) {
+      jwks_key_cache().insert(jwks_hash, header_kid, std::move(matched_kid_pkeys));
     }
   }
   if (!matched) return signature_result();

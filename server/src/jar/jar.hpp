@@ -80,6 +80,8 @@ class Jar {
   std::vector<Cookie> cookies_;
   // Monotonic store order. Equal creation times keep this order.
   std::uint64_t next_seq_ = 1;
+  // Lower bound on persistent cookie expiries to skip evict_expired scans.
+  std::chrono::system_clock::time_point min_expiry_ = std::chrono::system_clock::time_point::max();
 };
 
 }  // namespace wormhole::jar
