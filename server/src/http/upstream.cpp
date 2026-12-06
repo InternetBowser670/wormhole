@@ -1644,4 +1644,310 @@ bool probe_egress_peer(std::string_view peer_spec, int timeout_ms) {
   return true;
 }
 
+namespace {
+
+bool is_would_block_err() {
+#ifdef _WIN32
+  const int err = WSAGetLastError();
+  return err == WSAEWOULDBLOCK;
+#else
+  return errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+}
+
+class RawTcpTunnelStream final : public RawTunnelStream {
+ public:
+  explicit RawTcpTunnelStream(Socket sock) : sock_(sock) {
+    if (sock_ != k_bad) {
+      set_blocking(sock_, false);
+      const int one = 1;
+      setsockopt(sock_, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one);
+    }
+  }
+
+  ~RawTcpTunnelStream() override { close(); }
+
+  std::intptr_t native_fd() const override { return static_cast<std::intptr_t>(sock_); }
+  bool has_pending_read() const override { return false; }
+
+  int read_some(char* dest, int cap) override {
+    if (sock_ == k_bad) return -1;
+    const int n = ::recv(sock_, dest, cap, 0);
+    if (n >= 0) return n;
+#ifndef _WIN32
+    if (errno == EINTR) return -2;
+#endif
+    if (is_would_block_err()) return -2;
+    return -1;
+  }
+
+  int write_some(const char* src, int len) override {
+    if (sock_ == k_bad) return -1;
+#ifdef _WIN32
+    constexpr int k_flags = 0;
+#else
+    constexpr int k_flags = MSG_NOSIGNAL;
+#endif
+    const int n = ::send(sock_, src, len, k_flags);
+    if (n > 0) return n;
+    if (n == 0) return -1;
+#ifndef _WIN32
+    if (errno == EINTR) return -2;
+#endif
+    if (is_would_block_err()) return -2;
+    return -1;
+  }
+
+  void shutdown_write() override {
+    if (sock_ == k_bad) return;
+#ifdef _WIN32
+    ::shutdown(sock_, SD_SEND);
+#else
+    ::shutdown(sock_, SHUT_WR);
+#endif
+  }
+
+  void close() override {
+    if (sock_ != k_bad) {
+      close_socket(sock_);
+      sock_ = k_bad;
+    }
+  }
+
+ private:
+  Socket sock_ = k_bad;
+};
+
+class RawTlsPeerTunnelStream final : public RawTunnelStream {
+ public:
+  RawTlsPeerTunnelStream(Socket sock, std::unique_ptr<SSL, SslFree> ssl) : sock_(sock), ssl_(std::move(ssl)) {
+    if (sock_ != k_bad) {
+      set_blocking(sock_, false);
+      const int one = 1;
+      setsockopt(sock_, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one);
+    }
+    if (ssl_) {
+      SSL_set_mode(ssl_.get(), SSL_MODE_ENABLE_PARTIAL_WRITE | SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
+    }
+  }
+
+  ~RawTlsPeerTunnelStream() override { close(); }
+
+  std::intptr_t native_fd() const override { return static_cast<std::intptr_t>(sock_); }
+  bool has_pending_read() const override { return ssl_ && SSL_pending(ssl_.get()) > 0; }
+
+  int read_some(char* dest, int cap) override {
+    if (!ssl_ || sock_ == k_bad) return -1;
+    const int n = SSL_read(ssl_.get(), dest, cap);
+    if (n > 0) return n;
+    const int err = SSL_get_error(ssl_.get(), n);
+    if (err == SSL_ERROR_ZERO_RETURN) return 0;
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return -2;
+    return -1;
+  }
+
+  int write_some(const char* src, int len) override {
+    if (!ssl_ || sock_ == k_bad) return -1;
+    const int n = SSL_write(ssl_.get(), src, len);
+    if (n > 0) return n;
+    const int err = SSL_get_error(ssl_.get(), n);
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) return -2;
+    return -1;
+  }
+
+  void shutdown_write() override {
+    if (ssl_) SSL_shutdown(ssl_.get());
+  }
+
+  void close() override {
+    ssl_.reset();
+    if (sock_ != k_bad) {
+      close_socket(sock_);
+      sock_ = k_bad;
+    }
+  }
+
+ private:
+  Socket sock_ = k_bad;
+  std::unique_ptr<SSL, SslFree> ssl_;
+};
+
+}  // namespace
+
+TunnelDialResult dial_tunnel_upstream(const TunnelDialRequest& req, EgressPool* egress) {
+  TunnelDialResult result;
+  if (req.connect_host.empty() || req.connect_port <= 0 || req.connect_port > 65535) {
+    result.error = "Invalid tunnel destination.";
+    return result;
+  }
+
+  ConnectTarget connect_target;
+  connect_target.https = false;
+  connect_target.host = req.connect_host;
+  connect_target.port = req.connect_port;
+
+  ConnectTarget peer_target;
+  peer_target.https = true;
+  peer_target.host = req.target_host.empty() ? req.connect_host : req.target_host;
+  peer_target.port = req.target_port > 0 ? req.target_port : req.connect_port;
+
+  std::vector<guard::Address> destinations;
+  int family_mask = 0;
+  if (!resolve_destinations(connect_target, req.resolved_addresses, destinations, family_mask, result.error)) {
+    return result;
+  }
+
+  if (egress != nullptr && !egress->peer_file().empty()) {
+    egress->reload_peer_file(false);
+  }
+
+  auto dial_default_direct = [&]() -> bool {
+    OwnedSocket owned;
+    bool unused_bind = false;
+    if (!dial_direct(destinations, connect_target.port, 0, nullptr, false, owned, unused_bind)) {
+      result.error = "The upstream tunnel connection failed.";
+      return false;
+    }
+    const Socket sock = owned.socket;
+    owned.socket = k_bad;
+    result.stream = std::make_unique<RawTcpTunnelStream>(sock);
+    return true;
+  };
+
+  if (egress == nullptr || egress->empty()) {
+    dial_default_direct();
+    return result;
+  }
+
+  const std::string_view rate_host = peer_target.host;
+  const std::vector<EgressCandidate> candidates =
+      egress->select(family_mask, req.session_key, std::chrono::steady_clock::now(), rate_host);
+  if (candidates.empty()) {
+    dial_default_direct();
+    return result;
+  }
+
+  constexpr std::size_t kMaxNetworkAttempts = 3;
+  std::size_t network_attempts = 0;
+
+  for (const EgressCandidate& cand : candidates) {
+    if (network_attempts >= kMaxNetworkAttempts) break;
+
+    OwnedSocket owned;
+    if (cand.kind == EgressKind::Peer) {
+      ++network_attempts;
+      if (!dial_peer_host(cand.peer_host, cand.peer_port, owned, req.connect_timeout_ms)) {
+        egress->record_connect_error(cand, req.session_key);
+        continue;
+      }
+
+      if (cand.peer_protocol == EgressPeerProtocol::Socks5 ||
+          cand.peer_protocol == EgressPeerProtocol::Socks5h) {
+        TcpStream peer_stream(owned.socket);
+        if (!establish_socks5_tunnel(peer_stream, cand, peer_target, destinations)) {
+          egress->record_connect_error(cand, req.session_key);
+          continue;
+        }
+        egress->record_success(cand);
+        const Socket sock = owned.socket;
+        owned.socket = k_bad;
+        result.stream = std::make_unique<RawTcpTunnelStream>(sock);
+        return result;
+      }
+
+      if (cand.peer_protocol == EgressPeerProtocol::Https) {
+        SSL_CTX* peer_ctx = shared_ssl_ctx(false, false);
+        if (peer_ctx == nullptr) {
+          egress->record_connect_error(cand, req.session_key);
+          continue;
+        }
+        std::unique_ptr<SSL, SslFree> peer_ssl(SSL_new(peer_ctx));
+        if (!peer_ssl) {
+          egress->record_connect_error(cand, req.session_key);
+          continue;
+        }
+        if (is_ip_literal(cand.peer_host)) {
+          if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(peer_ssl.get()), cand.peer_host.c_str()) != 1) {
+            egress->record_connect_error(cand, req.session_key);
+            continue;
+          }
+        } else {
+          if (SSL_set_tlsext_host_name(peer_ssl.get(), cand.peer_host.c_str()) != 1 ||
+              SSL_set1_host(peer_ssl.get(), cand.peer_host.c_str()) != 1) {
+            egress->record_connect_error(cand, req.session_key);
+            continue;
+          }
+        }
+        BIO* peer_bio = BIO_new_socket(static_cast<int>(owned.socket), BIO_NOCLOSE);
+        if (peer_bio == nullptr) {
+          egress->record_connect_error(cand, req.session_key);
+          continue;
+        }
+        SSL_set_bio(peer_ssl.get(), peer_bio, peer_bio);
+        ERR_clear_error();
+        if (SSL_connect(peer_ssl.get()) != 1) {
+          egress->record_connect_error(cand, req.session_key);
+          continue;
+        }
+        TlsStream peer_tls_stream(peer_ssl.get());
+        int peer_status = 0;
+        int peer_retry = 0;
+        if (!establish_peer_connect_tunnel(peer_tls_stream, peer_target, cand.peer_auth, peer_status, peer_retry)) {
+          if (peer_status == 429) {
+            egress->record_rate_limit(cand, req.session_key, peer_retry, rate_host);
+          } else {
+            egress->record_connect_error(cand, req.session_key);
+          }
+          continue;
+        }
+        egress->record_success(cand);
+        const Socket sock = owned.socket;
+        owned.socket = k_bad;
+        result.stream = std::make_unique<RawTlsPeerTunnelStream>(sock, std::move(peer_ssl));
+        return result;
+      }
+
+      // Plaintext HTTP egress peer using CONNECT for raw byte tunneling.
+      TcpStream peer_stream(owned.socket);
+      int peer_status = 0;
+      int peer_retry = 0;
+      if (!establish_peer_connect_tunnel(peer_stream, peer_target, cand.peer_auth, peer_status, peer_retry)) {
+        if (peer_status == 429) {
+          egress->record_rate_limit(cand, req.session_key, peer_retry, rate_host);
+        } else {
+          egress->record_connect_error(cand, req.session_key);
+        }
+        continue;
+      }
+      egress->record_success(cand);
+      const Socket sock = owned.socket;
+      owned.socket = k_bad;
+      result.stream = std::make_unique<RawTcpTunnelStream>(sock);
+      return result;
+    }
+
+    // Local IPv4 / IPv6 / routed IPv6 subnet source binding matched to destination family.
+    bool bind_failed = false;
+    if (!dial_direct(destinations, connect_target.port, cand.family, cand.source_ip.c_str(), cand.freebind, owned,
+                     bind_failed)) {
+      if (bind_failed) {
+        egress->record_connect_error(cand, req.session_key, std::chrono::steady_clock::now(), true);
+        continue;
+      }
+      ++network_attempts;
+      egress->record_connect_error(cand, req.session_key);
+      continue;
+    }
+
+    egress->record_success(cand);
+    const Socket sock = owned.socket;
+    owned.socket = k_bad;
+    result.stream = std::make_unique<RawTcpTunnelStream>(sock);
+    return result;
+  }
+
+  result.error = "The upstream tunnel connection failed.";
+  return result;
+}
+
 }  // namespace wormhole::http

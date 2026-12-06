@@ -14,6 +14,30 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "1.7.0",
+    date: "2026-12-06",
+    displayDate: "6 December 2026",
+    summary:
+      "Wormhole v1.7.0 ships the v2 encrypted byte tunnel transport layer (/t/<token>/<host:port> and /t/<token>/e/<base64url> over RFC 6455 binary WebSockets), browser-side tunnel client bridge (web/tunnel.js), and faster incremental C++ deploy builds.",
+    notes: [
+      {
+        id: "v1-7-encrypted-byte-tunnel-server",
+        title: "C++ v2 encrypted byte tunnel transport with pinned SSRF guard, egress dialing, and live metering",
+        body: "Added raw host:port SSRF validation with IP pinning (guard::check_host_port_with_addresses), socket-free RFC 6455 WebSocket upgrade/frame codecs (server/src/proxy/tunnel.*), tunnel authorization and live bidirectional byte metering on proxy::Service, raw TCP egress dialing (dial_tunnel_upstream reusing Milestone 3 local IP/subnet and SOCKS5/CONNECT peers), and non-blocking bidirectional ciphertext relaying (server/src/http/tunnel_http.*) at /t/<token>/<host:port> and /t/<token>/e/<base64url> without terminating target TLS or reading headers, cookies, or bodies. Depleted balances close cleanly with WebSocket Close 1008 and block subsequent tunnels with HTTP 403.",
+      },
+      {
+        id: "v1-7-browser-tunnel-client-seam",
+        title: "Browser-side tunnel client transport seam behind <WormholeFrame sessionUrl>",
+        body: "Added web/tunnel.js (WormholeTunnelStream, WormholeTransport, and postMessage bridge attachTunnelBridge), buildTunnelUrl / normalizeTunnelTarget in web/url.js, tunnelUrl on POST /v1/sessions responses, and live-session transport initialization in web/frame/frame.js while keeping <WormholeFrame sessionUrl> unchanged and v1 HTTP fetch/rewrite mode working cleanly alongside v2.",
+      },
+      {
+        id: "v1-7-deploy-reliability-and-incremental-builds",
+        title: "Incremental C++ deploy builds and resilient deploy locking",
+        body: "Replaced the Makefile prerequisite on every .o target with a .cxxflags stamp file in server/src/http/Makefile so adding source files or tests no longer triggers a full 9-minute single-vCPU rebuild on deploy hosts, and updated scripts/deploy.sh to wait up to 900s with explicit lock diagnostics and LF line endings.",
+      },
+    ],
+  },
+  {
     version: "1.6.0",
     date: "2026-12-05",
     displayDate: "5 December 2026",

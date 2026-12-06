@@ -1,0 +1,488 @@
+#include "tunnel.hpp"
+
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <string_view>
+
+namespace wormhole::proxy {
+namespace {
+
+bool ascii_iequal(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    unsigned char ca = static_cast<unsigned char>(a[i]);
+    unsigned char cb = static_cast<unsigned char>(b[i]);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca - 'A' + 'a');
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb - 'A' + 'a');
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+std::string_view trim_ows(std::string_view s) {
+  while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+  while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.remove_suffix(1);
+  return s;
+}
+
+bool header_has_token(std::string_view value, std::string_view token) {
+  std::size_t pos = 0;
+  while (pos < value.size()) {
+    auto comma = value.find(',', pos);
+    if (comma == std::string_view::npos) comma = value.size();
+    const std::string_view part = trim_ows(value.substr(pos, comma - pos));
+    if (ascii_iequal(part, token)) return true;
+    if (comma == value.size()) break;
+    pos = comma + 1;
+  }
+  return false;
+}
+
+int hex_nibble(char ch) {
+  if (ch >= '0' && ch <= '9') return ch - '0';
+  if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+  if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+  return -1;
+}
+
+bool percent_decode_strict(std::string_view in, std::string& out) {
+  out.clear();
+  out.reserve(in.size());
+  for (std::size_t i = 0; i < in.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(in[i]);
+    if (c == '%') {
+      if (i + 2 >= in.size()) return false;
+      const int hi = hex_nibble(in[i + 1]);
+      const int lo = hex_nibble(in[i + 2]);
+      if (hi < 0 || lo < 0) return false;
+      const unsigned char decoded = static_cast<unsigned char>((hi << 4) | lo);
+      if (decoded < 0x20 || decoded == 0x7f) return false;
+      out.push_back(static_cast<char>(decoded));
+      i += 2;
+      continue;
+    }
+    if (c < 0x20 || c == 0x7f) return false;
+    out.push_back(static_cast<char>(c));
+  }
+  return true;
+}
+
+int b64url_val(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '-') return 62;
+  if (c == '_') return 63;
+  return -1;
+}
+
+bool decode_base64url_unpadded(std::string_view in, std::string& out) {
+  if (in.empty() || (in.size() % 4) == 1) return false;
+  out.clear();
+  out.reserve((in.size() * 3) / 4);
+  std::uint32_t acc = 0;
+  int bits = 0;
+  for (char ch : in) {
+    const int v = b64url_val(static_cast<unsigned char>(ch));
+    if (v < 0) return false;
+    acc = (acc << 6) | static_cast<std::uint32_t>(v);
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      const unsigned char byte = static_cast<unsigned char>((acc >> bits) & 0xffu);
+      if (byte < 0x20 || byte == 0x7f) return false;
+      out.push_back(static_cast<char>(byte));
+    }
+  }
+  // Remaining unused low bits must be zero in canonical unpadded base64url.
+  if (bits > 0 && (acc & ((1u << bits) - 1u)) != 0u) return false;
+  return !out.empty();
+}
+
+int b64_std_val(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+bool is_valid_ws_key(std::string_view key) {
+  // RFC 6455 §4.1: 16-byte nonce encoded in standard base64 -> 24 chars ending with "==".
+  if (key.size() != 24 || key[22] != '=' || key[23] != '=') return false;
+  for (std::size_t i = 0; i < 22; ++i) {
+    if (b64_std_val(static_cast<unsigned char>(key[i])) < 0) return false;
+  }
+  return true;
+}
+
+std::uint32_t rol32(std::uint32_t v, unsigned n) { return (v << n) | (v >> (32u - n)); }
+
+// Pure C++20 FIPS 180-4 SHA-1 (used strictly for RFC 6455 Sec-WebSocket-Accept).
+std::array<std::uint8_t, 20> sha1_bytes(std::string_view input) {
+  std::uint32_t h0 = 0x67452301u;
+  std::uint32_t h1 = 0xEFCDAB89u;
+  std::uint32_t h2 = 0x98BADCFEu;
+  std::uint32_t h3 = 0x10325476u;
+  std::uint32_t h4 = 0xC3D2E1F0u;
+
+  std::vector<std::uint8_t> msg(input.begin(), input.end());
+  const std::uint64_t bit_len = static_cast<std::uint64_t>(msg.size()) * 8ull;
+  msg.push_back(0x80u);
+  while ((msg.size() % 64u) != 56u) msg.push_back(0x00u);
+  for (int i = 7; i >= 0; --i) {
+    msg.push_back(static_cast<std::uint8_t>((bit_len >> (i * 8)) & 0xffu));
+  }
+
+  for (std::size_t off = 0; off < msg.size(); off += 64u) {
+    std::uint32_t w[80] = {};
+    for (int i = 0; i < 16; ++i) {
+      w[i] = (static_cast<std::uint32_t>(msg[off + i * 4]) << 24) |
+             (static_cast<std::uint32_t>(msg[off + i * 4 + 1]) << 16) |
+             (static_cast<std::uint32_t>(msg[off + i * 4 + 2]) << 8) |
+             static_cast<std::uint32_t>(msg[off + i * 4 + 3]);
+    }
+    for (int i = 16; i < 80; ++i) {
+      w[i] = rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    }
+
+    std::uint32_t a = h0;
+    std::uint32_t b = h1;
+    std::uint32_t c = h2;
+    std::uint32_t d = h3;
+    std::uint32_t e = h4;
+    for (int i = 0; i < 80; ++i) {
+      std::uint32_t f = 0;
+      std::uint32_t k = 0;
+      if (i < 20) {
+        f = (b & c) | ((~b) & d);
+        k = 0x5A827999u;
+      } else if (i < 40) {
+        f = b ^ c ^ d;
+        k = 0x6ED9EBA1u;
+      } else if (i < 60) {
+        f = (b & c) | (b & d) | (c & d);
+        k = 0x8F1BBCDCu;
+      } else {
+        f = b ^ c ^ d;
+        k = 0xCA62C1D6u;
+      }
+      const std::uint32_t temp = rol32(a, 5) + f + e + k + w[i];
+      e = d;
+      d = c;
+      c = rol32(b, 30);
+      b = a;
+      a = temp;
+    }
+    h0 += a;
+    h1 += b;
+    h2 += c;
+    h3 += d;
+    h4 += e;
+  }
+
+  std::array<std::uint8_t, 20> out{};
+  const std::uint32_t hs[5] = {h0, h1, h2, h3, h4};
+  for (int i = 0; i < 5; ++i) {
+    out[i * 4] = static_cast<std::uint8_t>((hs[i] >> 24) & 0xffu);
+    out[i * 4 + 1] = static_cast<std::uint8_t>((hs[i] >> 16) & 0xffu);
+    out[i * 4 + 2] = static_cast<std::uint8_t>((hs[i] >> 8) & 0xffu);
+    out[i * 4 + 3] = static_cast<std::uint8_t>(hs[i] & 0xffu);
+  }
+  return out;
+}
+
+std::string base64_encode(const std::uint8_t* data, std::size_t len) {
+  static constexpr char kAlpha[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  std::string out;
+  out.reserve(((len + 2) / 3) * 4);
+  for (std::size_t i = 0; i < len; i += 3) {
+    const std::uint32_t b0 = data[i];
+    const std::uint32_t b1 = (i + 1 < len) ? data[i + 1] : 0u;
+    const std::uint32_t b2 = (i + 2 < len) ? data[i + 2] : 0u;
+    const std::uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+    out.push_back(kAlpha[(triple >> 18) & 0x3fu]);
+    out.push_back(kAlpha[(triple >> 12) & 0x3fu]);
+    out.push_back((i + 1 < len) ? kAlpha[(triple >> 6) & 0x3fu] : '=');
+    out.push_back((i + 2 < len) ? kAlpha[triple & 0x3fu] : '=');
+  }
+  return out;
+}
+
+}  // namespace
+
+bool parse_tunnel_request_target(std::string_view request_target, std::string& token_out,
+                                 std::string& host_port_out) {
+  token_out.clear();
+  host_port_out.clear();
+  if (request_target.rfind("/t/", 0) != 0) return false;
+  const auto q = request_target.find('?');
+  const std::string_view path =
+      q == std::string_view::npos ? request_target : request_target.substr(0, q);
+  const std::string_view rest = path.substr(3);
+  const auto slash = rest.find('/');
+  if (slash == std::string_view::npos || slash == 0 || slash + 1 >= rest.size()) return false;
+  const std::string_view raw_tok = rest.substr(0, slash);
+  const std::string_view raw_dest = rest.substr(slash + 1);
+  if (!percent_decode_strict(raw_tok, token_out) || token_out.empty()) return false;
+
+  if (raw_dest.rfind("e/", 0) == 0) {
+    const std::string_view encoded = raw_dest.substr(2);
+    if (encoded.empty() || encoded.find('/') != std::string_view::npos) return false;
+    return decode_base64url_unpadded(encoded, host_port_out);
+  }
+  if (raw_dest.find('/') != std::string_view::npos) return false;
+  return percent_decode_strict(raw_dest, host_port_out) && !host_port_out.empty();
+}
+
+bool parse_tunnel_host_port(std::string_view spec, std::string& host_out, int& port_out) {
+  host_out.clear();
+  port_out = 0;
+  if (spec.empty() || spec.size() > 300) return false;
+  for (char ch : spec) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (c <= 0x20 || c == 0x7f || c == '\\' || c == '/' || c == '?' || c == '#' || c == '@') return false;
+  }
+
+  std::string_view host_sv;
+  std::string_view port_sv;
+  if (spec.front() == '[') {
+    const auto end = spec.find(']');
+    if (end == std::string_view::npos || end < 2) return false;
+    if (end + 2 > spec.size() || spec[end + 1] != ':') return false;
+    host_sv = spec.substr(1, end - 1);
+    port_sv = spec.substr(end + 2);
+  } else {
+    const auto colon = spec.rfind(':');
+    if (colon == std::string_view::npos || colon == 0) return false;
+    host_sv = spec.substr(0, colon);
+    port_sv = spec.substr(colon + 1);
+    if (host_sv.find(':') != std::string_view::npos) return false;
+  }
+
+  if (host_sv.empty() || port_sv.empty() || port_sv.size() > 5) return false;
+  int port = 0;
+  for (char ch : port_sv) {
+    if (ch < '0' || ch > '9') return false;
+    port = port * 10 + (ch - '0');
+  }
+  if (port <= 0 || port > 65535) return false;
+
+  host_out.assign(host_sv);
+  for (char& ch : host_out) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (c >= 'A' && c <= 'Z') ch = static_cast<char>(c - 'A' + 'a');
+  }
+  port_out = port;
+  return true;
+}
+
+std::string compute_websocket_accept(std::string_view sec_websocket_key) {
+  std::string combined;
+  combined.reserve(sec_websocket_key.size() + 36);
+  combined.append(sec_websocket_key);
+  combined.append("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+  const auto digest = sha1_bytes(combined);
+  return base64_encode(digest.data(), digest.size());
+}
+
+bool validate_websocket_upgrade(const Headers& headers, std::string& accept_out, std::string& protocol_out) {
+  accept_out.clear();
+  protocol_out.clear();
+  bool has_upgrade_ws = false;
+  bool has_conn_upgrade = false;
+  bool has_version_13 = false;
+  std::string ws_key;
+  bool wants_tunnel_proto = false;
+
+  for (const auto& h : headers) {
+    if (ascii_iequal(h.first, "upgrade")) {
+      if (header_has_token(h.second, "websocket")) has_upgrade_ws = true;
+    } else if (ascii_iequal(h.first, "connection")) {
+      if (header_has_token(h.second, "upgrade")) has_conn_upgrade = true;
+    } else if (ascii_iequal(h.first, "sec-websocket-version")) {
+      if (trim_ows(h.second) == "13") has_version_13 = true;
+    } else if (ascii_iequal(h.first, "sec-websocket-key")) {
+      ws_key = std::string(trim_ows(h.second));
+    } else if (ascii_iequal(h.first, "sec-websocket-protocol")) {
+      if (header_has_token(h.second, k_tunnel_subprotocol)) wants_tunnel_proto = true;
+    }
+  }
+
+  if (!has_upgrade_ws || !has_conn_upgrade || !has_version_13 || !is_valid_ws_key(ws_key)) {
+    return false;
+  }
+  accept_out = compute_websocket_accept(ws_key);
+  if (wants_tunnel_proto) protocol_out = std::string(k_tunnel_subprotocol);
+  return true;
+}
+
+void WsFrameDecoder::feed(std::string_view chunk, std::vector<WsEvent>& out) {
+  if (failed_) return;
+  if (!chunk.empty()) buf_.append(chunk);
+
+  std::size_t consumed = 0;
+  while (buf_.size() - consumed >= 2) {
+    const unsigned char b0 = static_cast<unsigned char>(buf_[consumed]);
+    const unsigned char b1 = static_cast<unsigned char>(buf_[consumed + 1]);
+    const bool fin = (b0 & 0x80u) != 0;
+    const unsigned char rsv = (b0 & 0x70u);
+    const unsigned char opcode = (b0 & 0x0fu);
+    const bool masked = (b1 & 0x80u) != 0;
+    std::uint64_t payload_len = (b1 & 0x7fu);
+
+    if (rsv != 0 || !masked) {
+      failed_ = true;
+      out.push_back(WsEvent{WsEvent::Kind::Error, "protocol error", 1002});
+      break;
+    }
+
+    std::size_t header_len = 2;
+    if (payload_len == 126) {
+      if (buf_.size() - consumed < 4) break;
+      payload_len = (static_cast<std::uint64_t>(static_cast<unsigned char>(buf_[consumed + 2])) << 8) |
+                    static_cast<std::uint64_t>(static_cast<unsigned char>(buf_[consumed + 3]));
+      header_len = 4;
+    } else if (payload_len == 127) {
+      if (buf_.size() - consumed < 10) break;
+      payload_len = 0;
+      for (int i = 0; i < 8; ++i) {
+        payload_len = (payload_len << 8) | static_cast<unsigned char>(buf_[consumed + 2 + i]);
+      }
+      if ((payload_len & (1ull << 63)) != 0) {
+        failed_ = true;
+        out.push_back(WsEvent{WsEvent::Kind::Error, "invalid frame length", 1002});
+        break;
+      }
+      header_len = 10;
+    }
+
+    const bool is_control = (opcode & 0x08u) != 0;
+    if (is_control && (!fin || payload_len > 125)) {
+      failed_ = true;
+      out.push_back(WsEvent{WsEvent::Kind::Error, "invalid control frame", 1002});
+      break;
+    }
+    if (payload_len > max_frame_bytes_) {
+      failed_ = true;
+      out.push_back(WsEvent{WsEvent::Kind::Error, "frame too large", 1009});
+      break;
+    }
+
+    const std::size_t total_needed = header_len + 4 + static_cast<std::size_t>(payload_len);
+    if (buf_.size() - consumed < total_needed) break;
+
+    const unsigned char mask[4] = {
+        static_cast<unsigned char>(buf_[consumed + header_len]),
+        static_cast<unsigned char>(buf_[consumed + header_len + 1]),
+        static_cast<unsigned char>(buf_[consumed + header_len + 2]),
+        static_cast<unsigned char>(buf_[consumed + header_len + 3]),
+    };
+
+    std::string payload(static_cast<std::size_t>(payload_len), '\0');
+    const std::size_t data_off = consumed + header_len + 4;
+    for (std::size_t i = 0; i < payload.size(); ++i) {
+      payload[i] = static_cast<char>(static_cast<unsigned char>(buf_[data_off + i]) ^ mask[i & 3u]);
+    }
+    consumed += total_needed;
+
+    switch (opcode) {
+      case static_cast<unsigned char>(WsOpcode::Binary):
+        if (in_binary_message_) {
+          failed_ = true;
+          out.push_back(WsEvent{WsEvent::Kind::Error, "unexpected binary opcode", 1002});
+          break;
+        }
+        in_binary_message_ = !fin;
+        if (!payload.empty()) {
+          out.push_back(WsEvent{WsEvent::Kind::Data, std::move(payload), 0});
+        }
+        break;
+      case static_cast<unsigned char>(WsOpcode::Continuation):
+        if (!in_binary_message_) {
+          failed_ = true;
+          out.push_back(WsEvent{WsEvent::Kind::Error, "unexpected continuation", 1002});
+          break;
+        }
+        in_binary_message_ = !fin;
+        if (!payload.empty()) {
+          out.push_back(WsEvent{WsEvent::Kind::Data, std::move(payload), 0});
+        }
+        break;
+      case static_cast<unsigned char>(WsOpcode::Text):
+        failed_ = true;
+        out.push_back(WsEvent{WsEvent::Kind::Error, "binary frames only", 1003});
+        break;
+      case static_cast<unsigned char>(WsOpcode::Ping):
+        out.push_back(WsEvent{WsEvent::Kind::Ping, std::move(payload), 0});
+        break;
+      case static_cast<unsigned char>(WsOpcode::Pong):
+        out.push_back(WsEvent{WsEvent::Kind::Pong, std::move(payload), 0});
+        break;
+      case static_cast<unsigned char>(WsOpcode::Close): {
+        std::uint16_t code = 1000;
+        std::string reason;
+        if (payload.size() == 1) {
+          failed_ = true;
+          out.push_back(WsEvent{WsEvent::Kind::Error, "invalid close payload", 1002});
+          break;
+        }
+        if (payload.size() >= 2) {
+          code = static_cast<std::uint16_t>(
+              (static_cast<unsigned char>(payload[0]) << 8) | static_cast<unsigned char>(payload[1]));
+          reason = payload.substr(2);
+        }
+        out.push_back(WsEvent{WsEvent::Kind::Close, std::move(reason), code});
+        break;
+      }
+      default:
+        failed_ = true;
+        out.push_back(WsEvent{WsEvent::Kind::Error, "unsupported opcode", 1002});
+        break;
+    }
+    if (failed_) break;
+  }
+
+  if (consumed > 0) {
+    buf_.erase(0, consumed);
+  }
+}
+
+std::string encode_ws_frame(WsOpcode opcode, std::string_view payload, bool fin) {
+  std::string out;
+  out.reserve(10 + payload.size());
+  out.push_back(static_cast<char>((fin ? 0x80u : 0x00u) | (static_cast<unsigned char>(opcode) & 0x0fu)));
+  const std::size_t len = payload.size();
+  if (len <= 125) {
+    out.push_back(static_cast<char>(len));
+  } else if (len <= 65535) {
+    out.push_back(static_cast<char>(126));
+    out.push_back(static_cast<char>((len >> 8) & 0xffu));
+    out.push_back(static_cast<char>(len & 0xffu));
+  } else {
+    out.push_back(static_cast<char>(127));
+    const std::uint64_t u64 = static_cast<std::uint64_t>(len);
+    for (int i = 7; i >= 0; --i) {
+      out.push_back(static_cast<char>((u64 >> (i * 8)) & 0xffu));
+    }
+  }
+  out.append(payload);
+  return out;
+}
+
+std::string encode_ws_close(std::uint16_t code, std::string_view reason) {
+  if (reason.size() > 123) reason = reason.substr(0, 123);
+  std::string payload;
+  payload.reserve(2 + reason.size());
+  payload.push_back(static_cast<char>((code >> 8) & 0xffu));
+  payload.push_back(static_cast<char>(code & 0xffu));
+  payload.append(reason);
+  return encode_ws_frame(WsOpcode::Close, payload, true);
+}
+
+}  // namespace wormhole::proxy

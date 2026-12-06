@@ -117,3 +117,132 @@ export function buildSessionProxyUrl(frameOrigin, token, rawInput, options = {})
     target: parsed.href,
   };
 }
+
+export function normalizeTunnelTarget(rawTarget) {
+  if (rawTarget && typeof rawTarget === "object") {
+    const rawHost = typeof rawTarget.host === "string" ? rawTarget.host.trim() : "";
+    const rawPort = Number(rawTarget.port);
+    if (!rawHost || !Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
+      return { ok: false, reason: "invalid-target" };
+    }
+    const bareHost = rawHost.startsWith("[") && rawHost.endsWith("]") ? rawHost.slice(1, -1) : rawHost;
+    if (!bareHost || /[\s/?#@\\]/.test(bareHost)) {
+      return { ok: false, reason: "invalid-target" };
+    }
+    const hostPort = bareHost.includes(":") ? `[${bareHost}]:${rawPort}` : `${bareHost}:${rawPort}`;
+    return { ok: true, host: bareHost.toLowerCase(), port: rawPort, hostPort: hostPort.toLowerCase() };
+  }
+
+  const trimmed = typeof rawTarget === "string" ? rawTarget.trim() : "";
+  if (!trimmed) {
+    return { ok: false, reason: "empty" };
+  }
+  if (/[\s\\]/.test(trimmed)) {
+    return { ok: false, reason: "invalid-target" };
+  }
+
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed);
+  if (hasScheme) {
+    let parsed;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      return { ok: false, reason: "invalid-target" };
+    }
+    const proto = parsed.protocol.toLowerCase();
+    if (proto !== "https:" && proto !== "http:" && proto !== "wss:" && proto !== "ws:") {
+      return { ok: false, reason: "bad-scheme" };
+    }
+    if (!parsed.hostname) {
+      return { ok: false, reason: "invalid-target" };
+    }
+    const port = parsed.port
+      ? Number(parsed.port)
+      : proto === "https:" || proto === "wss:"
+        ? 443
+        : 80;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      return { ok: false, reason: "invalid-target" };
+    }
+    const bareHost = parsed.hostname.startsWith("[") && parsed.hostname.endsWith("]")
+      ? parsed.hostname.slice(1, -1).toLowerCase()
+      : parsed.hostname.toLowerCase();
+    const hostPort = bareHost.includes(":") ? `[${bareHost}]:${port}` : `${bareHost}:${port}`;
+    return { ok: true, host: bareHost, port, hostPort };
+  }
+
+  // Check for non-URL scheme like javascript:, data:, mailto:
+  const bareScheme = !HOST_PORT_PREFIX.test(trimmed) && !trimmed.startsWith("[") ? SCHEME_PREFIX.exec(trimmed) : null;
+  if (bareScheme) {
+    return { ok: false, reason: "bad-scheme" };
+  }
+
+  if (trimmed.startsWith("[")) {
+    const close = trimmed.indexOf("]");
+    if (close < 2 || trimmed[close + 1] !== ":") {
+      return { ok: false, reason: "invalid-target" };
+    }
+    const bareHost = trimmed.slice(1, close).toLowerCase();
+    const portStr = trimmed.slice(close + 2);
+    if (!/^\d{1,5}$/.test(portStr)) {
+      return { ok: false, reason: "invalid-target" };
+    }
+    const port = Number(portStr);
+    if (port < 1 || port > 65535 || /[/?#@]/.test(bareHost)) {
+      return { ok: false, reason: "invalid-target" };
+    }
+    return { ok: true, host: bareHost, port, hostPort: `[${bareHost}]:${port}` };
+  }
+
+  const colon = trimmed.lastIndexOf(":");
+  if (colon <= 0 || trimmed.indexOf(":") !== colon) {
+    return { ok: false, reason: "invalid-target" };
+  }
+  const host = trimmed.slice(0, colon).toLowerCase();
+  const portStr = trimmed.slice(colon + 1);
+  if (!/^\d{1,5}$/.test(portStr) || /[/?#@]/.test(host)) {
+    return { ok: false, reason: "invalid-target" };
+  }
+  const port = Number(portStr);
+  if (port < 1 || port > 65535) {
+    return { ok: false, reason: "invalid-target" };
+  }
+  return { ok: true, host, port, hostPort: `${host}:${port}` };
+}
+
+export function buildTunnelUrl(frameOrigin, token, rawTarget, options = {}) {
+  const origin = (typeof frameOrigin === "string" ? frameOrigin.trim() : "").replace(/\/+$/, "");
+  if (!origin) {
+    return { ok: false, reason: "missing-origin" };
+  }
+  let wsBase;
+  if (/^https:\/\//i.test(origin)) {
+    wsBase = "wss://" + origin.slice(8);
+  } else if (/^http:\/\//i.test(origin)) {
+    wsBase = "ws://" + origin.slice(7);
+  } else if (/^wss?:\/\//i.test(origin)) {
+    wsBase = origin;
+  } else {
+    return { ok: false, reason: "missing-origin" };
+  }
+
+  const cleanToken = typeof token === "string" ? token.trim() : "";
+  if (!cleanToken) {
+    return { ok: false, reason: "missing-token" };
+  }
+
+  const norm = normalizeTunnelTarget(rawTarget);
+  if (!norm.ok) {
+    return norm;
+  }
+
+  const encodeTarget = Boolean(options && options.encodeTarget);
+  const pathDest = encodeTarget ? "e/" + encodeTargetUrl(norm.hostPort) : norm.hostPort;
+  return {
+    ok: true,
+    url: wsBase + "/t/" + encodeURIComponent(cleanToken) + "/" + pathDest,
+    host: norm.host,
+    port: norm.port,
+    hostPort: norm.hostPort,
+  };
+}

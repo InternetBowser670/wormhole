@@ -589,6 +589,72 @@ constexpr wormhole::guard::CheckResult evaluate(std::string_view url, Fetch&& fe
   return CheckResult{Verdict::allow, std::move(validated)};
 }
 
+struct HostPortTarget {
+  enum class Kind { resolve, allow, refuse } kind;
+  std::string host;
+  int port = 0;
+  std::vector<wormhole::guard::Address> addresses;
+};
+
+constexpr bool parse_nonzero_port(std::string_view port_sv, int& out_port) {
+  if (port_sv.empty() || port_sv.size() > 5) return false;
+  unsigned value = 0;
+  for (char ch : port_sv) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (c < '0' || c > '9') return false;
+    value = value * 10u + static_cast<unsigned>(c - '0');
+  }
+  if (value == 0u || value > 65535u) return false;
+  out_port = static_cast<int>(value);
+  return true;
+}
+
+constexpr HostPortTarget parse_host_port_target(std::string_view spec) {
+  HostPortTarget bad{HostPortTarget::Kind::refuse, {}, 0, {}};
+  if (spec.empty() || spec.size() > 300) return bad;
+  for (char ch : spec) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (c <= 0x20 || c == 0x7f || c == '\\' || c == '/' || c == '?' || c == '#' || c == '@') return bad;
+  }
+
+  if (spec.front() == '[') {
+    const auto end = spec.find(']');
+    if (end == std::string_view::npos || end < 2) return bad;
+    const std::string_view after = spec.substr(end + 1);
+    if (after.size() < 2 || after.front() != ':') return bad;
+    int port = 0;
+    if (!parse_nonzero_port(after.substr(1), port)) return bad;
+    std::string inner;
+    if (!percent_decode(spec.substr(1, end - 1), inner)) return bad;
+    std::string canonical_v6;
+    if (judge_ipv6_text(inner, &canonical_v6) != Tri::allow) return bad;
+    std::string host_copy = canonical_v6;
+    return HostPortTarget{HostPortTarget::Kind::allow, std::move(host_copy), port,
+                          {wormhole::guard::Address{6, std::move(canonical_v6)}}};
+  }
+
+  const auto colon = spec.rfind(':');
+  if (colon == std::string_view::npos || colon == 0) return bad;
+  const std::string_view hostview = spec.substr(0, colon);
+  const std::string_view portview = spec.substr(colon + 1);
+  if (hostview.find(':') != std::string_view::npos) return bad;
+  int port = 0;
+  if (!parse_nonzero_port(portview, port)) return bad;
+
+  std::string host;
+  if (!percent_decode(hostview, host) || !decoded_host_chars_ok(host)) return bad;
+  ascii_tolower_inplace(host);
+  std::string canonical_v4;
+  const HostRoute route = route_host(host, &canonical_v4);
+  if (route == HostRoute::allow) {
+    std::string host_copy = canonical_v4;
+    return HostPortTarget{HostPortTarget::Kind::allow, std::move(host_copy), port,
+                          {wormhole::guard::Address{4, std::move(canonical_v4)}}};
+  }
+  if (route == HostRoute::refuse) return bad;
+  return HostPortTarget{HostPortTarget::Kind::resolve, std::move(host), port, {}};
+}
+
 }  // namespace
 
 namespace wormhole::guard {
@@ -602,6 +668,27 @@ CheckResult check_url_with_addresses(std::string_view absolute_url, const Resolv
 
 Verdict check_url(std::string_view absolute_url, const Resolver& resolver) {
   return check_url_with_addresses(absolute_url, resolver).verdict;
+}
+
+HostPortCheckResult check_host_port_with_addresses(std::string_view host_port, const Resolver& resolver) {
+  HostPortTarget target = parse_host_port_target(host_port);
+  if (target.kind == HostPortTarget::Kind::allow) {
+    return HostPortCheckResult{Verdict::allow, std::move(target.host), target.port, std::move(target.addresses)};
+  }
+  if (target.kind == HostPortTarget::Kind::refuse) {
+    return HostPortCheckResult{Verdict::refuse, {}, 0, {}};
+  }
+  if (!resolver) return HostPortCheckResult{Verdict::refuse, {}, 0, {}};
+  const auto addrs = resolver(std::string_view(target.host));
+  if (addrs.empty()) return HostPortCheckResult{Verdict::refuse, {}, 0, {}};
+  std::vector<Address> validated;
+  validated.reserve(addrs.size());
+  for (const auto& address : addrs) {
+    Address norm{};
+    if (!normalize_address(address, norm)) return HostPortCheckResult{Verdict::refuse, {}, 0, {}};
+    validated.push_back(std::move(norm));
+  }
+  return HostPortCheckResult{Verdict::allow, std::move(target.host), target.port, std::move(validated)};
 }
 
 }  // namespace wormhole::guard

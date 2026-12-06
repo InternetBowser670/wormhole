@@ -3,6 +3,7 @@
 #include "dashboard_http.hpp"
 #include "egress.hpp"
 #include "http_wire.hpp"
+#include "tunnel_http.hpp"
 #include "upstream.hpp"
 
 #include "proxy/custom_domain.hpp"
@@ -1235,7 +1236,8 @@ std::optional<HttpResponse> try_fast_path(const Incoming& incoming, const Server
     return make_simple_response(200, "text/javascript; charset=utf-8", {},
                                 "export const backendOrigin = " + js_quote(origin) + ";\n", head);
   }
-  if (path.rfind("/p/", 0) == 0 || path.rfind("/auth/", 0) == 0 || path == "/frame" || path == "/frame/" ||
+  if (path.rfind("/p/", 0) == 0 || path.rfind("/t/", 0) == 0 || path.rfind("/auth/", 0) == 0 ||
+      path == "/frame" || path == "/frame/" ||
       path == "/frame/index.html" || path == "/internal/tls-check" || api_v1_path(path) ||
       dashboard_path(path) || dashboard_api_path(path)) {
     return std::nullopt;
@@ -1349,7 +1351,7 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
       StaticHit file = res.static_cache.serve("/frame/index.html", query);
       return make_simple_response(file.status, std::move(file.content_type), {}, std::move(file.body), head);
     }
-    if (path == "/frame/frame.css" || path == "/frame/frame.js" || path == "/url.js") {
+    if (path == "/frame/frame.css" || path == "/frame/frame.js" || path == "/url.js" || path == "/tunnel.js") {
       if (!read_method) {
         return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
       }
@@ -1737,11 +1739,17 @@ class Reactor {
   }
 
   ~Reactor() {
+    stop_tunnels_.store(true, std::memory_order_release);
     pool_.shutdown();
     for (auto& [fd, conn] : conns_) {
       close_socket(fd);
     }
     conns_.clear();
+    const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (active_tunnels_.load(std::memory_order_acquire) > 0 &&
+           std::chrono::steady_clock::now() < wait_deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 #ifndef _WIN32
     g_signal_wake_fd = -1;
     if (epoll_fd_ >= 0) ::close(epoll_fd_);
@@ -1821,7 +1829,7 @@ class Reactor {
       }
       if (draining) {
         std::vector<Socket> idle;
-        bool busy = false;
+        bool busy = active_tunnels_.load(std::memory_order_acquire) > 0;
         for (const auto& [fd, conn] : conns_) {
           if (conn->state == Connection::State::Reading && conn->read_buf.empty() && conn->requests_handled > 0) {
             idle.push_back(fd);
@@ -2111,6 +2119,23 @@ class Reactor {
         req.request_host = req.effective_host;
       }
 
+      if (is_tunnel_path(req.target, resources_.auth, req.request_host, resources_.primary_host)) {
+        std::string initial_bytes = std::move(conn.read_buf);
+        conn.read_buf.clear();
+#ifndef _WIN32
+        epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+#endif
+        conns_.erase(fd);
+        active_tunnels_.fetch_add(1, std::memory_order_acq_rel);
+        std::thread([this, fd, req = std::move(req), initial = std::move(initial_bytes)]() mutable {
+          serve_tunnel_connection(static_cast<std::intptr_t>(fd), std::move(req), std::move(initial),
+                                  resources_.service, resources_.auth, resources_.egress,
+                                  resources_.public_origin, resources_.primary_host, active_tunnels_,
+                                  stop_tunnels_);
+        }).detach();
+        return;
+      }
+
       if (auto fast = try_fast_path(req, resources_)) {
         begin_write(conn, std::move(*fast));
         continue;
@@ -2299,6 +2324,8 @@ class Reactor {
   std::unordered_map<Socket, std::unique_ptr<Connection>> conns_;
   std::uint64_t next_conn_id_ = 0;
   std::size_t max_connections_ = 4096;
+  std::atomic<int> active_tunnels_{0};
+  std::atomic<bool> stop_tunnels_{false};
 #ifndef _WIN32
   int epoll_fd_ = -1;
 #endif

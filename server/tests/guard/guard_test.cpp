@@ -11,8 +11,10 @@ namespace {
 
 using wormhole::guard::Address;
 using wormhole::guard::CheckResult;
+using wormhole::guard::HostPortCheckResult;
 using wormhole::guard::Resolver;
 using wormhole::guard::Verdict;
+using wormhole::guard::check_host_port_with_addresses;
 using wormhole::guard::check_url;
 using wormhole::guard::check_url_with_addresses;
 
@@ -307,6 +309,61 @@ int main() {
     const CheckResult bad =
         check_url_with_addresses("https://rebinding.example/", calls.resolver({v4("8.8.8.8"), v4("127.0.0.1")}));
     expect(bad.verdict == Verdict::refuse && bad.addresses.empty(), "mixed resolution returns no addresses");
+  }
+
+  {
+    const char* bad_hp[] = {
+        "127.0.0.1:443",
+        "10.0.0.1:443",
+        "172.16.0.5:80",
+        "192.168.1.1:443",
+        "169.254.169.254:80",
+        "0.0.0.0:443",
+        "0177.0.0.1:443",
+        "0x7f000001:443",
+        "[::1]:443",
+        "[::]:443",
+        "[fc00::1]:443",
+        "[fe80::1]:443",
+        "[::ffff:127.0.0.1]:443",
+        "example.com",
+        "example.com:0",
+        "example.com:65536",
+        "https://example.com:443",
+        "user@example.com:443",
+        "example.com:443/path",
+    };
+    for (const char* spec : bad_hp) {
+      Calls calls;
+      const HostPortCheckResult r = check_host_port_with_addresses(spec, calls.resolver({v4("1.1.1.1")}));
+      expect(r.verdict == Verdict::refuse && r.addresses.empty(), std::string("host_port refuse ") + spec);
+      expect(calls.n == 0, std::string("host_port no resolve ") + spec);
+    }
+
+    Calls calls;
+    const HostPortCheckResult lit4 = check_host_port_with_addresses("1.1.1.1:443", calls.resolver({}));
+    expect(lit4.verdict == Verdict::allow && lit4.host == "1.1.1.1" && lit4.port == 443 &&
+               lit4.addresses.size() == 1 && lit4.addresses[0].numeric == "1.1.1.1" && calls.n == 0,
+           "host_port public ipv4 literal");
+
+    const HostPortCheckResult lit6 =
+        check_host_port_with_addresses("[2606:4700:4700::1111]:443", calls.resolver({}));
+    expect(lit6.verdict == Verdict::allow && lit6.port == 443 && lit6.addresses.size() == 1 &&
+               lit6.addresses[0].family == 6 && calls.n == 0,
+           "host_port public ipv6 literal");
+
+    Calls dns_ok;
+    const HostPortCheckResult ok = check_host_port_with_addresses(
+        "Example.COM:8443", dns_ok.resolver({v4("93.184.216.34"), v6("2606:2800:220:1:248:1893:25c8:1946")}));
+    expect(ok.verdict == Verdict::allow && ok.host == "example.com" && ok.port == 8443 &&
+               ok.addresses.size() == 2 && dns_ok.n == 1 && dns_ok.seen == "example.com",
+           "host_port public dns pinned");
+
+    Calls dns_priv;
+    const HostPortCheckResult priv = check_host_port_with_addresses(
+        "internal.example:443", dns_priv.resolver({v4("93.184.216.34"), v4("10.0.0.5")}));
+    expect(priv.verdict == Verdict::refuse && priv.addresses.empty() && dns_priv.n == 1,
+           "host_port refuses mixed private dns");
   }
 
   if (g_failed != 0) {

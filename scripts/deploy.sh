@@ -11,6 +11,7 @@ SERVICE="${WORMHOLE_SERVICE:-wormhole}"
 HEALTH_URL="${WORMHOLE_HEALTH_URL:-http://127.0.0.1:8080/backend.js}"
 STATUS_URL="${WORMHOLE_STATUS_URL:-http://127.0.0.1:8080/status}"
 LOCK_FILE="${WORMHOLE_LOCK_FILE:-/var/lock/wormhole-deploy.lock}"
+LOCK_WAIT="${WORMHOLE_LOCK_WAIT:-900}"
 
 git_repo() {
   git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" "$@"
@@ -51,7 +52,14 @@ calc_jobs() {
 if [ "${1:-}" != "--apply" ]; then
   if [ "${WORMHOLE_DEPLOY_LOCKED:-0}" != "1" ]; then
     export WORMHOLE_DEPLOY_LOCKED=1
-    exec flock -w 300 "$LOCK_FILE" "$0" "$@"
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+      echo "wormhole-deploy: another deploy holds ${LOCK_FILE}; waiting up to ${LOCK_WAIT}s..."
+      if ! flock -w "$LOCK_WAIT" 9; then
+        echo "wormhole-deploy: timed out after ${LOCK_WAIT}s waiting for ${LOCK_FILE}" >&2
+        exit 1
+      fi
+    fi
   fi
   git_repo fetch --prune origin "$BRANCH"
   PREV_HEAD="$(git_repo rev-parse HEAD)"

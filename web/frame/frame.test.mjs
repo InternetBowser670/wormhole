@@ -3,12 +3,21 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   buildSessionProxyUrl,
+  buildTunnelUrl,
   decodeTargetUrl,
   encodeTargetUrl,
+  normalizeTunnelTarget,
 } from "../url.js";
+import {
+  attachTunnelBridge,
+  TUNNEL_SUBPROTOCOL,
+  WormholeTransport,
+  WormholeTunnelStream,
+} from "../tunnel.js";
 import {
   formatSessionError,
   parseFrameParams,
+  parseTransportMode,
   resolveProxyBase,
   resolveProxyOrigin,
 } from "./frame.js";
@@ -240,4 +249,142 @@ test("frame shell HTML preserves demo controls and exposes live session form", (
   assert.match(html, /id="browse-form"/);
   assert.match(html, /id="target-url"/);
   assert.match(html, /id="result"/);
+});
+
+test("buildTunnelUrl and normalizeTunnelTarget support cleartext, encoded, IPv6, and URL inputs", () => {
+  assert.deepEqual(buildTunnelUrl("https://wormhole.test", token, "example.com:443"), {
+    ok: true,
+    url: `wss://wormhole.test/t/${token}/example.com:443`,
+    host: "example.com",
+    port: 443,
+    hostPort: "example.com:443",
+  });
+
+  assert.deepEqual(buildTunnelUrl("http://127.0.0.1:8080", token, "https://Example.COM/path?q=1"), {
+    ok: true,
+    url: `ws://127.0.0.1:8080/t/${token}/example.com:443`,
+    host: "example.com",
+    port: 443,
+    hostPort: "example.com:443",
+  });
+
+  assert.deepEqual(
+    buildTunnelUrl("https://embedder.example/portal", token, "[2606:4700::1]:8443", { encodeTarget: true }),
+    {
+      ok: true,
+      url: `wss://embedder.example/portal/t/${token}/e/${encodeTargetUrl("[2606:4700::1]:8443")}`,
+      host: "2606:4700::1",
+      port: 8443,
+      hostPort: "[2606:4700::1]:8443",
+    },
+  );
+
+  assert.deepEqual(normalizeTunnelTarget("javascript:alert(1)"), { ok: false, reason: "bad-scheme" });
+  assert.deepEqual(normalizeTunnelTarget("example.com:0"), { ok: false, reason: "invalid-target" });
+  assert.deepEqual(normalizeTunnelTarget("example.com:70000"), { ok: false, reason: "invalid-target" });
+  assert.deepEqual(buildTunnelUrl("", token, "example.com:443"), { ok: false, reason: "missing-origin" });
+  assert.deepEqual(buildTunnelUrl(origin, "", "example.com:443"), { ok: false, reason: "missing-token" });
+});
+
+test("parseTransportMode defaults to v1 and enables v2 for transport=v2 or mode=v2", () => {
+  assert.equal(parseTransportMode(""), "v1");
+  assert.equal(parseTransportMode("?token=abc"), "v1");
+  assert.equal(parseTransportMode("?token=abc&transport=v2"), "v2");
+  assert.equal(parseTransportMode("?token=abc&mode=tunnel"), "v2");
+});
+
+class MockWebSocket {
+  constructor(url, protocol) {
+    this.url = url;
+    this.protocol = protocol;
+    this.binaryType = "";
+    this.sent = [];
+    this.listeners = new Map();
+    MockWebSocket.instances.push(this);
+    queueMicrotask(() => this._emit("open", {}));
+  }
+  addEventListener(type, fn) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type).add(fn);
+  }
+  send(data) {
+    this.sent.push(new Uint8Array(data));
+  }
+  close(code = 1000, reason = "") {
+    this._emit("close", { code, reason });
+  }
+  _emit(type, ev) {
+    for (const fn of this.listeners.get(type) || []) fn(ev);
+  }
+}
+MockWebSocket.instances = [];
+
+test("WormholeTransport, WormholeTunnelStream, and attachTunnelBridge relay binary ciphertext and coexist with v1", async () => {
+  MockWebSocket.instances = [];
+  const transport = new WormholeTransport({
+    proxyBase: "https://wormhole.test",
+    token,
+    mode: "v2",
+    WebSocketImpl: MockWebSocket,
+  });
+
+  // v1 URL builder stays intact alongside v2.
+  const v1 = transport.buildHttpUrl("https://example.com/page");
+  assert.equal(v1.ok, true);
+  assert.equal(v1.url, `https://wormhole.test/p/${token}/https://example.com/page`);
+
+  // Open a v2 binary stream and exchange ciphertext chunks.
+  const stream = await transport.openStream({ host: "example.com", port: 443 });
+  assert.equal(transport.activeStreamCount, 1);
+  const sock = MockWebSocket.instances[0];
+  assert.equal(sock.url, `wss://wormhole.test/t/${token}/example.com:443`);
+  assert.equal(sock.protocol, TUNNEL_SUBPROTOCOL);
+  assert.equal(sock.binaryType, "arraybuffer");
+
+  const clientHello = new Uint8Array([0x16, 0x03, 0x01, 0x00, 0x04, 1, 2, 3, 4]);
+  stream.send(clientHello);
+  assert.equal(stream.bytesSent, clientHello.byteLength);
+  assert.deepEqual(sock.sent[0], clientHello);
+
+  const serverHello = new Uint8Array([0x16, 0x03, 0x03, 0x00, 0x02, 9, 8]);
+  sock._emit("message", { data: serverHello.buffer });
+  const got = await stream.read();
+  assert.deepEqual(got, serverHello);
+  assert.equal(stream.bytesReceived, serverHello.byteLength);
+
+  // Close with 1008 sets byteLimitExceeded=true and removes stream from active set.
+  sock._emit("close", { code: 1008, reason: "byte limit" });
+  const closed = await stream.closed;
+  assert.equal(closed.byteLimitExceeded, true);
+  assert.equal(closed.code, 1008);
+  assert.equal(transport.activeStreamCount, 0);
+
+  // Verify postMessage bridge relays open/send/data/close cleanly.
+  const posted = [];
+  const listeners = new Set();
+  const fakeParent = { postMessage: (data) => posted.push(data) };
+  const fakeWin = {
+    parent: fakeParent,
+    addEventListener: (_t, fn) => listeners.add(fn),
+    removeEventListener: (_t, fn) => listeners.delete(fn),
+  };
+  const detach = attachTunnelBridge(fakeWin, transport, { allowedOrigins: ["https://operator.example"] });
+  assert.equal(posted[0].type, "wormhole:tunnel-ready");
+
+  for (const fn of listeners) {
+    await fn({
+      origin: "https://operator.example",
+      source: fakeParent,
+      data: { type: "wormhole:tunnel-open", id: "s1", target: "example.com:443" },
+    });
+  }
+  assert.equal(posted.some((m) => m.type === "wormhole:tunnel-opened" && m.id === "s1"), true);
+
+  const bridgeSock = MockWebSocket.instances[1];
+  bridgeSock._emit("message", { data: new Uint8Array([0xaa, 0xbb]).buffer });
+  const dataMsg = posted.find((m) => m.type === "wormhole:tunnel-data" && m.id === "s1");
+  assert.ok(dataMsg && new Uint8Array(dataMsg.data)[0] === 0xaa);
+
+  detach();
+  assert.equal(transport.activeStreamCount, 0);
 });

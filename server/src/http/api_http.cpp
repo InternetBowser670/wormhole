@@ -499,6 +499,13 @@ HttpResponse handle_create_session(AuthContext& auth, const store::EmbedderIdent
     encode_targets = embedder.custom_domain.encode_targets;
   }
   const std::string iframe_url = session::build_iframe_url(public_base, raw_token, encode_targets);
+  std::string ws_base = public_base;
+  if (ws_base.rfind("https://", 0) == 0) {
+    ws_base.replace(0, 8, "wss://");
+  } else if (ws_base.rfind("http://", 0) == 0) {
+    ws_base.replace(0, 7, "ws://");
+  }
+  const std::string tunnel_url = ws_base + "/t/" + raw_token;
 
   std::string body = "{\"token\":";
   body += js_quote(raw_token);
@@ -510,6 +517,8 @@ HttpResponse handle_create_session(AuthContext& auth, const store::EmbedderIdent
   body += std::to_string(ttl_seconds);
   body += ",\"iframeUrl\":";
   body += js_quote(iframe_url);
+  body += ",\"tunnelUrl\":";
+  body += js_quote(tunnel_url);
   body += "}\n";
   return make_json(201, std::move(body), head);
 }

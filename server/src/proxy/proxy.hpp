@@ -90,11 +90,82 @@ struct Response {
   std::string body;
 };
 
+class TunnelSlot {
+ public:
+  TunnelSlot() = default;
+  TunnelSlot(meter::PerSessionInflight* inflight, std::string key)
+      : inflight_(inflight), key_(std::move(key)) {}
+  ~TunnelSlot() { release(); }
+
+  TunnelSlot(const TunnelSlot&) = delete;
+  TunnelSlot& operator=(const TunnelSlot&) = delete;
+  TunnelSlot(TunnelSlot&& other) noexcept
+      : inflight_(other.inflight_), key_(std::move(other.key_)) {
+    other.inflight_ = nullptr;
+    other.key_.clear();
+  }
+  TunnelSlot& operator=(TunnelSlot&& other) noexcept {
+    if (this != &other) {
+      release();
+      inflight_ = other.inflight_;
+      key_ = std::move(other.key_);
+      other.inflight_ = nullptr;
+      other.key_.clear();
+    }
+    return *this;
+  }
+
+  void release() {
+    if (inflight_ != nullptr) {
+      inflight_->release(key_);
+      inflight_ = nullptr;
+      key_.clear();
+    }
+  }
+
+ private:
+  meter::PerSessionInflight* inflight_ = nullptr;
+  std::string key_;
+};
+
+struct TunnelGrant {
+  bool ok = false;
+  int error_status = 403;
+  std::string error_code;
+  std::string error_message;
+  std::string ws_accept;
+  std::string ws_protocol;
+  std::string embedder_id;
+  std::string user_id;
+  std::string session_key;
+  bool is_admin = false;
+  bool embedder_unlimited = false;
+  std::int64_t remaining_budget = -1;
+  std::string target_host;
+  int target_port = 0;
+  std::string connect_host;
+  int connect_port = 0;
+  std::vector<guard::Address> resolved_addresses;
+  bool operator_upstream = false;
+  TunnelSlot slot;
+};
+
 class Service {
  public:
   Service(store::Db& db, Settings settings, guard::Resolver resolver);
 
   Response handle(const Request& request, const Upstream& fetch);
+
+  // v2 encrypted byte tunnel seam: authenticates the session, enforces host isolation,
+  // pre-connect budget, SSRF address guard (pinning validated public IPs), and per-session
+  // in-flight stream cap without reading or terminating target TLS.
+  TunnelGrant authorize_tunnel(const Request& request);
+
+  // Atomically debits upstream + downstream tunneled ciphertext bytes in the shared ledger
+  // and reports whether the session remains funded (false => close stream cleanly).
+  bool record_tunnel_bytes(std::string_view user_id, std::string_view embedder_id,
+                           std::int64_t upstream_bytes, std::int64_t downstream_bytes,
+                           bool is_admin, std::int64_t& remaining_after);
 
   const FreeDemoLimits& free_demo_limits() const { return settings_.free_demo; }
   int free_demo_requests_last_minute(std::string_view embedder_id);

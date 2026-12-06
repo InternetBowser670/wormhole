@@ -1,4 +1,5 @@
 import { backendOrigin } from "../backend.js";
+import { attachTunnelBridge, WormholeTransport } from "../tunnel.js";
 import { buildSessionProxyUrl, proxyCall } from "../url.js";
 
 export function parseFrameParams(search) {
@@ -13,6 +14,12 @@ export function parseFrameParams(search) {
     initialUrl: params.get("url") || "",
     encodeTarget,
   };
+}
+
+export function parseTransportMode(search) {
+  const params = new URLSearchParams(search || "");
+  const raw = (params.get("transport") || params.get("mode") || "").trim().toLowerCase();
+  return raw === "v2" || raw === "tunnel" ? "v2" : "v1";
 }
 
 export function resolveProxyBase(loc, fallbackOrigin = backendOrigin) {
@@ -81,6 +88,21 @@ function initFrame() {
   if (sessionSection) sessionSection.hidden = false;
 
   const proxyBase = resolveProxyBase(location, backendOrigin);
+  const transportMode = parseTransportMode(location.search);
+  const transport = new WormholeTransport({
+    proxyBase,
+    token,
+    encodeTarget,
+    mode: transportMode,
+  });
+  if (typeof window !== "undefined") {
+    window.wormholeTransport = transport;
+    const detachBridge = attachTunnelBridge(window, transport);
+    window.addEventListener("pagehide", () => {
+      detachBridge();
+      transport.closeAll(1000, "pagehide");
+    });
+  }
   const form = document.querySelector("#browse-form");
   const input = document.querySelector("#target-url");
 

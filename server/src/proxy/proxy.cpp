@@ -2,9 +2,11 @@
 
 #include "guard/guard.hpp"
 #include "proxy/custom_domain.hpp"
+#include "proxy/tunnel.hpp"
 #include "rewriter/rewriter.hpp"
 #include "rewriter/url.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <optional>
@@ -1056,6 +1058,190 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
 
   record_usage(static_cast<std::int64_t>(request.body.size()), upstream.bytes_read);
   return response;
+}
+
+namespace {
+
+bool tunnel_target_allowed(const Settings& settings, std::string_view host, int port) {
+  for (const std::string& rule : settings.allow) {
+    if (rule.find("://") != std::string::npos) {
+      UrlParts parts;
+      if (split_url(rule, parts)) {
+        if (ascii_iequal(parts.host, host) && parts.port == port) return true;
+      }
+    } else {
+      std::string rhost;
+      int rport = 0;
+      if (parse_tunnel_host_port(rule, rhost, rport) && ascii_iequal(rhost, host) && rport == port) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool parse_fixture_upstream_endpoint(std::string_view spec, std::string& host_out, int& port_out) {
+  if (spec.find("://") != std::string_view::npos) {
+    UrlParts parts;
+    if (!split_url(spec, parts)) return false;
+    host_out = std::move(parts.host);
+    port_out = parts.port;
+    return true;
+  }
+  return parse_tunnel_host_port(spec, host_out, port_out);
+}
+
+TunnelGrant deny_tunnel(int status, std::string code, std::string message) {
+  TunnelGrant g;
+  g.ok = false;
+  g.error_status = status;
+  g.error_code = std::move(code);
+  g.error_message = std::move(message);
+  return g;
+}
+
+}  // namespace
+
+TunnelGrant Service::authorize_tunnel(const Request& request) {
+  std::string token;
+  std::string raw_host_port;
+  if (!parse_tunnel_request_target(request.target, token, raw_host_port)) {
+    return deny_tunnel(400, "BAD_TARGET", "The tunnel URL must be /t/<token>/<host:port> or /t/<token>/e/<base64url>.");
+  }
+
+  const std::string method = request.method.empty() ? std::string("GET") : upper_copy(request.method);
+  if (method != "GET") {
+    return deny_tunnel(405, "METHOD_NOT_ALLOWED", "Tunnel upgrade requires HTTP GET.");
+  }
+
+  std::string ws_accept;
+  std::string ws_protocol;
+  if (!validate_websocket_upgrade(request.headers, ws_accept, ws_protocol)) {
+    return deny_tunnel(426, "UPGRADE_REQUIRED", "WebSocket upgrade required (Upgrade: websocket, Sec-WebSocket-Version: 13).");
+  }
+
+  std::string embedder;
+  std::string user;
+  std::string session_key;
+  store::CustomDomain custom_domain;
+  store::Db::Budgets budgets{0, 0, false};
+  bool unrestricted = false;
+  bool is_admin = false;
+  const auto now = std::chrono::system_clock::now();
+  {
+    std::lock_guard lock(db_mu_);
+    const auto found = db_.lookup_session_with_budgets(token, now);
+    if (!found) {
+      return deny_tunnel(401, "SESSION_INVALID", "session");
+    }
+    is_admin = found->embedder_admin;
+    budgets = found->budgets;
+    embedder = found->session.embedder_id;
+    user = found->session.user_id;
+    unrestricted = found->session.unrestricted;
+    session_key = found->session.token_hash;
+    custom_domain = found->custom_domain;
+  }
+
+  const std::string& effective_origin =
+      request.public_origin.empty() ? settings_.public_origin : request.public_origin;
+  const bool use_custom_domain = custom_domain.active();
+  const std::string expected_host =
+      use_custom_domain
+          ? canonical_host(custom_domain.host, custom_domain.scheme)
+          : (request.primary_host.empty() ? origin_host(effective_origin) : canonical_host(request.primary_host));
+  if (!request.request_host.empty() && !expected_host.empty()) {
+    const std::string actual_host =
+        use_custom_domain ? canonical_host(request.request_host, custom_domain.scheme)
+                          : canonical_host(request.request_host);
+    if (actual_host != expected_host) {
+      return deny_tunnel(403, "HOST_MISMATCH", "Host does not match this browse session.");
+    }
+  }
+
+  if (!is_admin && !meter::may_start(budgets)) {
+    return deny_tunnel(403, "BYTE_LIMIT", "byte limit");
+  }
+
+  std::string parsed_host;
+  int parsed_port = 0;
+  if (!parse_tunnel_host_port(raw_host_port, parsed_host, parsed_port)) {
+    return deny_tunnel(400, "BAD_TARGET", "The tunnel target must be a valid host:port.");
+  }
+
+  const bool is_allowed = tunnel_target_allowed(settings_, parsed_host, parsed_port);
+  const bool operator_upstream = is_allowed && !settings_.fixture_upstream.empty();
+
+  TunnelGrant grant;
+  if (operator_upstream) {
+    std::string up_host;
+    int up_port = 0;
+    if (!parse_fixture_upstream_endpoint(settings_.fixture_upstream, up_host, up_port)) {
+      return deny_tunnel(502, "BAD_UPSTREAM", "The fixture upstream configuration is invalid.");
+    }
+    grant.target_host = parsed_host;
+    grant.target_port = parsed_port;
+    grant.connect_host = std::move(up_host);
+    grant.connect_port = up_port;
+    grant.operator_upstream = true;
+  } else {
+    const guard::HostPortCheckResult checked = guard::check_host_port_with_addresses(raw_host_port, resolver_);
+    if (checked.verdict != guard::Verdict::allow) {
+      return deny_tunnel(403, "ADDRESS_REFUSED", "address refused");
+    }
+    if (!unrestricted && !is_allowed) {
+      return deny_tunnel(403, "NOT_ALLOWED", "not allowed");
+    }
+    grant.target_host = checked.host;
+    grant.target_port = checked.port;
+    grant.connect_host = checked.host;
+    grant.connect_port = checked.port;
+    grant.resolved_addresses = checked.addresses;
+  }
+
+  if (!is_admin) {
+    const int session_inflight_cap =
+        (settings_.demo_mode && !unrestricted && !settings_.inflight_set)
+            ? settings_.demo_inflight_cap
+            : settings_.inflight_cap;
+    if (!inflight_.try_acquire(session_key, session_inflight_cap)) {
+      return deny_tunnel(503, "BUSY", "busy");
+    }
+    grant.slot = TunnelSlot(&inflight_, session_key);
+  }
+
+  grant.ok = true;
+  grant.ws_accept = std::move(ws_accept);
+  grant.ws_protocol = std::move(ws_protocol);
+  grant.embedder_id = std::move(embedder);
+  grant.user_id = std::move(user);
+  grant.session_key = std::move(session_key);
+  grant.is_admin = is_admin;
+  grant.embedder_unlimited = budgets.embedder_unlimited;
+  if (is_admin) {
+    grant.remaining_budget = -1;
+  } else if (budgets.embedder_unlimited) {
+    grant.remaining_budget = budgets.user_remaining;
+  } else {
+    grant.remaining_budget = std::min(budgets.user_remaining, budgets.embedder_remaining);
+  }
+  return grant;
+}
+
+bool Service::record_tunnel_bytes(std::string_view user_id, std::string_view embedder_id,
+                                  std::int64_t upstream_bytes, std::int64_t downstream_bytes,
+                                  bool is_admin, std::int64_t& remaining_after) {
+  std::lock_guard lock(db_mu_);
+  if (upstream_bytes > 0 || downstream_bytes > 0) {
+    db_.apply_bytes(user_id, embedder_id, upstream_bytes, downstream_bytes);
+  }
+  if (is_admin) {
+    remaining_after = -1;
+    return true;
+  }
+  const store::Db::Budgets b = db_.budgets(user_id, embedder_id);
+  remaining_after = b.embedder_unlimited ? b.user_remaining : std::min(b.user_remaining, b.embedder_remaining);
+  return meter::may_start(b);
 }
 
 }  // namespace wormhole::proxy
