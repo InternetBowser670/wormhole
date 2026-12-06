@@ -13,9 +13,9 @@ async function respond(
     return apiErrorResponse(
       {
         error: "not_found",
-        code: "TOPUP_UNMOUNTED",
-        message: "POST /v1/topup is intentionally unmounted in Wormhole v1.",
-        hint: `Wormhole v1 is free and does not bill. Create users at ${apiOrigin}/v1/users and mint sessions at ${apiOrigin}/v1/sessions. See ${OPENAPI_URL}.`,
+        code: "WRONG_API_HOST",
+        message: "POST /v1/topup is served on the Wormhole API origin, not on the main website host.",
+        hint: `Send POST ${apiOrigin}/v1/topup with Authorization: Bearer <whk_...> (or signed-in dashboard credentials + X-CSRF-Token) to run the x402 v2 top-up handshake. See ${OPENAPI_URL}.`,
         status: 404,
         docs: OPENAPI_URL,
       },

@@ -23,9 +23,9 @@ EG_RUN := ./$(BUILD)/egress_test
 H2_RUN := ./$(BUILD)/h2_inflate_test
 endif
 
-vpath %.cpp . ../auth ../proxy ../guard ../jar ../store ../meter ../rewriter ../session
+vpath %.cpp . ../auth ../proxy ../guard ../jar ../store ../meter ../rewriter ../session ../x402
 
-NAMES := main api_http dashboard_http domain_verify version config upstream h2 inflate egress oauth_http auth proxy forwarded custom_domain guard jar db meter charset css html rewriter url session
+NAMES := main api_http dashboard_http domain_verify x402_facilitator version config upstream h2 inflate egress oauth_http auth proxy forwarded custom_domain guard jar db meter charset css html rewriter url session x402
 OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(NAMES)))
 DEPS := $(OBJS:.o=.d)
 RELEASE_FILE := ../../../site/lib/release.ts
@@ -80,6 +80,7 @@ test: wormhole$(EXE) $(BUILD)/forwarded_test$(EXE) $(BUILD)/custom_domain_test$(
 	$(EG_RUN)
 	$(H2_RUN)
 	$(MAKE) -C ../rewriter test
+	$(MAKE) -C ../x402 test
 	$(PY) ../../tests/proxy/proxy_test.py wormhole$(EXE)
 	$(MAKE) -C ../auth test
 	$(PY) ../../tests/auth/auth_test.py wormhole$(EXE) $(AUTH_BIN)
@@ -89,6 +90,7 @@ test: wormhole$(EXE) $(BUILD)/forwarded_test$(EXE) $(BUILD)/custom_domain_test$(
 	$(PY) ../../tests/lb/lb_shared_state_test.py wormhole$(EXE)
 	$(PY) ../../tests/proxy/custom_domain_test.py wormhole$(EXE)
 	$(PY) ../../tests/proxy/egress_test.py wormhole$(EXE)
+	$(PY) ../../tests/x402/x402_test.py wormhole$(EXE)
 
 clean:
 ifeq ($(OS),Windows_NT)

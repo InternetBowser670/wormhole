@@ -27,5 +27,24 @@
   "tls": {
     "profile": "browser",
     "http2": true
+  },
+  "billing": {
+    "enabled": true,
+    "network": "eip155:84532",
+    "asset": "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+    "assetName": "USDC",
+    "assetVersion": "2",
+    "payTo": "0x70997970C51812dc3A010C7d01b50e0d17dc79C8",
+    "maxTimeoutSeconds": 300,
+    "amount": 12000000,
+    "bytesPerUnit": 16667,
+    "overageAmount": 30000,
+    "overageBytesPerUnit": 33334,
+    "trialDurationSeconds": 600,
+    "trialBytes": 40000000,
+    "trialMediaBlocked": true,
+    "facilitatorUrl": "",
+    "facilitatorAuthHeader": "",
+    "devSignerEnabled": true
   }
 }

@@ -4,6 +4,18 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DocsContent } from "@/components/docs/docs-content";
+import {
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  CheckIcon,
+  ClockIcon,
+  CloseIcon,
+  CopyIcon,
+  ListIcon,
+  MenuIcon,
+  SearchIcon,
+  SparklesIcon,
+} from "@/components/icons";
 import type { DocNavSection, DocPage, DocSearchEntry } from "@/lib/docs";
 
 type DocsShellProps = {
@@ -19,9 +31,41 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [activeHeading, setActiveHeading] = useState<string>(page.headings[0]?.id ?? "");
+  const [scrollProgress, setScrollProgress] = useState(0);
   const [copiedPage, setCopiedPage] = useState(false);
   const [copiedLlmsUrl, setCopiedLlmsUrl] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
+
+  // Reading progress indicator across article scroll
+  useEffect(() => {
+    let raf = 0;
+    const updateProgress = () => {
+      raf = 0;
+      const docEl = document.documentElement;
+      const maxScroll = docEl.scrollHeight - window.innerHeight;
+      if (maxScroll <= 0) {
+        setScrollProgress(0);
+        return;
+      }
+      const ratio = Math.min(1, Math.max(0, window.scrollY / maxScroll));
+      setScrollProgress(ratio);
+    };
+
+    const onScroll = () => {
+      if (!raf) {
+        raf = window.requestAnimationFrame(updateProgress);
+      }
+    };
+
+    updateProgress();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    window.addEventListener("resize", onScroll, { passive: true });
+    return () => {
+      if (raf) window.cancelAnimationFrame(raf);
+      window.removeEventListener("scroll", onScroll);
+      window.removeEventListener("resize", onScroll);
+    };
+  }, [page.slug]);
 
   // Sync active heading with scroll position
   useEffect(() => {
@@ -181,6 +225,14 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
 
   return (
     <div className="docs-root">
+      {/* Reading progress bar */}
+      <div className="docs-progress-track" aria-hidden="true">
+        <div
+          className="docs-progress-fill"
+          style={{ transform: `scaleX(${scrollProgress})` }}
+        />
+      </div>
+
       {/* Mobile controls bar */}
       <div className="docs-mobile-bar">
         <button
@@ -189,11 +241,13 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
           aria-expanded={mobileNavOpen}
           onClick={() => setMobileNavOpen((prev) => !prev)}
         >
+          {mobileNavOpen ? <CloseIcon /> : <MenuIcon />}
           <span>{mobileNavOpen ? "Close menu" : "Docs menu"}</span>
         </button>
         <span className="docs-mobile-crumb">{page.section}</span>
         <button type="button" className="docs-mobile-btn" onClick={openSearch}>
-          Search
+          <SearchIcon />
+          <span>Search</span>
         </button>
       </div>
 
@@ -205,7 +259,10 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
         >
           <div className="docs-sidebar-inner">
             <button type="button" className="docs-search-trigger" onClick={openSearch}>
-              <span className="docs-search-label">Search docs…</span>
+              <span className="docs-search-trigger-left">
+                <SearchIcon />
+                <span className="docs-search-label">Search docs…</span>
+              </span>
               <kbd className="docs-kbd">Ctrl K</kbd>
             </button>
 
@@ -226,7 +283,17 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
                           >
                             <span>{item.shortTitle || item.title}</span>
                             {item.badge ? (
-                              <span className="docs-nav-badge">{item.badge}</span>
+                              <span
+                                className={`docs-nav-badge${
+                                  item.badge === "New"
+                                    ? " is-new"
+                                    : item.badge === "Fastest"
+                                      ? " is-accent"
+                                      : ""
+                                }`}
+                              >
+                                {item.badge}
+                              </span>
                             ) : null}
                           </Link>
                         </li>
@@ -246,6 +313,9 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
                 <a href="/llms-full.txt" className="docs-llms-link">
                   /llms-full.txt
                 </a>
+                <a href="/openapi.json" className="docs-llms-link">
+                  /openapi.json
+                </a>
               </div>
             </div>
           </div>
@@ -260,14 +330,21 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
                 <span aria-hidden="true">/</span>
                 <span>{page.eyebrow}</span>
               </p>
-              <button
-                type="button"
-                className="doc-copy-btn"
-                onClick={handleCopyMarkdown}
-                data-copied={copiedPage ? "true" : undefined}
-              >
-                {copiedPage ? "Copied Markdown" : "Copy Markdown"}
-              </button>
+              <div className="docs-article-actions">
+                <span className="docs-reading-time">
+                  <ClockIcon />
+                  <span>{page.readingMinutes} min read</span>
+                </span>
+                <button
+                  type="button"
+                  className="doc-copy-btn"
+                  onClick={handleCopyMarkdown}
+                  data-copied={copiedPage ? "true" : undefined}
+                >
+                  {copiedPage ? <CheckIcon /> : <CopyIcon />}
+                  <span>{copiedPage ? "Copied Markdown" : "Copy Markdown"}</span>
+                </button>
+              </div>
             </div>
 
             <div className="docs-title-row">
@@ -277,6 +354,27 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
             {page.description ? <p className="docs-lede">{page.description}</p> : null}
           </header>
 
+          {page.headings.length > 0 ? (
+            <details className="docs-mobile-toc">
+              <summary className="docs-mobile-toc-summary">
+                <ListIcon />
+                <span>On this page ({page.headings.length})</span>
+              </summary>
+              <ul className="docs-mobile-toc-list">
+                {page.headings.map((heading) => (
+                  <li
+                    key={heading.id}
+                    className={heading.level === 3 ? "docs-toc-item-sub" : undefined}
+                  >
+                    <a href={`#${heading.id}`} className="docs-toc-link">
+                      {heading.text}
+                    </a>
+                  </li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
+
           <hr className="docs-rule" />
 
           <DocsContent html={page.html} />
@@ -284,7 +382,10 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
           <nav className="docs-pager" aria-label="Adjacent documentation pages">
             {page.prev ? (
               <Link href={page.prev.href} className="docs-pager-card">
-                <span className="docs-pager-dir">← Previous</span>
+                <span className="docs-pager-dir">
+                  <ArrowLeftIcon />
+                  <span>Previous</span>
+                </span>
                 <strong className="docs-pager-title">{page.prev.title}</strong>
               </Link>
             ) : (
@@ -292,7 +393,10 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
             )}
             {page.next ? (
               <Link href={page.next.href} className="docs-pager-card docs-pager-next">
-                <span className="docs-pager-dir">Next →</span>
+                <span className="docs-pager-dir">
+                  <span>Next</span>
+                  <ArrowRightIcon />
+                </span>
                 <strong className="docs-pager-title">{page.next.title}</strong>
               </Link>
             ) : null}
@@ -324,7 +428,10 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
             )}
 
             <div className="docs-toc-cta">
-              <span className="docs-toc-cta-badge">Recommended</span>
+              <span className="docs-toc-cta-badge">
+                <SparklesIcon />
+                <span>Recommended</span>
+              </span>
               <p className="docs-toc-cta-title">Fastest setup: use a coding agent</p>
               <p className="docs-toc-cta-copy">
                 Let Claude Code, Codex, Cursor, or Antigravity wire up your backend and{" "}
@@ -332,7 +439,8 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
               </p>
               <div className="docs-toc-cta-actions">
                 <Link href="/docs/agent-prompts" className="docs-toc-cta-link">
-                  Open AI Agent Setup →
+                  <span>Open AI Agent Setup</span>
+                  <ArrowRightIcon />
                 </Link>
                 <button
                   type="button"
@@ -340,7 +448,10 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
                   onClick={handleCopyLlmsUrl}
                   data-copied={copiedLlmsUrl ? "true" : undefined}
                 >
-                  {copiedLlmsUrl ? "Copied /llms-full.txt URL" : "Copy /llms-full.txt URL"}
+                  {copiedLlmsUrl ? <CheckIcon /> : <CopyIcon />}
+                  <span>
+                    {copiedLlmsUrl ? "Copied /llms-full.txt URL" : "Copy /llms-full.txt URL"}
+                  </span>
                 </button>
               </div>
             </div>
@@ -361,6 +472,9 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
         >
           <div className="docs-search-modal">
             <div className="docs-search-input-row">
+              <span className="docs-search-input-icon" aria-hidden="true">
+                <SearchIcon />
+              </span>
               <input
                 ref={searchInputRef}
                 type="search"
@@ -384,6 +498,19 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
                   }
                 }}
               />
+              {query ? (
+                <button
+                  type="button"
+                  className="docs-search-clear"
+                  onClick={() => {
+                    setQuery("");
+                    setSelectedIndex(0);
+                    searchInputRef.current?.focus();
+                  }}
+                >
+                  Clear
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="docs-search-close"
@@ -407,7 +534,12 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
                     onMouseEnter={() => setSelectedIndex(idx)}
                     onClick={() => navigateToResult(entry.href)}
                   >
-                    <span className="docs-search-item-section">{entry.section}</span>
+                    <div className="docs-search-item-head">
+                      <span className="docs-search-item-section">{entry.section}</span>
+                      <span className="docs-search-item-arrow" aria-hidden="true">
+                        <ArrowRightIcon />
+                      </span>
+                    </div>
                     <strong className="docs-search-item-title">{entry.title}</strong>
                     {entry.description ? (
                       <span className="docs-search-item-desc">{entry.description}</span>
@@ -424,6 +556,23 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
                   </button>
                 ))
               )}
+            </div>
+
+            <div className="docs-search-foot">
+              <span className="docs-search-foot-count">
+                {searchResults.length} {searchResults.length === 1 ? "page" : "pages"}
+              </span>
+              <div className="docs-search-foot-hints">
+                <span>
+                  <kbd className="docs-kbd">↑↓</kbd> Navigate
+                </span>
+                <span>
+                  <kbd className="docs-kbd">↵</kbd> Open
+                </span>
+                <span>
+                  <kbd className="docs-kbd">Esc</kbd> Close
+                </span>
+              </div>
             </div>
           </div>
         </div>

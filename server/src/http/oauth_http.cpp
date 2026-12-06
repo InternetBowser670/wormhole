@@ -557,7 +557,8 @@ std::string host_header_for(const Url& url) {
   return host;
 }
 
-std::string request_bytes(const Url& url, std::string_view method, std::string_view content_type, std::string_view body) {
+std::string request_bytes(const Url& url, std::string_view method, std::string_view content_type, std::string_view body,
+                          std::string_view authorization) {
   const std::string verb = method.empty() ? "GET" : std::string(method);
   std::string wire = verb;
   wire += " ";
@@ -565,6 +566,11 @@ std::string request_bytes(const Url& url, std::string_view method, std::string_v
   wire += " HTTP/1.1\r\nHost: ";
   wire += host_header_for(url);
   wire += "\r\nConnection: close\r\nAccept: application/json\r\n";
+  if (!authorization.empty()) {
+    wire += "Authorization: ";
+    wire += authorization;
+    wire += "\r\n";
+  }
   if (!content_type.empty()) {
     wire += "Content-Type: ";
     wire += content_type;
@@ -627,7 +633,8 @@ void init_ssl_once() {
   });
 }
 
-HttpResult https_request(const Url& url, std::string_view method, std::string_view content_type, std::string_view body) {
+HttpResult https_request(const Url& url, std::string_view method, std::string_view content_type, std::string_view body,
+                         std::string_view authorization) {
   HttpResult result;
   init_ssl_once();
   OwnedSocket owned;
@@ -664,7 +671,7 @@ HttpResult https_request(const Url& url, std::string_view method, std::string_vi
     return result;
   }
   TlsStream stream(ssl.get());
-  const std::string wire = request_bytes(url, method, content_type, body);
+  const std::string wire = request_bytes(url, method, content_type, body, authorization);
   if (!stream.write_all(wire)) {
     result.error = "The request was not sent.";
     return result;
@@ -676,12 +683,13 @@ HttpResult https_request(const Url& url, std::string_view method, std::string_vi
   return result;
 }
 
-HttpResult http_plain(const Url& url, std::string_view method, std::string_view content_type, std::string_view body) {
+HttpResult http_plain(const Url& url, std::string_view method, std::string_view content_type, std::string_view body,
+                      std::string_view authorization) {
   HttpResult result;
   OwnedSocket owned;
   if (!dial(url, owned, result.error)) return result;
   TcpStream stream(owned.socket);
-  const std::string wire = request_bytes(url, method, content_type, body);
+  const std::string wire = request_bytes(url, method, content_type, body, authorization);
   if (!stream.write_all(wire)) {
     result.error = "The request was not sent.";
     return result;
@@ -696,12 +704,12 @@ HttpResult http_plain(const Url& url, std::string_view method, std::string_view 
 }  // namespace
 
 HttpResult http_request(std::string_view url, std::string_view method, std::string_view content_type,
-                        std::string_view body) {
+                        std::string_view body, std::string_view authorization) {
   HttpResult result;
   Url parsed;
   if (!parse_url(url, parsed, result.error)) return result;
-  if (parsed.https) return https_request(parsed, method, content_type, body);
-  return http_plain(parsed, method, content_type, body);
+  if (parsed.https) return https_request(parsed, method, content_type, body, authorization);
+  return http_plain(parsed, method, content_type, body, authorization);
 }
 
 }  // namespace wormhole::http

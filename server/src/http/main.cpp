@@ -501,7 +501,25 @@ void usage() {
       << "  --oauth-jwks-file FILE            optional; skips the JWKS fetch\n"
       << "  --verify-dns-file FILE            optional; local TXT fixture file for custom-domain DNS verification\n"
       << "  --verify-http-origin URL          optional; local HTTP origin for custom-domain challenge verification\n"
-      << "  --tls-check-token TOKEN           optional; bearer/query token authorizing /internal/tls-check\n";
+      << "  --tls-check-token TOKEN           optional; bearer/query token authorizing /internal/tls-check\n"
+      << "  --x402-network NET                x402 CAIP-2 network (default eip155:84532; env WORMHOLE_X402_NETWORK)\n"
+      << "  --x402-asset ADDR                 x402 ERC-20 token address (env WORMHOLE_X402_ASSET)\n"
+      << "  --x402-asset-name NAME            EIP-712 token name (default USDC)\n"
+      << "  --x402-asset-version VER          EIP-712 token version (default 2)\n"
+      << "  --x402-pay-to ADDR                payee EVM address (env WORMHOLE_X402_PAY_TO)\n"
+      << "  --x402-amount UNITS               operator invoice atomic units (default 12000000 = $12 USDC)\n"
+      << "  --x402-bytes-per-unit BYTES       bytes credited per unit (default 16667 -> ~200 GB)\n"
+      << "  --x402-overage-amount UNITS       overage atomic units per GB (default 30000 = $0.03 USDC)\n"
+      << "  --x402-overage-bytes-per-unit B   bytes credited per overage unit (default 33334 -> ~1 GB)\n"
+      << "  --x402-max-timeout SEC            quote authorization validity window in seconds (default 300)\n"
+      << "  --x402-facilitator-url URL        remote facilitator base URL (empty = in-process dev facilitator; env WORMHOLE_X402_FACILITATOR_URL)\n"
+      << "  --x402-facilitator-auth HEADER    Authorization header for remote facilitator (env WORMHOLE_X402_FACILITATOR_AUTH)\n"
+      << "  --x402-dev-force-settle-fail      force in-process facilitator settle failure (for rollback testing)\n"
+      << "  --no-x402-dev-signer              hide local dev signer option in dashboard session metadata\n"
+      << "  --topup                           explicitly enable POST /v1/topup on non-loopback origins without a remote facilitator\n"
+      << "  --no-topup                        disable POST /v1/topup (return 404)\n"
+      << "  --trial-duration-seconds SEC      trial duration cap in seconds (default 600 = 10 min)\n"
+      << "  --trial-bytes BYTES               trial byte cap (default 40000000 = 40 MB)\n";
 }
 
 bool parse_host_port(std::string_view spec, std::string& host, int& port) {
@@ -529,6 +547,38 @@ bool parse_host_port(std::string_view spec, std::string& host, int& port) {
 
 Options parse_args(int argc, char** argv) {
   Options options;
+  auto env_str = [](const char* name) -> std::string {
+    const char* v = std::getenv(name);
+    return (v != nullptr && *v != '\0') ? std::string(v) : std::string();
+  };
+  if (std::string v = env_str("WORMHOLE_X402_ENABLED"); !v.empty()) {
+    if (v == "1" || v == "true" || v == "TRUE" || v == "yes") {
+      options.billing.enabled = true;
+      options.billing_enabled_set = true;
+    } else if (v == "0" || v == "false" || v == "FALSE" || v == "no") {
+      options.billing.enabled = false;
+      options.billing_enabled_set = true;
+    } else {
+      fail("WORMHOLE_X402_ENABLED must be true/false or 1/0");
+    }
+  }
+  if (std::string v = env_str("WORMHOLE_X402_NETWORK"); !v.empty()) options.billing.network = std::move(v);
+  if (std::string v = env_str("WORMHOLE_X402_ASSET"); !v.empty()) options.billing.asset = std::move(v);
+  if (std::string v = env_str("WORMHOLE_X402_PAY_TO"); !v.empty()) options.billing.pay_to = std::move(v);
+  if (std::string v = env_str("WORMHOLE_X402_FACILITATOR_URL"); !v.empty()) options.billing.facilitator_url = std::move(v);
+  if (std::string v = env_str("WORMHOLE_X402_FACILITATOR_AUTH"); !v.empty()) {
+    options.billing.facilitator_auth_header = std::move(v);
+  }
+  if (std::string v = env_str("WORMHOLE_X402_AMOUNT"); !v.empty()) {
+    std::int64_t parsed = 0;
+    if (!parse_i64(v, parsed) || parsed <= 0) fail("WORMHOLE_X402_AMOUNT must be a positive integer");
+    options.billing.amount = static_cast<std::uint64_t>(parsed);
+  }
+  if (std::string v = env_str("WORMHOLE_X402_BYTES_PER_UNIT"); !v.empty()) {
+    std::int64_t parsed = 0;
+    if (!parse_i64(v, parsed) || parsed <= 0) fail("WORMHOLE_X402_BYTES_PER_UNIT must be a positive integer");
+    options.billing.bytes_per_unit = static_cast<std::uint64_t>(parsed);
+  }
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
     if (arg == "--config") {
@@ -693,6 +743,59 @@ Options parse_args(int argc, char** argv) {
       options.verify_http_origin = need(arg);
     } else if (arg == "--tls-check-token") {
       options.tls_check_token = need(arg);
+    } else if (arg == "--x402-network") {
+      options.billing.network = need(arg);
+    } else if (arg == "--x402-asset") {
+      options.billing.asset = need(arg);
+    } else if (arg == "--x402-asset-name") {
+      options.billing.asset_name = need(arg);
+    } else if (arg == "--x402-asset-version") {
+      options.billing.asset_version = need(arg);
+    } else if (arg == "--x402-pay-to") {
+      options.billing.pay_to = need(arg);
+    } else if (arg == "--x402-amount") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value) || value <= 0) fail("--x402-amount must be a positive integer");
+      options.billing.amount = static_cast<std::uint64_t>(value);
+    } else if (arg == "--x402-bytes-per-unit") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value) || value <= 0) fail("--x402-bytes-per-unit must be a positive integer");
+      options.billing.bytes_per_unit = static_cast<std::uint64_t>(value);
+    } else if (arg == "--x402-overage-amount") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value) || value <= 0) fail("--x402-overage-amount must be a positive integer");
+      options.billing.overage_amount = static_cast<std::uint64_t>(value);
+    } else if (arg == "--x402-overage-bytes-per-unit") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value) || value <= 0) fail("--x402-overage-bytes-per-unit must be a positive integer");
+      options.billing.overage_bytes_per_unit = static_cast<std::uint64_t>(value);
+    } else if (arg == "--x402-max-timeout") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value) || value < 10 || value > 86400) fail("--x402-max-timeout must be 10..86400");
+      options.billing.max_timeout_seconds = static_cast<int>(value);
+    } else if (arg == "--x402-facilitator-url") {
+      options.billing.facilitator_url = need(arg);
+    } else if (arg == "--x402-facilitator-auth") {
+      options.billing.facilitator_auth_header = need(arg);
+    } else if (arg == "--x402-dev-force-settle-fail") {
+      options.billing.dev_force_settle_fail = true;
+    } else if (arg == "--no-x402-dev-signer") {
+      options.billing.dev_signer_enabled = false;
+      options.billing_dev_signer_set = true;
+    } else if (arg == "--topup") {
+      options.billing.enabled = true;
+      options.billing_enabled_set = true;
+    } else if (arg == "--no-topup") {
+      options.billing.enabled = false;
+      options.billing_enabled_set = true;
+    } else if (arg == "--trial-duration-seconds") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value) || value > 86400) fail("--trial-duration-seconds must be 0..86400");
+      options.billing.trial_duration_seconds = static_cast<int>(value);
+    } else if (arg == "--trial-bytes") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value)) fail("--trial-bytes must be a non-negative integer");
+      options.billing.trial_bytes = value;
     } else if (arg == "--demo") {
       options.demo = true;
     } else {
@@ -735,6 +838,21 @@ Options parse_args(int argc, char** argv) {
   if (options.db_path == "wormhole.sqlite") {
     // Keep database passwords out of the process list: WORMHOLE_DB_URL supplies a postgres:// URL.
     if (const char* env_db = std::getenv("WORMHOLE_DB_URL"); env_db != nullptr && *env_db != '\0') options.db_path = env_db;
+  }
+  const bool is_local_origin = proxy::is_loopback_host(proxy::origin_host(options.public_origin));
+  if (!options.billing_enabled_set && options.billing.facilitator_url.empty() && !is_local_origin) {
+    // Production safety guard: keep POST /v1/topup disabled on non-loopback origins unless a remote
+    // facilitator is configured or the operator explicitly opts in with --topup / WORMHOLE_X402_ENABLED=1.
+    options.billing.enabled = false;
+  }
+  if ((!options.billing.facilitator_url.empty() || !is_local_origin) && !options.billing_dev_signer_set) {
+    options.billing.dev_signer_enabled = false;
+  }
+  if (options.billing.enabled) {
+    std::string billing_err;
+    if (!x402::validate_billing_config(options.billing, billing_err)) {
+      fail("invalid x402 billing config: " + billing_err);
+    }
   }
   std::string host;
   int port = 0;
@@ -880,6 +998,7 @@ const char* reason_phrase(int status) {
     case 302: return "Found";
     case 400: return "Bad Request";
     case 401: return "Unauthorized";
+    case 402: return "Payment Required";
     case 403: return "Forbidden";
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
@@ -2251,6 +2370,7 @@ int run(int argc, char** argv) {
     auth_context.domain_verify.verify_http_origin = options.verify_http_origin;
     auth_context.resolver = resolve_name;
     auth_context.tls_check_token = options.tls_check_token;
+    auth_context.billing = options.billing;
 
     proxy::Settings settings;
     settings.public_origin = options.public_origin;

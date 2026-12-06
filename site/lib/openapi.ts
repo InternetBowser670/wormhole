@@ -12,7 +12,7 @@ export function buildOpenApiSpec() {
       version: VERSION,
       summary: "Hosted C++20 web proxy API for creating end users, minting browse sessions, proxying rewritten HTML/CSS pages, and probing service health.",
       description:
-        "Wormhole is a hosted web proxy for site operators. Embedders create end users (POST /v1/users), mint short-lived browse sessions (POST /v1/sessions), and embed <WormholeFrame sessionUrl={session.iframeUrl} title=\"Browse\" />. Wormhole v1 is free and does not mount POST /v1/topup (billing begins in v2).",
+        "Wormhole is a hosted web proxy for site operators. Embedders create end users (POST /v1/users), mint short-lived browse sessions (POST /v1/sessions), top up byte balance via x402 v2 (POST /v1/topup), and embed <WormholeFrame sessionUrl={session.iframeUrl} title=\"Browse\" />.",
       license: {
         name: "PolyForm Strict License 1.0.0",
         url: "https://github.com/InternetBowser670/wormhole/blob/HEAD/LICENSE",
@@ -35,6 +35,7 @@ export function buildOpenApiSpec() {
     tags: [
       { name: "Users", description: "Manage metered end users owned by an embedder." },
       { name: "Sessions", description: "Mint short-lived browse tokens for iframe embedding." },
+      { name: "Billing", description: "x402 v2 exact-scheme bandwidth top-ups for embedders." },
       { name: "Proxy", description: "Metered HTML/CSS rewriting proxy data plane." },
       { name: "Status", description: "Service health, drain readiness, and version probes." },
       { name: "Discovery", description: "Machine-readable API discovery endpoints." },
@@ -167,6 +168,68 @@ export function buildOpenApiSpec() {
             },
             "405": {
               description: "Unsupported HTTP method (only POST is allowed).",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+          },
+        },
+      },
+      "/v1/topup": {
+        post: {
+          tags: ["Billing"],
+          operationId: "topupBalance",
+          summary: "Top up embedder byte balance via x402 v2",
+          description:
+            "Performs an x402 v2 exact-scheme payment handshake (EIP-712 TransferWithAuthorization on secp256k1). Unpaid requests return HTTP 402 with a base64 PAYMENT-REQUIRED header; retrying with a signed base64 PAYMENT-SIGNATURE header verifies the signature and single-use nonce, credits amount * bytesPerUnit bytes, settles via the configured in-process or remote facilitator (rolling back atomically on settlement failure), and returns HTTP 200 with base64 PAYMENT-RESPONSE.",
+          security: [{ BearerAuth: [] }, { WormholeSecretHeader: [] }],
+          requestBody: {
+            required: false,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    plan: { type: "string", enum: ["operator", "overage"], default: "operator" },
+                    gigabytes: { type: "integer", minimum: 1, maximum: 10000, default: 1 },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "200": {
+              description: "Payment verified and settled; embedder balance credited. Includes base64 PAYMENT-RESPONSE header.",
+            },
+            "400": {
+              description: "Malformed JSON body, malformed base64/JSON PAYMENT-SIGNATURE, or missing signature.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            "401": {
+              description: "Missing or invalid embedder authentication.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            "402": {
+              description:
+                "Payment required (unpaid quote) or rejected (bad signature, wrong amount/payee/network/asset, replayed nonce, expired, or settlement failed). Includes base64 PAYMENT-REQUIRED header; credits nothing.",
+              content: {
+                "application/json": {
+                  schema: { $ref: "#/components/schemas/ErrorResponse" },
+                },
+              },
+            },
+            "405": {
+              description: "Unsupported HTTP method (only POST and OPTIONS are allowed).",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },

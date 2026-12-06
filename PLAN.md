@@ -40,7 +40,7 @@ The hot path is a C++20 server. It speaks HTTP/1.1 (with OpenSSL TLS—SNI, peer
 - `POST /v1/sessions` authenticated with the embedder secret takes `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, default 1 hour, allowed range `60..86400`), verifies `userId` belongs to the authenticated embedder (`404` otherwise), mints a 256-bit cryptographic browse token stored SHA-256 hashed in SQLite (`unrestricted = 1`), and returns `201` JSON with `Cache-Control: no-store`: `{"token":"...","userId":"...","expiresAt":"YYYY-MM-DDTHH:MM:SSZ","expiresIn":3600,"iframeUrl":"<public_origin>/frame/?token=<token>"}`.
 - All `/v1/*` and `/status` JSON error responses on the C++ API server (and `/api/*` and `/v1/*` error routes on the main website) return structured JSON (`error`, `code`, `message`, `hint`, `status`, `docs`) so automated callers can handle failures without parsing HTML. The main website also publishes `/openapi.json`, `/.well-known/api-catalog` (RFC 9727), `/sitemap.xml`, `/robots.txt`, `/llms.txt` and `/llms-full.txt` (with explicit when-to-use agent guidance), `/agent-instructions.md`, dedicated `/cli` and `/sdk` pages, Schema.org `SoftwareApplication` + `WebAPI` JSON-LD on `/`, full JS-free SSR content on `/dashboard` and `/demo`, and `Accept: text/markdown` content negotiation with `Vary: Accept` across public pages and 404 responses. The repository ships the zero-dependency `@internetbowser/wormhole-cli` (`cli/bin/wormhole.mjs`) for status probes, end-user creation, session minting, proxy URL construction, and cluster operations.
 - The token is bound to one embedder and one end user. Browse tokens are stored hashed. Dashboard sessions are separate hashed cookies, not browse tokens.
-- The admin dashboard sets remaining bytes on a stored end user (`POST /dashboard/users`) and edits remaining bytes on a stored embedder (`POST /dashboard/balance`). Neither endpoint inserts missing rows (`404`). `POST /v1/topup` remains unmounted and v1 does not charge.
+- The admin dashboard sets remaining bytes on a stored end user (`POST /dashboard/users`) and edits remaining bytes on a stored embedder (`POST /dashboard/balance`). Neither endpoint inserts missing rows (`404`). Embedders can also top up their own byte balance via `POST /v1/topup` (x402 v2 exact scheme; pass `--no-topup` to disable).
 
 ### Proxy
 
@@ -76,19 +76,17 @@ Signed-in embedders can launch an account-gated **Free-Tier Browser Demo** at `/
 - Saved admin accounts (`admins` table) never have usage limits on either the browser demo or normal proxy sessions (exempt from byte, request, burst rate, response size, concurrency, tab, HTTP method, and media/binary caps, with an extended 12-hour demo session TTL; usage counters still record for visibility, and the SSRF address guard remains active).
 - v1 still does not bill and `POST /v1/topup` remains unmounted.
 
-### Top-up
+### Top-up (shipped in 1.6.0)
 
-v1 does not mount this route. It is the v2 check for the operator invoice in [Pricing](#pricing).
-
-`POST /v1/topup` uses the x402 v2 HTTP transport.
+`POST /v1/topup` implements the x402 v2 HTTP transport for the operator invoice and overage top-ups in [Pricing](#pricing). On loopback origins (`127.0.0.1`, `localhost`, `[::1]`) it is mounted by default using the in-process dev facilitator; on non-loopback production origins it automatically stays disabled (`404 TOPUP_UNMOUNTED`) unless a remote facilitator (`--x402-facilitator-url` / `WORMHOLE_X402_FACILITATOR_URL`) is configured or the operator explicitly passes `--topup` / `WORMHOLE_X402_ENABLED=1` (pass `--no-topup` to force-disable anywhere).
 
 - Unpaid: HTTP 402 and a base64 `PAYMENT-REQUIRED` header. The payload is an x402 v2 `PaymentRequired` with `x402Version: 2` and an `accepts` entry of scheme `exact`, plus `network`, `amount`, `asset`, and `payTo`.
-- Paid: the dashboard retries with base64 `PAYMENT-SIGNATURE`. The server verifies the signature, the amount, the payee, and a single-use nonce, then credits bytes, then settles, then returns base64 `PAYMENT-RESPONSE` with `success: true`.
-- A bad payload is HTTP 400. A bad signature, wrong amount, wrong payee, replayed nonce, or failed settlement credits nothing.
-- Credit is `amount * bytesPerUnit`, both values from config.
-- Default network for local dev is `eip155:84532`. Asset and payee come from config. The dev facilitator runs in-process and checks the signature. A remote facilitator is a config swap, not a second implementation.
+- Paid: the dashboard (or Bearer-secret caller) retries with base64 `PAYMENT-SIGNATURE` containing an EIP-712 `TransferWithAuthorization` (ERC-3009) signature over secp256k1. The server verifies the signature, the amount, the payee, the network/asset, the validity window, and a persistent single-use nonce in the shared ledger (`x402_nonces`), then atomically credits `amount * bytesPerUnit` bytes, then settles, rolling the credit back atomically if settlement fails, and returns HTTP 200 with base64 `PAYMENT-RESPONSE` (`success: true`).
+- A malformed payload or missing signature is HTTP 400. A bad signature, wrong amount, wrong payee, wrong network/asset, expired authorization, replayed nonce, or failed settlement returns HTTP 402 and credits nothing.
+- Credit is `amount * bytesPerUnit`, both values from config (defaulting to the Operator `$12` / 200 GB plan and `$0.03`/GB overage, alongside the 10-minute / 40 MB trial allowance config).
+- Default network for local dev is `eip155:84532` (Base Sepolia USDC). Asset, payee, amounts, `bytesPerUnit`, and facilitator URL come from CLI/env/JSON config. The dev facilitator runs in-process and performs full cryptographic EIP-712 + secp256k1 verification. A remote facilitator (`--x402-facilitator-url` / `WORMHOLE_X402_FACILITATOR_URL`) is a config swap behind the same verify -> credit -> settle boundary.
 
-There is no email-and-password dashboard account. The embedder secret is stored hashed. The top-up screen is the only place a wallet is required. Local dev can use a built-in signer so the flow runs without an extension. `POST /v1/topup` stays unmounted. v1 still does not charge.
+There is no email-and-password dashboard account. The embedder secret is stored hashed. The dashboard top-up screen is the only UI that signs a payment (via browser wallet `eth_signTypedData_v4` or the built-in local dev signer so the flow runs without a browser wallet). `<WormholeFrame>` never imports the top-up helper or dev signer.
 
 ### Seams kept for the full browser
 
@@ -137,7 +135,7 @@ The buyer is the site operator. Their visitors are not billed. The operator's al
 
 The trial exists so an operator can judge speed. It is not a free backend for their visitors. A site with real traffic is on the $12 plan. Included traffic at $12 for 200 GB is $0.06 per GB. Overage at $0.03 per GB stays far above bandwidth cost on the $4–$6 host, which is about $1 per terabyte after the host's included transfer.
 
-`bytesPerUnit` in the top-up config is derived from this table. The $12 invoice credits 200 GB. A later top-up credits bytes at $0.03 per GB. v1 leaves the top-up route unmounted.
+`bytesPerUnit` in the top-up config is derived from this table. The $12 invoice credits 200 GB (`amount = 12000000`, `bytesPerUnit = 16667` -> `200,004,000,000` B). A later overage top-up credits bytes at $0.03 per GB (`overageAmount = 30000`, `overageBytesPerUnit = 33334` -> `1,000,020,000` B per GB). Trial config defaults to `600` seconds (10 minutes) and `40000000` bytes (40 MB) with video/audio blocked.
 
 ## Own deployment
 
@@ -209,5 +207,5 @@ Milestone 3 (egress IP rotation) is complete as of 1.5.0.
 1. ~~v1.x load balancing and shared state~~ (**shipped in 1.1.0–1.3.0**): `/status` health/drain readiness, graceful shutdown, trusted forwarded-header handling (`--trust-proxy`), and shared cookie/session/ledger storage (SQLite WAL with busy timeout for single-host multi-process and PostgreSQL behind `store` for multi-host deploys behind Caddy/Nginx/HAProxy/cloud LB).
 2. ~~Custom-domain serving~~ (**shipped in 1.4.0**): declarative host path-rewrite bases with configurable neutral prefixes and encoded target segments, plus verified embedder subdomains (shared-IP edge or Caddy on-demand TLS via `/internal/tls-check`).
 3. ~~Egress IP rotation~~ (**shipped in 1.5.0**): configurable IPv4/IPv6/subnet/peer outbound pools (`--egress-ip`, `--egress-peer`) and sticky/per-request rotation with cooldown failover (`--egress-policy`, `--egress-cooldown`, `--egress-max-failures`, `--egress-freebind`) in the C++ dialer.
-4. C++ x402 top-up (`POST /v1/topup`): quote, verify, credit, settle, replay refusal (v2 billing).
+4. ~~C++ x402 top-up (`POST /v1/topup`)~~ (**shipped in 1.6.0**): quote, real EIP-712 + secp256k1 verification, persistent SQLite/PostgreSQL single-use nonce store, strict verify -> credit (`amount * bytesPerUnit`) -> settle with atomic rollback, in-process & remote facilitator boundary, and dashboard top-up UI + dev signer.
 5. v2 encrypted tunnel, script rewriting, WebSockets, and in-proxy OAuth sign-in.

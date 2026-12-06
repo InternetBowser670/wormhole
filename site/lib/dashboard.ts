@@ -43,9 +43,30 @@ export type UserAccount = {
   remaining: number;
 };
 
+export type BillingInfo = {
+  enabled: boolean;
+  network: string;
+  asset: string;
+  assetName: string;
+  assetVersion: string;
+  payTo: string;
+  amount: string;
+  bytesPerUnit: number;
+  creditBytes: number;
+  overageAmount: string;
+  overageBytesPerUnit: number;
+  overageCreditBytes: number;
+  trialDurationSeconds: number;
+  trialBytes: number;
+  trialMediaBlocked: boolean;
+  devSignerEnabled: boolean;
+  facilitatorMode: "in-process" | "remote";
+};
+
 export type SignedInDashboardSession = {
   signedIn: true;
   googleConfigured: boolean;
+  billing?: BillingInfo;
   csrf: string;
   embedder: EmbedderAccount;
   ownUsers?: UserAccount[];
@@ -57,6 +78,7 @@ export type SignedInDashboardSession = {
 export type SignedOutDashboardSession = {
   signedIn: false;
   googleConfigured: boolean;
+  billing?: BillingInfo;
 };
 
 export type DashboardSessionPayload =
@@ -221,13 +243,42 @@ function parseUserAccount(raw: unknown): UserAccount | null {
   };
 }
 
+function parseBillingInfo(raw: unknown): BillingInfo | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const b = raw as Record<string, unknown>;
+  if (typeof b.network !== "string" || typeof b.asset !== "string" || typeof b.payTo !== "string") {
+    return undefined;
+  }
+  return {
+    enabled: b.enabled !== false,
+    network: b.network,
+    asset: b.asset,
+    assetName: typeof b.assetName === "string" ? b.assetName : "USDC",
+    assetVersion: typeof b.assetVersion === "string" ? b.assetVersion : "2",
+    payTo: b.payTo,
+    amount: typeof b.amount === "string" ? b.amount : "12000000",
+    bytesPerUnit: typeof b.bytesPerUnit === "number" ? b.bytesPerUnit : 16667,
+    creditBytes: typeof b.creditBytes === "number" ? b.creditBytes : 200004000000,
+    overageAmount: typeof b.overageAmount === "string" ? b.overageAmount : "30000",
+    overageBytesPerUnit: typeof b.overageBytesPerUnit === "number" ? b.overageBytesPerUnit : 33334,
+    overageCreditBytes: typeof b.overageCreditBytes === "number" ? b.overageCreditBytes : 1000020000,
+    trialDurationSeconds: typeof b.trialDurationSeconds === "number" ? b.trialDurationSeconds : 600,
+    trialBytes: typeof b.trialBytes === "number" ? b.trialBytes : 40000000,
+    trialMediaBlocked: b.trialMediaBlocked !== false,
+    devSignerEnabled: b.devSignerEnabled === true,
+    facilitatorMode: b.facilitatorMode === "remote" ? "remote" : "in-process",
+  };
+}
+
 function parseSessionPayload(raw: unknown): DashboardSessionPayload | null {
   if (typeof raw !== "object" || raw === null) return null;
   const record = raw as Record<string, unknown>;
+  const billing = parseBillingInfo(record.billing);
   if (record.signedIn === false) {
     return {
       signedIn: false,
       googleConfigured: record.googleConfigured !== false,
+      billing,
     };
   }
   if (record.signedIn === true && typeof record.csrf === "string") {
@@ -236,6 +287,7 @@ function parseSessionPayload(raw: unknown): DashboardSessionPayload | null {
       const payload: SignedInDashboardSession = {
         signedIn: true,
         googleConfigured: record.googleConfigured !== false,
+        billing,
         csrf: record.csrf,
         embedder,
       };

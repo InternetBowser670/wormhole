@@ -232,6 +232,23 @@ class Db {
   std::vector<jar::CookieRecord> load_cookies(std::string_view user_id,
                                               std::chrono::system_clock::time_point now);
 
+  enum class TopupReserveResult {
+    ok,
+    replayed,
+    unknown_embedder,
+    overflow,
+  };
+
+  // Persistent single-use x402 nonce store & atomic credit/rollback operations.
+  bool has_x402_nonce(std::string_view nonce_key) const;
+  TopupReserveResult reserve_x402_topup_credit(std::string_view nonce_key, std::string_view embedder_id,
+                                               std::string_view payer, std::string_view network,
+                                               std::string_view amount, std::int64_t credit_bytes,
+                                               std::int64_t now_ns, std::int64_t& new_balance);
+  void commit_x402_topup_settlement(std::string_view nonce_key, std::string_view tx_hash);
+  void rollback_x402_topup_credit(std::string_view nonce_key, std::string_view embedder_id,
+                                  std::int64_t credit_bytes);
+
  private:
   Conn* db_ = nullptr;
 

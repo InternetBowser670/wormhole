@@ -51,6 +51,7 @@ Prefer to wire it up step by step yourself? Follow the [Manual Setup Guide](/doc
 
 Every moving piece of the proxy hot path runs inside a single C++20 binary (`server/src/http/wormhole`) backed by one SQLite file:
 
+:::diagram kind="architecture-v1" title="Wormhole v1 request & trust-boundary flow"
 ```text
 Visitor Browser                  Your Backend Server                 Wormhole C++ Server              Target Website
 ───────────────                  ───────────────────                 ───────────────────              ──────────────
@@ -67,6 +68,7 @@ Visitor Browser                  Your Backend Server                 Wormhole C+
                                                                      • Rewrite HTML/CSS & Location ◀─ Upstream response
 6. Renders rewritten page ◀───────────────────────────────────────── • Strip Set-Cookie & bill bytes
 ```
+:::
 
 ### Core design principles
 
@@ -93,10 +95,25 @@ Visitor Browser                  Your Backend Server                 Wormhole C+
 
 ## Where to go next
 
-- **Fastest integration (recommended):** let your coding agent wire everything up with [AI Agent Setup & Prompts](/docs/agent-prompts) or [`/llms-full.txt`](/llms-full.txt).
-- **Prefer manual setup?** Follow the step-by-step [Manual Setup Guide](/docs/quickstart).
-- **Running a static site (GitHub Pages / Cloudflare / Netlify)?** Follow [Static Sites & Serverless Backends](/docs/static-sites).
-- **Copy working code:** browse the [Code Examples](/docs/examples) for Next.js, Express, Python, Go, Vanilla JS, and `cURL`.
-- **Inspect exact payloads & status codes:** read the [HTTP API Reference](/docs/api).
-- **Run your own C++ instance:** see [Self-Hosting & Deployment](/docs/self-hosting).
-- **Develop locally on Windows?** Follow [Local Development on Windows (WSL)](/docs/wsl).
+::::cards
+:::card title="AI Agent Setup & Prompts" href="/docs/agent-prompts" tag="Fastest" icon="spark"
+Drop-in prompts for Claude Code, Codex, Cursor, Windsurf, and Antigravity — or pass `/llms-full.txt`.
+:::
+:::card title="Manual Setup Guide" href="/docs/quickstart" tag="5 min" icon="book"
+Step-by-step setup from Google sign-in and `whk_...` secret generation to rendering `<WormholeFrame />`.
+:::
+:::card title="Code Examples" href="/docs/examples" tag="6 stacks" icon="code"
+Copy-pasteable backend and frontend templates for Next.js, Express, FastAPI, Go, Vanilla JS, and cURL.
+:::
+:::card title="Static Sites & Serverless" href="/docs/static-sites" tag="Zero VPS" icon="layers"
+Pair GitHub Pages, Cloudflare Pages, Netlify, or Vercel static sites with a 50-line serverless function.
+:::
+:::card title="Custom-Domain Serving" href="/docs/custom-domains" tag="New" icon="globe"
+Serve Wormhole's iframe shell and proxied routes on your own domain via path rewrite or CNAME subdomain.
+:::
+:::card title="HTTP API Reference" href="/docs/api" tag="OpenAPI 3.1" icon="terminal"
+Inspect exact request/response payloads, status codes, `/p/<token>/...`, and `/dashboard/*` routes.
+:::
+::::
+
+Operating your own instance or developing on Windows? See [Self-Hosting & Deployment](/docs/self-hosting), [Metering, Cookies & Security](/docs/concepts), and [Local Development on Windows (WSL)](/docs/wsl).

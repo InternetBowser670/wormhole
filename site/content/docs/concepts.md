@@ -10,9 +10,10 @@ Understanding how the C++ proxy enforces budgets, cookies, rewriting, and SSRF p
 
 Wormhole meters **two integers on the upstream exchange, before rewriting**:
 
-```text
-billed_bytes = upstream_request_body_bytes + upstream_response_body_bytes_received
-```
+:::diagram kind="metering-pipeline" title="Per-request metering, SSRF guard, and cookie jar pipeline"
+billed_bytes = upstream_request_body_bytes + upstream_response_body_bytes_received (request lines and HTTP headers excluded).
+Pipeline: 1. Token decode & Host check -> 2. Pre-fetch user & embedder balance gate -> 3. In-flight slot (default 16) -> 4. SSRF guard + pinned public IP -> 5. Cookie jar + HTML/CSS rewrite -> 6. Atomic SQLite/Postgres debit floored at 0.
+:::
 
 - Request lines and HTTP headers are **excluded**, so longer rewritten proxy URLs never inflate byte usage.
 - After an upstream response finishes (including if it aborts past `--max-body`), Wormhole applies the total in **one atomic SQLite transaction**:

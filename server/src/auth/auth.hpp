@@ -76,7 +76,8 @@ std::string render_logged_out();
 std::string render_signed_in(const store::EmbedderIdentity& who, bool admin, std::string_view csrf,
                              const std::vector<store::EmbedderIdentity>& embedders = {},
                              const std::vector<store::UserAccount>& users = {},
-                             const std::vector<std::string>& admins = {});
+                             const std::vector<std::string>& admins = {},
+                             bool topup_enabled = true);
 
 std::optional<std::string> id_token_from_json(std::string_view json);
 

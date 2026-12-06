@@ -512,6 +512,38 @@ bool load_server_config_json(std::string_view json_text, ServerConfig& out, std:
     if (!get_string(*cd, "tlsCheckToken", out.tls_check_token, seen, error)) return false;
   }
 
+  if (const Json* bill = root.find("billing"); bill != nullptr && bill->type != Json::Type::Null) {
+    if (bill->type != Json::Type::Object) {
+      error = "config field 'billing' must be an object";
+      return false;
+    }
+    if (!get_bool(*bill, "enabled", out.billing.enabled, seen, error)) return false;
+    if (seen) out.billing_enabled_set = true;
+    if (!get_string(*bill, "network", out.billing.network, seen, error)) return false;
+    if (!get_string(*bill, "asset", out.billing.asset, seen, error)) return false;
+    if (!get_string(*bill, "assetName", out.billing.asset_name, seen, error)) return false;
+    if (!get_string(*bill, "assetVersion", out.billing.asset_version, seen, error)) return false;
+    if (!get_string(*bill, "payTo", out.billing.pay_to, seen, error)) return false;
+    if (!get_int(*bill, "maxTimeoutSeconds", 10, 86400, out.billing.max_timeout_seconds, seen, error)) return false;
+    std::int64_t val = 0;
+    if (!get_i64(*bill, "amount", 1, 1000000000000000LL, val, seen, error)) return false;
+    if (seen) out.billing.amount = static_cast<std::uint64_t>(val);
+    if (!get_i64(*bill, "bytesPerUnit", 1, 1000000000000000LL, val, seen, error)) return false;
+    if (seen) out.billing.bytes_per_unit = static_cast<std::uint64_t>(val);
+    if (!get_i64(*bill, "overageAmount", 1, 1000000000000000LL, val, seen, error)) return false;
+    if (seen) out.billing.overage_amount = static_cast<std::uint64_t>(val);
+    if (!get_i64(*bill, "overageBytesPerUnit", 1, 1000000000000000LL, val, seen, error)) return false;
+    if (seen) out.billing.overage_bytes_per_unit = static_cast<std::uint64_t>(val);
+    if (!get_int(*bill, "trialDurationSeconds", 0, 86400, out.billing.trial_duration_seconds, seen, error)) return false;
+    if (!get_i64(*bill, "trialBytes", 0, 1000000000000LL, out.billing.trial_bytes, seen, error)) return false;
+    if (!get_bool(*bill, "trialMediaBlocked", out.billing.trial_media_blocked, seen, error)) return false;
+    if (!get_string(*bill, "facilitatorUrl", out.billing.facilitator_url, seen, error)) return false;
+    if (!get_string(*bill, "facilitatorAuthHeader", out.billing.facilitator_auth_header, seen, error)) return false;
+    if (!get_bool(*bill, "devSignerEnabled", out.billing.dev_signer_enabled, seen, error)) return false;
+    if (seen) out.billing_dev_signer_set = true;
+    if (!get_bool(*bill, "devForceSettleFail", out.billing.dev_force_settle_fail, seen, error)) return false;
+  }
+
   return true;
 }
 

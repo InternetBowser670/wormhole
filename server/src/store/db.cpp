@@ -624,6 +624,17 @@ Db::Db(std::string_view path) {
         "  created_ns INTEGER NOT NULL,"
         "  seq INTEGER NOT NULL,"
         "  PRIMARY KEY (user_id, name, domain, path)"
+        ");"
+        "CREATE TABLE IF NOT EXISTS x402_nonces ("
+        "  nonce_key TEXT PRIMARY KEY NOT NULL,"
+        "  embedder_id TEXT NOT NULL,"
+        "  payer TEXT NOT NULL,"
+        "  network TEXT NOT NULL,"
+        "  amount TEXT NOT NULL,"
+        "  credited_bytes INTEGER NOT NULL,"
+        "  status TEXT NOT NULL,"
+        "  tx_hash TEXT NOT NULL DEFAULT '',"
+        "  created_ns INTEGER NOT NULL"
         ");");
     // Older files have only id and balance. Named seed INSERTs rely on defaults.
     auto ensure_column = [&](const char* table, const char* column, const char* ddl) {
@@ -655,7 +666,8 @@ Db::Db(std::string_view path) {
         "CREATE INDEX IF NOT EXISTS idx_dashboard_sessions_expiry ON dashboard_sessions(expiry_ns);"
         "CREATE INDEX IF NOT EXISTS idx_free_demo_sessions_expiry ON free_demo_sessions(expiry_ns);"
         "CREATE INDEX IF NOT EXISTS idx_cookies_user ON cookies(user_id);"
-        "CREATE INDEX IF NOT EXISTS idx_cookies_expiry ON cookies(user_id, persistent, expiry_ns);");
+        "CREATE INDEX IF NOT EXISTS idx_cookies_expiry ON cookies(user_id, persistent, expiry_ns);"
+        "CREATE INDEX IF NOT EXISTS idx_x402_nonces_embedder ON x402_nonces(embedder_id);");
     if (lite_schema_tx) lite_schema_tx->commit();
     if (postgres) exec("SELECT pg_advisory_unlock(7770421)");
   } catch (...) {
@@ -1800,6 +1812,125 @@ std::vector<jar::CookieRecord> Db::load_cookies(std::string_view user_id,
     tx.commit();
   }
   return live;
+}
+
+bool Db::has_x402_nonce(std::string_view nonce_key) const {
+  Statement stmt(db_, "SELECT 1 FROM x402_nonces WHERE nonce_key = ?");
+  stmt.bind_text(1, nonce_key);
+  const int rc = stmt.step();
+  if (rc == SQLITE_ROW) return true;
+  if (rc == SQLITE_DONE) return false;
+  throw std::runtime_error(std::string("has_x402_nonce: ") + errmsg(db_));
+}
+
+Db::TopupReserveResult Db::reserve_x402_topup_credit(std::string_view nonce_key, std::string_view embedder_id,
+                                                     std::string_view payer, std::string_view network,
+                                                     std::string_view amount, std::int64_t credit_bytes,
+                                                     std::int64_t now_ns, std::int64_t& new_balance) {
+  if (credit_bytes <= 0) {
+    throw std::invalid_argument("credit_bytes must be positive");
+  }
+  Transaction tx(db_);
+  {
+    Statement ins(
+        db_,
+        "INSERT OR IGNORE INTO x402_nonces "
+        "(nonce_key, embedder_id, payer, network, amount, credited_bytes, status, tx_hash, created_ns) "
+        "VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?)");
+    ins.bind_text(1, nonce_key);
+    ins.bind_text(2, embedder_id);
+    ins.bind_text(3, payer);
+    ins.bind_text(4, network);
+    ins.bind_text(5, amount);
+    ins.bind_int64(6, credit_bytes);
+    ins.bind_int64(7, now_ns);
+    if (ins.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("reserve_x402_topup_credit insert: ") + errmsg(db_));
+    }
+    if (changes(db_) == 0) {
+      return TopupReserveResult::replayed;
+    }
+  }
+  std::int64_t balance = 0;
+  {
+    Statement sel(db_, "SELECT balance FROM embedders WHERE id = ? /*lock*/");
+    sel.bind_text(1, embedder_id);
+    const int rc = sel.step();
+    if (rc == SQLITE_DONE) {
+      return TopupReserveResult::unknown_embedder;
+    }
+    if (rc != SQLITE_ROW) {
+      throw std::runtime_error(std::string("reserve_x402_topup_credit select: ") + errmsg(db_));
+    }
+    balance = sel.i64(0);
+  }
+  if (balance > std::numeric_limits<std::int64_t>::max() - credit_bytes) {
+    return TopupReserveResult::overflow;
+  }
+  const std::int64_t updated = balance + credit_bytes;
+  {
+    Statement upd(db_, "UPDATE embedders SET balance = ? WHERE id = ?");
+    upd.bind_int64(1, updated);
+    upd.bind_text(2, embedder_id);
+    if (upd.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("reserve_x402_topup_credit update: ") + errmsg(db_));
+    }
+  }
+  tx.commit();
+  new_balance = updated;
+  return TopupReserveResult::ok;
+}
+
+void Db::commit_x402_topup_settlement(std::string_view nonce_key, std::string_view tx_hash) {
+  Transaction tx(db_);
+  Statement upd(db_, "UPDATE x402_nonces SET status = 'settled', tx_hash = ? WHERE nonce_key = ?");
+  upd.bind_text(1, tx_hash);
+  upd.bind_text(2, nonce_key);
+  if (upd.step() != SQLITE_DONE) {
+    throw std::runtime_error(std::string("commit_x402_topup_settlement: ") + errmsg(db_));
+  }
+  tx.commit();
+}
+
+void Db::rollback_x402_topup_credit(std::string_view nonce_key, std::string_view embedder_id,
+                                    std::int64_t credit_bytes) {
+  if (credit_bytes <= 0) return;
+  Transaction tx(db_);
+  {
+    Statement del(db_, "DELETE FROM x402_nonces WHERE nonce_key = ? AND status = 'pending'");
+    del.bind_text(1, nonce_key);
+    if (del.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("rollback_x402_topup_credit delete: ") + errmsg(db_));
+    }
+    if (changes(db_) == 0) {
+      tx.commit();
+      return;
+    }
+  }
+  std::int64_t balance = 0;
+  {
+    Statement sel(db_, "SELECT balance FROM embedders WHERE id = ? /*lock*/");
+    sel.bind_text(1, embedder_id);
+    const int rc = sel.step();
+    if (rc == SQLITE_DONE) {
+      tx.commit();
+      return;
+    }
+    if (rc != SQLITE_ROW) {
+      throw std::runtime_error(std::string("rollback_x402_topup_credit select: ") + errmsg(db_));
+    }
+    balance = sel.i64(0);
+  }
+  const std::int64_t reverted = debit_floor(balance, credit_bytes);
+  {
+    Statement upd(db_, "UPDATE embedders SET balance = ? WHERE id = ?");
+    upd.bind_int64(1, reverted);
+    upd.bind_text(2, embedder_id);
+    if (upd.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("rollback_x402_topup_credit update: ") + errmsg(db_));
+    }
+  }
+  tx.commit();
 }
 
 }  // namespace wormhole::store

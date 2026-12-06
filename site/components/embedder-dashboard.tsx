@@ -12,6 +12,12 @@ import {
   type DashboardSessionPayload,
 } from "@/lib/dashboard";
 import { VERSION } from "@/lib/release";
+import {
+  createBrowserWalletSigner,
+  createDevSigner,
+  hasBrowserWallet,
+  performTopup,
+} from "@/lib/x402";
 
 const numberFormat = new Intl.NumberFormat("en-US");
 
@@ -98,6 +104,12 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
   const [verifyingDomain, setVerifyingDomain] = useState(false);
   const [domainStatus, setDomainStatus] = useState("");
   const [domainError, setDomainError] = useState("");
+  const [topupPlan, setTopupPlan] = useState<"operator" | "overage">("operator");
+  const [topupGigabytes, setTopupGigabytes] = useState("1");
+  const [toppingUp, setToppingUp] = useState(false);
+  const [topupStatus, setTopupStatus] = useState("");
+  const [topupError, setTopupError] = useState("");
+  const [topupTx, setTopupTx] = useState("");
   const [error, setError] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -305,6 +317,41 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
     }
   }
 
+  async function onTopup(mode: "wallet" | "dev") {
+    if (!session || !session.signedIn || !origin) return;
+    setToppingUp(true);
+    setTopupError("");
+    setTopupStatus("");
+    setTopupTx("");
+    try {
+      const signer = mode === "wallet" ? createBrowserWalletSigner() : createDevSigner();
+      const gb = Math.max(1, Math.min(10000, parseInt(topupGigabytes, 10) || 1));
+      const res = await performTopup({
+        origin,
+        plan: topupPlan,
+        gigabytes: gb,
+        csrf: session.csrf,
+        signer,
+      });
+      if (!res.ok) {
+        setTopupError(res.error);
+        return;
+      }
+      const credited = res.body?.creditedBytes ?? 0;
+      const tx = res.paymentResponse.transaction;
+      setTopupTx(tx);
+      setTopupStatus(
+        `Credited ${numberFormat.format(credited)} B via ${res.paymentResponse.network} (payer ${res.paymentResponse.payer || signer.address || "wallet"}).`,
+      );
+      const refreshed = await fetchDashboardSession(origin);
+      setSession(refreshed);
+    } catch (err) {
+      setTopupError(err instanceof Error ? err.message : "Top-up failed.");
+    } finally {
+      setToppingUp(false);
+    }
+  }
+
   async function onCopyAgentPrompt() {
     try {
       await navigator.clipboard.writeText(buildAgentSetupPrompt(origin));
@@ -329,10 +376,12 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
             Google subject, email, and display name in the Wormhole ledger.
           </p>
           <p className="aside">
-            Visitors are not accounts and do not get a password. Payment is not
-            in this release. Admin controls are separated on the admin dashboard
-            and available only to accounts listed in the SQLite{" "}
-            <code>admins</code> table.
+            Visitors are not accounts and do not get a password.{" "}
+            {session?.signedIn && session.billing?.enabled === false
+              ? "x402 billing is currently disabled on this server."
+              : "Operators can top up byte balance via x402 (POST /v1/topup) when billing is enabled on the backend."}{" "}
+            Admin controls are separated on the admin dashboard and available
+            only to accounts listed in the <code>admins</code> table.
           </p>
         </header>
 
@@ -454,6 +503,129 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                 </button>
               </div>
             </section>
+
+            {session.billing?.enabled !== false ? (
+              <section
+                className="surface-card"
+                id="topup"
+                aria-labelledby="topup-heading"
+              >
+                <div className="card-head">
+                  <h2 id="topup-heading">Bandwidth top-up (x402)</h2>
+                  <span className="status-chip" data-tone="on">
+                    {session.billing?.network ?? "eip155:84532"}
+                  </span>
+                </div>
+                <p className="aside">
+                  Trial allowance:{" "}
+                  {Math.round((session.billing?.trialDurationSeconds ?? 600) / 60)}{" "}
+                  minutes or{" "}
+                  {Math.round((session.billing?.trialBytes ?? 40000000) / 1000000)}{" "}
+                  MB (video/audio streams off, once per account). Operator plan:
+                  $12 / month (200 GB included), then $0.03 / GB overage.
+                </p>
+                <dl className="dash-fields">
+                  <dt>Facilitator</dt>
+                  <dd>
+                    {session.billing?.facilitatorMode === "remote"
+                      ? "Remote x402 facilitator"
+                      : "In-process dev facilitator (EIP-712 + secp256k1)"}
+                  </dd>
+                  <dt>Asset</dt>
+                  <dd>
+                    <code>{session.billing?.asset ?? "0x036CbD53842c5426634e7929541eC2318f3dCF7e"}</code>
+                  </dd>
+                  <dt>Payee</dt>
+                  <dd>
+                    <code>{session.billing?.payTo ?? "—"}</code>
+                  </dd>
+                  <dt>Quote credit</dt>
+                  <dd className="nums">
+                    {topupPlan === "operator"
+                      ? `${numberFormat.format(session.billing?.creditBytes ?? 200004000000)} B (${session.billing?.amount ?? "12000000"} × ${numberFormat.format(session.billing?.bytesPerUnit ?? 16667)} B/unit)`
+                      : `${numberFormat.format((session.billing?.overageCreditBytes ?? 1000020000) * Math.max(1, parseInt(topupGigabytes, 10) || 1))} B (${Math.max(1, parseInt(topupGigabytes, 10) || 1)} GB @ $0.03/GB)`}
+                  </dd>
+                </dl>
+                <div className="domain-mode-tabs" role="group" aria-label="Top-up plan">
+                  <button
+                    type="button"
+                    className={
+                      topupPlan === "operator"
+                        ? "button compact primary"
+                        : "button compact"
+                    }
+                    onClick={() => setTopupPlan("operator")}
+                  >
+                    Operator invoice ($12 / 200 GB)
+                  </button>
+                  <button
+                    type="button"
+                    className={
+                      topupPlan === "overage"
+                        ? "button compact primary"
+                        : "button compact"
+                    }
+                    onClick={() => setTopupPlan("overage")}
+                  >
+                    Overage ($0.03 / GB)
+                  </button>
+                </div>
+                {topupPlan === "overage" ? (
+                  <div className="dash-form">
+                    <label htmlFor="topup-gb-input">Overage gigabytes</label>
+                    <input
+                      id="topup-gb-input"
+                      type="number"
+                      min={1}
+                      max={10000}
+                      step={1}
+                      value={topupGigabytes}
+                      onChange={(e) => setTopupGigabytes(e.target.value)}
+                    />
+                  </div>
+                ) : null}
+                <div className="actions">
+                  <button
+                    type="button"
+                    className="button primary"
+                    disabled={toppingUp || !hasBrowserWallet()}
+                    onClick={() => void onTopup("wallet")}
+                  >
+                    {toppingUp
+                      ? "Processing x402 payment…"
+                      : "Pay with browser wallet"}
+                  </button>
+                  {session.billing?.devSignerEnabled ? (
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={toppingUp}
+                      onClick={() => void onTopup("dev")}
+                    >
+                      {toppingUp
+                        ? "Signing…"
+                        : "Top up with local dev signer"}
+                    </button>
+                  ) : null}
+                </div>
+                {topupError ? (
+                  <p className="row-status" role="alert">
+                    {topupError}
+                  </p>
+                ) : null}
+                {topupStatus ? (
+                  <p className="row-status" role="status">
+                    {topupStatus}
+                    {topupTx ? (
+                      <>
+                        {" "}
+                        <code>{topupTx}</code>
+                      </>
+                    ) : null}
+                  </p>
+                ) : null}
+              </section>
+            ) : null}
 
             <section
               className="surface-card"

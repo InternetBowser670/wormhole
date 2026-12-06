@@ -221,6 +221,7 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.ok(typeof spec.info.version === "string" && spec.info.version.length > 0);
     assert.ok(spec.paths["/v1/users"]?.post);
     assert.ok(spec.paths["/v1/sessions"]?.post);
+    assert.ok(spec.paths["/v1/topup"]?.post);
     assert.ok(spec.paths["/p/{token}/e/{encodedTarget}"]?.get);
     assert.ok(spec.paths["/internal/tls-check"]?.get);
     assert.ok(spec.paths["/status"]?.get);
@@ -304,7 +305,7 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.equal(topupRes.status, 404);
     const topupJson = await topupRes.json();
     assertStructuredErrorJson(topupJson, 404);
-    assert.equal(topupJson.code, "TOPUP_UNMOUNTED");
+    assert.equal(topupJson.code, "WRONG_API_HOST");
   });
 
   test("5. Homepage and public routes support Accept: text/markdown negotiation with Vary: Accept while keeping HTML for Accept: text/html", async () => {

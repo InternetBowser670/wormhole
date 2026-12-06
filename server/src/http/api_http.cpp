@@ -1,10 +1,14 @@
 #include "api_http.hpp"
+#include "x402_facilitator.hpp"
 
 #include "session/session.hpp"
+#include "x402/store_ledger.hpp"
+#include "x402/x402.hpp"
 
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -78,6 +82,57 @@ std::string extract_secret(const proxy::Headers& headers) {
     }
   }
   return {};
+}
+
+std::string extract_cookie(const proxy::Headers& headers, std::string_view name) {
+  const std::string raw = header_value(headers, "cookie");
+  std::size_t i = 0;
+  while (i < raw.size()) {
+    while (i < raw.size() && (raw[i] == ' ' || raw[i] == ';')) ++i;
+    if (i >= raw.size()) break;
+    const auto eq = raw.find('=', i);
+    const auto semi = raw.find(';', i);
+    if (eq == std::string::npos || (semi != std::string::npos && semi < eq)) {
+      i = semi == std::string::npos ? raw.size() : semi + 1;
+      continue;
+    }
+    std::string_view key(raw.data() + i, eq - i);
+    while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.remove_suffix(1);
+    const std::size_t value_end = semi == std::string::npos ? raw.size() : semi;
+    if (key == name) return raw.substr(eq + 1, value_end - (eq + 1));
+    i = value_end == raw.size() ? raw.size() : value_end + 1;
+  }
+  return {};
+}
+
+std::string effective_origin_for(const AuthContext& auth, const Incoming& incoming) {
+  return incoming.effective_origin.empty() ? auth.public_origin : incoming.effective_origin;
+}
+
+std::string effective_dashboard_origin_for(const AuthContext& auth, const Incoming& incoming) {
+  if (auth.dashboard_origin_explicit) return auth.dashboard_origin;
+  const std::string pub = effective_origin_for(auth, incoming);
+  if (pub == auth.public_origin) return auth.dashboard_origin;
+  return derive_dashboard_origin(pub);
+}
+
+bool topup_origin_allowed(const AuthContext& auth, const Incoming& incoming, std::string_view req_origin) {
+  if (req_origin.empty()) return false;
+  const std::string dash = effective_dashboard_origin_for(auth, incoming);
+  const std::string pub = effective_origin_for(auth, incoming);
+  if (!dash.empty() && req_origin == dash) return true;
+  if (!pub.empty() && req_origin == pub) return true;
+  return false;
+}
+
+void append_topup_cors_headers(const AuthContext& auth, const Incoming& incoming, proxy::Headers& out) {
+  const std::string req_origin = header_value(incoming.headers, "origin");
+  if (topup_origin_allowed(auth, incoming, req_origin)) {
+    out.emplace_back("Access-Control-Allow-Origin", req_origin);
+    out.emplace_back("Access-Control-Allow-Credentials", "true");
+    out.emplace_back("Access-Control-Expose-Headers", "PAYMENT-REQUIRED, PAYMENT-RESPONSE");
+    out.emplace_back("Vary", "Origin");
+  }
 }
 
 struct Json {
@@ -459,6 +514,145 @@ HttpResponse handle_create_session(AuthContext& auth, const store::EmbedderIdent
   return make_json(201, std::move(body), head);
 }
 
+HttpResponse handle_topup_options(const AuthContext& auth, const Incoming& incoming) {
+  const std::string req_origin = header_value(incoming.headers, "origin");
+  if (!topup_origin_allowed(auth, incoming, req_origin)) {
+    return make_json_error(403, "origin not allowed", "ORIGIN_NOT_ALLOWED",
+                           "The request Origin is not allowed to call POST /v1/topup.",
+                           "Send requests from the configured dashboard origin or primary API origin.", false);
+  }
+  proxy::Headers extra;
+  append_topup_cors_headers(auth, incoming, extra);
+  extra.emplace_back("Access-Control-Allow-Methods", "POST, OPTIONS");
+  extra.emplace_back("Access-Control-Allow-Headers",
+                     "Content-Type, Accept, Authorization, X-Wormhole-Secret, X-CSRF-Token, PAYMENT-SIGNATURE");
+  extra.emplace_back("Access-Control-Max-Age", "600");
+  HttpResponse res;
+  res.status = 204;
+  res.content_type = "text/plain; charset=utf-8";
+  res.headers = std::move(extra);
+  res.head_only = true;
+  return res;
+}
+
+HttpResponse handle_topup(AuthContext& auth, const store::EmbedderIdentity& embedder, const Incoming& incoming,
+                          bool head) {
+  proxy::Headers cors;
+  append_topup_cors_headers(auth, incoming, cors);
+
+  std::string plan = "operator";
+  std::uint64_t overage_gb = 1;
+  const std::string_view trimmed = trim_ows(incoming.body);
+  if (!trimmed.empty()) {
+    Json root;
+    JsonParser parser(trimmed);
+    if (!parser.parse(root) || root.type != Json::Type::Object) {
+      return make_json_error(400, "request body must be a JSON object", "INVALID_JSON_BODY",
+                             "Request body for POST /v1/topup must be a JSON object or empty.",
+                             "Send {} for the default $12 / 200 GB operator invoice, or {\"plan\":\"overage\",\"gigabytes\":1}.",
+                             head, std::move(cors));
+    }
+    if (const Json* p = root.find("plan")) {
+      if (p->type != Json::Type::String || (p->text != "operator" && p->text != "overage")) {
+        return make_json_error(400, "plan must be 'operator' or 'overage'", "INVALID_PLAN",
+                               "Field plan must be 'operator' or 'overage'.",
+                               "Use plan='operator' ($12 / 200 GB) or plan='overage' ($0.03 / GB).",
+                               head, std::move(cors));
+      }
+      plan = p->text;
+    }
+    if (const Json* gb = root.find("gigabytes")) {
+      std::int64_t parsed_gb = 0;
+      if (!parse_json_nonneg_int64(*gb, parsed_gb) || parsed_gb < 1 || parsed_gb > 10000) {
+        return make_json_error(400, "gigabytes must be an integer between 1 and 10000", "INVALID_GIGABYTES",
+                               "Field gigabytes must be an integer in 1..10000.",
+                               "Pass an integer gigabytes count for overage top-ups.",
+                               head, std::move(cors));
+      }
+      overage_gb = static_cast<std::uint64_t>(parsed_gb);
+    }
+  }
+
+  const std::string origin = effective_origin_for(auth, incoming);
+  const std::string resource_url = origin + "/v1/topup";
+  x402::PaymentRequired quote_doc;
+  std::string quote_err;
+  if (!x402::build_quote(auth.billing, resource_url, plan, overage_gb, quote_doc, quote_err)) {
+    return make_json_error(500, "billing quote configuration error", "BILLING_CONFIG_ERROR", quote_err,
+                           "Check the server's x402 billing configuration.", head, std::move(cors));
+  }
+  const std::string payment_required_header = x402::encode_payment_required_header(quote_doc);
+
+  const std::string sig_header = header_value(incoming.headers, "payment-signature");
+  if (trim_ows(sig_header).empty()) {
+    proxy::Headers extra = cors;
+    extra.emplace_back("PAYMENT-REQUIRED", payment_required_header);
+    return make_json_error(
+        402, "payment required", "PAYMENT_REQUIRED",
+        "Sign the quoted exact-scheme payment from the PAYMENT-REQUIRED header and retry with PAYMENT-SIGNATURE.",
+        "Decode base64 PAYMENT-REQUIRED, sign the EIP-712 TransferWithAuthorization, and retry POST /v1/topup with PAYMENT-SIGNATURE.",
+        head, std::move(extra));
+  }
+
+  std::unique_ptr<x402::Facilitator> facilitator;
+  if (auth.billing.facilitator_url.empty()) {
+    facilitator = std::make_unique<x402::InProcessDevFacilitator>(auth.billing.dev_force_settle_fail);
+  } else {
+    facilitator =
+        std::make_unique<RemoteFacilitator>(auth.billing.facilitator_url, auth.billing.facilitator_auth_header);
+  }
+
+  x402::StoreNonceLedger ledger(*auth.db, &auth.db_mutex);
+  const std::int64_t now_sec =
+      std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+  const x402::TopupResult result =
+      x402::process_topup(embedder.subject, sig_header, quote_doc.accepts[0], now_sec, *facilitator, ledger);
+
+  if (result.http_status == 400) {
+    return make_json_error(
+        400, "malformed payment signature", x402::verify_error_code(result.code), result.message,
+        "Send a valid base64-encoded x402 v2 PaymentPayload JSON in the PAYMENT-SIGNATURE header.",
+        head, std::move(cors));
+  }
+  if (result.http_status == 404) {
+    return make_json_error(404, "embedder not found", x402::verify_error_code(result.code), result.message,
+                           "Sign in to create an embedder account before topping up.", head, std::move(cors));
+  }
+  if (result.http_status != 200) {
+    proxy::Headers extra = cors;
+    extra.emplace_back("PAYMENT-REQUIRED", payment_required_header);
+    return make_json_error(
+        402, "payment rejected", x402::verify_error_code(result.code), result.message,
+        "Verify the signature, amount, payee, network, asset, validity window, and unique nonce, then retry.",
+        head, std::move(extra));
+  }
+
+  proxy::Headers extra = cors;
+  extra.emplace_back("PAYMENT-RESPONSE", x402::encode_payment_response_header(result.payment_response));
+  std::string body = "{\"success\":true,\"creditedBytes\":";
+  body += std::to_string(result.credited_bytes);
+  body += ",\"balance\":";
+  body += std::to_string(result.new_balance);
+  body += ",\"amount\":";
+  body += js_quote(quote_doc.accepts[0].amount);
+  body += ",\"bytesPerUnit\":";
+  body += std::to_string(quote_doc.accepts[0].bytes_per_unit);
+  body += ",\"plan\":";
+  body += js_quote(quote_doc.accepts[0].plan);
+  body += ",\"network\":";
+  body += js_quote(result.payment_response.network);
+  body += ",\"asset\":";
+  body += js_quote(quote_doc.accepts[0].asset);
+  body += ",\"payTo\":";
+  body += js_quote(quote_doc.accepts[0].pay_to);
+  body += ",\"payer\":";
+  body += js_quote(result.payment_response.payer);
+  body += ",\"transaction\":";
+  body += js_quote(result.payment_response.transaction);
+  body += "}\n";
+  return make_json(200, std::move(body), head, std::move(extra));
+}
+
 }  // namespace
 
 bool api_v1_path(std::string_view path) {
@@ -468,24 +662,32 @@ bool api_v1_path(std::string_view path) {
 HttpResponse handle_api_v1(AuthContext& auth, const Incoming& incoming, std::string_view path, bool head) {
   const bool is_users = path == "/v1/users";
   const bool is_sessions = path == "/v1/sessions";
-  if (!is_users && !is_sessions) {
-    // Keep POST /v1/topup and any other unmounted /v1/* routes returning 404.
-    if (path == "/v1/topup") {
-      return make_json_error(
-          404, "not found", "TOPUP_UNMOUNTED",
-          "POST /v1/topup is intentionally unmounted in Wormhole v1.",
-          "Wormhole v1 is free and does not bill. Use POST /v1/users and POST /v1/sessions; x402 top-up starts in v2.",
-          head);
-    }
+  const bool is_topup = path == "/v1/topup";
+  if (!is_users && !is_sessions && !is_topup) {
     return make_json_error(
         404, "not found", "ENDPOINT_NOT_FOUND",
         "No Wormhole v1 API endpoint exists at this path.",
-        "Available v1 endpoints are POST /v1/users and POST /v1/sessions. See https://wormhole.internetbowser.com/openapi.json.",
+        "Available v1 endpoints are POST /v1/users, POST /v1/sessions, and POST /v1/topup. See https://wormhole.internetbowser.com/openapi.json.",
         head);
   }
+
+  if (is_topup) {
+    if (!auth.billing.enabled) {
+      return make_json_error(
+          404, "not found", "TOPUP_UNMOUNTED",
+          "POST /v1/topup is disabled on this server.",
+          "Configure WORMHOLE_X402_FACILITATOR_URL (--x402-facilitator-url) for live settlement, or pass --topup on local/dev servers.",
+          head);
+    }
+    if (incoming.method == "OPTIONS") {
+      return handle_topup_options(auth, incoming);
+    }
+  }
+
   if (incoming.method != "POST") {
     proxy::Headers extra;
-    extra.emplace_back("Allow", "POST");
+    extra.emplace_back("Allow", is_topup ? "POST, OPTIONS" : "POST");
+    if (is_topup) append_topup_cors_headers(auth, incoming, extra);
     return make_json_error(
         405, "method not allowed", "METHOD_NOT_ALLOWED",
         "This v1 API endpoint only accepts HTTP POST requests.",
@@ -493,31 +695,58 @@ HttpResponse handle_api_v1(AuthContext& auth, const Incoming& incoming, std::str
         head, std::move(extra));
   }
 
-  const std::string secret = extract_secret(incoming.headers);
-  if (secret.empty()) {
-    return make_json_error(
-        401, "unauthorized", "UNAUTHORIZED",
-        "Missing embedder API secret.",
-        "Pass Authorization: Bearer <whk_...> or X-Wormhole-Secret: <whk_...>. Generate or rotate your secret at https://wormhole.internetbowser.com/dashboard.",
-        head);
-  }
   std::optional<store::EmbedderIdentity> embedder;
-  {
+  const std::string secret = extract_secret(incoming.headers);
+  if (!secret.empty()) {
     std::lock_guard<std::mutex> lock(auth.db_mutex);
     embedder = auth.db->lookup_embedder_by_secret(secret);
+  } else if (is_topup) {
+    // Allow signed-in dashboard sessions (wh_dashboard cookie + X-CSRF-Token + allowed Origin) to call POST /v1/topup.
+    const std::string req_origin = header_value(incoming.headers, "origin");
+    if (!req_origin.empty() && !topup_origin_allowed(auth, incoming, req_origin)) {
+      return make_json_error(403, "origin not allowed", "ORIGIN_NOT_ALLOWED",
+                             "The request Origin is not allowed for dashboard top-up requests.",
+                             "Send top-up requests from the configured dashboard origin or use Bearer API secret authentication.",
+                             head);
+    }
+    const std::string dash_tok = extract_cookie(incoming.headers, "wh_dashboard");
+    const std::string csrf = header_value(incoming.headers, "x-csrf-token");
+    if (!dash_tok.empty()) {
+      std::lock_guard<std::mutex> lock(auth.db_mutex);
+      const auto sess = auth.db->lookup_dashboard_session(dash_tok, std::chrono::system_clock::now());
+      if (sess) {
+        if (csrf.empty() || csrf != sess->csrf) {
+          proxy::Headers cors;
+          append_topup_cors_headers(auth, incoming, cors);
+          return make_json_error(403, "csrf token mismatch", "CSRF_MISMATCH",
+                                 "Missing or invalid X-CSRF-Token header for cookie-authenticated top-up.",
+                                 "Include X-CSRF-Token from GET /dashboard/session or authenticate with Authorization: Bearer <whk_...>.",
+                                 head, std::move(cors));
+        }
+        embedder = auth.db->get_embedder(sess->embedder_id);
+      }
+    }
   }
+
   if (!embedder) {
+    proxy::Headers extra;
+    if (is_topup) append_topup_cors_headers(auth, incoming, extra);
     return make_json_error(
         401, "unauthorized", "UNAUTHORIZED",
-        "Invalid or rotated embedder API secret.",
-        "Verify your secret or rotate a new one at https://wormhole.internetbowser.com/dashboard.",
-        head);
+        secret.empty() ? "Missing embedder authentication." : "Invalid or rotated embedder API secret.",
+        is_topup
+            ? "Pass Authorization: Bearer <whk_...>, X-Wormhole-Secret: <whk_...>, or sign in to /dashboard with X-CSRF-Token."
+            : "Pass Authorization: Bearer <whk_...> or X-Wormhole-Secret: <whk_...>. Generate or rotate your secret at https://wormhole.internetbowser.com/dashboard.",
+        head, std::move(extra));
   }
 
   if (is_users) {
     return handle_create_user(auth, *embedder, incoming, head);
   }
-  return handle_create_session(auth, *embedder, incoming, head);
+  if (is_sessions) {
+    return handle_create_session(auth, *embedder, incoming, head);
+  }
+  return handle_topup(auth, *embedder, incoming, head);
 }
 
 }  // namespace wormhole::http

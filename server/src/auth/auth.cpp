@@ -820,7 +820,8 @@ std::string user_directory(const std::vector<store::UserAccount>& users, const s
 
 std::string render_signed_in(const store::EmbedderIdentity& who, bool admin, std::string_view csrf,
                              const std::vector<store::EmbedderIdentity>& embedders,
-                             const std::vector<store::UserAccount>& users, const std::vector<std::string>& admins) {
+                             const std::vector<store::UserAccount>& users, const std::vector<std::string>& admins,
+                             bool topup_enabled) {
   const std::string email = html_escape(who.email);
   const std::string name = html_escape(who.name);
   const std::string subject = html_escape(who.subject);
@@ -832,6 +833,21 @@ std::string render_signed_in(const store::EmbedderIdentity& who, bool admin, std
   html += "<p id=\"embedder-email\">" + email + "</p>";
   html += "<p id=\"embedder-name\">" + name + "</p>";
   html += "<p id=\"embedder-subject\">" + subject + "</p>";
+  html += "<p id=\"embedder-balance\">Balance: " + std::to_string(who.balance) + " B</p>";
+  if (topup_enabled) {
+    html += "<section id=\"topup\"><h2 id=\"topup-heading\">Bandwidth top-up (x402)</h2>";
+    html += "<p>Trial: 10 minutes or 40 MB (video/audio off, once per account). Operator: $12 / month (200 GB included), then $0.03 / GB overage.</p>";
+    html += "<div id=\"topup-controls\">";
+    html += "<label for=\"topup-plan\">Plan</label>";
+    html += "<select id=\"topup-plan\" name=\"plan\">";
+    html += "<option value=\"operator\">Operator invoice ($12 / 200 GB)</option>";
+    html += "<option value=\"overage\">Overage top-up ($0.03 / GB)</option></select>";
+    html += "<label for=\"topup-gb\">Overage GB</label>";
+    html += "<input id=\"topup-gb\" name=\"gigabytes\" type=\"number\" min=\"1\" max=\"10000\" step=\"1\" value=\"1\">";
+    html += "<button id=\"topup-wallet-btn\" type=\"button\">Pay with browser wallet (x402)</button>";
+    html += "<button id=\"topup-dev-btn\" type=\"button\">Top up with local dev signer</button>";
+    html += "<p id=\"topup-status\" aria-live=\"polite\"></p></div></section>";
+  }
   html += "<section id=\"api-secret\"><h2 id=\"api-secret-heading\">API secret</h2>";
   if (who.has_secret) {
     html += "<p id=\"api-secret-prefix\">Configured: <code>" + html_escape(who.secret_prefix) + "...</code></p>";
@@ -906,7 +922,7 @@ std::string render_signed_in(const store::EmbedderIdentity& who, bool admin, std
     html += embedder_directory(embedders, csrf_esc);
     html += user_directory(users, csrf_esc);
   }
-  html += "</main><script src=\"/dashboard/dashboard.js\"></script></body></html>";
+  html += "</main><script src=\"/dashboard/topup.js\"></script><script src=\"/dashboard/dashboard.js\"></script></body></html>";
   return html;
 }
 

@@ -34,4 +34,60 @@
   onDirectory("user-directory", function () {
     return "Saving the remaining bytes.";
   });
+
+  function wireTopup() {
+    var section = doc.getElementById("topup");
+    if (!section || !window.WormholeTopup) return;
+    var statusEl = doc.getElementById("topup-status");
+    var planEl = doc.getElementById("topup-plan");
+    var gbEl = doc.getElementById("topup-gb");
+    var walletBtn = doc.getElementById("topup-wallet-btn");
+    var devBtn = doc.getElementById("topup-dev-btn");
+    var balanceEl = doc.getElementById("embedder-balance");
+    var csrfMeta = doc.querySelector ? doc.querySelector('meta[name="csrf"]') : null;
+    var csrf = csrfMeta && csrfMeta.getAttribute ? csrfMeta.getAttribute("content") || "" : "";
+
+    function runTopup(useWallet) {
+      if (statusEl) statusEl.textContent = "Requesting x402 quote and signing payment...";
+      var signer;
+      try {
+        signer = useWallet
+          ? window.WormholeTopup.createBrowserWalletSigner()
+          : window.WormholeTopup.createDevSigner();
+      } catch (err) {
+        if (statusEl) statusEl.textContent = String(err && err.message ? err.message : err);
+        return;
+      }
+      var plan = planEl && planEl.value === "overage" ? "overage" : "operator";
+      var gb = gbEl ? Math.max(1, parseInt(gbEl.value, 10) || 1) : 1;
+      window.WormholeTopup.performTopup({
+        origin: window.location ? window.location.origin : "",
+        plan: plan,
+        gigabytes: gb,
+        csrf: csrf,
+        signer: signer,
+      }).then(function (res) {
+        if (!res.ok) {
+          if (statusEl) statusEl.textContent = "Top-up failed: " + (res.error || res.code || res.status);
+          return;
+        }
+        var credited = res.body && typeof res.body.creditedBytes === "number" ? res.body.creditedBytes : 0;
+        var nextBal = res.body && typeof res.body.balance === "number" ? res.body.balance : null;
+        var tx = res.paymentResponse && res.paymentResponse.transaction ? res.paymentResponse.transaction : "";
+        if (balanceEl && nextBal !== null) balanceEl.textContent = "Balance: " + nextBal + " B";
+        if (statusEl) {
+          statusEl.textContent = "Credited " + credited + " B (tx " + tx + ").";
+        }
+      });
+    }
+
+    if (walletBtn && typeof walletBtn.addEventListener === "function") {
+      walletBtn.addEventListener("click", function () { runTopup(true); });
+    }
+    if (devBtn && typeof devBtn.addEventListener === "function") {
+      devBtn.addEventListener("click", function () { runTopup(false); });
+    }
+  }
+
+  wireTopup();
 })();

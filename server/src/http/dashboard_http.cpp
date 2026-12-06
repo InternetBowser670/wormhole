@@ -281,8 +281,51 @@ std::string user_list_json(const std::vector<store::UserAccount>& users) {
   return out;
 }
 
-std::string dashboard_state_json(bool signed_in, bool google_configured, const store::EmbedderIdentity* who,
-                                 std::string_view csrf, bool admin,
+std::string billing_json(const x402::BillingConfig& b) {
+  std::int64_t op_credit = 0;
+  std::int64_t ov_credit = 0;
+  (void)x402::compute_credit_bytes(b.amount, b.bytes_per_unit, op_credit);
+  (void)x402::compute_credit_bytes(b.overage_amount, b.overage_bytes_per_unit, ov_credit);
+  std::string out = "{\"enabled\":";
+  out += b.enabled ? "true" : "false";
+  out += ",\"network\":";
+  out += js_quote(b.network);
+  out += ",\"asset\":";
+  out += js_quote(b.asset);
+  out += ",\"assetName\":";
+  out += js_quote(b.asset_name);
+  out += ",\"assetVersion\":";
+  out += js_quote(b.asset_version);
+  out += ",\"payTo\":";
+  out += js_quote(b.pay_to);
+  out += ",\"amount\":";
+  out += js_quote(std::to_string(b.amount));
+  out += ",\"bytesPerUnit\":";
+  out += std::to_string(b.bytes_per_unit);
+  out += ",\"creditBytes\":";
+  out += std::to_string(op_credit);
+  out += ",\"overageAmount\":";
+  out += js_quote(std::to_string(b.overage_amount));
+  out += ",\"overageBytesPerUnit\":";
+  out += std::to_string(b.overage_bytes_per_unit);
+  out += ",\"overageCreditBytes\":";
+  out += std::to_string(ov_credit);
+  out += ",\"trialDurationSeconds\":";
+  out += std::to_string(b.trial_duration_seconds);
+  out += ",\"trialBytes\":";
+  out += std::to_string(b.trial_bytes);
+  out += ",\"trialMediaBlocked\":";
+  out += b.trial_media_blocked ? "true" : "false";
+  out += ",\"devSignerEnabled\":";
+  out += b.dev_signer_enabled ? "true" : "false";
+  out += ",\"facilitatorMode\":";
+  out += js_quote(b.facilitator_url.empty() ? "in-process" : "remote");
+  out += "}";
+  return out;
+}
+
+std::string dashboard_state_json(bool signed_in, bool google_configured, const x402::BillingConfig& billing,
+                                 const store::EmbedderIdentity* who, std::string_view csrf, bool admin,
                                  const std::vector<store::UserAccount>& own_users,
                                  const std::vector<store::EmbedderIdentity>& embedders,
                                  const std::vector<store::UserAccount>& users,
@@ -293,6 +336,8 @@ std::string dashboard_state_json(bool signed_in, bool google_configured, const s
   out += signed_in ? "true" : "false";
   out += ",\"googleConfigured\":";
   out += google_configured ? "true" : "false";
+  out += ",\"billing\":";
+  out += billing_json(billing);
   if (signed_in && who != nullptr) {
     out += ",\"csrf\":";
     out += js_quote(csrf);
@@ -340,17 +385,19 @@ std::optional<store::DashboardSession> dashboard_session_locked(store::Db& db, c
 
 std::string signed_in_page_locked(AuthContext& auth, const store::EmbedderIdentity& who, std::string_view csrf,
                                   bool admin) {
-  if (!admin) return auth::render_signed_in(who, false, csrf);
+  if (!admin) return auth::render_signed_in(who, false, csrf, {}, {}, {}, auth.billing.enabled);
   return auth::render_signed_in(who, true, csrf, auth.db->list_embedders(), auth.db->list_users(),
-                                auth.db->list_admins());
+                                auth.db->list_admins(), auth.billing.enabled);
 }
 
 std::string signed_in_json_locked(AuthContext& auth, const store::EmbedderIdentity& who, std::string_view csrf,
                                   bool admin, bool include_ok) {
   const bool configured = !auth.config.client_id.empty();
   const auto own_users = auth.db->list_users_for_embedder(who.subject);
-  if (!admin) return dashboard_state_json(true, configured, &who, csrf, false, own_users, {}, {}, {}, include_ok);
-  return dashboard_state_json(true, configured, &who, csrf, true, own_users, auth.db->list_embedders(),
+  if (!admin) {
+    return dashboard_state_json(true, configured, auth.billing, &who, csrf, false, own_users, {}, {}, {}, include_ok);
+  }
+  return dashboard_state_json(true, configured, auth.billing, &who, csrf, true, own_users, auth.db->list_embedders(),
                               auth.db->list_users(), auth.db->list_admins(), include_ok);
 }
 
@@ -572,11 +619,11 @@ HttpResponse handle_dashboard_session(AuthContext& auth, const Incoming& incomin
     std::lock_guard<std::mutex> lock(auth.db_mutex);
     const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
     if (!session) {
-      body = dashboard_state_json(false, configured, nullptr, "", false, {}, {}, {}, {});
+      body = dashboard_state_json(false, configured, auth.billing, nullptr, "", false, {}, {}, {}, {});
     } else {
       const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
       if (!who) {
-        body = dashboard_state_json(false, configured, nullptr, "", false, {}, {}, {}, {});
+        body = dashboard_state_json(false, configured, auth.billing, nullptr, "", false, {}, {}, {}, {});
       } else {
         const bool admin = auth::is_admin(*auth.db, who->subject);
         body = signed_in_json_locked(auth, *who, session->csrf, admin, false);
@@ -615,8 +662,8 @@ HttpResponse handle_dashboard_logout(AuthContext& auth, const Incoming& incoming
   extra.emplace_back("Set-Cookie", "wh_dashboard=" + cookie_attrs(auth, incoming, 0));
   append_cors_headers(auth, incoming, extra);
   if (wants_json(incoming.headers)) {
-    const std::string body =
-        dashboard_state_json(false, !auth.config.client_id.empty(), nullptr, "", false, {}, {}, {}, {}, true);
+    const std::string body = dashboard_state_json(false, !auth.config.client_id.empty(), auth.billing, nullptr, "",
+                                                  false, {}, {}, {}, {}, true);
     return make_response(200, "application/json; charset=utf-8", std::move(extra), body, head);
   }
   extra.emplace_back("Location", dashboard_redirect_url(auth, incoming));

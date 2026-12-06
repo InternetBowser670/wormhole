@@ -4,6 +4,7 @@ server/**/build/
 site/.next/
 site/.vercel/
 server/src/http/wormhole
+server/src/x402/x402_test
 *.sqlite
 *.sqlite.jar
 *.sqlite-journal

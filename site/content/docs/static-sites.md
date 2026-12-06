@@ -16,6 +16,7 @@ Putting `whk_...` inside a free-tier Cloudflare Worker, Cloudflare Pages Functio
 
 ## How the static-site setup works
 
+:::diagram kind="static-serverless" title="Static site + serverless session minter flow"
 ```text
 Static Site (GitHub Pages / Netlify / Cloudflare Pages)
   │
@@ -29,6 +30,7 @@ Tiny Serverless Function (Cloudflare Worker / Netlify / Vercel Function)
   ▼
 Static Page mounts <iframe src={iframeUrl} title="Browse">
 ```
+:::
 
 ## Pick your serverless backend
 

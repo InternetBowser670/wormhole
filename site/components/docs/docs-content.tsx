@@ -23,6 +23,13 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+const COPY_SVG = `<svg class="icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 5.5V3.75A1.25 1.25 0 0 0 9.25 2.5h-5.5A1.25 1.25 0 0 0 2.5 3.75v5.5a1.25 1.25 0 0 0 1.25 1.25H5.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>`;
+const CHECK_SVG = `<svg class="icon" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M3.5 8.25 6.5 11.25 12.5 4.75" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+function setCopyButtonContent(btn: HTMLButtonElement, label: string, copied: boolean) {
+  btn.innerHTML = `${copied ? CHECK_SVG : COPY_SVG}<span>${label}</span>`;
+}
+
 export function DocsContent({ html }: { html: string }) {
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -46,9 +53,19 @@ export function DocsContent({ html }: { html: string }) {
       const title = pre.getAttribute("data-title");
       const lang = pre.getAttribute("data-language") || "text";
 
+      const labelWrap = document.createElement("div");
+      labelWrap.className = "doc-code-title-wrap";
+
+      const dot = document.createElement("span");
+      dot.className = "doc-code-dot";
+      dot.setAttribute("aria-hidden", "true");
+
       const label = document.createElement("span");
       label.className = "doc-code-label";
       label.textContent = title ? title : lang.toUpperCase();
+
+      labelWrap.appendChild(dot);
+      labelWrap.appendChild(label);
 
       const right = document.createElement("div");
       right.className = "doc-code-actions";
@@ -63,17 +80,17 @@ export function DocsContent({ html }: { html: string }) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "doc-copy-btn";
-      btn.textContent = "Copy";
+      setCopyButtonContent(btn, "Copy", false);
 
       let timer: number | undefined;
       const onClick = async () => {
         const text = pre.textContent ?? "";
         const ok = await copyText(text);
-        btn.textContent = ok ? "Copied" : "Failed";
+        setCopyButtonContent(btn, ok ? "Copied" : "Failed", ok);
         btn.dataset.copied = ok ? "true" : "false";
         if (timer) window.clearTimeout(timer);
         timer = window.setTimeout(() => {
-          btn.textContent = "Copy";
+          setCopyButtonContent(btn, "Copy", false);
           delete btn.dataset.copied;
         }, 1800);
       };
@@ -84,7 +101,7 @@ export function DocsContent({ html }: { html: string }) {
       });
 
       right.appendChild(btn);
-      bar.appendChild(label);
+      bar.appendChild(labelWrap);
       bar.appendChild(right);
 
       pre.parentNode?.insertBefore(wrapper, pre);
@@ -95,17 +112,18 @@ export function DocsContent({ html }: { html: string }) {
     // 2. Wire up Copy prompt buttons inside :::prompt blocks
     const promptButtons = root.querySelectorAll<HTMLButtonElement>('[data-copy-prompt="true"]');
     promptButtons.forEach((btn) => {
+      setCopyButtonContent(btn, "Copy prompt", false);
       let timer: number | undefined;
       const onClick = async () => {
         const card = btn.closest<HTMLElement>('[data-doc-prompt="true"]');
         const code = card?.querySelector(".doc-prompt-body code");
         const text = code?.textContent ?? "";
         const ok = await copyText(text);
-        btn.textContent = ok ? "Copied prompt" : "Copy failed";
+        setCopyButtonContent(btn, ok ? "Copied prompt" : "Copy failed", ok);
         btn.dataset.copied = ok ? "true" : "false";
         if (timer) window.clearTimeout(timer);
         timer = window.setTimeout(() => {
-          btn.textContent = "Copy prompt";
+          setCopyButtonContent(btn, "Copy prompt", false);
           delete btn.dataset.copied;
         }, 2000);
       };
@@ -116,7 +134,24 @@ export function DocsContent({ html }: { html: string }) {
       });
     });
 
-    // 3. Wire up multi-language tab groups
+    // 3. Make GFM task list checkboxes interactive for local checklists
+    const taskCheckboxes = root.querySelectorAll<HTMLInputElement>(
+      '.task-list-item input[type="checkbox"]',
+    );
+    taskCheckboxes.forEach((checkbox) => {
+      checkbox.disabled = false;
+      const item = checkbox.closest<HTMLElement>(".task-list-item");
+      const syncItemState = () => {
+        item?.classList.toggle("is-checked", checkbox.checked);
+      };
+      syncItemState();
+      checkbox.addEventListener("change", syncItemState);
+      cleanups.push(() => {
+        checkbox.removeEventListener("change", syncItemState);
+      });
+    });
+
+    // 4. Wire up multi-language tab groups
     const tabGroups = root.querySelectorAll<HTMLElement>('[data-doc-tabs="true"]');
     tabGroups.forEach((group) => {
       const buttons = Array.from(group.querySelectorAll<HTMLButtonElement>('[role="tab"]'));

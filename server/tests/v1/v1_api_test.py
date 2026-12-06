@@ -358,16 +358,22 @@ def test_v1_end_to_end(binary, token_port, fixture_port):
                 "POST /status expected 405 structured JSON, got %s %r" % (st_405, st_405_body),
             )
 
-            # Verify POST /v1/topup stays unmounted (404 structured JSON)
+            # Verify POST /v1/topup is mounted (401 unauthenticated, 402 unpaid with PAYMENT-REQUIRED header)
             t1, _, t1_body = http_exchange(host, port, "POST", "/v1/topup")
-            t2, _, t2_body = http_exchange(
+            t2, t2_hdr, t2_body = http_exchange(
                 host, port, "POST", "/v1/topup",
                 headers={"Authorization": "Bearer " + member_secret},
             )
             t1_json = json.loads(t1_body)
+            t2_json = json.loads(t2_body)
             expect(
-                t1 == 404 and t2 == 404 and t1_json["code"] == "TOPUP_UNMOUNTED" and t1_json["status"] == 404,
-                "POST /v1/topup must return 404 structured JSON, got %s %r and %s %r" % (t1, t1_body, t2, t2_body),
+                t1 == 401 and t1_json["code"] == "UNAUTHORIZED" and t1_json["status"] == 401,
+                "unauthenticated POST /v1/topup expected 401, got %s %r" % (t1, t1_body),
+            )
+            expect(
+                t2 == 402 and t2_json["code"] == "PAYMENT_REQUIRED" and t2_json["status"] == 402
+                and len(header_values(t2_hdr, "PAYMENT-REQUIRED")) == 1,
+                "unpaid POST /v1/topup expected 402 + PAYMENT-REQUIRED, got %s %r %r" % (t2, t2_hdr, t2_body),
             )
 
             # 3. POST /v1/users validation and happy paths (Bearer + X-Wormhole-Secret)

@@ -6,6 +6,7 @@
 #include "auth/auth.hpp"
 #include "guard/guard.hpp"
 #include "store/db.hpp"
+#include "x402/x402.hpp"
 
 #include <mutex>
 #include <string>
@@ -27,6 +28,7 @@ struct AuthContext {
   DomainVerifyConfig domain_verify;
   guard::Resolver resolver;
   std::string tls_check_token;
+  x402::BillingConfig billing;
 };
 
 bool dashboard_path(std::string_view path);

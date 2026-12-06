@@ -14,6 +14,30 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "1.6.0",
+    date: "2026-12-05",
+    displayDate: "5 December 2026",
+    summary:
+      "Wormhole v1.6.0 ships C++ x402 v2 top-ups (Milestone 4) at POST /v1/topup with real EIP-712 + secp256k1 verification, a persistent SQLite/PostgreSQL single-use nonce store, strict verify -> credit -> settle with atomic rollback, remote facilitator support, and dashboard top-up controls with a local dev signer.",
+    notes: [
+      {
+        id: "v1-6-x402-codec-crypto-and-nonces",
+        title: "Socket-free x402 v2 codec, real EIP-712 + secp256k1 verification, and persistent nonce store",
+        body: "Added server/src/x402/ implementing base64 JSON codecs for PAYMENT-REQUIRED, PAYMENT-SIGNATURE, and PAYMENT-RESPONSE, pure C++20 Keccak-256 + EIP-712 TransferWithAuthorization (ERC-3009) digest calculation, OpenSSL secp256k1 ecrecover signature verification (with EIP-2 low-S enforcement), and a persistent single-use x402_nonces table in server/src/store/ (SQLite WAL + PostgreSQL) blocking replayed nonces across restarts.",
+      },
+      {
+        id: "v1-6-topup-route-facilitator-and-billing",
+        title: "Mounted POST /v1/topup, verify -> credit -> settle ordering, and v2 billing config",
+        body: "Mounted POST /v1/topup (and CORS OPTIONS exposing PAYMENT-REQUIRED / PAYMENT-RESPONSE) supporting both Bearer API secret and cookie + X-CSRF-Token dashboard auth, in-process dev facilitator (default eip155:84532) and remote HTTP/HTTPS facilitator (--x402-facilitator-url / WORMHOLE_X402_FACILITATOR_URL), strict verify -> credit (amount * bytesPerUnit) -> settle ordering with atomic credit rollback on settle failure, and Operator ($12 / 200 GB), Overage ($0.03 / GB), and Trial (10 min / 40 MB) billing config via CLI, env, and JSON.",
+      },
+      {
+        id: "v1-6-dashboard-topup-and-dev-signer",
+        title: "Dashboard top-up UI, shared handshake helper, and zero-dependency dev signer",
+        body: "Added the shared x402 top-up handshake helper and pure-JS secp256k1 dev signer + browser wallet signer (web/dashboard/topup.js, web/dashboard/topup.mjs, site/lib/x402.ts), wired into both the Next.js /dashboard and self-hosted /dashboard/ screens while keeping web/embed and <WormholeFrame> completely isolated from payment code.",
+      },
+    ],
+  },
+  {
     version: "1.5.0",
     date: "2026-12-05",
     displayDate: "5 December 2026",

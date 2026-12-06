@@ -13,6 +13,11 @@ Once you verify a custom domain in the [Embedder Dashboard](/dashboard), `POST /
 
 Wormhole (`{{VERSION}}`) supports two zero-code setups:
 
+:::diagram kind="custom-domain-modes" title="Same-domain path rewrite vs. dedicated CNAME subdomain"
+Mode 1 (embedder.com/<prefix>): Strongest DNS/IP stealth, shares embedder.com origin unless sandboxed, requires reverse-proxy rewrite rule.
+Mode 2 (browse.embedder.com): Isolated origin, works on pure static hosts via CNAME, supports WebSockets & v2 tunnel.
+:::
+
 | Feature | Same-domain path rewrite (`embedder.com/<prefix>`) | Dedicated subdomain (`browse.embedder.com`) |
 | --- | --- | --- |
 | **DNS / CNAME / IP blocking resistance** | **Strongest** — visitor connects only to `embedder.com`'s existing host IP; Wormhole's hostname and IP never appear in visitor DNS or network traffic. | **Strong** when fronted by a shared-IP edge (e.g. Cloudflare for SaaS); self-hosted single-box uses Caddy on-demand TLS. |

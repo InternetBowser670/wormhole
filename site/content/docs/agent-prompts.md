@@ -11,9 +11,17 @@ Every prompt below encodes Wormhole `{{VERSION}}`'s exact API routes, security i
 
 ## How agentic setup works (60 seconds)
 
-1. **Generate your API secret:** Sign in at the [Embedder Dashboard](/dashboard), click **Generate API secret**, and save `WORMHOLE_API_SECRET` in your local `.env` or secret manager. *(Never paste your actual `whk_...` value into an AI chat.)*
-2. **Paste one prompt below:** Use the **Universal Auto-Detect prompt** for any repository, or pick a stack-specific prompt.
-3. **Review & run:** Your agent writes the backend endpoint + `<WormholeFrame />`, adds `.env.example`, verifies zero client-side secret leakage, and runs your test suite.
+::::steps
+:::step title="Generate your API secret"
+Sign in at the [Embedder Dashboard](/dashboard), click **Generate API secret**, and save `WORMHOLE_API_SECRET` in your local `.env` or secret manager. *(Never paste your actual `whk_...` value into an AI chat.)*
+:::
+:::step title="Paste one prompt below"
+Use the **Universal Auto-Detect prompt** for any repository, or pick a stack-specific prompt (`Next.js`, `Express`, `Python`, `Static Site`, `Custom Domain`, or `Self-Host`).
+:::
+:::step title="Review & run"
+Your agent writes the backend endpoint + `<WormholeFrame />`, adds `.env.example`, verifies zero client-side secret leakage, and runs your test suite.
+:::
+::::
 
 :::tip Give any coding agent the entire Wormhole docs in one URL
 If your agent supports URL or `@web` context, attach our machine-readable Markdown endpoints directly:

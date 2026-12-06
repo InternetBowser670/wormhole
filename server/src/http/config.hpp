@@ -2,6 +2,7 @@
 
 #include "egress.hpp"
 #include "proxy/forwarded.hpp"
+#include "x402/x402.hpp"
 
 #include <cstdint>
 #include <string>
@@ -65,6 +66,10 @@ struct ServerConfig {
   std::string verify_dns_file;
   std::string verify_http_origin;
   std::string tls_check_token;
+
+  x402::BillingConfig billing;
+  bool billing_enabled_set = false;
+  bool billing_dev_signer_set = false;
 };
 
 bool load_server_config_json(std::string_view json_text, ServerConfig& out, std::string& error);
