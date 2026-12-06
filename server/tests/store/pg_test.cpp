@@ -112,6 +112,17 @@ int main() {
   check(wormhole::jar::build_cookie_header("http://www.example.com/", after_del, ct0 + seconds(16)) == "",
         "pg Max-Age=0 deletion visible on host A");
 
+  // Operator trial state across PostgreSQL hosts.
+  a.upsert_google_embedder("trial_pg", "trial@example.com", "TrialPG");
+  a.create_user("u_trial_pg", "trial_pg", 1000);
+  check(a.start_embedder_trial("trial_pg", 30, 600, now) == wormhole::store::Db::TrialStartResult::ok,
+        "pg trial start on host A");
+  check(b.start_embedder_trial("trial_pg", 30, 600, now) == wormhole::store::Db::TrialStartResult::already_used,
+        "pg trial start rejected once-per-account on host B");
+  b.apply_bytes("u_trial_pg", "trial_pg", 10, 25);
+  auto tb = a.budgets("u_trial_pg", "trial_pg");
+  check(tb.trial_remaining_bytes == 0 && tb.trial_ended, "pg trial debit exhausted across hosts");
+
   if (failures == 0) std::cout << "pg_test ok\n";
   return failures == 0 ? 0 : 1;
 }

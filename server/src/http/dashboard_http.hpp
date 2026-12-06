@@ -45,6 +45,7 @@ HttpResponse handle_grant(AuthContext& auth, const Incoming& incoming, bool head
 HttpResponse handle_user_remaining(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_admin(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_embedder_balance(AuthContext& auth, const Incoming& incoming, bool head);
+HttpResponse handle_embedder_trial(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_embedder_secret(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_embedder_domain(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_embedder_domain_verify(AuthContext& auth, const Incoming& incoming, bool head);

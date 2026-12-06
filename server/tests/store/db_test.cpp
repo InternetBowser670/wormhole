@@ -619,6 +619,81 @@ void test_sqlite_wal_and_shared_cookies() {
   std::remove("shared_cookies_wal_test.sqlite-shm");
 }
 
+void test_operator_trial_store() {
+  const char* path = "operator_trial_test.sqlite";
+  std::remove(path);
+  [[maybe_unused]] FileCleanup cleanup{path};
+  const auto t0 = std::chrono::system_clock::time_point{std::chrono::seconds{1700000000}};
+
+  {
+    wormhole::store::Db db(path);
+    auto emb = db.upsert_google_embedder("trial-emb", "trial@example.com", "Trial");
+    CHECK(emb.trial_started_ns == 0 && emb.trial_remaining_bytes == 0 && !emb.trial_ended);
+    CHECK(db.create_user("trial-usr", "trial-emb", 1000));
+
+    // Disabled when duration or bytes <= 0.
+    CHECK(db.start_embedder_trial("trial-emb", 0, 600, t0) == wormhole::store::Db::TrialStartResult::disabled);
+    CHECK(db.start_embedder_trial("trial-emb", 100, 0, t0) == wormhole::store::Db::TrialStartResult::disabled);
+    CHECK(db.start_embedder_trial("missing-emb", 100, 600, t0) == wormhole::store::Db::TrialStartResult::missing);
+
+    // Once-per-account activation.
+    CHECK(db.start_embedder_trial("trial-emb", 50, 600, t0) == wormhole::store::Db::TrialStartResult::ok);
+    CHECK(db.start_embedder_trial("trial-emb", 50, 600, t0 + std::chrono::seconds(1)) ==
+          wormhole::store::Db::TrialStartResult::already_used);
+
+    auto loaded = db.get_embedder("trial-emb");
+    CHECK(loaded && loaded->trial_started_ns > 0 && loaded->trial_remaining_bytes == 50 && !loaded->trial_ended);
+
+    // Debit from trial_remaining_bytes while balance == 0, flooring at 0 and ending trial.
+    db.apply_bytes("trial-usr", "trial-emb", 10, 15);
+    auto b1 = db.budgets("trial-usr", "trial-emb");
+    CHECK(b1.user_remaining == 975 && b1.embedder_remaining == 0 && b1.trial_remaining_bytes == 25 && !b1.trial_ended);
+
+    db.apply_bytes("trial-usr", "trial-emb", 20, 20);
+    auto b2 = db.budgets("trial-usr", "trial-emb");
+    CHECK(b2.user_remaining == 935 && b2.embedder_remaining == 0 && b2.trial_remaining_bytes == 0 && b2.trial_ended);
+    CHECK(db.start_embedder_trial("trial-emb", 50, 600, t0 + std::chrono::seconds(2)) ==
+          wormhole::store::Db::TrialStartResult::already_used);
+
+    // Time expiry persists trial_ended = true.
+    db.upsert_google_embedder("exp-emb", "exp@example.com", "Exp");
+    CHECK(db.start_embedder_trial("exp-emb", 1000, 600, t0) == wormhole::store::Db::TrialStartResult::ok);
+    CHECK(!db.expire_embedder_trial_if_needed("exp-emb", 600, t0 + std::chrono::seconds(599)));
+    CHECK(db.expire_embedder_trial_if_needed("exp-emb", 600, t0 + std::chrono::seconds(600)));
+    auto exp_emb = db.get_embedder("exp-emb");
+    CHECK(exp_emb && exp_emb->trial_ended && exp_emb->trial_remaining_bytes == 1000);
+    CHECK(db.start_embedder_trial("exp-emb", 1000, 600, t0 + std::chrono::seconds(700)) ==
+          wormhole::store::Db::TrialStartResult::already_used);
+
+    // Paid x402 rollback preserves trial; settlement marks trial_ended = true.
+    db.upsert_google_embedder("pay-emb", "pay@example.com", "Pay");
+    CHECK(db.start_embedder_trial("pay-emb", 1000, 600, t0) == wormhole::store::Db::TrialStartResult::ok);
+    std::int64_t new_bal = 0;
+    CHECK(db.reserve_x402_topup_credit("nk-fail", "pay-emb", "0x1", "eip155:84532", "100", 500, 1, new_bal) ==
+          wormhole::store::Db::TopupReserveResult::ok);
+    db.rollback_x402_topup_credit("nk-fail", "pay-emb", 500);
+    auto after_rb = db.get_embedder("pay-emb");
+    CHECK(after_rb && after_rb->balance == 0 && !after_rb->trial_ended && after_rb->trial_remaining_bytes == 1000);
+
+    CHECK(db.reserve_x402_topup_credit("nk-ok", "pay-emb", "0x1", "eip155:84532", "100", 500, 2, new_bal) ==
+          wormhole::store::Db::TopupReserveResult::ok);
+    db.commit_x402_topup_settlement("nk-ok", "0xtx");
+    auto after_ok = db.get_embedder("pay-emb");
+    CHECK(after_ok && after_ok->balance == 500 && after_ok->trial_ended);
+  }
+
+  // Reopen verifies WAL persistence.
+  {
+    wormhole::store::Db reopened(path);
+    auto emb = reopened.get_embedder("trial-emb");
+    CHECK(emb && emb->trial_ended && emb->trial_remaining_bytes == 0);
+    CHECK(reopened.start_embedder_trial("trial-emb", 50, 600, t0 + std::chrono::seconds(10)) ==
+          wormhole::store::Db::TrialStartResult::already_used);
+  }
+  std::remove("operator_trial_test.sqlite-wal");
+  std::remove("operator_trial_test.sqlite-shm");
+}
+
 }  // namespace
 
 int main() {
@@ -633,6 +708,7 @@ int main() {
   test_v1_embedder_controls_and_users();
   test_expired_row_pruning();
   test_sqlite_wal_and_shared_cookies();
+  test_operator_trial_store();
   if (g_failures != 0) {
     std::cerr << "store_test: " << g_failures << " failed\n";
     return 1;

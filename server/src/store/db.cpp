@@ -512,6 +512,9 @@ Db::EmbedderIdentity read_embedder(const Stmt& stmt) {
   out.custom_domain.verified = stmt.i64(12) != 0;
   out.custom_domain.verify_token = stmt.text(13);
   out.custom_domain.encode_targets = stmt.i64(14) != 0;
+  out.trial_started_ns = stmt.i64(15);
+  out.trial_remaining_bytes = stmt.i64(16);
+  out.trial_ended = stmt.i64(17) != 0;
   return out;
 }
 
@@ -657,6 +660,9 @@ Db::Db(std::string_view path) {
     ensure_column("embedders", "custom_domain_verified", "INTEGER NOT NULL DEFAULT 0");
     ensure_column("embedders", "custom_domain_verify_token", "TEXT NOT NULL DEFAULT ''");
     ensure_column("embedders", "custom_domain_encode_targets", "INTEGER NOT NULL DEFAULT 0");
+    ensure_column("embedders", "trial_started_ns", "INTEGER NOT NULL DEFAULT 0");
+    ensure_column("embedders", "trial_remaining_bytes", "INTEGER NOT NULL DEFAULT 0");
+    ensure_column("embedders", "trial_ended", "INTEGER NOT NULL DEFAULT 0");
     ensure_column("sessions", "unrestricted", "INTEGER NOT NULL DEFAULT 0");
     exec(
         "CREATE INDEX IF NOT EXISTS idx_embedders_secret_hash ON embedders(secret_hash);"
@@ -749,7 +755,9 @@ Db::Budgets Db::budgets(std::string_view user_id, std::string_view embedder_id) 
     out.user_remaining = stmt.i64(0);
   }
   {
-    CachedStmt stmt(db_, stmt_budgets_embedder_, "SELECT balance, unlimited FROM embedders WHERE id = ?");
+    CachedStmt stmt(db_, stmt_budgets_embedder_,
+                    "SELECT balance, unlimited, trial_started_ns, trial_remaining_bytes, trial_ended "
+                    "FROM embedders WHERE id = ?");
     stmt.bind_text(1, embedder_id);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) {
@@ -760,6 +768,9 @@ Db::Budgets Db::budgets(std::string_view user_id, std::string_view embedder_id) 
     }
     out.embedder_remaining = stmt.i64(0);
     out.embedder_unlimited = stmt.i64(1) != 0;
+    out.trial_started_ns = stmt.i64(2);
+    out.trial_remaining_bytes = stmt.i64(3);
+    out.trial_ended = stmt.i64(4) != 0;
   }
   return out;
 }
@@ -779,6 +790,9 @@ void Db::apply_bytes(std::string_view user_id, std::string_view embedder_id, std
   std::int64_t remaining = 0;
   std::int64_t consumed = 0;
   std::int64_t balance = 0;
+  std::int64_t trial_started_ns = 0;
+  std::int64_t trial_remaining_bytes = 0;
+  std::int64_t trial_ended = 0;
   {
     CachedStmt stmt(db_, stmt_apply_user_sel_, "SELECT remaining, consumed FROM users WHERE id = ? /*lock*/");
     stmt.bind_text(1, user_id);
@@ -793,7 +807,9 @@ void Db::apply_bytes(std::string_view user_id, std::string_view embedder_id, std
     consumed = stmt.i64(1);
   }
   {
-    CachedStmt stmt(db_, stmt_apply_emb_sel_, "SELECT balance FROM embedders WHERE id = ? /*lock*/");
+    CachedStmt stmt(db_, stmt_apply_emb_sel_,
+                    "SELECT balance, trial_started_ns, trial_remaining_bytes, trial_ended "
+                    "FROM embedders WHERE id = ? /*lock*/");
     stmt.bind_text(1, embedder_id);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) {
@@ -803,11 +819,27 @@ void Db::apply_bytes(std::string_view user_id, std::string_view embedder_id, std
       throw std::runtime_error(std::string("apply_bytes: ") + errmsg(db_));
     }
     balance = stmt.i64(0);
+    trial_started_ns = stmt.i64(1);
+    trial_remaining_bytes = stmt.i64(2);
+    trial_ended = stmt.i64(3);
   }
 
   const std::int64_t new_remaining = debit_floor(remaining, total);
-  const std::int64_t new_balance = debit_floor(balance, total);
   const std::int64_t new_consumed = add_consumed(consumed, total);
+  std::int64_t new_balance = balance;
+  std::int64_t new_trial_remaining = trial_remaining_bytes;
+  std::int64_t new_trial_ended = trial_ended;
+  if (balance > 0) {
+    new_balance = debit_floor(balance, total);
+  } else if (trial_started_ns > 0 && trial_ended == 0) {
+    new_trial_remaining = debit_floor(trial_remaining_bytes, total);
+    if (new_trial_remaining <= 0) {
+      new_trial_remaining = 0;
+      new_trial_ended = 1;
+    }
+  } else {
+    new_balance = debit_floor(balance, total);
+  }
 
   {
     CachedStmt stmt(db_, stmt_apply_user_upd_, "UPDATE users SET remaining = ?, consumed = ? WHERE id = ?");
@@ -819,9 +851,12 @@ void Db::apply_bytes(std::string_view user_id, std::string_view embedder_id, std
     }
   }
   {
-    CachedStmt stmt(db_, stmt_apply_emb_upd_, "UPDATE embedders SET balance = ? WHERE id = ?");
+    CachedStmt stmt(db_, stmt_apply_emb_upd_,
+                    "UPDATE embedders SET balance = ?, trial_remaining_bytes = ?, trial_ended = ? WHERE id = ?");
     stmt.bind_int64(1, new_balance);
-    stmt.bind_text(2, embedder_id);
+    stmt.bind_int64(2, new_trial_remaining);
+    stmt.bind_int64(3, new_trial_ended);
+    stmt.bind_text(4, embedder_id);
     if (stmt.step() != SQLITE_DONE || changes(db_) != 1) {
       throw std::runtime_error(std::string("apply_bytes embedder update: ") + errmsg(db_));
     }
@@ -891,7 +926,8 @@ std::optional<Db::SessionWithBudgets> Db::lookup_session_with_budgets(
                      "EXISTS(SELECT 1 FROM admins WHERE entry = e.id OR (e.email <> '' AND entry = lower(e.email))), "
                      "s.unrestricted, s.token_hash, "
                      "e.custom_domain_mode, e.custom_domain_scheme, e.custom_domain_host, e.custom_domain_prefix, "
-                     "e.custom_domain_verified, e.custom_domain_verify_token, e.custom_domain_encode_targets "
+                     "e.custom_domain_verified, e.custom_domain_verify_token, e.custom_domain_encode_targets, "
+                     "e.trial_started_ns, e.trial_remaining_bytes, e.trial_ended "
                      "FROM sessions s "
                      "LEFT JOIN users u ON u.id = s.user_id "
                      "LEFT JOIN embedders e ON e.id = s.embedder_id "
@@ -929,6 +965,9 @@ std::optional<Db::SessionWithBudgets> Db::lookup_session_with_budgets(
   out.custom_domain.verified = stmt.i64(13) != 0;
   out.custom_domain.verify_token = stmt.text(14);
   out.custom_domain.encode_targets = stmt.i64(15) != 0;
+  out.budgets.trial_started_ns = stmt.i64(16);
+  out.budgets.trial_remaining_bytes = stmt.i64(17);
+  out.budgets.trial_ended = stmt.i64(18) != 0;
   return out;
 }
 
@@ -962,7 +1001,8 @@ std::optional<Db::EmbedderIdentity> Db::get_embedder(std::string_view subject) c
                      "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
                      "(secret_hash <> ''), secret_prefix, "
                      "custom_domain_mode, custom_domain_scheme, custom_domain_host, custom_domain_prefix, "
-                     "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets "
+                     "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets, "
+                     "trial_started_ns, trial_remaining_bytes, trial_ended "
                      "FROM embedders WHERE id = ?");
   stmt.bind_text(1, subject);
   const int rc = stmt.step();
@@ -983,7 +1023,8 @@ std::vector<Db::EmbedderIdentity> Db::list_embedders() const {
                  "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
                  "(secret_hash <> ''), secret_prefix, "
                  "custom_domain_mode, custom_domain_scheme, custom_domain_host, custom_domain_prefix, "
-                 "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets "
+                 "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets, "
+                 "trial_started_ns, trial_remaining_bytes, trial_ended "
                  "FROM embedders ORDER BY email, id");
   for (;;) {
     const int rc = stmt.step();
@@ -1158,6 +1199,93 @@ bool Db::set_embedder_balance(std::string_view subject, std::int64_t balance) {
   return true;
 }
 
+Db::TrialStartResult Db::start_embedder_trial(std::string_view subject, std::int64_t trial_bytes,
+                                              int trial_duration_seconds,
+                                              std::chrono::system_clock::time_point now) {
+  if (subject.empty()) return TrialStartResult::missing;
+  if (trial_bytes <= 0 || trial_duration_seconds <= 0) return TrialStartResult::disabled;
+  const std::int64_t now_ns = to_ns(now);
+  Transaction tx(db_);
+  {
+    Statement stmt(db_, "SELECT trial_started_ns, trial_ended FROM embedders WHERE id = ? /*lock*/");
+    stmt.bind_text(1, subject);
+    const int rc = stmt.step();
+    if (rc == SQLITE_DONE) return TrialStartResult::missing;
+    if (rc != SQLITE_ROW) {
+      throw std::runtime_error(std::string("start_embedder_trial: ") + errmsg(db_));
+    }
+    const std::int64_t started_ns = stmt.i64(0);
+    const std::int64_t ended = stmt.i64(1);
+    if (started_ns > 0 || ended != 0) {
+      return TrialStartResult::already_used;
+    }
+  }
+  {
+    Statement upd(db_,
+                  "UPDATE embedders SET trial_started_ns = ?, trial_remaining_bytes = ?, trial_ended = 0 "
+                  "WHERE id = ?");
+    upd.bind_int64(1, now_ns > 0 ? now_ns : 1);
+    upd.bind_int64(2, trial_bytes);
+    upd.bind_text(3, subject);
+    if (upd.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("start_embedder_trial update: ") + errmsg(db_));
+    }
+  }
+  tx.commit();
+  return TrialStartResult::ok;
+}
+
+bool Db::expire_embedder_trial_if_needed(std::string_view subject, int trial_duration_seconds,
+                                         std::chrono::system_clock::time_point now) {
+  if (subject.empty()) return false;
+  const std::int64_t now_ns = to_ns(now);
+  Transaction tx(db_);
+  std::int64_t started_ns = 0;
+  std::int64_t remaining_bytes = 0;
+  std::int64_t ended = 0;
+  {
+    Statement stmt(db_,
+                   "SELECT trial_started_ns, trial_remaining_bytes, trial_ended FROM embedders WHERE id = ? /*lock*/");
+    stmt.bind_text(1, subject);
+    const int rc = stmt.step();
+    if (rc == SQLITE_DONE) return false;
+    if (rc != SQLITE_ROW) {
+      throw std::runtime_error(std::string("expire_embedder_trial_if_needed: ") + errmsg(db_));
+    }
+    started_ns = stmt.i64(0);
+    remaining_bytes = stmt.i64(1);
+    ended = stmt.i64(2);
+  }
+  if (ended != 0) {
+    tx.commit();
+    return true;
+  }
+  if (started_ns <= 0) {
+    tx.commit();
+    return false;
+  }
+  bool should_end = remaining_bytes <= 0 || trial_duration_seconds <= 0;
+  if (!should_end) {
+    const std::int64_t dur_ns = static_cast<std::int64_t>(trial_duration_seconds) * 1000000000LL;
+    if (started_ns > std::numeric_limits<std::int64_t>::max() - dur_ns || now_ns >= started_ns + dur_ns) {
+      should_end = true;
+    }
+  }
+  if (!should_end) {
+    tx.commit();
+    return false;
+  }
+  {
+    Statement upd(db_, "UPDATE embedders SET trial_ended = 1 WHERE id = ?");
+    upd.bind_text(1, subject);
+    if (upd.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("expire_embedder_trial_if_needed update: ") + errmsg(db_));
+    }
+  }
+  tx.commit();
+  return true;
+}
+
 bool Db::set_embedder_secret(std::string_view subject, std::string_view raw_secret, std::string_view prefix) {
   if (subject.empty() || raw_secret.empty()) return false;
   const std::string hash = sha256_hex(raw_secret);
@@ -1192,7 +1320,8 @@ std::optional<Db::EmbedderIdentity> Db::lookup_embedder_by_secret(std::string_vi
                      "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
                      "(secret_hash <> ''), secret_prefix, "
                      "custom_domain_mode, custom_domain_scheme, custom_domain_host, custom_domain_prefix, "
-                     "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets "
+                     "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets, "
+                     "trial_started_ns, trial_remaining_bytes, trial_ended "
                      "FROM embedders WHERE secret_hash = ? AND secret_hash <> ''");
   stmt.bind_text(1, hash);
   const int rc = stmt.step();
@@ -1333,7 +1462,8 @@ std::optional<Db::EmbedderIdentity> Db::lookup_embedder_by_custom_domain_host(st
                  "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
                  "(secret_hash <> ''), secret_prefix, "
                  "custom_domain_mode, custom_domain_scheme, custom_domain_host, custom_domain_prefix, "
-                 "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets "
+                 "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets, "
+                 "trial_started_ns, trial_remaining_bytes, trial_ended "
                  "FROM embedders WHERE custom_domain_host = ? AND custom_domain_host <> '' "
                  "ORDER BY custom_domain_verified DESC, id ASC LIMIT 1");
   stmt.bind_text(1, lower_host);
@@ -1883,11 +2013,22 @@ Db::TopupReserveResult Db::reserve_x402_topup_credit(std::string_view nonce_key,
 
 void Db::commit_x402_topup_settlement(std::string_view nonce_key, std::string_view tx_hash) {
   Transaction tx(db_);
-  Statement upd(db_, "UPDATE x402_nonces SET status = 'settled', tx_hash = ? WHERE nonce_key = ?");
-  upd.bind_text(1, tx_hash);
-  upd.bind_text(2, nonce_key);
-  if (upd.step() != SQLITE_DONE) {
-    throw std::runtime_error(std::string("commit_x402_topup_settlement: ") + errmsg(db_));
+  {
+    Statement upd(db_, "UPDATE x402_nonces SET status = 'settled', tx_hash = ? WHERE nonce_key = ?");
+    upd.bind_text(1, tx_hash);
+    upd.bind_text(2, nonce_key);
+    if (upd.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("commit_x402_topup_settlement: ") + errmsg(db_));
+    }
+  }
+  {
+    Statement upd_emb(db_,
+                      "UPDATE embedders SET trial_ended = 1 "
+                      "WHERE id = (SELECT embedder_id FROM x402_nonces WHERE nonce_key = ?) AND trial_ended = 0");
+    upd_emb.bind_text(1, nonce_key);
+    if (upd_emb.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("commit_x402_topup_settlement embedder: ") + errmsg(db_));
+    }
   }
   tx.commit();
 }

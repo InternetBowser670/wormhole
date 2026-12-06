@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -240,7 +241,83 @@ std::string custom_domain_json(const store::CustomDomain& domain, bool include_v
   return out;
 }
 
-std::string embedder_json(const store::EmbedderIdentity& row, bool include_verify_token = false) {
+std::string trial_json(const store::EmbedderIdentity& row, const x402::BillingConfig& billing, std::int64_t now_ns) {
+  const bool configured = billing.trial_duration_seconds > 0 && billing.trial_bytes > 0;
+  std::string status = "disabled";
+  bool eligible = false;
+  bool active = false;
+  bool ended = row.trial_ended;
+  const std::int64_t started_sec = row.trial_started_ns > 0 ? (row.trial_started_ns / 1000000000LL) : 0;
+  std::int64_t expires_sec = 0;
+  std::int64_t remaining_sec = 0;
+  std::int64_t remaining_bytes = row.trial_remaining_bytes > 0 ? row.trial_remaining_bytes : 0;
+
+  if (row.trial_started_ns > 0 && billing.trial_duration_seconds > 0) {
+    const std::int64_t dur_ns = static_cast<std::int64_t>(billing.trial_duration_seconds) * 1000000000LL;
+    const std::int64_t exp_ns =
+        row.trial_started_ns > std::numeric_limits<std::int64_t>::max() - dur_ns
+            ? std::numeric_limits<std::int64_t>::max()
+            : row.trial_started_ns + dur_ns;
+    expires_sec = exp_ns / 1000000000LL;
+    if (!row.trial_ended && row.trial_remaining_bytes > 0 && now_ns < exp_ns) {
+      remaining_sec = (exp_ns - now_ns + 999999999LL) / 1000000000LL;
+    }
+  }
+
+  if (row.admin || row.unlimited || row.balance > 0) {
+    status = "not_applicable";
+  } else if (row.trial_started_ns <= 0 && !row.trial_ended) {
+    if (configured) {
+      status = "eligible";
+      eligible = true;
+    } else {
+      status = "disabled";
+    }
+  } else if (row.trial_remaining_bytes <= 0) {
+    status = "exhausted";
+    ended = true;
+    remaining_bytes = 0;
+  } else if (!configured || remaining_sec <= 0) {
+    status = "expired";
+    ended = true;
+    remaining_sec = 0;
+  } else if (row.trial_ended) {
+    status = "exhausted";
+    ended = true;
+    remaining_sec = 0;
+  } else {
+    status = "active";
+    active = true;
+  }
+
+  std::string out = "{\"status\":";
+  out += js_quote(status);
+  out += ",\"eligible\":";
+  out += eligible ? "true" : "false";
+  out += ",\"active\":";
+  out += active ? "true" : "false";
+  out += ",\"ended\":";
+  out += ended ? "true" : "false";
+  out += ",\"startedAtEpochSec\":";
+  out += std::to_string(started_sec);
+  out += ",\"expiresAtEpochSec\":";
+  out += std::to_string(expires_sec);
+  out += ",\"remainingSeconds\":";
+  out += std::to_string(remaining_sec);
+  out += ",\"remainingBytes\":";
+  out += std::to_string(remaining_bytes);
+  out += ",\"totalBytes\":";
+  out += std::to_string(billing.trial_bytes);
+  out += ",\"durationSeconds\":";
+  out += std::to_string(billing.trial_duration_seconds);
+  out += ",\"mediaBlocked\":";
+  out += billing.trial_media_blocked ? "true" : "false";
+  out += "}";
+  return out;
+}
+
+std::string embedder_json(const store::EmbedderIdentity& row, const x402::BillingConfig& billing,
+                          std::int64_t now_ns, bool include_verify_token = false) {
   std::string out = "{\"subject\":";
   out += js_quote(row.subject);
   out += ",\"email\":";
@@ -259,6 +336,8 @@ std::string embedder_json(const store::EmbedderIdentity& row, bool include_verif
   out += js_quote(row.secret_prefix);
   out += ",\"customDomain\":";
   out += custom_domain_json(row.custom_domain, include_verify_token);
+  out += ",\"trial\":";
+  out += trial_json(row, billing, now_ns);
   out += "}";
   return out;
 }
@@ -325,8 +404,8 @@ std::string billing_json(const x402::BillingConfig& b) {
 }
 
 std::string dashboard_state_json(bool signed_in, bool google_configured, const x402::BillingConfig& billing,
-                                 const store::EmbedderIdentity* who, std::string_view csrf, bool admin,
-                                 const std::vector<store::UserAccount>& own_users,
+                                 std::int64_t now_ns, const store::EmbedderIdentity* who, std::string_view csrf,
+                                 bool admin, const std::vector<store::UserAccount>& own_users,
                                  const std::vector<store::EmbedderIdentity>& embedders,
                                  const std::vector<store::UserAccount>& users,
                                  const std::vector<std::string>& admins, bool include_ok = false) {
@@ -342,7 +421,7 @@ std::string dashboard_state_json(bool signed_in, bool google_configured, const x
     out += ",\"csrf\":";
     out += js_quote(csrf);
     out += ",\"embedder\":";
-    out += embedder_json(*who, true);
+    out += embedder_json(*who, billing, now_ns, true);
     out += ",\"ownUsers\":";
     out += user_list_json(own_users);
     if (admin) {
@@ -354,7 +433,7 @@ std::string dashboard_state_json(bool signed_in, bool google_configured, const x
       out += "],\"embedders\":[";
       for (std::size_t i = 0; i < embedders.size(); ++i) {
         if (i > 0) out.push_back(',');
-        out += embedder_json(embedders[i]);
+        out += embedder_json(embedders[i], billing, now_ns);
       }
       out += "],\"users\":";
       out += user_list_json(users);
@@ -384,21 +463,31 @@ std::optional<store::DashboardSession> dashboard_session_locked(store::Db& db, c
 }
 
 std::string signed_in_page_locked(AuthContext& auth, const store::EmbedderIdentity& who, std::string_view csrf,
-                                  bool admin) {
-  if (!admin) return auth::render_signed_in(who, false, csrf, {}, {}, {}, auth.billing.enabled);
+                                  bool admin, std::chrono::system_clock::time_point now = std::chrono::system_clock::now()) {
+  if (!admin) {
+    return auth::render_signed_in(who, false, csrf, {}, {}, {}, auth.billing.enabled,
+                                  auth.billing.trial_duration_seconds, auth.billing.trial_bytes,
+                                  auth.billing.trial_media_blocked, now);
+  }
   return auth::render_signed_in(who, true, csrf, auth.db->list_embedders(), auth.db->list_users(),
-                                auth.db->list_admins(), auth.billing.enabled);
+                                auth.db->list_admins(), auth.billing.enabled,
+                                auth.billing.trial_duration_seconds, auth.billing.trial_bytes,
+                                auth.billing.trial_media_blocked, now);
 }
 
 std::string signed_in_json_locked(AuthContext& auth, const store::EmbedderIdentity& who, std::string_view csrf,
                                   bool admin, bool include_ok) {
   const bool configured = !auth.config.client_id.empty();
   const auto own_users = auth.db->list_users_for_embedder(who.subject);
+  const std::int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::system_clock::now().time_since_epoch())
+                                  .count();
   if (!admin) {
-    return dashboard_state_json(true, configured, auth.billing, &who, csrf, false, own_users, {}, {}, {}, include_ok);
+    return dashboard_state_json(true, configured, auth.billing, now_ns, &who, csrf, false, own_users, {}, {}, {},
+                                include_ok);
   }
-  return dashboard_state_json(true, configured, auth.billing, &who, csrf, true, own_users, auth.db->list_embedders(),
-                              auth.db->list_users(), auth.db->list_admins(), include_ok);
+  return dashboard_state_json(true, configured, auth.billing, now_ns, &who, csrf, true, own_users,
+                              auth.db->list_embedders(), auth.db->list_users(), auth.db->list_admins(), include_ok);
 }
 
 void insert_before_body(std::string& html, const std::string& paragraph) {
@@ -448,10 +537,11 @@ std::string demo_usage_json(const proxy::FreeDemoLimits& limits, const store::Fr
   return out;
 }
 
-std::string demo_status_json(bool signed_in, bool google_configured, const store::EmbedderIdentity* who,
-                             std::string_view csrf, const proxy::FreeDemoLimits& limits,
-                             const store::FreeDemoQuota* quota, int requests_last_minute,
-                             std::string_view session_token, std::int64_t expires_at_epoch_sec, int session_ttl_seconds,
+std::string demo_status_json(bool signed_in, bool google_configured, const x402::BillingConfig& billing,
+                             std::int64_t now_ns, const store::EmbedderIdentity* who, std::string_view csrf,
+                             const proxy::FreeDemoLimits& limits, const store::FreeDemoQuota* quota,
+                             int requests_last_minute, std::string_view session_token,
+                             std::int64_t expires_at_epoch_sec, int session_ttl_seconds,
                              std::string_view proxy_base) {
   const bool admin_unlimited = signed_in && who != nullptr && who->admin;
   std::string out = "{\"ok\":true,\"signedIn\":";
@@ -466,7 +556,7 @@ std::string demo_status_json(bool signed_in, bool google_configured, const store
     out += ",\"csrf\":";
     out += js_quote(csrf);
     out += ",\"embedder\":";
-    out += embedder_json(*who, true);
+    out += embedder_json(*who, billing, now_ns, true);
     out += ",\"usage\":";
     out += demo_usage_json(limits, *quota, requests_last_minute);
     if (!session_token.empty()) {
@@ -493,9 +583,9 @@ bool dashboard_path(std::string_view path) {
 
 bool dashboard_api_path(std::string_view path) {
   return path == "/dashboard/session" || path == "/dashboard/grant" || path == "/dashboard/users" ||
-         path == "/dashboard/admin" || path == "/dashboard/balance" || path == "/dashboard/secret" ||
-         path == "/dashboard/domain" || path == "/dashboard/domain/verify" || path == "/dashboard/logout" ||
-         path == "/dashboard/demo/status" || path == "/dashboard/demo/session";
+         path == "/dashboard/admin" || path == "/dashboard/balance" || path == "/dashboard/trial" ||
+         path == "/dashboard/secret" || path == "/dashboard/domain" || path == "/dashboard/domain/verify" ||
+         path == "/dashboard/logout" || path == "/dashboard/demo/status" || path == "/dashboard/demo/session";
 }
 
 HttpResponse make_dashboard_error(const AuthContext& auth, const Incoming& incoming, int status,
@@ -614,17 +704,25 @@ HttpResponse handle_google_callback(AuthContext& auth, const Incoming& incoming,
 
 HttpResponse handle_dashboard_session(AuthContext& auth, const Incoming& incoming, bool head) {
   const bool configured = !auth.config.client_id.empty();
+  const auto now = std::chrono::system_clock::now();
+  const std::int64_t now_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
   std::string body;
   {
     std::lock_guard<std::mutex> lock(auth.db_mutex);
     const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
     if (!session) {
-      body = dashboard_state_json(false, configured, auth.billing, nullptr, "", false, {}, {}, {}, {});
+      body = dashboard_state_json(false, configured, auth.billing, now_ns, nullptr, "", false, {}, {}, {}, {});
     } else {
-      const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
+      std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
       if (!who) {
-        body = dashboard_state_json(false, configured, auth.billing, nullptr, "", false, {}, {}, {}, {});
+        body = dashboard_state_json(false, configured, auth.billing, now_ns, nullptr, "", false, {}, {}, {}, {});
       } else {
+        if (!who->admin && !who->unlimited && who->balance == 0 && who->trial_started_ns > 0 && !who->trial_ended) {
+          if (auth.db->expire_embedder_trial_if_needed(who->subject, auth.billing.trial_duration_seconds, now)) {
+            who = auth.db->get_embedder(session->embedder_id);
+          }
+        }
         const bool admin = auth::is_admin(*auth.db, who->subject);
         body = signed_in_json_locked(auth, *who, session->csrf, admin, false);
       }
@@ -662,8 +760,11 @@ HttpResponse handle_dashboard_logout(AuthContext& auth, const Incoming& incoming
   extra.emplace_back("Set-Cookie", "wh_dashboard=" + cookie_attrs(auth, incoming, 0));
   append_cors_headers(auth, incoming, extra);
   if (wants_json(incoming.headers)) {
-    const std::string body = dashboard_state_json(false, !auth.config.client_id.empty(), auth.billing, nullptr, "",
-                                                  false, {}, {}, {}, {}, true);
+    const std::int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::system_clock::now().time_since_epoch())
+                                    .count();
+    const std::string body = dashboard_state_json(false, !auth.config.client_id.empty(), auth.billing, now_ns, nullptr,
+                                                  "", false, {}, {}, {}, {}, true);
     return make_response(200, "application/json; charset=utf-8", std::move(extra), body, head);
   }
   extra.emplace_back("Location", dashboard_redirect_url(auth, incoming));
@@ -679,18 +780,24 @@ HttpResponse handle_dashboard(AuthContext& auth, const Incoming& incoming, Stati
     return make_response(302, "text/html; charset=utf-8", std::move(extra), html_page("Moved to the dashboard."), head);
   }
   std::string html;
+  const auto now = std::chrono::system_clock::now();
   {
     std::lock_guard<std::mutex> lock(auth.db_mutex);
     const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
     if (!session) {
       return logged_out_response(static_cache, path, head);
     }
-    const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
+    std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
     if (!who) {
       return logged_out_response(static_cache, path, head);
     }
+    if (!who->admin && !who->unlimited && who->balance == 0 && who->trial_started_ns > 0 && !who->trial_ended) {
+      if (auth.db->expire_embedder_trial_if_needed(who->subject, auth.billing.trial_duration_seconds, now)) {
+        who = auth.db->get_embedder(session->embedder_id);
+      }
+    }
     const bool admin = auth::is_admin(*auth.db, who->subject);
-    html = signed_in_page_locked(auth, *who, session->csrf, admin);
+    html = signed_in_page_locked(auth, *who, session->csrf, admin, now);
   }
   return make_response(200, "text/html; charset=utf-8", {}, std::move(html), head);
 }
@@ -924,6 +1031,63 @@ HttpResponse handle_embedder_balance(AuthContext& auth, const Incoming& incoming
   extra.emplace_back("Cache-Control", "no-store");
   extra.emplace_back("Location", "/dashboard/");
   return make_response(302, "text/html; charset=utf-8", std::move(extra), html_page("Balance updated."), head);
+}
+
+HttpResponse handle_embedder_trial(AuthContext& auth, const Incoming& incoming, bool head) {
+  if (!origin_allowed_for_post(auth, incoming)) {
+    return make_dashboard_error(auth, incoming, 403, "Origin not allowed.", head);
+  }
+  std::vector<std::pair<std::string, std::string>> fields;
+  if (!parse_form(incoming.body, fields)) {
+    return make_dashboard_error(auth, incoming, 400, "The form was unreadable.", head);
+  }
+  const std::string* csrf = form_field(fields, "csrf");
+  const bool json = wants_json(incoming.headers);
+  std::string response_body;
+  {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
+    if (!session) {
+      return make_dashboard_error(auth, incoming, 403, "Sign in required.", head);
+    }
+    const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
+    if (!who) {
+      return make_dashboard_error(auth, incoming, 403, "Sign in required.", head);
+    }
+    if (csrf == nullptr || *csrf != session->csrf) {
+      return make_dashboard_error(auth, incoming, 403, "The form token does not match.", head);
+    }
+    if (who->admin || who->unlimited || who->balance > 0) {
+      return make_dashboard_error(
+          auth, incoming, 409,
+          "Operator trial is only available for accounts without an active balance or unlimited access.", head);
+    }
+    const store::Db::TrialStartResult started = auth.db->start_embedder_trial(
+        who->subject, auth.billing.trial_bytes, auth.billing.trial_duration_seconds,
+        std::chrono::system_clock::now());
+    if (started == store::Db::TrialStartResult::disabled) {
+      return make_dashboard_error(auth, incoming, 400, "Operator trial is disabled on this server.", head);
+    }
+    if (started == store::Db::TrialStartResult::already_used) {
+      return make_dashboard_error(auth, incoming, 409, "Operator trial has already been used for this account.", head);
+    }
+    if (started != store::Db::TrialStartResult::ok) {
+      return make_dashboard_error(auth, incoming, 404, "That embedder is not on file.", head);
+    }
+    if (json) {
+      const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
+      const bool admin = auth::is_admin(*auth.db, who->subject);
+      response_body = signed_in_json_locked(auth, fresh ? *fresh : *who, session->csrf, admin, true);
+    }
+  }
+  proxy::Headers extra;
+  extra.emplace_back("Cache-Control", "no-store");
+  if (json) {
+    append_cors_headers(auth, incoming, extra);
+    return make_response(200, "application/json; charset=utf-8", std::move(extra), std::move(response_body), head);
+  }
+  extra.emplace_back("Location", "/dashboard/");
+  return make_response(302, "text/html; charset=utf-8", std::move(extra), html_page("Operator trial started."), head);
 }
 
 HttpResponse handle_embedder_secret(AuthContext& auth, const Incoming& incoming, bool head) {
@@ -1222,12 +1386,14 @@ HttpResponse handle_demo_status(AuthContext& auth, const Incoming& incoming, boo
     }
   }
 
+  const std::int64_t now_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
   std::string body;
   if (!who) {
-    body = demo_status_json(false, configured, nullptr, "", limits, nullptr, 0, "", 0, 0, "");
+    body = demo_status_json(false, configured, auth.billing, now_ns, nullptr, "", limits, nullptr, 0, "", 0, 0, "");
   } else {
     const int rpm = auth.service != nullptr ? auth.service->free_demo_requests_last_minute(who->subject) : 0;
-    body = demo_status_json(true, configured, &(*who), csrf, limits, &quota, rpm, "", 0, 0, "");
+    body = demo_status_json(true, configured, auth.billing, now_ns, &(*who), csrf, limits, &quota, rpm, "", 0, 0, "");
   }
   proxy::Headers extra;
   extra.emplace_back("Cache-Control", "no-store");
@@ -1280,9 +1446,11 @@ HttpResponse handle_demo_session(AuthContext& auth, const Incoming& incoming, bo
   const int rpm = auth.service != nullptr ? auth.service->free_demo_requests_last_minute(who->subject) : 0;
   const std::int64_t expires_sec =
       std::chrono::duration_cast<std::chrono::seconds>(expiry.time_since_epoch()).count();
+  const std::int64_t now_ns =
+      std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
   const std::string proxy_base = effective_public_origin(auth, incoming) + "/p/" + raw_token + "/";
-  std::string body = demo_status_json(true, configured, &(*who), session_csrf, limits, &quota, rpm, raw_token,
-                                      expires_sec, ttl_seconds, proxy_base);
+  std::string body = demo_status_json(true, configured, auth.billing, now_ns, &(*who), session_csrf, limits, &quota,
+                                      rpm, raw_token, expires_sec, ttl_seconds, proxy_base);
   proxy::Headers extra;
   extra.emplace_back("Cache-Control", "no-store");
   append_cors_headers(auth, incoming, extra);

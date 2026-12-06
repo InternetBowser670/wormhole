@@ -110,6 +110,8 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
   const [topupStatus, setTopupStatus] = useState("");
   const [topupError, setTopupError] = useState("");
   const [topupTx, setTopupTx] = useState("");
+  const [startingTrial, setStartingTrial] = useState(false);
+  const [trialError, setTrialError] = useState("");
   const [error, setError] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
 
@@ -197,7 +199,24 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
     setCopyStatus("");
     setDomainStatus("");
     setDomainError("");
+    setTrialError("");
     setSession(result.session);
+  }
+
+  async function onStartTrial() {
+    if (!session || !session.signedIn || !origin) return;
+    setStartingTrial(true);
+    setTrialError("");
+    const result = await postDashboardAction(origin, "/dashboard/trial", {
+      csrf: session.csrf,
+    });
+    setStartingTrial(false);
+    if (!result.ok) {
+      setTrialError(result.error);
+      return;
+    }
+    setSession(result.session);
+    syncDomainForm(result.session);
   }
 
   function onSelectDomainMode(nextMode: "subdomain" | "path_rewrite") {
@@ -477,8 +496,81 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                 <dd className="nums">
                   {numberFormat.format(session.embedder.balance)} B
                 </dd>
+                <dt>Operator trial</dt>
+                <dd>
+                  {session.embedder.admin || session.embedder.unlimited ? (
+                    <span className="status-chip" data-tone="ok">
+                      Exempt
+                    </span>
+                  ) : session.embedder.balance > 0 ? (
+                    <span className="status-chip" data-tone="ok">
+                      Paid balance active
+                    </span>
+                  ) : session.embedder.trial?.active ? (
+                    <span className="nums">
+                      <span className="status-chip" data-tone="on">
+                        Active
+                      </span>{" "}
+                      {numberFormat.format(session.embedder.trial.remainingBytes)} B
+                      {" · "}
+                      {session.embedder.trial.remainingSeconds}s remaining
+                      {session.embedder.trial.mediaBlocked
+                        ? " (audio/video off on v1)"
+                        : ""}
+                    </span>
+                  ) : session.embedder.trial?.eligible ? (
+                    <span>
+                      <span className="status-chip" data-tone="on">
+                        Eligible
+                      </span>{" "}
+                      {Math.round(
+                        (session.embedder.trial.durationSeconds ?? 600) / 60,
+                      )}{" "}
+                      min or{" "}
+                      {Math.round(
+                        (session.embedder.trial.totalBytes ?? 40000000) /
+                          1000000,
+                      )}{" "}
+                      MB (once per account
+                      {session.embedder.trial.mediaBlocked
+                        ? ", audio/video off on v1"
+                        : ""}
+                      )
+                    </span>
+                  ) : session.embedder.trial?.status === "expired" ? (
+                    <span className="status-chip" data-tone="muted">
+                      Expired
+                    </span>
+                  ) : session.embedder.trial?.status === "exhausted" ? (
+                    <span className="status-chip" data-tone="muted">
+                      Exhausted
+                    </span>
+                  ) : (
+                    <span className="status-chip" data-tone="muted">
+                      Unavailable
+                    </span>
+                  )}
+                </dd>
               </dl>
+              {trialError ? (
+                <p className="row-status" role="alert">
+                  {trialError}
+                </p>
+              ) : null}
               <div className="actions">
+                {session.embedder.trial?.eligible &&
+                !session.embedder.admin &&
+                !session.embedder.unlimited &&
+                session.embedder.balance === 0 ? (
+                  <button
+                    type="button"
+                    className="button primary"
+                    disabled={startingTrial}
+                    onClick={() => void onStartTrial()}
+                  >
+                    {startingTrial ? "Starting trial…" : "Start free trial"}
+                  </button>
+                ) : null}
                 {session.embedder.admin ? (
                   <Link className="button primary" href="/admin">
                     Open admin dashboard

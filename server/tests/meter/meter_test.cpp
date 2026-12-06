@@ -156,6 +156,34 @@ void test_per_session_inflight() {
   CHECK(threw);
 }
 
+void test_trial_evaluation() {
+  using namespace std::chrono;
+  using wormhole::meter::TrialPhase;
+  using wormhole::meter::evaluate_trial;
+  using wormhole::meter::may_start_session;
+  using wormhole::store::Db;
+
+  const auto t0 = system_clock::time_point{seconds{1700000000}};
+  const std::int64_t t0_ns = duration_cast<nanoseconds>(t0.time_since_epoch()).count();
+
+  Db::Budgets none{100, 0, false, 0, 0, false};
+  CHECK(evaluate_trial(none, 600, t0) == TrialPhase::none);
+  CHECK(!may_start_session(none, 600, t0));
+
+  Db::Budgets active{100, 0, false, t0_ns, 500, false};
+  CHECK(evaluate_trial(active, 600, t0 + seconds(599)) == TrialPhase::active);
+  CHECK(may_start_session(active, 600, t0 + seconds(599)));
+  CHECK(evaluate_trial(active, 600, t0 + seconds(600)) == TrialPhase::expired);
+  CHECK(!may_start_session(active, 600, t0 + seconds(600)));
+
+  Db::Budgets user_zero{0, 0, false, t0_ns, 500, false};
+  CHECK(!may_start_session(user_zero, 600, t0 + seconds(10)));
+
+  Db::Budgets exhausted{100, 0, false, t0_ns, 0, true};
+  CHECK(evaluate_trial(exhausted, 600, t0 + seconds(10)) == TrialPhase::exhausted);
+  CHECK(!may_start_session(exhausted, 600, t0 + seconds(10)));
+}
+
 }  // namespace
 
 int main() {
@@ -164,6 +192,7 @@ int main() {
   test_two_charges_sum();
   test_inflight_cap();
   test_per_session_inflight();
+  test_trial_evaluation();
   if (g_failures != 0) {
     std::cerr << "meter_test: " << g_failures << " failed\n";
     return 1;

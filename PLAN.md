@@ -40,14 +40,14 @@ The hot path is a C++20 server. It speaks HTTP/1.1 (with OpenSSL TLS—SNI, peer
 - `POST /v1/sessions` authenticated with the embedder secret takes `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, default 1 hour, allowed range `60..86400`), verifies `userId` belongs to the authenticated embedder (`404` otherwise), mints a 256-bit cryptographic browse token stored SHA-256 hashed in SQLite (`unrestricted = 1`), and returns `201` JSON with `Cache-Control: no-store`: `{"token":"...","userId":"...","expiresAt":"YYYY-MM-DDTHH:MM:SSZ","expiresIn":3600,"iframeUrl":"<public_origin>/frame/?token=<token>","tunnelUrl":"wss://<public_host>/t/<token>"}`.
 - All `/v1/*` and `/status` JSON error responses on the C++ API server (and `/api/*` and `/v1/*` error routes on the main website) return structured JSON (`error`, `code`, `message`, `hint`, `status`, `docs`) so automated callers can handle failures without parsing HTML. The main website also publishes `/openapi.json`, `/.well-known/api-catalog` (RFC 9727), `/sitemap.xml`, `/robots.txt`, `/llms.txt` and `/llms-full.txt` (with explicit when-to-use agent guidance), `/agent-instructions.md`, dedicated `/cli` and `/sdk` pages, Schema.org `SoftwareApplication` + `WebAPI` JSON-LD on `/`, full JS-free SSR content on `/dashboard` and `/demo`, and `Accept: text/markdown` content negotiation with `Vary: Accept` across public pages and 404 responses. The repository ships the zero-dependency `@internetbowser/wormhole-cli` (`cli/bin/wormhole.mjs`) for status probes, end-user creation, session minting, proxy URL construction, and cluster operations.
 - The token is bound to one embedder and one end user. Browse tokens are stored hashed. Dashboard sessions are separate hashed cookies, not browse tokens.
-- The admin dashboard sets remaining bytes on a stored end user (`POST /dashboard/users`) and edits remaining bytes on a stored embedder (`POST /dashboard/balance`). Neither endpoint inserts missing rows (`404`). Embedders can also top up their own byte balance via `POST /v1/topup` (x402 v2 exact scheme; pass `--no-topup` to disable).
+- The admin dashboard sets remaining bytes on a stored end user (`POST /dashboard/users`) and edits remaining bytes on a stored embedder (`POST /dashboard/balance`). Neither endpoint inserts missing rows (`404`). Eligible zero-balance non-admin embedders can activate their one-time Operator Trial via `POST /dashboard/trial`, and embedders can top up their byte balance via `POST /v1/topup` (x402 v2 exact scheme; pass `--no-topup` to disable).
 
 ### Proxy
 
 A proxied resource is `https://<wormhole>/p/<token>/<target-url>`.
 
 1. Resolve the token. If it is missing or expired, show a session error.
-2. If the user's remaining bytes are 0, HTTP 403 byte limit, no fetch. If the embedder balance is 0 and unlimited is off, same refusal. If unlimited is on, the embedder balance does not block. A user at 0 is still refused when the embedder is unlimited. HTTP 402 stays reserved for the x402 top-up.
+2. If the user's remaining bytes are 0, HTTP 403 byte limit, no fetch. If the embedder balance is 0 and unlimited is off and no Operator Trial is active (or the trial expired/exhausted), same refusal. During an active Operator Trial (`balance == 0`), `audio/*` and `video/*` responses on v1 are refused with HTTP 403 when `trialMediaBlocked` is enabled. If unlimited is on, the embedder balance does not block. A user at 0 is still refused when the embedder is unlimited. HTTP 402 stays reserved for the x402 top-up.
 3. Accept only `http` and `https`. Refuse loopback, link-local, and private addresses, including after a redirect, and pin the validated public addresses for the upstream dial so DNS rebinding cannot bypass the guard.
 4. Attach that user's cookie jar for the target site and fetch upstream.
 5. Rewrite HTML and CSS before the body reaches the iframe. Rewrite redirect `Location` headers the same way.
@@ -74,7 +74,7 @@ Signed-in embedders can launch an account-gated **Free-Tier Browser Demo** at `/
   - `GET`/`HEAD` only (HTTP 405).
   - Audio/video/binary content types blocked (HTTP 403).
 - Saved admin accounts (`admins` table) never have usage limits on either the browser demo or normal proxy sessions (exempt from byte, request, burst rate, response size, concurrency, tab, HTTP method, and media/binary caps, with an extended 12-hour demo session TTL; usage counters still record for visibility, and the SSRF address guard remains active).
-- v1 still does not bill and `POST /v1/topup` remains unmounted.
+- The Free-Tier Browser Demo itself never charges visitors or operators (`POST /v1/topup` is the operator x402 top-up endpoint shipped in 1.6.0).
 
 ### Top-up (shipped in 1.6.0)
 
@@ -161,6 +161,14 @@ The buyer is the site operator. Their visitors are not billed. The operator's al
 The trial exists so an operator can judge speed. It is not a free backend for their visitors. A site with real traffic is on the $12 plan. Included traffic at $12 for 200 GB is $0.06 per GB. Overage at $0.03 per GB stays far above bandwidth cost on the $4–$6 host, which is about $1 per terabyte after the host's included transfer.
 
 `bytesPerUnit` in the top-up config is derived from this table. The $12 invoice credits 200 GB (`amount = 12000000`, `bytesPerUnit = 16667` -> `200,004,000,000` B). A later overage top-up credits bytes at $0.03 per GB (`overageAmount = 30000`, `overageBytesPerUnit = 33334` -> `1,000,020,000` B per GB). Trial config defaults to `600` seconds (10 minutes) and `40000000` bytes (40 MB) with video/audio blocked.
+
+Operator Trial enforcement (shipped in 1.10.0):
+
+- Eligible new zero-balance, non-admin, non-unlimited operator accounts can activate their once-per-account trial via `POST /dashboard/trial` (surfaced as `embedder.trial` in `GET /dashboard/session` and in both `/dashboard` and `/dashboard/`).
+- Once started, the store tracks `trial_started_ns`, `trial_remaining_bytes`, and `trial_ended` on `embedders` across SQLite WAL and PostgreSQL. Proxy (`/p/*`) and tunnel (`/t/*`) requests are allowed while `now < trialStarted + trialDurationSeconds`, `trialRemainingBytes > 0`, and `user.remaining > 0`.
+- Each completed request atomically debits `trial_remaining_bytes` (flooring at `0` and marking `trial_ended = 1` when exhausted). Whichever limit arrives first—10 minutes (`trialDurationSeconds`) or 40 MB (`trialBytes`)—permanently ends the trial (`HTTP 403`) so it cannot be restarted on that account.
+- While running on an active trial (`balance == 0`), v1 `/p/*` responses with `audio/*` or `video/*` `Content-Type` return `HTTP 403` when `trialMediaBlocked` is enabled (still recording consumed bytes).
+- Saved admins (`admins` table), `unlimited` embedders, and paid x402 top-ups (`balance > 0`, settling `trial_ended = 1`) bypass trial restrictions and media blocking.
 
 ## Own deployment
 

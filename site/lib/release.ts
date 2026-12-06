@@ -14,6 +14,25 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "1.10.0",
+    date: "2026-12-06",
+    displayDate: "6 December 2026",
+    summary:
+      "Wormhole v1.10.0 enforces the once-per-account Operator Trial allowance (10-minute duration or 40 MB byte cap, whichever comes first, with v1 audio/video media blocking) across SQLite WAL, PostgreSQL, proxy/tunnel gating, /dashboard/session, POST /dashboard/trial, and both dashboard UIs.",
+    notes: [
+      {
+        id: "v1-10-trial-store-and-enforcement",
+        title: "Once-per-account Operator Trial state and time/byte/media enforcement",
+        body: "Added persistent trial tracking (trial_started_ns, trial_remaining_bytes, trial_ended) to embedders in server/src/store/ (SQLite WAL and PostgreSQL), atomic trial byte debits and x402 settlement handoff, meter::evaluate_trial, and proxy/tunnel enforcement of trialDurationSeconds (default 600s), trialBytes (default 40 MB), and v1 audio/* + video/* blocking when trialMediaBlocked is enabled (--trial-media-blocked / --no-trial-media-blocked), while preserving saved admin, unlimited, and paid balance exemptions.",
+      },
+      {
+        id: "v1-10-trial-dashboard-and-session",
+        title: "Trial activation endpoint (POST /dashboard/trial) and dashboard status",
+        body: "Exposed embedder.trial eligibility, active remaining time/bytes, and expired/exhausted status in GET /dashboard/session, added CSRF- and Origin-protected POST /dashboard/trial (with HTML form fallback), and wired trial status and activation controls into both the Next.js /dashboard and self-hosted /dashboard/ UIs.",
+      },
+    ],
+  },
+  {
     version: "1.9.0",
     date: "2026-12-06",
     displayDate: "6 December 2026",

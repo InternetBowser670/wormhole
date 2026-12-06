@@ -520,7 +520,9 @@ void usage() {
       << "  --topup                           explicitly enable POST /v1/topup on non-loopback origins without a remote facilitator\n"
       << "  --no-topup                        disable POST /v1/topup (return 404)\n"
       << "  --trial-duration-seconds SEC      trial duration cap in seconds (default 600 = 10 min)\n"
-      << "  --trial-bytes BYTES               trial byte cap (default 40000000 = 40 MB)\n";
+      << "  --trial-bytes BYTES               trial byte cap (default 40000000 = 40 MB)\n"
+      << "  --trial-media-blocked             block audio/video content types on v1 during trial (default)\n"
+      << "  --no-trial-media-blocked          allow audio/video content types on v1 during trial\n";
 }
 
 bool parse_host_port(std::string_view spec, std::string& host, int& port) {
@@ -797,6 +799,10 @@ Options parse_args(int argc, char** argv) {
       std::int64_t value = 0;
       if (!parse_i64(need(arg), value)) fail("--trial-bytes must be a non-negative integer");
       options.billing.trial_bytes = value;
+    } else if (arg == "--trial-media-blocked") {
+      options.billing.trial_media_blocked = true;
+    } else if (arg == "--no-trial-media-blocked") {
+      options.billing.trial_media_blocked = false;
     } else if (arg == "--demo") {
       options.demo = true;
     } else {
@@ -1451,6 +1457,12 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
       return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
     }
     return handle_embedder_balance(*auth, incoming, false);
+  }
+  if (auth != nullptr && path == "/dashboard/trial") {
+    if (incoming.method != "POST") {
+      return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
+    }
+    return handle_embedder_trial(*auth, incoming, false);
   }
   if (auth != nullptr && path == "/dashboard/secret") {
     if (incoming.method != "POST") {
@@ -2418,6 +2430,9 @@ int run(int argc, char** argv) {
     settings.free_demo.max_body = options.free_demo_max_body;
     settings.free_demo.session_ttl_seconds = options.free_demo_ttl;
     settings.free_demo.inflight_cap = options.free_demo_inflight;
+    settings.trial_duration_seconds = options.billing.trial_duration_seconds;
+    settings.trial_bytes = options.billing.trial_bytes;
+    settings.trial_media_blocked = options.billing.trial_media_blocked;
     proxy::Service service(db, std::move(settings), resolve_name);
     auth_context.service = &service;
     StaticCache static_cache(std::filesystem::path(options.web));

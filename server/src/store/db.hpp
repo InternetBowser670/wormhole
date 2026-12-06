@@ -31,6 +31,9 @@ class Db {
     std::int64_t user_remaining;
     std::int64_t embedder_remaining;
     bool embedder_unlimited = false;
+    std::int64_t trial_started_ns = 0;
+    std::int64_t trial_remaining_bytes = 0;
+    bool trial_ended = false;
   };
 
   Budgets budgets(std::string_view user_id, std::string_view embedder_id) const;
@@ -103,9 +106,13 @@ class Db {
     bool has_secret = false;
     std::string secret_prefix;
     CustomDomain custom_domain;
+    std::int64_t trial_started_ns = 0;
+    std::int64_t trial_remaining_bytes = 0;
+    bool trial_ended = false;
   };
 
   enum class CustomDomainWriteResult { ok, missing, conflict };
+  enum class TrialStartResult { ok, missing, already_used, disabled };
 
   // id is the Google subject. New row: balance 0, unlimited 0, admin 0.
   // Conflict on id: update email always; update name only when the new name is
@@ -121,6 +128,11 @@ class Db {
   bool set_unlimited(std::string_view subject, bool on);
   // false if negative or the subject does not exist. Does not insert.
   bool set_embedder_balance(std::string_view subject, std::int64_t balance);
+  // Once-per-account operator trial activation and expiry sync.
+  TrialStartResult start_embedder_trial(std::string_view subject, std::int64_t trial_bytes,
+                                        int trial_duration_seconds, std::chrono::system_clock::time_point now);
+  bool expire_embedder_trial_if_needed(std::string_view subject, int trial_duration_seconds,
+                                       std::chrono::system_clock::time_point now);
   // Hashes raw_secret via SHA-256 before storing. false if the subject does not exist or secret is empty.
   bool set_embedder_secret(std::string_view subject, std::string_view raw_secret, std::string_view prefix);
   // nullopt if raw_secret is empty or not found.

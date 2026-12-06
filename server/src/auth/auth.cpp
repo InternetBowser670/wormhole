@@ -821,7 +821,8 @@ std::string user_directory(const std::vector<store::UserAccount>& users, const s
 std::string render_signed_in(const store::EmbedderIdentity& who, bool admin, std::string_view csrf,
                              const std::vector<store::EmbedderIdentity>& embedders,
                              const std::vector<store::UserAccount>& users, const std::vector<std::string>& admins,
-                             bool topup_enabled) {
+                             bool topup_enabled, int trial_duration_seconds, std::int64_t trial_bytes,
+                             bool trial_media_blocked, std::chrono::system_clock::time_point now) {
   const std::string email = html_escape(who.email);
   const std::string name = html_escape(who.name);
   const std::string subject = html_escape(who.subject);
@@ -834,6 +835,42 @@ std::string render_signed_in(const store::EmbedderIdentity& who, bool admin, std
   html += "<p id=\"embedder-name\">" + name + "</p>";
   html += "<p id=\"embedder-subject\">" + subject + "</p>";
   html += "<p id=\"embedder-balance\">Balance: " + std::to_string(who.balance) + " B</p>";
+  html += "<section id=\"trial\"><h2 id=\"trial-heading\">Operator trial</h2>";
+  const bool trial_configured = trial_duration_seconds > 0 && trial_bytes > 0;
+  if (who.admin || who.unlimited) {
+    html += "<p id=\"trial-status\">Exempt (admin or unlimited account).</p>";
+  } else if (who.balance > 0) {
+    html += "<p id=\"trial-status\">Paid balance active.</p>";
+  } else if (!trial_configured) {
+    html += "<p id=\"trial-status\">Disabled on this server.</p>";
+  } else if (who.trial_started_ns <= 0 && !who.trial_ended) {
+    html += "<p id=\"trial-status\">Eligible (" + std::to_string(trial_duration_seconds) + "s or " +
+            std::to_string(trial_bytes) + " B, once per account" +
+            (trial_media_blocked ? ", audio/video blocked on v1" : "") + ").</p>";
+    html += "<form id=\"trial-start\" method=\"post\" action=\"/dashboard/trial\" aria-labelledby=\"trial-heading\">";
+    html += "<input type=\"hidden\" name=\"csrf\" value=\"" + csrf_esc + "\">";
+    html += "<button type=\"submit\">Start free trial</button>";
+    html += "<p id=\"trial-action-status\" aria-live=\"polite\"></p></form>";
+  } else {
+    const std::int64_t now_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+    const std::int64_t dur_ns = static_cast<std::int64_t>(trial_duration_seconds) * 1000000000LL;
+    const std::int64_t exp_ns =
+        who.trial_started_ns > std::numeric_limits<std::int64_t>::max() - dur_ns
+            ? std::numeric_limits<std::int64_t>::max()
+            : who.trial_started_ns + dur_ns;
+    if (!who.trial_ended && who.trial_remaining_bytes > 0 && now_ns < exp_ns) {
+      const std::int64_t rem_sec = (exp_ns - now_ns + 999999999LL) / 1000000000LL;
+      html += "<p id=\"trial-status\">Active: " + std::to_string(who.trial_remaining_bytes) + " B remaining, " +
+              std::to_string(rem_sec) + "s remaining" +
+              (trial_media_blocked ? " (audio/video blocked on v1)" : "") + ".</p>";
+    } else if (who.trial_remaining_bytes <= 0) {
+      html += "<p id=\"trial-status\">Exhausted (once-per-account trial byte cap reached).</p>";
+    } else {
+      html += "<p id=\"trial-status\">Expired (once-per-account trial time limit reached).</p>";
+    }
+  }
+  html += "</section>";
   if (topup_enabled) {
     html += "<section id=\"topup\"><h2 id=\"topup-heading\">Bandwidth top-up (x402)</h2>";
     html += "<p>Trial: 10 minutes or 40 MB (video/audio off, once per account). Operator: $12 / month (200 GB included), then $0.03 / GB overage.</p>";

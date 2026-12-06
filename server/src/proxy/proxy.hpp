@@ -69,6 +69,9 @@ struct Settings {
   std::int64_t demo_max_body = 262144;
   int demo_inflight_cap = 1;
   FreeDemoLimits free_demo;
+  int trial_duration_seconds = 600;
+  std::int64_t trial_bytes = 40000000LL;
+  bool trial_media_blocked = true;
 };
 
 struct Request {
@@ -140,6 +143,8 @@ struct TunnelGrant {
   std::string session_key;
   bool is_admin = false;
   bool embedder_unlimited = false;
+  bool using_trial = false;
+  std::chrono::system_clock::time_point trial_expires_at{};
   std::int64_t remaining_budget = -1;
   std::string target_host;
   int target_port = 0;

@@ -77,7 +77,11 @@ std::string render_signed_in(const store::EmbedderIdentity& who, bool admin, std
                              const std::vector<store::EmbedderIdentity>& embedders = {},
                              const std::vector<store::UserAccount>& users = {},
                              const std::vector<std::string>& admins = {},
-                             bool topup_enabled = true);
+                             bool topup_enabled = true,
+                             int trial_duration_seconds = 600,
+                             std::int64_t trial_bytes = 40000000,
+                             bool trial_media_blocked = true,
+                             std::chrono::system_clock::time_point now = std::chrono::system_clock::now());
 
 std::optional<std::string> id_token_from_json(std::string_view json);
 

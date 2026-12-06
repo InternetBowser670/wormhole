@@ -24,6 +24,26 @@ export type CustomDomainConfig = {
   challengeUrl: string;
 };
 
+export type TrialState = {
+  status:
+    | "eligible"
+    | "active"
+    | "expired"
+    | "exhausted"
+    | "not_applicable"
+    | "disabled";
+  eligible: boolean;
+  active: boolean;
+  ended: boolean;
+  startedAtEpochSec: number;
+  expiresAtEpochSec: number;
+  remainingSeconds: number;
+  remainingBytes: number;
+  totalBytes: number;
+  durationSeconds: number;
+  mediaBlocked: boolean;
+};
+
 export type EmbedderAccount = {
   name: string;
   email: string;
@@ -34,6 +54,7 @@ export type EmbedderAccount = {
   hasSecret?: boolean;
   secretPrefix?: string;
   customDomain?: CustomDomainConfig;
+  trial?: TrialState;
 };
 
 export type UserAccount = {
@@ -198,6 +219,38 @@ function parseCustomDomain(raw: unknown): CustomDomainConfig | undefined {
   };
 }
 
+function parseTrialState(raw: unknown): TrialState | undefined {
+  if (typeof raw !== "object" || raw === null) return undefined;
+  const t = raw as Record<string, unknown>;
+  const status =
+    t.status === "eligible" ||
+    t.status === "active" ||
+    t.status === "expired" ||
+    t.status === "exhausted" ||
+    t.status === "not_applicable" ||
+    t.status === "disabled"
+      ? t.status
+      : "disabled";
+  return {
+    status,
+    eligible: t.eligible === true,
+    active: t.active === true,
+    ended: t.ended === true,
+    startedAtEpochSec:
+      typeof t.startedAtEpochSec === "number" ? t.startedAtEpochSec : 0,
+    expiresAtEpochSec:
+      typeof t.expiresAtEpochSec === "number" ? t.expiresAtEpochSec : 0,
+    remainingSeconds:
+      typeof t.remainingSeconds === "number" ? t.remainingSeconds : 0,
+    remainingBytes:
+      typeof t.remainingBytes === "number" ? t.remainingBytes : 0,
+    totalBytes: typeof t.totalBytes === "number" ? t.totalBytes : 40000000,
+    durationSeconds:
+      typeof t.durationSeconds === "number" ? t.durationSeconds : 600,
+    mediaBlocked: t.mediaBlocked !== false,
+  };
+}
+
 function parseEmbedderAccount(raw: unknown): EmbedderAccount | null {
   if (typeof raw !== "object" || raw === null) return null;
   const emb = raw as Record<string, unknown>;
@@ -221,6 +274,7 @@ function parseEmbedderAccount(raw: unknown): EmbedderAccount | null {
     hasSecret: typeof emb.hasSecret === "boolean" ? emb.hasSecret : false,
     secretPrefix: typeof emb.secretPrefix === "string" ? emb.secretPrefix : "",
     customDomain: parseCustomDomain(emb.customDomain),
+    trial: parseTrialState(emb.trial),
   };
 }
 
@@ -346,6 +400,7 @@ export async function postDashboardAction(
     | "/dashboard/admin"
     | "/dashboard/users"
     | "/dashboard/balance"
+    | "/dashboard/trial"
     | "/dashboard/domain"
     | "/dashboard/domain/verify"
     | "/dashboard/logout",

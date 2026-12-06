@@ -435,6 +435,11 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
       }
     }
 
+    if (!closing && grant.using_trial && std::chrono::system_clock::now() >= grant.trial_expires_at) {
+      flush_meter(true);
+      begin_close(1008, "trial expired");
+    }
+
     if (stop_flag.load(std::memory_order_acquire) && !closing) {
       begin_close(1001, "server shutting down");
     }

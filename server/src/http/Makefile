@@ -108,6 +108,7 @@ test: wormhole$(EXE) $(BUILD)/forwarded_test$(EXE) $(BUILD)/custom_domain_test$(
 	$(PY) ../../tests/proxy/custom_domain_test.py wormhole$(EXE)
 	$(PY) ../../tests/proxy/egress_test.py wormhole$(EXE)
 	$(PY) ../../tests/x402/x402_test.py wormhole$(EXE)
+	$(PY) ../../tests/x402/trial_test.py wormhole$(EXE)
 	$(PY) ../../tests/proxy/tunnel_test.py wormhole$(EXE)
 
 clean:

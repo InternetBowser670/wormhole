@@ -50,6 +50,10 @@ std::string upper_copy(std::string_view text) {
   return out;
 }
 
+bool is_trial_blocked_media_type(std::string_view type) {
+  return type.rfind("video/", 0) == 0 || type.rfind("audio/", 0) == 0;
+}
+
 bool is_blocked_free_demo_type(std::string_view type) {
   if (type.rfind("video/", 0) == 0 || type.rfind("audio/", 0) == 0) return true;
   if (type.rfind("application/vnd.", 0) == 0) return true;
@@ -723,18 +727,35 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   bool free_demo = false;
   bool unrestricted = false;
   bool is_admin = false;
+  bool active_trial = false;
   const auto now = std::chrono::system_clock::now();
   {
     std::lock_guard lock(db_mu_);
     const auto found = db_.lookup_session_with_budgets(token, now);
     if (found) {
       is_admin = found->embedder_admin;
-      if (!is_admin && !meter::may_start(found->budgets)) return page(403, "byte limit");
       embedder = found->session.embedder_id;
       user = found->session.user_id;
       unrestricted = found->session.unrestricted;
       session_key = found->session.token_hash;
       custom_domain = found->custom_domain;
+      if (!is_admin) {
+        if (found->budgets.user_remaining <= 0) return page(403, "byte limit");
+        if (!found->budgets.embedder_unlimited && found->budgets.embedder_remaining <= 0) {
+          const auto phase = meter::evaluate_trial(found->budgets, settings_.trial_duration_seconds, now);
+          if (phase == meter::TrialPhase::active) {
+            active_trial = true;
+          } else if (phase == meter::TrialPhase::expired) {
+            db_.expire_embedder_trial_if_needed(embedder, settings_.trial_duration_seconds, now);
+            return page(403, "Trial time limit expired. Top up to continue.");
+          } else if (phase == meter::TrialPhase::exhausted && found->budgets.trial_started_ns > 0) {
+            db_.expire_embedder_trial_if_needed(embedder, settings_.trial_duration_seconds, now);
+            return page(403, "Trial byte limit reached. Top up to continue.");
+          } else {
+            return page(403, "byte limit");
+          }
+        }
+      }
     } else {
       const auto demo_found = db_.lookup_free_demo_session(token, now);
       if (!demo_found) return page(401, "session");
@@ -1033,6 +1054,10 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
       record_usage(static_cast<std::int64_t>(request.body.size()), upstream.bytes_read);
       return page(403, "Free tier blocks audio, video, and binary downloads.");
     }
+    if (active_trial && settings_.trial_media_blocked && is_trial_blocked_media_type(type)) {
+      record_usage(static_cast<std::int64_t>(request.body.size()), upstream.bytes_read);
+      return page(403, "Audio and video streams are blocked during the operator trial.");
+    }
     const std::string charset = charset_of(content_type);
     rewriter::Input input;
     input.body = upstream.body;
@@ -1159,8 +1184,32 @@ TunnelGrant Service::authorize_tunnel(const Request& request) {
     }
   }
 
-  if (!is_admin && !meter::may_start(budgets)) {
-    return deny_tunnel(403, "BYTE_LIMIT", "byte limit");
+  bool active_trial = false;
+  std::chrono::system_clock::time_point trial_expires_at{};
+  if (!is_admin) {
+    if (budgets.user_remaining <= 0) {
+      return deny_tunnel(403, "BYTE_LIMIT", "byte limit");
+    }
+    if (!budgets.embedder_unlimited && budgets.embedder_remaining <= 0) {
+      const auto phase = meter::evaluate_trial(budgets, settings_.trial_duration_seconds, now);
+      if (phase == meter::TrialPhase::active) {
+        active_trial = true;
+        trial_expires_at = std::chrono::system_clock::time_point(
+            std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                std::chrono::nanoseconds(budgets.trial_started_ns) +
+                std::chrono::seconds(settings_.trial_duration_seconds)));
+      } else if (phase == meter::TrialPhase::expired) {
+        std::lock_guard lock(db_mu_);
+        db_.expire_embedder_trial_if_needed(embedder, settings_.trial_duration_seconds, now);
+        return deny_tunnel(403, "TRIAL_EXPIRED", "Trial time limit expired. Top up to continue.");
+      } else if (phase == meter::TrialPhase::exhausted && budgets.trial_started_ns > 0) {
+        std::lock_guard lock(db_mu_);
+        db_.expire_embedder_trial_if_needed(embedder, settings_.trial_duration_seconds, now);
+        return deny_tunnel(403, "BYTE_LIMIT", "Trial byte limit reached. Top up to continue.");
+      } else {
+        return deny_tunnel(403, "BYTE_LIMIT", "byte limit");
+      }
+    }
   }
 
   std::string parsed_host;
@@ -1218,10 +1267,14 @@ TunnelGrant Service::authorize_tunnel(const Request& request) {
   grant.session_key = std::move(session_key);
   grant.is_admin = is_admin;
   grant.embedder_unlimited = budgets.embedder_unlimited;
+  grant.using_trial = active_trial;
+  grant.trial_expires_at = trial_expires_at;
   if (is_admin) {
     grant.remaining_budget = -1;
   } else if (budgets.embedder_unlimited) {
     grant.remaining_budget = budgets.user_remaining;
+  } else if (active_trial) {
+    grant.remaining_budget = std::min(budgets.user_remaining, budgets.trial_remaining_bytes);
   } else {
     grant.remaining_budget = std::min(budgets.user_remaining, budgets.embedder_remaining);
   }
@@ -1239,9 +1292,30 @@ bool Service::record_tunnel_bytes(std::string_view user_id, std::string_view emb
     remaining_after = -1;
     return true;
   }
+  const auto now = std::chrono::system_clock::now();
   const store::Db::Budgets b = db_.budgets(user_id, embedder_id);
-  remaining_after = b.embedder_unlimited ? b.user_remaining : std::min(b.user_remaining, b.embedder_remaining);
-  return meter::may_start(b);
+  if (b.user_remaining <= 0) {
+    remaining_after = 0;
+    return false;
+  }
+  if (b.embedder_unlimited) {
+    remaining_after = b.user_remaining;
+    return true;
+  }
+  if (b.embedder_remaining > 0) {
+    remaining_after = std::min(b.user_remaining, b.embedder_remaining);
+    return true;
+  }
+  const auto phase = meter::evaluate_trial(b, settings_.trial_duration_seconds, now);
+  if (phase == meter::TrialPhase::active) {
+    remaining_after = std::min(b.user_remaining, b.trial_remaining_bytes);
+    return remaining_after > 0;
+  }
+  if (phase == meter::TrialPhase::expired || phase == meter::TrialPhase::exhausted) {
+    db_.expire_embedder_trial_if_needed(embedder_id, settings_.trial_duration_seconds, now);
+  }
+  remaining_after = 0;
+  return false;
 }
 
 }  // namespace wormhole::proxy
