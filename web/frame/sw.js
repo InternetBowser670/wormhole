@@ -7,6 +7,11 @@ import { WormholeCookieJar } from "../cookie-jar.js";
 import { WormholeHttpClient, WormholeHttpError } from "../http-client.js";
 import { rewriteImportMap, rewriteJs } from "../js-rewriter.js";
 import { formatProxyUrl, rewriteDocument } from "../rewriter.js";
+import {
+  initRewriterWasm,
+  markBuiltinImportMapRewriter,
+  markBuiltinJsRewriter,
+} from "../rewriter-wasm.js";
 import { buildClassicRuntimeBundle, RUNTIME_MODULE_ORDER } from "../runtime-bundle.js";
 import { WormholeByteLimitError, WormholeTlsError } from "../tls.js";
 import { WormholeTransport } from "../tunnel.js";
@@ -88,6 +93,7 @@ function safeRewriteJs(code, ctx) {
     return code;
   }
 }
+markBuiltinJsRewriter(safeRewriteJs);
 
 function safeRewriteImportMap(jsonText, ctx) {
   try {
@@ -96,6 +102,7 @@ function safeRewriteImportMap(jsonText, ctx) {
     return jsonText;
   }
 }
+markBuiltinImportMapRewriter(safeRewriteImportMap);
 
 function encodeSafeConfigJson(configObj) {
   return JSON.stringify(configObj)
@@ -165,6 +172,7 @@ export function createV2Runtime(defaultConfig = {}) {
       const fetchFn = defaultConfig.fetchImpl || (typeof fetch === "function" ? fetch : null);
       const cleanFetchBase = String(baseForFetch || defaultConfig.proxyBase || "").replace(/\/+$/, "");
 
+      const fetchTasks = [];
       for (const fileName of RUNTIME_MODULE_ORDER) {
         if (provided && typeof provided[fileName] === "string") {
           sources[fileName] = provided[fileName];
@@ -177,11 +185,17 @@ export function createV2Runtime(defaultConfig = {}) {
         if (!fetchFn || !cleanFetchBase) {
           throw new Error(`Missing runtime bundle source for ${fileName}`);
         }
-        const resp = await fetchFn(`${cleanFetchBase}/${fileName}`);
-        if (!resp || !resp.ok) {
-          throw new Error(`Failed to load ${fileName} (${resp ? resp.status : "no response"})`);
-        }
-        sources[fileName] = await resp.text();
+        fetchTasks.push(
+          fetchFn(`${cleanFetchBase}/${fileName}`).then(async (resp) => {
+            if (!resp || !resp.ok) {
+              throw new Error(`Failed to load ${fileName} (${resp ? resp.status : "no response"})`);
+            }
+            sources[fileName] = await resp.text();
+          }),
+        );
+      }
+      if (fetchTasks.length > 0) {
+        await Promise.all(fetchTasks);
       }
       const bundled = buildClassicRuntimeBundle(sources);
       cachedRuntimeBundle = bundled;
@@ -317,6 +331,7 @@ export function createV2Runtime(defaultConfig = {}) {
   }
 
   async function handleRequest(request) {
+    await initRewriterWasm();
     let reqUrlObj = null;
     try {
       reqUrlObj = new URL(request.url);
@@ -613,7 +628,9 @@ if (isServiceWorker) {
       return;
     }
     event.respondWith(
-      runtime.handleRequest(event.request).then((res) => res || fetch(event.request)),
+      initRewriterWasm().then(() =>
+        runtime.handleRequest(event.request).then((res) => res || fetch(event.request)),
+      ),
     );
   });
 }

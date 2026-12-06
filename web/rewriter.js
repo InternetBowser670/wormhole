@@ -3,6 +3,13 @@
 // targeting local v2 proxy URLs (/frame/v2/<token>/...) and keeping a clean seam
 // for future JS script instrumentation.
 
+import {
+  wasmResolveReference,
+  wasmRewriteCss,
+  wasmRewriteDocument,
+  wasmRewriteHtml,
+  wasmRewriteUrl,
+} from "./rewriter-wasm.js";
 import { encodeTargetUrl, V2_PROXY_PREFIX } from "./url.js";
 
 const textEncoder = new TextEncoder();
@@ -111,6 +118,11 @@ export function parseDocumentBase(documentUrl) {
 }
 
 export function resolveReference(raw, baseUrl) {
+  const rawStr = String(raw ?? "");
+  const baseStr = baseUrl instanceof URL ? baseUrl.href : baseUrl ? String(baseUrl) : "";
+  const wasmOut = wasmResolveReference(rawStr, baseStr);
+  if (wasmOut !== undefined) return wasmOut;
+
   const base = baseUrl instanceof URL ? baseUrl : baseUrl ? parseDocumentBase(baseUrl) : null;
   const cleaned = preprocessUrlInput(raw);
 
@@ -185,6 +197,18 @@ export function formatProxyUrl(
 }
 
 export function rewriteUrl(rawUrl, documentUrl, options = {}) {
+  const rawStr = String(rawUrl ?? "");
+  const docStr = documentUrl instanceof URL ? documentUrl.href : String(documentUrl ?? "");
+  const wasmOut = wasmRewriteUrl(
+    rawStr,
+    docStr,
+    String(options.proxyBase ?? ""),
+    String(options.proxyPrefix ?? V2_PROXY_PREFIX),
+    String(options.token ?? ""),
+    Boolean(options.encodeTarget),
+  );
+  if (wasmOut !== null) return wasmOut;
+
   const resolved = resolveReference(rawUrl, documentUrl);
   if (!resolved) return rawUrl;
   return formatProxyUrl(
@@ -330,16 +354,32 @@ function readCssQuotedUrl(css, state, quote) {
 
 export function rewriteCss(cssText, documentUrlOrBase, options = {}) {
   const css = String(cssText ?? "");
+  const proxyBase = options.proxyBase ?? "";
+  const proxyPrefix = options.proxyPrefix ?? V2_PROXY_PREFIX;
+  const token = options.token ?? "";
+  const encodeTarget = Boolean(options.encodeTarget);
+  const docStr =
+    documentUrlOrBase instanceof URL
+      ? documentUrlOrBase.href
+      : documentUrlOrBase
+        ? String(documentUrlOrBase)
+        : "";
+  const wasmOut = wasmRewriteCss(
+    css,
+    docStr,
+    String(proxyBase),
+    String(proxyPrefix),
+    String(token),
+    encodeTarget,
+  );
+  if (wasmOut !== null) return wasmOut;
+
   const base =
     documentUrlOrBase instanceof URL
       ? documentUrlOrBase
       : documentUrlOrBase
         ? parseDocumentBase(documentUrlOrBase)
         : null;
-  const proxyBase = options.proxyBase ?? "";
-  const proxyPrefix = options.proxyPrefix ?? V2_PROXY_PREFIX;
-  const token = options.token ?? "";
-  const encodeTarget = Boolean(options.encodeTarget);
 
   let out = "";
   let wantImportString = false;
@@ -899,8 +939,6 @@ function findHtmlEndTag(html, from, tagName) {
 
 export function rewriteHtml(htmlText, documentUrl, options = {}) {
   const html = String(htmlText ?? "");
-  const documentBase = parseDocumentBase(documentUrl);
-  let currentBase = documentBase;
   const proxyBase = options.proxyBase ?? "";
   const proxyPrefix = options.proxyPrefix ?? V2_PROXY_PREFIX;
   const token = options.token ?? "";
@@ -911,6 +949,23 @@ export function rewriteHtml(htmlText, documentUrl, options = {}) {
   const bootstrapHtml = typeof options.bootstrapHtml === "string" && options.bootstrapHtml
     ? options.bootstrapHtml
     : "";
+
+  const wasmOut = wasmRewriteHtml(html, String(documentUrl ?? ""), {
+    proxyBase: String(proxyBase),
+    proxyPrefix: String(proxyPrefix),
+    token: String(token),
+    encodeTarget,
+    xml,
+    rewriteScript,
+    rewriteImportMap,
+    fallbackImportMap: rewriteImportMapFallback,
+    bootstrapHtml,
+    runtimeName: options.runtimeName || "__wh$",
+  });
+  if (wasmOut !== null) return wasmOut;
+
+  const documentBase = parseDocumentBase(documentUrl);
+  let currentBase = documentBase;
 
   let seenBase = false;
   let headInsertPos = -1;
@@ -1180,13 +1235,18 @@ export function rewriteHtml(htmlText, documentUrl, options = {}) {
   }
 
   if (edits.length === 0) return html;
-  edits.sort((a, b) => b.begin - a.begin || b.end - a.end);
-  let out = html;
-  for (const edit of edits) {
-    if (edit.begin > edit.end || edit.end > out.length) continue;
-    out = out.slice(0, edit.begin) + edit.repl + out.slice(edit.end);
+  edits.sort((a, b) => a.begin - b.begin || a.end - b.end);
+  const parts = [];
+  let cursor = 0;
+  for (let k = 0; k < edits.length; k += 1) {
+    const edit = edits[k];
+    if (edit.begin < cursor || edit.end < edit.begin || edit.end > html.length) continue;
+    if (edit.begin > cursor) parts.push(html.slice(cursor, edit.begin));
+    if (edit.repl) parts.push(edit.repl);
+    cursor = edit.end;
   }
-  return out;
+  if (cursor < html.length) parts.push(html.slice(cursor));
+  return parts.join("");
 }
 
 // --- Charset codec & top-level document entry point ---
@@ -1363,6 +1423,15 @@ function isJsMediaType(mediaType) {
 }
 
 export function rewriteDocument(input = {}) {
+  const wasmOut = wasmRewriteDocument(
+    {
+      ...input,
+      fallbackImportMap: rewriteImportMapFallback,
+    },
+    decodeBodyBytes,
+  );
+  if (wasmOut !== null) return wasmOut;
+
   const parsedCt = parseContentType(input.contentType);
   const mediaType = parsedCt.mediaType;
   const charsetRaw = input.charset !== undefined && input.charset !== "" ? input.charset : parsedCt.charset;
