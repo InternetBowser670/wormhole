@@ -14,6 +14,30 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "1.12.0",
+    date: "2026-12-06",
+    displayDate: "6 December 2026",
+    summary:
+      "Wormhole v1.12.0 delivers end-to-end C++20 and WebAssembly performance optimization across the server proxy, SQLite/crypto/rewriter libraries, and the browser v2 engine (web/rewriter-wasm.wasm and web/net-wasm.wasm).",
+    notes: [
+      {
+        id: "v1-12-wasm-rewriter-engine",
+        title: "C++20 WebAssembly HTML, CSS, URL, and JS rewriter engine (web/rewriter-wasm.wasm)",
+        body: "Compiled a standalone C++20 rewriter module via Emscripten (server/src/wasm_rewriter/, web/rewriter-wasm.wasm, web/rewriter-wasm.js) with single-pass chunked HTML editing, in-WASM charset transcoding, and fast-scan ECMAScript scope rewriting wired into web/rewriter.js, web/js-rewriter.js, web/url.js, and web/frame/sw.js with pure-JS fallbacks.",
+      },
+      {
+        id: "v1-12-wasm-net-and-crypto",
+        title: "C++20 WebAssembly X25519/KDF/inflate engine and v2 networking optimizations (web/net-wasm.wasm)",
+        body: "Compiled a standalone C++20 networking/crypto module (server/src/wasm_net/, web/net-wasm.wasm, web/net-wasm.js) providing 10-limb Ref10 X25519, SHA-256/384, HMAC/HKDF/TLS 1.2 PRF, and LUT-accelerated RFC 1951/1952 inflate, paired with HTTP/1.1 keep-alive pooling, TLS 1.3 PSK resumption, cached X.509 trust-anchor indexing, and domain-bucketed cookie jars.",
+      },
+      {
+        id: "v1-12-cpp-server-and-libs",
+        title: "C++20 server pooling, LUT inflate/HPACK, SIMD-style tunnel masking, and SQLite statement caching",
+        body: "Upgraded server/src/http and C++ libraries to -O3/-flto, added upstream HTTP/1.1 keep-alive connection pooling, OAuth SSL_CTX caching, shared immutable static asset caching, short-TTL custom-domain and DNS caches, LUT Huffman inflate & HPACK, 64-bit WebSocket unmasking, single-pass HTML/URL/CSS rewriting, stack-only guard IP parsing, cached SQLite statements, and precomputed secp256k1/unrolled Keccak-f1600.",
+      },
+    ],
+  },
+  {
     version: "1.11.0",
     date: "2026-12-06",
     displayDate: "6 December 2026",

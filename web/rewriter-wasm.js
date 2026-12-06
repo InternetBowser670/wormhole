@@ -261,32 +261,19 @@ export async function initRewriterWasm(wasmUrlOverride) {
 
 function packStrings(strings) {
   let maxBytes = 0;
-  const preEncoded = new Array(strings.length);
   for (let i = 0; i < strings.length; i += 1) {
-    const s = strings[i];
-    if (s.length > 32768) {
-      const b = textEncoder.encode(s);
-      preEncoded[i] = b;
-      maxBytes += b.length;
-    } else {
-      preEncoded[i] = null;
-      maxBytes += s.length * 3;
-    }
+    maxBytes += strings[i].length * 3;
   }
   const ptr = wasmExports.rw_acquire_in(maxBytes);
   const u8 = ensureMem();
   const lens = new Array(strings.length);
   let cursor = ptr;
   for (let i = 0; i < strings.length; i += 1) {
-    const pre = preEncoded[i];
-    if (pre !== null) {
-      u8.set(pre, cursor);
-      lens[i] = pre.length;
-      cursor += pre.length;
-    } else if (strings[i].length === 0) {
+    const s = strings[i];
+    if (s.length === 0) {
       lens[i] = 0;
     } else {
-      const res = textEncoder.encodeInto(strings[i], u8.subarray(cursor, cursor + strings[i].length * 3));
+      const res = textEncoder.encodeInto(s, u8.subarray(cursor, cursor + s.length * 3));
       lens[i] = res.written;
       cursor += res.written;
     }
@@ -296,17 +283,8 @@ function packStrings(strings) {
 
 function packBytesAndStrings(bodyBytes, strings) {
   let maxBytes = bodyBytes.length;
-  const preEncoded = new Array(strings.length);
   for (let i = 0; i < strings.length; i += 1) {
-    const s = strings[i];
-    if (s.length > 32768) {
-      const b = textEncoder.encode(s);
-      preEncoded[i] = b;
-      maxBytes += b.length;
-    } else {
-      preEncoded[i] = null;
-      maxBytes += s.length * 3;
-    }
+    maxBytes += strings[i].length * 3;
   }
   const ptr = wasmExports.rw_acquire_in(maxBytes);
   const u8 = ensureMem();
@@ -314,15 +292,11 @@ function packBytesAndStrings(bodyBytes, strings) {
   const lens = new Array(strings.length);
   let cursor = ptr + bodyBytes.length;
   for (let i = 0; i < strings.length; i += 1) {
-    const pre = preEncoded[i];
-    if (pre !== null) {
-      u8.set(pre, cursor);
-      lens[i] = pre.length;
-      cursor += pre.length;
-    } else if (strings[i].length === 0) {
+    const s = strings[i];
+    if (s.length === 0) {
       lens[i] = 0;
     } else {
-      const res = textEncoder.encodeInto(strings[i], u8.subarray(cursor, cursor + strings[i].length * 3));
+      const res = textEncoder.encodeInto(s, u8.subarray(cursor, cursor + s.length * 3));
       lens[i] = res.written;
       cursor += res.written;
     }
@@ -396,6 +370,18 @@ export function wasmRewriteCss(cssText, docUrl, proxyBase, proxyPrefix, token, e
 }
 
 export function wasmRewriteJs(code, opts) {
+  if (
+    !opts.inlineEvent &&
+    code.indexOf("\\u") === -1 &&
+    code.indexOf("location") === -1 &&
+    code.indexOf("import") === -1 &&
+    code.indexOf("eval") === -1 &&
+    code.indexOf("top") === -1 &&
+    code.indexOf("parent") === -1 &&
+    code.indexOf("from") === -1
+  ) {
+    return code;
+  }
   if (!wasmReady) return null;
   let flags = 0;
   if (opts.encodeTarget) flags |= FLAG_ENCODE_TARGET;
