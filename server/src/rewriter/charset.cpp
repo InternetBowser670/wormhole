@@ -3,6 +3,7 @@
 #include "ascii.hpp"
 
 #include <cstdint>
+#include <cstring>
 
 namespace wormhole::rewriter {
 namespace {
@@ -38,16 +39,30 @@ bool utf8_append(std::string& out, std::uint32_t cp) {
 bool decode_utf8(std::string_view bytes, std::string& out) {
   const auto* p = reinterpret_cast<const unsigned char*>(bytes.data());
   const std::size_t n = bytes.size();
+  out.reserve(n);
   std::size_t i = 0;
+  std::size_t ascii_start = 0;
   while (i < n) {
+    // SWAR fast-path: validate 8 ASCII bytes per iteration.
+    while (i + 8 <= n) {
+      std::uint64_t w = 0;
+      std::memcpy(&w, p + i, 8);
+      if ((w & 0x8080808080808080ULL) != 0) break;
+      i += 8;
+    }
+    while (i < n && p[i] <= 0x7F) {
+      ++i;
+    }
+    if (i > ascii_start) {
+      out.append(bytes.data() + ascii_start, i - ascii_start);
+      ascii_start = i;
+    }
+    if (i >= n) break;
+
     const unsigned char c = p[i];
     std::uint32_t cp = 0;
     std::size_t need = 0;
-    if (c <= 0x7F) {
-      out.push_back(static_cast<char>(c));
-      ++i;
-      continue;
-    } else if (c >= 0xC2 && c <= 0xDF) {
+    if (c >= 0xC2 && c <= 0xDF) {
       cp = c & 0x1F;
       need = 1;
     } else if (c == 0xE0) {
@@ -85,6 +100,7 @@ bool decode_utf8(std::string_view bytes, std::string& out) {
     }
     if (!utf8_append(out, cp)) return false;
     i += 1 + need;
+    ascii_start = i;
   }
   return true;
 }
@@ -214,15 +230,18 @@ std::string_view unquote_charset(std::string_view s) {
 }  // namespace
 
 Encoding parse_encoding(std::string_view charset) {
-  const std::string cs = ascii_lower(unquote_charset(charset));
-  if (cs.empty() || cs == "utf-8" || cs == "utf8" || cs == "unicode-1-1-utf-8") return Encoding::Utf8;
-  if (cs == "utf-16le" || cs == "utf-16") return Encoding::Utf16Le;
-  if (cs == "utf-16be") return Encoding::Utf16Be;
+  const std::string_view cs = unquote_charset(charset);
+  if (cs.empty() || ascii_ieq(cs, "utf-8") || ascii_ieq(cs, "utf8") || ascii_ieq(cs, "unicode-1-1-utf-8")) {
+    return Encoding::Utf8;
+  }
+  if (ascii_ieq(cs, "utf-16le") || ascii_ieq(cs, "utf-16")) return Encoding::Utf16Le;
+  if (ascii_ieq(cs, "utf-16be")) return Encoding::Utf16Be;
   // The Encoding standard maps these labels onto windows-1252, not strict Latin-1.
-  if (cs == "windows-1252" || cs == "cp1252" || cs == "x-cp1252" || cs == "iso-8859-1" ||
-      cs == "iso8859-1" || cs == "iso_8859-1" || cs == "latin1" || cs == "latin-1" || cs == "l1" ||
-      cs == "cp819" || cs == "csisolatin1" || cs == "us-ascii" || cs == "ascii" ||
-      cs == "ansi_x3.4-1968") {
+  if (ascii_ieq(cs, "windows-1252") || ascii_ieq(cs, "cp1252") || ascii_ieq(cs, "x-cp1252") ||
+      ascii_ieq(cs, "iso-8859-1") || ascii_ieq(cs, "iso8859-1") || ascii_ieq(cs, "iso_8859-1") ||
+      ascii_ieq(cs, "latin1") || ascii_ieq(cs, "latin-1") || ascii_ieq(cs, "l1") ||
+      ascii_ieq(cs, "cp819") || ascii_ieq(cs, "csisolatin1") || ascii_ieq(cs, "us-ascii") ||
+      ascii_ieq(cs, "ascii") || ascii_ieq(cs, "ansi_x3.4-1968")) {
     return Encoding::Windows1252;
   }
   return Encoding::Unsupported;
@@ -275,6 +294,10 @@ std::string encode_body(std::string_view utf8, const DecodedText& decoded, TextK
   if (decoded.encoding == Encoding::Windows1252) {
     std::size_t i = 0;
     while (i < utf8.size()) {
+      const std::size_t ascii_start = i;
+      while (i < utf8.size() && static_cast<unsigned char>(utf8[i]) <= 0x7F) ++i;
+      if (i > ascii_start) out.append(utf8.data() + ascii_start, i - ascii_start);
+      if (i >= utf8.size()) break;
       const std::uint32_t cp = utf8_next(utf8, i);
       const int b = cp1252_byte(cp);
       if (b >= 0) {
@@ -295,6 +318,11 @@ std::string encode_body(std::string_view utf8, const DecodedText& decoded, TextK
     append_utf16_cp(out, cp, little);
   }
   return out;
+}
+
+std::string encode_body(std::string&& utf8, const DecodedText& decoded, TextKind kind) {
+  if (decoded.encoding == Encoding::Utf8) return std::move(utf8);
+  return encode_body(std::string_view(utf8), decoded, kind);
 }
 
 }  // namespace wormhole::rewriter

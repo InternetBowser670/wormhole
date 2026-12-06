@@ -1,6 +1,6 @@
 # Rewriter library and fixture tests. Uses the UCRT64 g++ on PATH.
 CXX := g++
-CXXFLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Werror -O2 -I.
+CXXFLAGS := -std=c++20 -Wall -Wextra -Wpedantic -Werror -O3 -I.
 
 SRCS := charset.cpp url.cpp css.cpp html.cpp rewriter.cpp
 TEST_SRC := ../../tests/rewriter/test_rewriter.cpp

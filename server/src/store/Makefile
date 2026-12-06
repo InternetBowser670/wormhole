@@ -1,5 +1,5 @@
 CXX := g++
-CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -I.. $(if $(strip $(shell pg_config --includedir 2>/dev/null)),-I$(shell pg_config --includedir 2>/dev/null))
+CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O3 -I.. $(if $(strip $(shell pg_config --includedir 2>/dev/null)),-I$(shell pg_config --includedir 2>/dev/null))
 LDLIBS := -lpq -lsqlite3
 
 BUILD := build

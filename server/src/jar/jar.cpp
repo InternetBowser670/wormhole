@@ -34,6 +34,14 @@ char ascii_lower_char(char c) {
   return c;
 }
 
+bool ascii_ieq(std::string_view a, std::string_view b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (ascii_lower_char(a[i]) != ascii_lower_char(b[i])) return false;
+  }
+  return true;
+}
+
 std::string ascii_lower(std::string_view s) {
   std::string out(s.size(), '\0');
   for (std::size_t i = 0; i < s.size(); ++i) {
@@ -410,21 +418,26 @@ time_point expiry_from_delta(time_point now, std::int64_t delta) {
   return now + std::chrono::seconds{delta};
 }
 
-struct Url {
-  std::string scheme;
-  std::string host;
-  std::string path;
+struct ParsedUrl {
+  bool secure = false;
+  std::string_view host;
+  std::string_view path;
+  std::string host_storage;
 };
 
-std::optional<Url> parse_url(std::string_view url) {
+bool parse_url(std::string_view url, char* host_buf, std::size_t host_cap, ParsedUrl& out) {
   url = trim_wsp(url);
   const auto scheme_end = url.find("://");
   if (scheme_end == std::string_view::npos || scheme_end == 0) {
-    return std::nullopt;
+    return false;
   }
-  const std::string scheme = ascii_lower(url.substr(0, scheme_end));
-  if (scheme != "http" && scheme != "https") {
-    return std::nullopt;
+  const std::string_view scheme = url.substr(0, scheme_end);
+  if (ascii_ieq(scheme, "https")) {
+    out.secure = true;
+  } else if (ascii_ieq(scheme, "http")) {
+    out.secure = false;
+  } else {
+    return false;
   }
   url.remove_prefix(scheme_end + 3);
 
@@ -435,31 +448,31 @@ std::optional<Url> parse_url(std::string_view url) {
   std::string_view authority = url.substr(0, auth_end);
   url.remove_prefix(auth_end);
   if (authority.empty()) {
-    return std::nullopt;
+    return false;
   }
   const auto at = authority.rfind('@');
   if (at != std::string_view::npos) {
     authority = authority.substr(at + 1);
     if (authority.empty()) {
-      return std::nullopt;
+      return false;
     }
   }
 
-  std::string host;
+  std::string_view raw_host;
   if (authority.front() == '[') {
     const auto bracket = authority.find(']');
     if (bracket == std::string_view::npos || bracket < 2) {
-      return std::nullopt;
+      return false;
     }
     if (bracket + 1 < authority.size() && authority[bracket + 1] != ':') {
-      return std::nullopt;
+      return false;
     }
-    host = ascii_lower(authority.substr(1, bracket - 1));
+    raw_host = authority.substr(1, bracket - 1);
   } else {
     const auto colon = authority.rfind(':');
     if (colon != std::string_view::npos) {
       if (colon == 0) {
-        return std::nullopt;
+        return false;
       }
       bool port = colon + 1 < authority.size();
       for (std::size_t i = colon + 1; port && i < authority.size(); ++i) {
@@ -468,28 +481,47 @@ std::optional<Url> parse_url(std::string_view url) {
         }
       }
       if (!port) {
-        return std::nullopt;
+        return false;
       }
       authority = authority.substr(0, colon);
     }
-    host = ascii_lower(authority);
+    raw_host = authority;
   }
-  if (!host.empty() && host.back() == '.') {
-    host.pop_back();
+  if (!raw_host.empty() && raw_host.back() == '.') {
+    raw_host.remove_suffix(1);
   }
-  if (host.empty()) {
-    return std::nullopt;
+  if (raw_host.empty()) {
+    return false;
   }
 
-  std::string path = "/";
-  if (!url.empty() && url.front() == '/') {
-    const auto cut = url.find_first_of("?#");
-    path.assign(url.data(), cut == std::string_view::npos ? url.size() : cut);
-    if (path.empty()) {
-      path = "/";
+  bool has_upper = false;
+  for (char ch : raw_host) {
+    if (ch >= 'A' && ch <= 'Z') {
+      has_upper = true;
+      break;
     }
   }
-  return Url{std::move(scheme), std::move(host), std::move(path)};
+  if (!has_upper) {
+    out.host = raw_host;
+  } else if (raw_host.size() <= host_cap) {
+    for (std::size_t i = 0; i < raw_host.size(); ++i) {
+      host_buf[i] = ascii_lower_char(raw_host[i]);
+    }
+    out.host = std::string_view(host_buf, raw_host.size());
+  } else {
+    out.host_storage = ascii_lower(raw_host);
+    out.host = out.host_storage;
+  }
+
+  out.path = "/";
+  if (!url.empty() && url.front() == '/') {
+    const auto cut = url.find_first_of("?#");
+    const std::string_view p = cut == std::string_view::npos ? url : url.substr(0, cut);
+    if (!p.empty()) {
+      out.path = p;
+    }
+  }
+  return true;
 }
 
 struct ParsedCookie {
@@ -535,63 +567,56 @@ std::optional<ParsedCookie> parse_set_cookie(std::string_view line, time_point n
     const auto next = rest.find(';');
     const std::string_view av = next == std::string_view::npos ? rest : rest.substr(0, next);
     rest = next == std::string_view::npos ? std::string_view{} : rest.substr(next);
-    std::string attribute_name;
-    std::string attribute_value;
+    std::string_view attribute_name;
+    std::string_view attribute_value;
     const auto attribute_eq = av.find('=');
     if (attribute_eq == std::string_view::npos) {
-      attribute_name.assign(trim_wsp(av));
+      attribute_name = trim_wsp(av);
     } else {
-      attribute_name.assign(trim_wsp(av.substr(0, attribute_eq)));
-      attribute_value.assign(trim_wsp(av.substr(attribute_eq + 1)));
+      attribute_name = trim_wsp(av.substr(0, attribute_eq));
+      attribute_value = trim_wsp(av.substr(attribute_eq + 1));
     }
     if (attribute_name.empty()) {
       continue;
     }
-    for (char& c : attribute_name) {
-      c = ascii_lower_char(c);
-    }
 
-    if (attribute_name == "max-age") {
+    if (ascii_ieq(attribute_name, "max-age")) {
       const auto delta = parse_max_age(attribute_value);
       if (!delta) {
         continue;
       }
       parsed.saw_max_age = true;
       parsed.max_age_expiry = expiry_from_delta(now, *delta);
-    } else if (attribute_name == "expires") {
+    } else if (ascii_ieq(attribute_name, "expires")) {
       const auto when = parse_cookie_date(attribute_value);
       if (!when) {
         continue;
       }
       parsed.saw_expires = true;
       parsed.expires_expiry = *when;
-    } else if (attribute_name == "domain") {
+    } else if (ascii_ieq(attribute_name, "domain")) {
       if (attribute_value.empty()) {
         continue;
       }
-      std::string domain = attribute_value;
-      if (domain.front() == '.') {
-        domain.erase(domain.begin());
-      }
-      for (char& c : domain) {
-        c = ascii_lower_char(c);
+      if (attribute_value.front() == '.') {
+        attribute_value.remove_prefix(1);
       }
       // Domain=. leaves an empty domain-attribute, which is host-only.
-      if (domain.empty()) {
+      if (attribute_value.empty()) {
         parsed.saw_domain = false;
         parsed.domain.clear();
         continue;
       }
       parsed.saw_domain = true;
-      parsed.domain = std::move(domain);
-    } else if (attribute_name == "path") {
+      parsed.domain = ascii_lower(attribute_value);
+    } else if (ascii_ieq(attribute_name, "path")) {
       parsed.saw_path = true;
       if (attribute_value.empty() || attribute_value.front() != '/') {
-        parsed.path = default_path("");
+        parsed.path = "/";
       } else {
-        parsed.path = std::move(attribute_value);
+        parsed.path.assign(attribute_value);
       }
-    } else if (attribute_name == "secure") {
+    } else if (ascii_ieq(attribute_name, "secure")) {
       parsed.secure = true;
     }
   }
@@ -720,11 +745,15 @@ std::optional<CookieMutation> parse_set_cookie_header(std::string_view user_id, 
 
 std::string build_cookie_header(std::string_view target_url, const std::vector<CookieRecord>& cookies,
                                 time_point now) {
-  const auto url = parse_url(target_url);
-  if (!url) {
+  if (cookies.empty()) {
     return {};
   }
-  const bool secure_url = url->scheme == "https";
+  char host_buf[256];
+  ParsedUrl url;
+  if (!parse_url(target_url, host_buf, sizeof(host_buf), url)) {
+    return {};
+  }
+  const bool secure_url = url.secure;
   const std::int64_t now_ns = to_ns_clamped(now);
 
   struct Item {
@@ -736,50 +765,69 @@ std::string build_cookie_header(std::string_view target_url, const std::vector<C
   };
   std::vector<Item> items;
   items.reserve(cookies.size());
+  std::size_t out_len = 0;
   for (const CookieRecord& cookie : cookies) {
     if (cookie.persistent && cookie.expiry_ns <= now_ns) {
       continue;
     }
     if (cookie.host_only) {
-      if (cookie.domain != url->host) {
+      if (cookie.domain != url.host) {
         continue;
       }
-    } else if (!domain_matches(url->host, cookie.domain)) {
+    } else if (!domain_matches(url.host, cookie.domain)) {
       continue;
     }
-    if (!path_matches(url->path, cookie.path)) {
+    if (!path_matches(url.path, cookie.path)) {
       continue;
     }
     if (cookie.secure && !secure_url) {
       continue;
     }
+    if (!items.empty()) out_len += 2;
+    out_len += cookie.name.size() + 1 + cookie.value.size();
     items.push_back(Item{cookie.name, cookie.value, cookie.path.size(), cookie.created_ns, cookie.seq});
   }
-  std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
-    if (a.path_len != b.path_len) {
-      return a.path_len > b.path_len;
-    }
-    if (a.created_ns != b.created_ns) {
-      return a.created_ns < b.created_ns;
-    }
-    return a.seq < b.seq;
-  });
+  if (items.empty()) {
+    return {};
+  }
+  if (items.size() > 1) {
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+      if (a.path_len != b.path_len) {
+        return a.path_len > b.path_len;
+      }
+      if (a.created_ns != b.created_ns) {
+        return a.created_ns < b.created_ns;
+      }
+      return a.seq < b.seq;
+    });
+  }
 
   std::string out;
+  out.reserve(out_len);
   for (std::size_t i = 0; i < items.size(); ++i) {
     if (i != 0) {
-      out += "; ";
+      out.append("; ", 2);
     }
-    out += items[i].name;
-    out += '=';
-    out += items[i].value;
+    out.append(items[i].name);
+    out.push_back('=');
+    out.append(items[i].value);
   }
   return out;
 }
 
 void Jar::evict_expired(time_point now) {
   // Lifetime has elapsed at the expiry instant (expiry <= now).
+  if (now < min_expiry_) {
+    return;
+  }
   std::erase_if(cookies_, [&](const Cookie& cookie) { return cookie.persistent && cookie.expiry <= now; });
+  time_point next_min = time_point::max();
+  for (const Cookie& cookie : cookies_) {
+    if (cookie.persistent && cookie.expiry < next_min) {
+      next_min = cookie.expiry;
+    }
+  }
+  min_expiry_ = next_min;
 }
 
 void Jar::store(std::string_view user_id, std::string_view from_host, std::string_view set_cookie_line,
@@ -842,62 +890,78 @@ void Jar::store(std::string_view user_id, std::string_view from_host, std::strin
   if (fresh.persistent && fresh.expiry <= now) {
     return;
   }
+  if (fresh.persistent && fresh.expiry < min_expiry_) {
+    min_expiry_ = fresh.expiry;
+  }
   cookies_.push_back(std::move(fresh));
 }
 
 std::string Jar::cookie_header(std::string_view user_id, std::string_view target_url, time_point now) {
   evict_expired(now);
-  const auto url = parse_url(target_url);
-  if (!url) {
+  if (cookies_.empty()) {
     return {};
   }
-  const bool secure_url = url->scheme == "https";
+  char host_buf[256];
+  ParsedUrl url;
+  if (!parse_url(target_url, host_buf, sizeof(host_buf), url)) {
+    return {};
+  }
+  const bool secure_url = url.secure;
 
   struct Item {
-    std::string name;
-    std::string value;
+    std::string_view name;
+    std::string_view value;
     std::size_t path_len = 0;
     time_point created{};
     std::uint64_t seq = 0;
   };
   std::vector<Item> items;
+  std::size_t out_len = 0;
   for (const Cookie& cookie : cookies_) {
     if (cookie.user_id != user_id) {
       continue;
     }
     if (cookie.host_only) {
-      if (cookie.domain != url->host) {
+      if (cookie.domain != url.host) {
         continue;
       }
-    } else if (!domain_matches(url->host, cookie.domain)) {
+    } else if (!domain_matches(url.host, cookie.domain)) {
       continue;
     }
-    if (!path_matches(url->path, cookie.path)) {
+    if (!path_matches(url.path, cookie.path)) {
       continue;
     }
     if (cookie.secure && !secure_url) {
       continue;
     }
+    if (!items.empty()) out_len += 2;
+    out_len += cookie.name.size() + 1 + cookie.value.size();
     items.push_back(Item{cookie.name, cookie.value, cookie.path.size(), cookie.created, cookie.seq});
   }
-  std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
-    if (a.path_len != b.path_len) {
-      return a.path_len > b.path_len;
-    }
-    if (a.created != b.created) {
-      return a.created < b.created;
-    }
-    return a.seq < b.seq;
-  });
+  if (items.empty()) {
+    return {};
+  }
+  if (items.size() > 1) {
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+      if (a.path_len != b.path_len) {
+        return a.path_len > b.path_len;
+      }
+      if (a.created != b.created) {
+        return a.created < b.created;
+      }
+      return a.seq < b.seq;
+    });
+  }
 
   std::string out;
+  out.reserve(out_len);
   for (std::size_t i = 0; i < items.size(); ++i) {
     if (i != 0) {
-      out += "; ";
+      out.append("; ", 2);
     }
-    out += items[i].name;
-    out += '=';
-    out += items[i].value;
+    out.append(items[i].name);
+    out.push_back('=');
+    out.append(items[i].value);
   }
   return out;
 }
@@ -1006,6 +1070,9 @@ Jar Jar::import_state(std::string_view blob) {
     cookie.seq = read_u64();
     if (cookie.seq >= jar.next_seq_) {
       jar.next_seq_ = cookie.seq + 1;
+    }
+    if (cookie.persistent && cookie.expiry < jar.min_expiry_) {
+      jar.min_expiry_ = cookie.expiry;
     }
     jar.cookies_.push_back(std::move(cookie));
   }

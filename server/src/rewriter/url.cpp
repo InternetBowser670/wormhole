@@ -70,6 +70,9 @@ std::string percent_decode(std::string_view s) {
 // Percent-encoded "." / ".." become dot segments so remove_dot_segments sees them.
 // Other encodings are preserved (%2f stays a single segment).
 std::string canonicalize_dot_segments(std::string_view path) {
+  if (path.find('%') == std::string_view::npos) {
+    return std::string(path);
+  }
   std::string out;
   out.reserve(path.size());
   std::size_t i = 0;
@@ -82,9 +85,13 @@ std::string canonicalize_dot_segments(std::string_view path) {
     const std::size_t start = i;
     while (i < path.size() && path[i] != '/') ++i;
     const std::string_view seg = path.substr(start, i - start);
-    const std::string decoded = percent_decode(seg);
-    if (decoded == "." || decoded == "..") out += decoded;
-    else out.append(seg);
+    if (seg.find('%') == std::string_view::npos) {
+      out.append(seg);
+    } else {
+      const std::string decoded = percent_decode(seg);
+      if (decoded == "." || decoded == "..") out += decoded;
+      else out.append(seg);
+    }
   }
   return out;
 }
@@ -96,35 +103,36 @@ void pop_segment(std::string& output) {
   else output.erase(pos);
 }
 
-std::string remove_dot_segments(const std::string& in_path) {
-  std::string input = in_path;
+std::string remove_dot_segments(std::string_view in_path) {
+  std::string_view input = in_path;
   std::string output;
+  output.reserve(in_path.size());
   while (!input.empty()) {
-    if (input.rfind("../", 0) == 0) {
-      input.erase(0, 3);
-    } else if (input.rfind("./", 0) == 0) {
-      input.erase(0, 2);
-    } else if (input.rfind("/./", 0) == 0) {
-      input.replace(0, 3, "/");
+    if (input.starts_with("../")) {
+      input.remove_prefix(3);
+    } else if (input.starts_with("./")) {
+      input.remove_prefix(2);
+    } else if (input.starts_with("/./")) {
+      input.remove_prefix(2);
     } else if (input == "/.") {
       input = "/";
-    } else if (input.rfind("/../", 0) == 0) {
-      input.replace(0, 4, "/");
+    } else if (input.starts_with("/../")) {
+      input.remove_prefix(3);
       pop_segment(output);
     } else if (input == "/..") {
       input = "/";
       pop_segment(output);
     } else if (input == "." || input == "..") {
-      input.clear();
+      input = {};
     } else {
       const std::size_t start = input[0] == '/' ? 1 : 0;
       const auto pos = input.find('/', start);
-      if (pos == std::string::npos) {
-        output += input;
-        input.clear();
+      if (pos == std::string_view::npos) {
+        output.append(input);
+        break;
       } else {
-        output.append(input, 0, pos);
-        input.erase(0, pos);
+        output.append(input.data(), pos);
+        input.remove_prefix(pos);
       }
     }
   }

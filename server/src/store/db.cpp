@@ -558,7 +558,7 @@ Db::Db(std::string_view path) {
             "PRAGMA journal_mode = WAL;"
             "PRAGMA synchronous = NORMAL;"
             "PRAGMA temp_store = MEMORY;"
-            "PRAGMA cache_size = -8000;",
+            "PRAGMA cache_size = -16000;",
             nullptr, nullptr, &err);
         if (rc == SQLITE_OK) break;
         const std::string msg = err != nullptr ? err : sqlite3_errmsg(db_->lite);
@@ -673,6 +673,8 @@ Db::Db(std::string_view path) {
         "CREATE INDEX IF NOT EXISTS idx_free_demo_sessions_expiry ON free_demo_sessions(expiry_ns);"
         "CREATE INDEX IF NOT EXISTS idx_cookies_user ON cookies(user_id);"
         "CREATE INDEX IF NOT EXISTS idx_cookies_expiry ON cookies(user_id, persistent, expiry_ns);"
+        "CREATE INDEX IF NOT EXISTS idx_cookies_user_seq ON cookies(user_id, seq);"
+        "CREATE INDEX IF NOT EXISTS idx_cookies_user_domain ON cookies(user_id, domain);"
         "CREATE INDEX IF NOT EXISTS idx_x402_nonces_embedder ON x402_nonces(embedder_id);");
     if (lite_schema_tx) lite_schema_tx->commit();
     if (postgres) exec("SELECT pg_advisory_unlock(7770421)");
@@ -695,10 +697,76 @@ void Db::close_connection() noexcept {
 
 void Db::finalize_statements() noexcept {
   sqlite3_stmt** all[] = {
-      &stmt_lookup_session_, &stmt_lookup_session_budgets_, &stmt_budgets_user_, &stmt_budgets_embedder_,
-      &stmt_begin_,          &stmt_commit_,                 &stmt_rollback_,     &stmt_apply_user_sel_,
-      &stmt_apply_emb_sel_,  &stmt_apply_user_upd_,         &stmt_apply_emb_upd_, &stmt_get_embedder_,
-      &stmt_lookup_embedder_secret_, &stmt_lookup_dash_session_, &stmt_load_cookies_,
+      &stmt_lookup_session_,
+      &stmt_lookup_session_budgets_,
+      &stmt_budgets_user_,
+      &stmt_budgets_embedder_,
+      &stmt_begin_,
+      &stmt_commit_,
+      &stmt_rollback_,
+      &stmt_apply_user_sel_,
+      &stmt_apply_user_upd_,
+      &stmt_apply_emb_upd_,
+      &stmt_get_embedder_,
+      &stmt_lookup_embedder_secret_,
+      &stmt_lookup_dash_session_,
+      &stmt_load_cookies_,
+      &stmt_seed_embedder_,
+      &stmt_seed_user_,
+      &stmt_prune_sessions_,
+      &stmt_insert_session_,
+      &stmt_upsert_google_embedder_,
+      &stmt_list_embedders_,
+      &stmt_check_embedder_,
+      &stmt_create_user_,
+      &stmt_get_user_,
+      &stmt_list_users_,
+      &stmt_list_users_for_embedder_,
+      &stmt_check_user_,
+      &stmt_set_user_remaining_,
+      &stmt_count_embedders_,
+      &stmt_set_unlimited_,
+      &stmt_set_embedder_balance_,
+      &stmt_trial_start_sel_,
+      &stmt_trial_start_upd_,
+      &stmt_trial_expire_sel_,
+      &stmt_trial_expire_upd_,
+      &stmt_set_embedder_secret_,
+      &stmt_custom_domain_conflict_,
+      &stmt_set_custom_domain_,
+      &stmt_mark_domain_sel_,
+      &stmt_mark_domain_upd_,
+      &stmt_clear_custom_domain_,
+      &stmt_lookup_custom_domain_host_,
+      &stmt_is_verified_subdomain_host_,
+      &stmt_remember_admin_,
+      &stmt_forget_admin_,
+      &stmt_is_saved_admin_,
+      &stmt_list_admins_,
+      &stmt_set_admin_bit_,
+      &stmt_prune_oauth_states_,
+      &stmt_insert_oauth_state_,
+      &stmt_consume_oauth_state_,
+      &stmt_prune_dash_sessions_,
+      &stmt_insert_dash_session_,
+      &stmt_delete_dash_session_,
+      &stmt_get_free_demo_quota_,
+      &stmt_record_free_demo_sel_,
+      &stmt_record_free_demo_upsert_,
+      &stmt_prune_free_demo_sessions_,
+      &stmt_insert_free_demo_session_,
+      &stmt_lookup_free_demo_session_,
+      &stmt_revoke_free_demo_sessions_,
+      &stmt_prune_cookies_,
+      &stmt_delete_cookie_,
+      &stmt_upsert_cookie_,
+      &stmt_has_x402_nonce_,
+      &stmt_x402_reserve_ins_,
+      &stmt_x402_emb_sel_,
+      &stmt_x402_emb_upd_,
+      &stmt_x402_commit_upd_,
+      &stmt_x402_commit_emb_upd_,
+      &stmt_x402_rollback_del_,
   };
   for (sqlite3_stmt** slot : all) {
     if (*slot != nullptr) {
@@ -722,7 +790,7 @@ void Db::exec(const char* sql) {
 }
 
 void Db::seed_embedder(std::string_view embedder_id, std::int64_t balance) {
-  Statement stmt(db_, "INSERT INTO embedders (id, balance) VALUES (?, ?)");
+  CachedStmt stmt(db_, stmt_seed_embedder_, "INSERT INTO embedders (id, balance) VALUES (?, ?)");
   stmt.bind_text(1, embedder_id);
   stmt.bind_int64(2, balance);
   if (stmt.step() != SQLITE_DONE) {
@@ -731,7 +799,7 @@ void Db::seed_embedder(std::string_view embedder_id, std::int64_t balance) {
 }
 
 void Db::seed_user(std::string_view user_id, std::string_view embedder_id, std::int64_t remaining) {
-  Statement stmt(db_, "INSERT INTO users (id, embedder_id, remaining, consumed) VALUES (?, ?, ?, 0)");
+  CachedStmt stmt(db_, stmt_seed_user_, "INSERT INTO users (id, embedder_id, remaining, consumed) VALUES (?, ?, ?, 0)");
   stmt.bind_text(1, user_id);
   stmt.bind_text(2, embedder_id);
   stmt.bind_int64(3, remaining);
@@ -787,78 +855,66 @@ void Db::apply_bytes(std::string_view user_id, std::string_view embedder_id, std
   const std::int64_t total = request_body + response_body;
 
   CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
-  std::int64_t remaining = 0;
-  std::int64_t consumed = 0;
-  std::int64_t balance = 0;
-  std::int64_t trial_started_ns = 0;
-  std::int64_t trial_remaining_bytes = 0;
-  std::int64_t trial_ended = 0;
   {
-    CachedStmt stmt(db_, stmt_apply_user_sel_, "SELECT remaining, consumed FROM users WHERE id = ? /*lock*/");
-    stmt.bind_text(1, user_id);
-    const int rc = stmt.step();
-    if (rc == SQLITE_DONE) {
-      throw std::runtime_error("apply_bytes: unknown user");
-    }
-    if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("apply_bytes: ") + errmsg(db_));
-    }
-    remaining = stmt.i64(0);
-    consumed = stmt.i64(1);
-  }
-  {
-    CachedStmt stmt(db_, stmt_apply_emb_sel_,
-                    "SELECT balance, trial_started_ns, trial_remaining_bytes, trial_ended "
-                    "FROM embedders WHERE id = ? /*lock*/");
-    stmt.bind_text(1, embedder_id);
-    const int rc = stmt.step();
-    if (rc == SQLITE_DONE) {
-      throw std::runtime_error("apply_bytes: unknown embedder");
-    }
-    if (rc != SQLITE_ROW) {
-      throw std::runtime_error(std::string("apply_bytes: ") + errmsg(db_));
-    }
-    balance = stmt.i64(0);
-    trial_started_ns = stmt.i64(1);
-    trial_remaining_bytes = stmt.i64(2);
-    trial_ended = stmt.i64(3);
-  }
-
-  const std::int64_t new_remaining = debit_floor(remaining, total);
-  const std::int64_t new_consumed = add_consumed(consumed, total);
-  std::int64_t new_balance = balance;
-  std::int64_t new_trial_remaining = trial_remaining_bytes;
-  std::int64_t new_trial_ended = trial_ended;
-  if (balance > 0) {
-    new_balance = debit_floor(balance, total);
-  } else if (trial_started_ns > 0 && trial_ended == 0) {
-    new_trial_remaining = debit_floor(trial_remaining_bytes, total);
-    if (new_trial_remaining <= 0) {
-      new_trial_remaining = 0;
-      new_trial_ended = 1;
-    }
-  } else {
-    new_balance = debit_floor(balance, total);
-  }
-
-  {
-    CachedStmt stmt(db_, stmt_apply_user_upd_, "UPDATE users SET remaining = ?, consumed = ? WHERE id = ?");
-    stmt.bind_int64(1, new_remaining);
-    stmt.bind_int64(2, new_consumed);
-    stmt.bind_text(3, user_id);
-    if (stmt.step() != SQLITE_DONE || changes(db_) != 1) {
+    CachedStmt stmt(db_, stmt_apply_user_upd_,
+                    "UPDATE users "
+                    "SET remaining = CASE WHEN remaining <= ? THEN 0 ELSE remaining - ? END, "
+                    "    consumed = consumed + ? "
+                    "WHERE id = ? AND (? = 0 OR (consumed >= 0 AND consumed <= ?))");
+    stmt.bind_int64(1, total);
+    stmt.bind_int64(2, total);
+    stmt.bind_int64(3, total);
+    stmt.bind_text(4, user_id);
+    stmt.bind_int64(5, total);
+    stmt.bind_int64(6, k_max - total);
+    if (stmt.step() != SQLITE_DONE) {
       throw std::runtime_error(std::string("apply_bytes user update: ") + errmsg(db_));
+    }
+    if (changes(db_) != 1) {
+      CachedStmt sel(db_, stmt_apply_user_sel_, "SELECT remaining, consumed FROM users WHERE id = ? /*lock*/");
+      sel.bind_text(1, user_id);
+      const int rc = sel.step();
+      if (rc == SQLITE_DONE) {
+        throw std::runtime_error("apply_bytes: unknown user");
+      }
+      if (rc != SQLITE_ROW) {
+        throw std::runtime_error(std::string("apply_bytes: ") + errmsg(db_));
+      }
+      const std::int64_t consumed = sel.i64(1);
+      (void)add_consumed(consumed, total);
+      throw std::runtime_error("apply_bytes user update failed");
     }
   }
   {
     CachedStmt stmt(db_, stmt_apply_emb_upd_,
-                    "UPDATE embedders SET balance = ?, trial_remaining_bytes = ?, trial_ended = ? WHERE id = ?");
-    stmt.bind_int64(1, new_balance);
-    stmt.bind_int64(2, new_trial_remaining);
-    stmt.bind_int64(3, new_trial_ended);
-    stmt.bind_text(4, embedder_id);
-    if (stmt.step() != SQLITE_DONE || changes(db_) != 1) {
+                    "UPDATE embedders "
+                    "SET balance = CASE "
+                    "      WHEN balance <= 0 AND trial_started_ns > 0 AND trial_ended = 0 THEN balance "
+                    "      WHEN balance <= ? THEN 0 "
+                    "      ELSE balance - ? "
+                    "    END, "
+                    "    trial_remaining_bytes = CASE "
+                    "      WHEN balance <= 0 AND trial_started_ns > 0 AND trial_ended = 0 "
+                    "      THEN (CASE WHEN trial_remaining_bytes <= ? THEN 0 ELSE trial_remaining_bytes - ? END) "
+                    "      ELSE trial_remaining_bytes "
+                    "    END, "
+                    "    trial_ended = CASE "
+                    "      WHEN balance <= 0 AND trial_started_ns > 0 AND trial_ended = 0 AND trial_remaining_bytes <= ? "
+                    "      THEN 1 "
+                    "      ELSE trial_ended "
+                    "    END "
+                    "WHERE id = ?");
+    stmt.bind_int64(1, total);
+    stmt.bind_int64(2, total);
+    stmt.bind_int64(3, total);
+    stmt.bind_int64(4, total);
+    stmt.bind_int64(5, total);
+    stmt.bind_text(6, embedder_id);
+    if (stmt.step() != SQLITE_DONE) {
       throw std::runtime_error(std::string("apply_bytes embedder update: ") + errmsg(db_));
+    }
+    if (changes(db_) != 1) {
+      throw std::runtime_error("apply_bytes: unknown embedder");
     }
   }
   tx.commit();
@@ -868,18 +924,18 @@ void Db::insert_session(std::string_view raw_token, std::string_view embedder_id
                         std::chrono::system_clock::time_point expiry, bool unrestricted,
                         std::chrono::system_clock::time_point now) {
   const std::string hash = sha256_hex(raw_token);
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement prune(db_, "DELETE FROM sessions WHERE expiry_ns <= ?");
+    CachedStmt prune(db_, stmt_prune_sessions_, "DELETE FROM sessions WHERE expiry_ns <= ?");
     prune.bind_int64(1, to_ns(now));
     if (prune.step() != SQLITE_DONE) {
       throw std::runtime_error(std::string("insert_session prune: ") + errmsg(db_));
     }
   }
   {
-    Statement stmt(db_,
-                   "INSERT INTO sessions (token_hash, embedder_id, user_id, expiry_ns, unrestricted) "
-                   "VALUES (?, ?, ?, ?, ?)");
+    CachedStmt stmt(db_, stmt_insert_session_,
+                    "INSERT INTO sessions (token_hash, embedder_id, user_id, expiry_ns, unrestricted) "
+                    "VALUES (?, ?, ?, ?, ?)");
     stmt.bind_text(1, hash);
     stmt.bind_text(2, embedder_id);
     stmt.bind_text(3, user_id);
@@ -973,13 +1029,13 @@ std::optional<Db::SessionWithBudgets> Db::lookup_session_with_budgets(
 
 Db::EmbedderIdentity Db::upsert_google_embedder(std::string_view subject, std::string_view email,
                                                 std::string_view name) {
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement stmt(db_,
-                   "INSERT INTO embedders (id, balance, email, name, unlimited) VALUES (?, 0, ?, ?, 0) "
-                   "ON CONFLICT(id) DO UPDATE SET "
-                   "email = excluded.email, "
-                   "name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE embedders.name END");
+    CachedStmt stmt(db_, stmt_upsert_google_embedder_,
+                    "INSERT INTO embedders (id, balance, email, name, unlimited) VALUES (?, 0, ?, ?, 0) "
+                    "ON CONFLICT(id) DO UPDATE SET "
+                    "email = excluded.email, "
+                    "name = CASE WHEN excluded.name <> '' THEN excluded.name ELSE embedders.name END");
     stmt.bind_text(1, subject);
     stmt.bind_text(2, email);
     stmt.bind_text(3, name);
@@ -1017,15 +1073,15 @@ std::optional<Db::EmbedderIdentity> Db::get_embedder(std::string_view subject) c
 
 std::vector<Db::EmbedderIdentity> Db::list_embedders() const {
   std::vector<EmbedderIdentity> rows;
-  Statement stmt(db_,
-                 "SELECT id, email, name, unlimited, balance, "
-                 "EXISTS(SELECT 1 FROM admins WHERE entry = embedders.id "
-                 "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
-                 "(secret_hash <> ''), secret_prefix, "
-                 "custom_domain_mode, custom_domain_scheme, custom_domain_host, custom_domain_prefix, "
-                 "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets, "
-                 "trial_started_ns, trial_remaining_bytes, trial_ended "
-                 "FROM embedders ORDER BY email, id");
+  CachedStmt stmt(db_, stmt_list_embedders_,
+                  "SELECT id, email, name, unlimited, balance, "
+                  "EXISTS(SELECT 1 FROM admins WHERE entry = embedders.id "
+                  "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
+                  "(secret_hash <> ''), secret_prefix, "
+                  "custom_domain_mode, custom_domain_scheme, custom_domain_host, custom_domain_prefix, "
+                  "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets, "
+                  "trial_started_ns, trial_remaining_bytes, trial_ended "
+                  "FROM embedders ORDER BY email, id");
   for (;;) {
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return rows;
@@ -1038,9 +1094,9 @@ std::vector<Db::EmbedderIdentity> Db::list_embedders() const {
 
 bool Db::create_user(std::string_view user_id, std::string_view embedder_id, std::int64_t remaining) {
   if (user_id.empty() || embedder_id.empty() || remaining < 0) return false;
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement stmt(db_, "SELECT id FROM embedders WHERE id = ?");
+    CachedStmt stmt(db_, stmt_check_embedder_, "SELECT id FROM embedders WHERE id = ?");
     stmt.bind_text(1, embedder_id);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return false;
@@ -1049,7 +1105,8 @@ bool Db::create_user(std::string_view user_id, std::string_view embedder_id, std
     }
   }
   {
-    Statement stmt(db_, "INSERT OR IGNORE INTO users (id, embedder_id, remaining, consumed) VALUES (?, ?, ?, 0)");
+    CachedStmt stmt(db_, stmt_create_user_,
+                    "INSERT OR IGNORE INTO users (id, embedder_id, remaining, consumed) VALUES (?, ?, ?, 0)");
     stmt.bind_text(1, user_id);
     stmt.bind_text(2, embedder_id);
     stmt.bind_int64(3, remaining);
@@ -1066,7 +1123,7 @@ bool Db::create_user(std::string_view user_id, std::string_view embedder_id, std
 
 std::optional<Db::UserAccount> Db::get_user(std::string_view user_id) const {
   if (user_id.empty()) return std::nullopt;
-  Statement stmt(db_, "SELECT id, embedder_id, remaining, consumed FROM users WHERE id = ?");
+  CachedStmt stmt(db_, stmt_get_user_, "SELECT id, embedder_id, remaining, consumed FROM users WHERE id = ?");
   stmt.bind_text(1, user_id);
   const int rc = stmt.step();
   if (rc == SQLITE_DONE) return std::nullopt;
@@ -1083,7 +1140,7 @@ std::optional<Db::UserAccount> Db::get_user(std::string_view user_id) const {
 
 std::vector<Db::UserAccount> Db::list_users() const {
   std::vector<UserAccount> rows;
-  Statement stmt(db_, "SELECT id, embedder_id, remaining, consumed FROM users ORDER BY embedder_id, id");
+  CachedStmt stmt(db_, stmt_list_users_, "SELECT id, embedder_id, remaining, consumed FROM users ORDER BY embedder_id, id");
   for (;;) {
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return rows;
@@ -1101,7 +1158,8 @@ std::vector<Db::UserAccount> Db::list_users() const {
 
 std::vector<Db::UserAccount> Db::list_users_for_embedder(std::string_view embedder_id) const {
   std::vector<UserAccount> rows;
-  Statement stmt(db_, "SELECT id, embedder_id, remaining, consumed FROM users WHERE embedder_id = ? ORDER BY id");
+  CachedStmt stmt(db_, stmt_list_users_for_embedder_,
+                  "SELECT id, embedder_id, remaining, consumed FROM users WHERE embedder_id = ? ORDER BY id");
   stmt.bind_text(1, embedder_id);
   for (;;) {
     const int rc = stmt.step();
@@ -1120,9 +1178,9 @@ std::vector<Db::UserAccount> Db::list_users_for_embedder(std::string_view embedd
 
 bool Db::set_user_remaining(std::string_view user_id, std::int64_t remaining) {
   if (remaining < 0) return false;
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement stmt(db_, "SELECT id FROM users WHERE id = ?");
+    CachedStmt stmt(db_, stmt_check_user_, "SELECT id FROM users WHERE id = ?");
     stmt.bind_text(1, user_id);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return false;
@@ -1131,7 +1189,7 @@ bool Db::set_user_remaining(std::string_view user_id, std::int64_t remaining) {
     }
   }
   {
-    Statement stmt(db_, "UPDATE users SET remaining = ? WHERE id = ?");
+    CachedStmt stmt(db_, stmt_set_user_remaining_, "UPDATE users SET remaining = ? WHERE id = ?");
     stmt.bind_int64(1, remaining);
     stmt.bind_text(2, user_id);
     if (stmt.step() != SQLITE_DONE) {
@@ -1143,7 +1201,7 @@ bool Db::set_user_remaining(std::string_view user_id, std::int64_t remaining) {
 }
 
 std::int64_t Db::count_embedders() const {
-  Statement stmt(db_, "SELECT COUNT(*) FROM embedders");
+  CachedStmt stmt(db_, stmt_count_embedders_, "SELECT COUNT(*) FROM embedders");
   if (stmt.step() != SQLITE_ROW) {
     throw std::runtime_error(std::string("count_embedders: ") + errmsg(db_));
   }
@@ -1151,9 +1209,9 @@ std::int64_t Db::count_embedders() const {
 }
 
 bool Db::set_unlimited(std::string_view subject, bool on) {
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement stmt(db_, "SELECT id FROM embedders WHERE id = ?");
+    CachedStmt stmt(db_, stmt_check_embedder_, "SELECT id FROM embedders WHERE id = ?");
     stmt.bind_text(1, subject);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) {
@@ -1164,7 +1222,7 @@ bool Db::set_unlimited(std::string_view subject, bool on) {
     }
   }
   {
-    Statement stmt(db_, "UPDATE embedders SET unlimited = ? WHERE id = ?");
+    CachedStmt stmt(db_, stmt_set_unlimited_, "UPDATE embedders SET unlimited = ? WHERE id = ?");
     stmt.bind_int64(1, on ? 1 : 0);
     stmt.bind_text(2, subject);
     if (stmt.step() != SQLITE_DONE) {
@@ -1177,9 +1235,9 @@ bool Db::set_unlimited(std::string_view subject, bool on) {
 
 bool Db::set_embedder_balance(std::string_view subject, std::int64_t balance) {
   if (subject.empty() || balance < 0) return false;
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement stmt(db_, "SELECT id FROM embedders WHERE id = ?");
+    CachedStmt stmt(db_, stmt_check_embedder_, "SELECT id FROM embedders WHERE id = ?");
     stmt.bind_text(1, subject);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return false;
@@ -1188,7 +1246,7 @@ bool Db::set_embedder_balance(std::string_view subject, std::int64_t balance) {
     }
   }
   {
-    Statement stmt(db_, "UPDATE embedders SET balance = ? WHERE id = ?");
+    CachedStmt stmt(db_, stmt_set_embedder_balance_, "UPDATE embedders SET balance = ? WHERE id = ?");
     stmt.bind_int64(1, balance);
     stmt.bind_text(2, subject);
     if (stmt.step() != SQLITE_DONE) {
@@ -1205,9 +1263,9 @@ Db::TrialStartResult Db::start_embedder_trial(std::string_view subject, std::int
   if (subject.empty()) return TrialStartResult::missing;
   if (trial_bytes <= 0 || trial_duration_seconds <= 0) return TrialStartResult::disabled;
   const std::int64_t now_ns = to_ns(now);
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement stmt(db_, "SELECT trial_started_ns, trial_ended FROM embedders WHERE id = ? /*lock*/");
+    CachedStmt stmt(db_, stmt_trial_start_sel_, "SELECT trial_started_ns, trial_ended FROM embedders WHERE id = ? /*lock*/");
     stmt.bind_text(1, subject);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return TrialStartResult::missing;
@@ -1221,9 +1279,9 @@ Db::TrialStartResult Db::start_embedder_trial(std::string_view subject, std::int
     }
   }
   {
-    Statement upd(db_,
-                  "UPDATE embedders SET trial_started_ns = ?, trial_remaining_bytes = ?, trial_ended = 0 "
-                  "WHERE id = ?");
+    CachedStmt upd(db_, stmt_trial_start_upd_,
+                   "UPDATE embedders SET trial_started_ns = ?, trial_remaining_bytes = ?, trial_ended = 0 "
+                   "WHERE id = ?");
     upd.bind_int64(1, now_ns > 0 ? now_ns : 1);
     upd.bind_int64(2, trial_bytes);
     upd.bind_text(3, subject);
@@ -1239,13 +1297,13 @@ bool Db::expire_embedder_trial_if_needed(std::string_view subject, int trial_dur
                                          std::chrono::system_clock::time_point now) {
   if (subject.empty()) return false;
   const std::int64_t now_ns = to_ns(now);
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   std::int64_t started_ns = 0;
   std::int64_t remaining_bytes = 0;
   std::int64_t ended = 0;
   {
-    Statement stmt(db_,
-                   "SELECT trial_started_ns, trial_remaining_bytes, trial_ended FROM embedders WHERE id = ? /*lock*/");
+    CachedStmt stmt(db_, stmt_trial_expire_sel_,
+                    "SELECT trial_started_ns, trial_remaining_bytes, trial_ended FROM embedders WHERE id = ? /*lock*/");
     stmt.bind_text(1, subject);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return false;
@@ -1276,7 +1334,7 @@ bool Db::expire_embedder_trial_if_needed(std::string_view subject, int trial_dur
     return false;
   }
   {
-    Statement upd(db_, "UPDATE embedders SET trial_ended = 1 WHERE id = ?");
+    CachedStmt upd(db_, stmt_trial_expire_upd_, "UPDATE embedders SET trial_ended = 1 WHERE id = ?");
     upd.bind_text(1, subject);
     if (upd.step() != SQLITE_DONE) {
       throw std::runtime_error(std::string("expire_embedder_trial_if_needed update: ") + errmsg(db_));
@@ -1289,9 +1347,9 @@ bool Db::expire_embedder_trial_if_needed(std::string_view subject, int trial_dur
 bool Db::set_embedder_secret(std::string_view subject, std::string_view raw_secret, std::string_view prefix) {
   if (subject.empty() || raw_secret.empty()) return false;
   const std::string hash = sha256_hex(raw_secret);
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement stmt(db_, "SELECT id FROM embedders WHERE id = ?");
+    CachedStmt stmt(db_, stmt_check_embedder_, "SELECT id FROM embedders WHERE id = ?");
     stmt.bind_text(1, subject);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return false;
@@ -1300,7 +1358,7 @@ bool Db::set_embedder_secret(std::string_view subject, std::string_view raw_secr
     }
   }
   {
-    Statement stmt(db_, "UPDATE embedders SET secret_hash = ?, secret_prefix = ? WHERE id = ?");
+    CachedStmt stmt(db_, stmt_set_embedder_secret_, "UPDATE embedders SET secret_hash = ?, secret_prefix = ? WHERE id = ?");
     stmt.bind_text(1, hash);
     stmt.bind_text(2, prefix);
     stmt.bind_text(3, subject);
@@ -1338,9 +1396,9 @@ Db::CustomDomainWriteResult Db::set_embedder_custom_domain(std::string_view subj
   if (subject.empty()) return CustomDomainWriteResult::missing;
   const std::string lower_host = ascii_lower(domain.host);
   const std::string scheme = domain.scheme.empty() ? std::string("https") : ascii_lower(domain.scheme);
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement stmt(db_, "SELECT id FROM embedders WHERE id = ?");
+    CachedStmt stmt(db_, stmt_check_embedder_, "SELECT id FROM embedders WHERE id = ?");
     stmt.bind_text(1, subject);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return CustomDomainWriteResult::missing;
@@ -1349,9 +1407,9 @@ Db::CustomDomainWriteResult Db::set_embedder_custom_domain(std::string_view subj
     }
   }
   if (!lower_host.empty()) {
-    Statement chk(db_,
-                  "SELECT id FROM embedders WHERE custom_domain_host = ? AND custom_domain_verified = 1 "
-                  "AND id <> ? LIMIT 1");
+    CachedStmt chk(db_, stmt_custom_domain_conflict_,
+                   "SELECT id FROM embedders WHERE custom_domain_host = ? AND custom_domain_verified = 1 "
+                   "AND id <> ? LIMIT 1");
     chk.bind_text(1, lower_host);
     chk.bind_text(2, subject);
     const int rc = chk.step();
@@ -1361,12 +1419,12 @@ Db::CustomDomainWriteResult Db::set_embedder_custom_domain(std::string_view subj
     }
   }
   {
-    Statement stmt(db_,
-                   "UPDATE embedders SET "
-                   "custom_domain_mode = ?, custom_domain_scheme = ?, custom_domain_host = ?, "
-                   "custom_domain_prefix = ?, custom_domain_verified = ?, custom_domain_verify_token = ?, "
-                   "custom_domain_encode_targets = ? "
-                   "WHERE id = ?");
+    CachedStmt stmt(db_, stmt_set_custom_domain_,
+                    "UPDATE embedders SET "
+                    "custom_domain_mode = ?, custom_domain_scheme = ?, custom_domain_host = ?, "
+                    "custom_domain_prefix = ?, custom_domain_verified = ?, custom_domain_verify_token = ?, "
+                    "custom_domain_encode_targets = ? "
+                    "WHERE id = ?");
     stmt.bind_text(1, domain.mode);
     stmt.bind_text(2, scheme);
     stmt.bind_text(3, lower_host);
@@ -1390,10 +1448,10 @@ Db::CustomDomainWriteResult Db::mark_custom_domain_verified(std::string_view sub
     return CustomDomainWriteResult::missing;
   }
   const std::string lower_host = ascii_lower(expected_host);
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement stmt(db_,
-                   "SELECT custom_domain_host, custom_domain_verify_token FROM embedders WHERE id = ? /*lock*/");
+    CachedStmt stmt(db_, stmt_mark_domain_sel_,
+                    "SELECT custom_domain_host, custom_domain_verify_token FROM embedders WHERE id = ? /*lock*/");
     stmt.bind_text(1, subject);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return CustomDomainWriteResult::missing;
@@ -1405,9 +1463,9 @@ Db::CustomDomainWriteResult Db::mark_custom_domain_verified(std::string_view sub
     }
   }
   {
-    Statement chk(db_,
-                  "SELECT id FROM embedders WHERE custom_domain_host = ? AND custom_domain_verified = 1 "
-                  "AND id <> ? LIMIT 1");
+    CachedStmt chk(db_, stmt_custom_domain_conflict_,
+                   "SELECT id FROM embedders WHERE custom_domain_host = ? AND custom_domain_verified = 1 "
+                   "AND id <> ? LIMIT 1");
     chk.bind_text(1, lower_host);
     chk.bind_text(2, subject);
     const int rc = chk.step();
@@ -1417,7 +1475,7 @@ Db::CustomDomainWriteResult Db::mark_custom_domain_verified(std::string_view sub
     }
   }
   {
-    Statement upd(db_, "UPDATE embedders SET custom_domain_verified = 1 WHERE id = ?");
+    CachedStmt upd(db_, stmt_mark_domain_upd_, "UPDATE embedders SET custom_domain_verified = 1 WHERE id = ?");
     upd.bind_text(1, subject);
     if (upd.step() != SQLITE_DONE) {
       throw std::runtime_error(std::string("mark_custom_domain_verified update: ") + errmsg(db_));
@@ -1429,9 +1487,9 @@ Db::CustomDomainWriteResult Db::mark_custom_domain_verified(std::string_view sub
 
 bool Db::clear_embedder_custom_domain(std::string_view subject) {
   if (subject.empty()) return false;
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement stmt(db_, "SELECT id FROM embedders WHERE id = ?");
+    CachedStmt stmt(db_, stmt_check_embedder_, "SELECT id FROM embedders WHERE id = ?");
     stmt.bind_text(1, subject);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return false;
@@ -1440,10 +1498,10 @@ bool Db::clear_embedder_custom_domain(std::string_view subject) {
     }
   }
   {
-    Statement upd(db_,
-                  "UPDATE embedders SET custom_domain_mode = '', custom_domain_scheme = 'https', "
-                  "custom_domain_host = '', custom_domain_prefix = '', custom_domain_verified = 0, "
-                  "custom_domain_verify_token = '', custom_domain_encode_targets = 0 WHERE id = ?");
+    CachedStmt upd(db_, stmt_clear_custom_domain_,
+                   "UPDATE embedders SET custom_domain_mode = '', custom_domain_scheme = 'https', "
+                   "custom_domain_host = '', custom_domain_prefix = '', custom_domain_verified = 0, "
+                   "custom_domain_verify_token = '', custom_domain_encode_targets = 0 WHERE id = ?");
     upd.bind_text(1, subject);
     if (upd.step() != SQLITE_DONE) {
       throw std::runtime_error(std::string("clear_embedder_custom_domain update: ") + errmsg(db_));
@@ -1456,16 +1514,16 @@ bool Db::clear_embedder_custom_domain(std::string_view subject) {
 std::optional<Db::EmbedderIdentity> Db::lookup_embedder_by_custom_domain_host(std::string_view host) const {
   if (host.empty()) return std::nullopt;
   const std::string lower_host = ascii_lower(host);
-  Statement stmt(db_,
-                 "SELECT id, email, name, unlimited, balance, "
-                 "EXISTS(SELECT 1 FROM admins WHERE entry = embedders.id "
-                 "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
-                 "(secret_hash <> ''), secret_prefix, "
-                 "custom_domain_mode, custom_domain_scheme, custom_domain_host, custom_domain_prefix, "
-                 "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets, "
-                 "trial_started_ns, trial_remaining_bytes, trial_ended "
-                 "FROM embedders WHERE custom_domain_host = ? AND custom_domain_host <> '' "
-                 "ORDER BY custom_domain_verified DESC, id ASC LIMIT 1");
+  CachedStmt stmt(db_, stmt_lookup_custom_domain_host_,
+                  "SELECT id, email, name, unlimited, balance, "
+                  "EXISTS(SELECT 1 FROM admins WHERE entry = embedders.id "
+                  "OR (embedders.email <> '' AND entry = lower(embedders.email))), "
+                  "(secret_hash <> ''), secret_prefix, "
+                  "custom_domain_mode, custom_domain_scheme, custom_domain_host, custom_domain_prefix, "
+                  "custom_domain_verified, custom_domain_verify_token, custom_domain_encode_targets, "
+                  "trial_started_ns, trial_remaining_bytes, trial_ended "
+                  "FROM embedders WHERE custom_domain_host = ? AND custom_domain_host <> '' "
+                  "ORDER BY custom_domain_verified DESC, id ASC LIMIT 1");
   stmt.bind_text(1, lower_host);
   const int rc = stmt.step();
   if (rc == SQLITE_DONE) return std::nullopt;
@@ -1478,10 +1536,10 @@ std::optional<Db::EmbedderIdentity> Db::lookup_embedder_by_custom_domain_host(st
 bool Db::is_verified_subdomain_host(std::string_view domain) const {
   if (domain.empty()) return false;
   const std::string lower_domain = ascii_lower(domain);
-  Statement stmt(db_,
-                 "SELECT 1 FROM embedders "
-                 "WHERE custom_domain_mode = 'subdomain' AND custom_domain_verified = 1 "
-                 "AND custom_domain_host = ? LIMIT 1");
+  CachedStmt stmt(db_, stmt_is_verified_subdomain_host_,
+                  "SELECT 1 FROM embedders "
+                  "WHERE custom_domain_mode = 'subdomain' AND custom_domain_verified = 1 "
+                  "AND custom_domain_host = ? LIMIT 1");
   stmt.bind_text(1, lower_domain);
   const int rc = stmt.step();
   if (rc == SQLITE_ROW) return true;
@@ -1492,7 +1550,7 @@ bool Db::is_verified_subdomain_host(std::string_view domain) const {
 void Db::remember_admin(std::string_view entry) {
   const std::string key = admin_key(entry);
   if (key.empty()) return;
-  Statement stmt(db_, "INSERT OR IGNORE INTO admins (entry) VALUES (?)");
+  CachedStmt stmt(db_, stmt_remember_admin_, "INSERT OR IGNORE INTO admins (entry) VALUES (?)");
   stmt.bind_text(1, key);
   if (stmt.step() != SQLITE_DONE) {
     throw std::runtime_error(std::string("remember_admin: ") + errmsg(db_));
@@ -1502,7 +1560,7 @@ void Db::remember_admin(std::string_view entry) {
 void Db::forget_admin(std::string_view entry) {
   const std::string key = admin_key(entry);
   if (key.empty()) return;
-  Statement stmt(db_, "DELETE FROM admins WHERE entry = ?");
+  CachedStmt stmt(db_, stmt_forget_admin_, "DELETE FROM admins WHERE entry = ?");
   stmt.bind_text(1, key);
   if (stmt.step() != SQLITE_DONE) {
     throw std::runtime_error(std::string("forget_admin: ") + errmsg(db_));
@@ -1511,7 +1569,7 @@ void Db::forget_admin(std::string_view entry) {
 
 bool Db::is_saved_admin(std::string_view subject, std::string_view email) const {
   if (!subject.empty()) {
-    Statement stmt(db_, "SELECT 1 FROM admins WHERE entry = ?");
+    CachedStmt stmt(db_, stmt_is_saved_admin_, "SELECT 1 FROM admins WHERE entry = ?");
     stmt.bind_text(1, subject);
     const int rc = stmt.step();
     if (rc == SQLITE_ROW) return true;
@@ -1521,7 +1579,7 @@ bool Db::is_saved_admin(std::string_view subject, std::string_view email) const 
   }
   const std::string mail = ascii_lower(email);
   if (mail.empty()) return false;
-  Statement stmt(db_, "SELECT 1 FROM admins WHERE entry = ?");
+  CachedStmt stmt(db_, stmt_is_saved_admin_, "SELECT 1 FROM admins WHERE entry = ?");
   stmt.bind_text(1, mail);
   const int rc = stmt.step();
   if (rc == SQLITE_ROW) return true;
@@ -1533,7 +1591,7 @@ bool Db::is_saved_admin(std::string_view subject, std::string_view email) const 
 
 std::vector<std::string> Db::list_admins() const {
   std::vector<std::string> rows;
-  Statement stmt(db_, "SELECT entry FROM admins ORDER BY entry");
+  CachedStmt stmt(db_, stmt_list_admins_, "SELECT entry FROM admins ORDER BY entry");
   for (;;) {
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return rows;
@@ -1545,9 +1603,9 @@ std::vector<std::string> Db::list_admins() const {
 }
 
 bool Db::set_admin_bit(std::string_view subject, bool on) {
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement stmt(db_, "SELECT id FROM embedders WHERE id = ?");
+    CachedStmt stmt(db_, stmt_check_embedder_, "SELECT id FROM embedders WHERE id = ?");
     stmt.bind_text(1, subject);
     const int rc = stmt.step();
     if (rc == SQLITE_DONE) return false;
@@ -1556,7 +1614,7 @@ bool Db::set_admin_bit(std::string_view subject, bool on) {
     }
   }
   {
-    Statement stmt(db_, "UPDATE embedders SET admin = ? WHERE id = ?");
+    CachedStmt stmt(db_, stmt_set_admin_bit_, "UPDATE embedders SET admin = ? WHERE id = ?");
     stmt.bind_int64(1, on ? 1 : 0);
     stmt.bind_text(2, subject);
     if (stmt.step() != SQLITE_DONE) {
@@ -1570,7 +1628,7 @@ bool Db::set_admin_bit(std::string_view subject, bool on) {
 bool Db::set_admin(std::string_view subject, bool on) {
   const std::optional<EmbedderIdentity> row = get_embedder(subject);
   if (!row) return false;
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   if (on) {
     remember_admin(row->subject);
     if (!row->email.empty()) remember_admin(row->email);
@@ -1579,7 +1637,7 @@ bool Db::set_admin(std::string_view subject, bool on) {
     if (!row->email.empty()) forget_admin(row->email);
   }
   {
-    Statement stmt(db_, "UPDATE embedders SET admin = ? WHERE id = ?");
+    CachedStmt stmt(db_, stmt_set_admin_bit_, "UPDATE embedders SET admin = ? WHERE id = ?");
     stmt.bind_int64(1, on ? 1 : 0);
     stmt.bind_text(2, subject);
     if (stmt.step() != SQLITE_DONE) {
@@ -1593,16 +1651,16 @@ bool Db::set_admin(std::string_view subject, bool on) {
 void Db::insert_oauth_state(std::string_view raw_state, std::chrono::system_clock::time_point expiry,
                             std::chrono::system_clock::time_point now) {
   const std::string hash = sha256_hex(raw_state);
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement prune(db_, "DELETE FROM oauth_states WHERE expiry_ns <= ?");
+    CachedStmt prune(db_, stmt_prune_oauth_states_, "DELETE FROM oauth_states WHERE expiry_ns <= ?");
     prune.bind_int64(1, to_ns(now));
     if (prune.step() != SQLITE_DONE) {
       throw std::runtime_error(std::string("insert_oauth_state prune: ") + errmsg(db_));
     }
   }
   {
-    Statement stmt(db_, "INSERT INTO oauth_states (state_hash, expiry_ns) VALUES (?, ?)");
+    CachedStmt stmt(db_, stmt_insert_oauth_state_, "INSERT INTO oauth_states (state_hash, expiry_ns) VALUES (?, ?)");
     stmt.bind_text(1, hash);
     stmt.bind_int64(2, to_ns(expiry));
     if (stmt.step() != SQLITE_DONE) {
@@ -1614,10 +1672,10 @@ void Db::insert_oauth_state(std::string_view raw_state, std::chrono::system_cloc
 
 bool Db::consume_oauth_state(std::string_view raw_state, std::chrono::system_clock::time_point now) {
   const std::string hash = sha256_hex(raw_state);
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   std::optional<std::int64_t> expiry_ns;
   {
-    Statement stmt(db_, "DELETE FROM oauth_states WHERE state_hash = ? RETURNING expiry_ns");
+    CachedStmt stmt(db_, stmt_consume_oauth_state_, "DELETE FROM oauth_states WHERE state_hash = ? RETURNING expiry_ns");
     stmt.bind_text(1, hash);
     const int rc = stmt.step();
     if (rc == SQLITE_ROW) {
@@ -1634,18 +1692,18 @@ void Db::insert_dashboard_session(std::string_view raw_token, std::string_view e
                                   std::string_view csrf, std::chrono::system_clock::time_point expiry,
                                   std::chrono::system_clock::time_point now) {
   const std::string hash = sha256_hex(raw_token);
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement prune(db_, "DELETE FROM dashboard_sessions WHERE expiry_ns <= ?");
+    CachedStmt prune(db_, stmt_prune_dash_sessions_, "DELETE FROM dashboard_sessions WHERE expiry_ns <= ?");
     prune.bind_int64(1, to_ns(now));
     if (prune.step() != SQLITE_DONE) {
       throw std::runtime_error(std::string("insert_dashboard_session prune: ") + errmsg(db_));
     }
   }
   {
-    Statement stmt(db_,
-                   "INSERT INTO dashboard_sessions (token_hash, embedder_id, csrf_token, expiry_ns) "
-                   "VALUES (?, ?, ?, ?)");
+    CachedStmt stmt(db_, stmt_insert_dash_session_,
+                    "INSERT INTO dashboard_sessions (token_hash, embedder_id, csrf_token, expiry_ns) "
+                    "VALUES (?, ?, ?, ?)");
     stmt.bind_text(1, hash);
     stmt.bind_text(2, embedder_id);
     stmt.bind_text(3, csrf);
@@ -1683,7 +1741,7 @@ std::optional<Db::DashboardSession> Db::lookup_dashboard_session(std::string_vie
 
 void Db::delete_dashboard_session(std::string_view raw_token) {
   const std::string hash = sha256_hex(raw_token);
-  Statement stmt(db_, "DELETE FROM dashboard_sessions WHERE token_hash = ?");
+  CachedStmt stmt(db_, stmt_delete_dash_session_, "DELETE FROM dashboard_sessions WHERE token_hash = ?");
   stmt.bind_text(1, hash);
   if (stmt.step() != SQLITE_DONE) {
     throw std::runtime_error(std::string("delete_dashboard_session: ") + errmsg(db_));
@@ -1693,9 +1751,9 @@ void Db::delete_dashboard_session(std::string_view raw_token) {
 Db::FreeDemoQuota Db::get_free_demo_quota(std::string_view embedder_id,
                                           std::chrono::system_clock::time_point now,
                                           std::chrono::seconds window_duration) const {
-  Statement stmt(db_,
-                 "SELECT window_start_ns, bytes_used, requests_used "
-                 "FROM free_demo_quotas WHERE embedder_id = ?");
+  CachedStmt stmt(db_, stmt_get_free_demo_quota_,
+                  "SELECT window_start_ns, bytes_used, requests_used "
+                  "FROM free_demo_quotas WHERE embedder_id = ?");
   stmt.bind_text(1, embedder_id);
   const int rc = stmt.step();
   if (rc == SQLITE_DONE) {
@@ -1733,15 +1791,15 @@ Db::FreeDemoQuota Db::record_free_demo_usage(std::string_view embedder_id,
   const std::int64_t total = request_body + response_body;
   const std::int64_t now_ns = to_ns(now);
 
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   std::int64_t new_window_start_ns = now_ns;
   std::int64_t new_bytes_used = total;
   std::int64_t new_requests_used = 1;
 
   {
-    Statement stmt(db_,
-                   "SELECT window_start_ns, bytes_used, requests_used "
-                   "FROM free_demo_quotas WHERE embedder_id = ? /*lock*/");
+    CachedStmt stmt(db_, stmt_record_free_demo_sel_,
+                    "SELECT window_start_ns, bytes_used, requests_used "
+                    "FROM free_demo_quotas WHERE embedder_id = ? /*lock*/");
     stmt.bind_text(1, embedder_id);
     const int rc = stmt.step();
     if (rc == SQLITE_ROW) {
@@ -1760,13 +1818,13 @@ Db::FreeDemoQuota Db::record_free_demo_usage(std::string_view embedder_id,
   }
 
   {
-    Statement stmt(db_,
-                   "INSERT INTO free_demo_quotas (embedder_id, window_start_ns, bytes_used, requests_used) "
-                   "VALUES (?, ?, ?, ?) "
-                   "ON CONFLICT(embedder_id) DO UPDATE SET "
-                   "window_start_ns = excluded.window_start_ns, "
-                   "bytes_used = excluded.bytes_used, "
-                   "requests_used = excluded.requests_used");
+    CachedStmt stmt(db_, stmt_record_free_demo_upsert_,
+                    "INSERT INTO free_demo_quotas (embedder_id, window_start_ns, bytes_used, requests_used) "
+                    "VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(embedder_id) DO UPDATE SET "
+                    "window_start_ns = excluded.window_start_ns, "
+                    "bytes_used = excluded.bytes_used, "
+                    "requests_used = excluded.requests_used");
     stmt.bind_text(1, embedder_id);
     stmt.bind_int64(2, new_window_start_ns);
     stmt.bind_int64(3, new_bytes_used);
@@ -1789,9 +1847,10 @@ void Db::insert_free_demo_session(std::string_view raw_token,
                                   std::chrono::system_clock::time_point expiry,
                                   std::chrono::system_clock::time_point now) {
   const std::string hash = sha256_hex(raw_token);
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement prune(db_, "DELETE FROM free_demo_sessions WHERE embedder_id = ? AND expiry_ns <= ?");
+    CachedStmt prune(db_, stmt_prune_free_demo_sessions_,
+                     "DELETE FROM free_demo_sessions WHERE embedder_id = ? AND expiry_ns <= ?");
     prune.bind_text(1, embedder_id);
     prune.bind_int64(2, to_ns(now));
     if (prune.step() != SQLITE_DONE) {
@@ -1799,8 +1858,8 @@ void Db::insert_free_demo_session(std::string_view raw_token,
     }
   }
   {
-    Statement stmt(db_,
-                   "INSERT INTO free_demo_sessions (token_hash, embedder_id, expiry_ns) VALUES (?, ?, ?)");
+    CachedStmt stmt(db_, stmt_insert_free_demo_session_,
+                    "INSERT INTO free_demo_sessions (token_hash, embedder_id, expiry_ns) VALUES (?, ?, ?)");
     stmt.bind_text(1, hash);
     stmt.bind_text(2, embedder_id);
     stmt.bind_int64(3, to_ns(expiry));
@@ -1814,7 +1873,8 @@ void Db::insert_free_demo_session(std::string_view raw_token,
 std::optional<Db::FreeDemoSession> Db::lookup_free_demo_session(std::string_view raw_token,
                                                                 std::chrono::system_clock::time_point now) const {
   const std::string hash = sha256_hex(raw_token);
-  Statement stmt(db_, "SELECT embedder_id, expiry_ns FROM free_demo_sessions WHERE token_hash = ?");
+  CachedStmt stmt(db_, stmt_lookup_free_demo_session_,
+                  "SELECT embedder_id, expiry_ns FROM free_demo_sessions WHERE token_hash = ?");
   stmt.bind_text(1, hash);
   const int rc = stmt.step();
   if (rc == SQLITE_DONE) {
@@ -1835,7 +1895,7 @@ std::optional<Db::FreeDemoSession> Db::lookup_free_demo_session(std::string_view
 }
 
 void Db::revoke_free_demo_sessions(std::string_view embedder_id) {
-  Statement stmt(db_, "DELETE FROM free_demo_sessions WHERE embedder_id = ?");
+  CachedStmt stmt(db_, stmt_revoke_free_demo_sessions_, "DELETE FROM free_demo_sessions WHERE embedder_id = ?");
   stmt.bind_text(1, embedder_id);
   if (stmt.step() != SQLITE_DONE) {
     throw std::runtime_error(std::string("revoke_free_demo_sessions: ") + errmsg(db_));
@@ -1846,9 +1906,9 @@ void Db::apply_cookie_mutations(std::string_view user_id, const std::vector<jar:
                                 std::chrono::system_clock::time_point now) {
   if (mutations.empty()) return;
   const std::int64_t now_ns = to_ns(now);
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement prune(db_, "DELETE FROM cookies WHERE user_id = ? AND persistent = 1 AND expiry_ns <= ?");
+    CachedStmt prune(db_, stmt_prune_cookies_, "DELETE FROM cookies WHERE user_id = ? AND persistent = 1 AND expiry_ns <= ?");
     prune.bind_text(1, user_id);
     prune.bind_int64(2, now_ns);
     if (prune.step() != SQLITE_DONE) {
@@ -1857,7 +1917,8 @@ void Db::apply_cookie_mutations(std::string_view user_id, const std::vector<jar:
   }
   for (const jar::CookieMutation& m : mutations) {
     if (m.remove) {
-      Statement del(db_, "DELETE FROM cookies WHERE user_id = ? AND name = ? AND domain = ? AND path = ?");
+      CachedStmt del(db_, stmt_delete_cookie_,
+                     "DELETE FROM cookies WHERE user_id = ? AND name = ? AND domain = ? AND path = ?");
       del.bind_text(1, user_id);
       del.bind_text(2, m.cookie.name);
       del.bind_text(3, m.cookie.domain);
@@ -1866,8 +1927,8 @@ void Db::apply_cookie_mutations(std::string_view user_id, const std::vector<jar:
         throw std::runtime_error(std::string("apply_cookie_mutations delete: ") + errmsg(db_));
       }
     } else {
-      Statement upsert(
-          db_,
+      CachedStmt upsert(
+          db_, stmt_upsert_cookie_,
           "INSERT INTO cookies "
           "(user_id, name, value, domain, path, host_only, secure, persistent, expiry_ns, created_ns, seq) "
           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT MAX(seq) FROM cookies WHERE user_id = ?), 0) + 1) "
@@ -1932,8 +1993,8 @@ std::vector<jar::CookieRecord> Db::load_cookies(std::string_view user_id,
     }
   }
   if (saw_expired) {
-    Transaction tx(db_);
-    Statement prune(db_, "DELETE FROM cookies WHERE user_id = ? AND persistent = 1 AND expiry_ns <= ?");
+    CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
+    CachedStmt prune(db_, stmt_prune_cookies_, "DELETE FROM cookies WHERE user_id = ? AND persistent = 1 AND expiry_ns <= ?");
     prune.bind_text(1, user_id);
     prune.bind_int64(2, now_ns);
     if (prune.step() != SQLITE_DONE) {
@@ -1945,7 +2006,7 @@ std::vector<jar::CookieRecord> Db::load_cookies(std::string_view user_id,
 }
 
 bool Db::has_x402_nonce(std::string_view nonce_key) const {
-  Statement stmt(db_, "SELECT 1 FROM x402_nonces WHERE nonce_key = ?");
+  CachedStmt stmt(db_, stmt_has_x402_nonce_, "SELECT 1 FROM x402_nonces WHERE nonce_key = ?");
   stmt.bind_text(1, nonce_key);
   const int rc = stmt.step();
   if (rc == SQLITE_ROW) return true;
@@ -1960,10 +2021,10 @@ Db::TopupReserveResult Db::reserve_x402_topup_credit(std::string_view nonce_key,
   if (credit_bytes <= 0) {
     throw std::invalid_argument("credit_bytes must be positive");
   }
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement ins(
-        db_,
+    CachedStmt ins(
+        db_, stmt_x402_reserve_ins_,
         "INSERT OR IGNORE INTO x402_nonces "
         "(nonce_key, embedder_id, payer, network, amount, credited_bytes, status, tx_hash, created_ns) "
         "VALUES (?, ?, ?, ?, ?, ?, 'pending', '', ?)");
@@ -1983,7 +2044,7 @@ Db::TopupReserveResult Db::reserve_x402_topup_credit(std::string_view nonce_key,
   }
   std::int64_t balance = 0;
   {
-    Statement sel(db_, "SELECT balance FROM embedders WHERE id = ? /*lock*/");
+    CachedStmt sel(db_, stmt_x402_emb_sel_, "SELECT balance FROM embedders WHERE id = ? /*lock*/");
     sel.bind_text(1, embedder_id);
     const int rc = sel.step();
     if (rc == SQLITE_DONE) {
@@ -1999,7 +2060,7 @@ Db::TopupReserveResult Db::reserve_x402_topup_credit(std::string_view nonce_key,
   }
   const std::int64_t updated = balance + credit_bytes;
   {
-    Statement upd(db_, "UPDATE embedders SET balance = ? WHERE id = ?");
+    CachedStmt upd(db_, stmt_x402_emb_upd_, "UPDATE embedders SET balance = ? WHERE id = ?");
     upd.bind_int64(1, updated);
     upd.bind_text(2, embedder_id);
     if (upd.step() != SQLITE_DONE) {
@@ -2012,9 +2073,9 @@ Db::TopupReserveResult Db::reserve_x402_topup_credit(std::string_view nonce_key,
 }
 
 void Db::commit_x402_topup_settlement(std::string_view nonce_key, std::string_view tx_hash) {
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement upd(db_, "UPDATE x402_nonces SET status = 'settled', tx_hash = ? WHERE nonce_key = ?");
+    CachedStmt upd(db_, stmt_x402_commit_upd_, "UPDATE x402_nonces SET status = 'settled', tx_hash = ? WHERE nonce_key = ?");
     upd.bind_text(1, tx_hash);
     upd.bind_text(2, nonce_key);
     if (upd.step() != SQLITE_DONE) {
@@ -2022,9 +2083,9 @@ void Db::commit_x402_topup_settlement(std::string_view nonce_key, std::string_vi
     }
   }
   {
-    Statement upd_emb(db_,
-                      "UPDATE embedders SET trial_ended = 1 "
-                      "WHERE id = (SELECT embedder_id FROM x402_nonces WHERE nonce_key = ?) AND trial_ended = 0");
+    CachedStmt upd_emb(db_, stmt_x402_commit_emb_upd_,
+                       "UPDATE embedders SET trial_ended = 1 "
+                       "WHERE id = (SELECT embedder_id FROM x402_nonces WHERE nonce_key = ?) AND trial_ended = 0");
     upd_emb.bind_text(1, nonce_key);
     if (upd_emb.step() != SQLITE_DONE) {
       throw std::runtime_error(std::string("commit_x402_topup_settlement embedder: ") + errmsg(db_));
@@ -2036,9 +2097,9 @@ void Db::commit_x402_topup_settlement(std::string_view nonce_key, std::string_vi
 void Db::rollback_x402_topup_credit(std::string_view nonce_key, std::string_view embedder_id,
                                     std::int64_t credit_bytes) {
   if (credit_bytes <= 0) return;
-  Transaction tx(db_);
+  CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   {
-    Statement del(db_, "DELETE FROM x402_nonces WHERE nonce_key = ? AND status = 'pending'");
+    CachedStmt del(db_, stmt_x402_rollback_del_, "DELETE FROM x402_nonces WHERE nonce_key = ? AND status = 'pending'");
     del.bind_text(1, nonce_key);
     if (del.step() != SQLITE_DONE) {
       throw std::runtime_error(std::string("rollback_x402_topup_credit delete: ") + errmsg(db_));
@@ -2050,7 +2111,7 @@ void Db::rollback_x402_topup_credit(std::string_view nonce_key, std::string_view
   }
   std::int64_t balance = 0;
   {
-    Statement sel(db_, "SELECT balance FROM embedders WHERE id = ? /*lock*/");
+    CachedStmt sel(db_, stmt_x402_emb_sel_, "SELECT balance FROM embedders WHERE id = ? /*lock*/");
     sel.bind_text(1, embedder_id);
     const int rc = sel.step();
     if (rc == SQLITE_DONE) {
@@ -2064,7 +2125,7 @@ void Db::rollback_x402_topup_credit(std::string_view nonce_key, std::string_view
   }
   const std::int64_t reverted = debit_floor(balance, credit_bytes);
   {
-    Statement upd(db_, "UPDATE embedders SET balance = ? WHERE id = ?");
+    CachedStmt upd(db_, stmt_x402_emb_upd_, "UPDATE embedders SET balance = ? WHERE id = ?");
     upd.bind_int64(1, reverted);
     upd.bind_text(2, embedder_id);
     if (upd.step() != SQLITE_DONE) {
