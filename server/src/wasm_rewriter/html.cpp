@@ -525,15 +525,23 @@ std::optional<std::string> rewrite_html(std::string_view html, const HtmlRewrite
     bool is_refresh = false;
     if (tag.name == "meta") {
       for (const auto& attr : tag.attrs) {
-        if (attr.name != "http-equiv" || !attr.has_value) continue;
-        const std::string val =
-            ascii_lower(trim_ws(decode_entities(html.substr(attr.value_begin, attr.value_end - attr.value_begin))));
-        if (val == "refresh") {
-          is_refresh = true;
-        } else if (opts.js_enabled &&
-                   (val == "content-security-policy" ||
-                    val == "content-security-policy-report-only")) {
-          edits.push_back(Edit{attr.name_begin, attr.name_end, "data-wormhole-csp-disabled"});
+        if (!attr.has_value) continue;
+        if (attr.name == "http-equiv") {
+          const std::string val =
+              ascii_lower(trim_ws(decode_entities(html.substr(attr.value_begin, attr.value_end - attr.value_begin))));
+          if (val == "refresh") {
+            is_refresh = true;
+          } else if (opts.js_enabled &&
+                     (val == "content-security-policy" ||
+                      val == "content-security-policy-report-only")) {
+            edits.push_back(Edit{attr.name_begin, attr.name_end, "data-wormhole-csp-disabled"});
+          }
+        } else if (opts.js_enabled && attr.name == "name") {
+          const std::string val =
+              ascii_lower(trim_ws(decode_entities(html.substr(attr.value_begin, attr.value_end - attr.value_begin))));
+          if (val == "referrer") {
+            edits.push_back(Edit{attr.name_begin, attr.name_end, "data-wormhole-referrer-disabled"});
+          }
         }
       }
     }

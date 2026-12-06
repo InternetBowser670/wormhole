@@ -194,6 +194,9 @@ function createTlsHtmlFixture(pki) {
         method: req.method,
         url: req.url,
         host: req.headers.host || "",
+        origin: req.headers.origin || "",
+        userAgent: req.headers["user-agent"] || "",
+        secFetchSite: req.headers["sec-fetch-site"] || "",
         cookie: req.headers.cookie || "",
         referer: req.headers.referer || "",
         body,
@@ -232,6 +235,7 @@ function createTlsHtmlFixture(pki) {
           "<!DOCTYPE html><html><head>" +
           '<meta charset="utf-8">' +
           '<meta http-equiv="Content-Security-Policy" content="script-src \'none\'">' +
+          '<meta name="referrer" content="origin">' +
           '<link rel="stylesheet" href="/style.css" integrity="sha384-test">' +
           '<script src="/app.js" integrity="sha256-test"></script>' +
           '<script type="application/json">{"location":"stay"}</script>' +
@@ -244,6 +248,8 @@ function createTlsHtmlFixture(pki) {
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Content-Length": Buffer.byteLength(html),
+          "Referrer-Policy": "origin",
+          "Clear-Site-Data": '"cookies"',
         });
         res.end(html);
         return;
@@ -495,6 +501,40 @@ test("buildFrameNavigationUrl and initFrame route v2 via Service Worker and fall
   assert.equal(swRegisterCalled, 0);
   assert.deepEqual(domV1.assignedUrls, ["https://wormhole.test/p/tok_v1/https://example.com/v1"]);
 
+  // Default (no transport query param) uses v2 when Service Worker is available,
+  // and falls back cleanly to v1 when Service Worker is unavailable.
+  const domNoSw = createFakeDom("?token=tok_nosw");
+  domNoSw.loc.origin = "https://wormhole.test";
+  domNoSw.loc.protocol = "https:";
+  const noSwState = initFrame({
+    doc: domNoSw.doc,
+    loc: domNoSw.loc,
+    win: domNoSw.win,
+    nav: {},
+  });
+  assert.equal(noSwState.transportMode, "v1");
+  domNoSw.elements.get("#target-url").value = "https://example.com/nosw";
+  await domNoSw.elements.get("#browse-form").dispatchSubmit();
+  assert.deepEqual(domNoSw.assignedUrls, ["https://wormhole.test/p/tok_nosw/https://example.com/nosw"]);
+
+  const runtimeDefault = createV2Runtime();
+  const bridgeDefault = createMockServiceWorkerBridge(runtimeDefault);
+  const domDefault = createFakeDom("?token=tok_default");
+  domDefault.loc.origin = "https://wormhole.test";
+  domDefault.loc.protocol = "https:";
+  const defaultState = initFrame({
+    doc: domDefault.doc,
+    loc: domDefault.loc,
+    win: domDefault.win,
+    nav: { serviceWorker: bridgeDefault.container },
+  });
+  assert.equal(defaultState.transportMode, "v2");
+  domDefault.elements.get("#target-url").value = "https://example.com/default-v2";
+  await domDefault.elements.get("#browse-form").dispatchSubmit();
+  assert.deepEqual(domDefault.assignedUrls, [
+    "https://wormhole.test/frame/v2/tok_default/https://example.com/default-v2",
+  ]);
+
   // ensureV2ServiceWorker registers /frame/sw.js with /frame/ scope and posts init message.
   const runtime = createV2Runtime();
   const bridge = createMockServiceWorkerBridge(runtime);
@@ -730,13 +770,43 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     const jsPageUrl = `${proxyBase}/frame/v2/v2frame/https://fixture.local/js-page`;
     const jsPageResp = await runtime.handleRequest(new Request(jsPageUrl));
     assert.equal(jsPageResp.status, 200);
+    assert.equal(jsPageResp.headers.get("referrer-policy"), null);
+    assert.equal(jsPageResp.headers.get("clear-site-data"), null);
     const jsPageHtml = await jsPageResp.text();
     assert.ok(jsPageHtml.includes('<head><script data-wormhole-config="1">window.__wormholeConfig='));
     assert.ok(jsPageHtml.includes('"cookies":"js_c=hello_from_page"'));
     assert.equal(jsPageHtml.includes("secret_cookie_42"), false);
     assert.equal(jsPageHtml.includes("integrity="), false);
     assert.equal(jsPageHtml.includes('http-equiv="Content-Security-Policy"'), false);
+    assert.equal(jsPageHtml.includes('name="referrer"'), false);
     assert.ok(jsPageHtml.includes('data-wormhole-csp-disabled="Content-Security-Policy"'));
+    assert.ok(jsPageHtml.includes('data-wormhole-referrer-disabled="referrer"'));
+
+    // Origin, request.referrer, sec-fetch-site, and User-Agent forwarding/rewriting in sw.js
+    const browserSwRuntime = createV2Runtime({
+      proxyBase,
+      userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0",
+    });
+    browserSwRuntime.configureSession({ proxyBase, token: "v2frame", trustedCerts: pki.caPem });
+    const originPostReq = {
+      url: `${proxyBase}/frame/v2/v2frame/https://fixture.local/echo`,
+      method: "POST",
+      referrer: `${proxyBase}/frame/v2/v2frame/https://fixture.local/sorry/index`,
+      headers: new Headers({
+        origin: proxyBase,
+        "sec-fetch-site": "same-origin",
+        "content-type": "application/x-www-form-urlencoded",
+      }),
+      body: "a=1",
+      arrayBuffer: async () => new TextEncoder().encode("a=1").buffer,
+    };
+    const originPostResp = await browserSwRuntime.handleRequest(originPostReq);
+    assert.equal(originPostResp.status, 200);
+    const lastEcho = tlsFixture.seenRequests.filter((r) => r.url === "/echo").at(-1);
+    assert.equal(lastEcho.origin, "https://fixture.local");
+    assert.equal(lastEcho.referer, "https://fixture.local/sorry/index");
+    assert.equal(lastEcho.secFetchSite, "same-origin");
+    assert.equal(lastEcho.userAgent, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0");
     assert.ok(jsPageHtml.includes('<script type="application/json">{"location":"stay"}</script>'));
     assert.ok(jsPageHtml.includes(`${proxyBase}/frame/v2/v2frame/https://fixture.local/vendor/pkg.js`));
     assert.ok(jsPageHtml.includes('"bare":"bare-pkg"'));

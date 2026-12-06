@@ -442,8 +442,8 @@ function createMemoryCookieStore(getTargetUrl, nowFn) {
 
 // --- WormholeLocation ---
 
-function createEmptyAncestorOrigins() {
-  const list = [];
+function freezeOriginList(origins) {
+  const list = Array.isArray(origins) ? origins.slice() : [];
   Object.defineProperties(list, {
     item: {
       value(index) {
@@ -472,7 +472,9 @@ export class WormholeLocation {
     this._realLoc = options.realLoc || REAL_LOC_FALLBACK;
     this._onNavigate = typeof options.onNavigate === "function" ? options.onNavigate : null;
     this._onStateUpdate = typeof options.onStateUpdate === "function" ? options.onStateUpdate : null;
-    this._ancestorOrigins = createEmptyAncestorOrigins();
+    this._getAncestorOrigins =
+      typeof options.getAncestorOrigins === "function" ? options.getAncestorOrigins : null;
+    this._ancestorOrigins = freezeOriginList([]);
   }
 
   _setTargetUrl(newTargetUrl) {
@@ -648,7 +650,7 @@ export class WormholeLocation {
   }
 
   get ancestorOrigins() {
-    return this._ancestorOrigins;
+    return this._getAncestorOrigins ? this._getAncestorOrigins() : this._ancestorOrigins;
   }
 
   toString() {
@@ -719,6 +721,41 @@ export function createWormholeRuntime(rawConfig = {}) {
     currentBaseUrl = parsedDocBase.href;
   }
 
+  function getAncestorOrigins() {
+    const list = [];
+    let cur = globalObj;
+    const seen = new Set();
+    if (cur) seen.add(cur);
+    while (cur) {
+      let p = null;
+      try {
+        p = cur.parent;
+      } catch {
+        break;
+      }
+      if (!p || p === cur || seen.has(p) || !isProxiedWormholeWindow(p)) {
+        break;
+      }
+      seen.add(p);
+      const rt = getRuntimeForWindow(p);
+      if (rt && rt.location && typeof rt.location.origin === "string") {
+        list.push(rt.location.origin);
+      } else {
+        try {
+          const href = p.location && typeof p.location.href === "string" ? p.location.href : "";
+          const parsed = href ? parseV2ProxyUrl(href, cfg.proxyBase) : { ok: false };
+          if (parsed.ok) {
+            list.push(new URL(parsed.targetWithoutFragment).origin);
+          }
+        } catch {
+          // Ignore unreadable ancestor location.
+        }
+      }
+      cur = p;
+    }
+    return freezeOriginList(list);
+  }
+
   const virtualLocation = new WormholeLocation({
     targetUrl: currentTargetUrl,
     proxyBase: cfg.proxyBase,
@@ -727,6 +764,7 @@ export function createWormholeRuntime(rawConfig = {}) {
     encodeTarget: cfg.encodeTarget,
     realLoc: cfg.realLoc,
     onNavigate: cfg.onNavigate,
+    getAncestorOrigins,
     onStateUpdate(nextHref) {
       currentTargetUrl = nextHref;
       currentBaseUrl = nextHref.split("#")[0];
@@ -864,15 +902,51 @@ export function createWormholeRuntime(rawConfig = {}) {
     });
   }
 
+  function encodeSafeConfigJson(configObj) {
+    return JSON.stringify(configObj)
+      .replace(/<\//g, "<\\/")
+      .replace(/\u2028/g, "\\u2028")
+      .replace(/\u2029/g, "\\u2029");
+  }
+
+  function escapeBootstrapAttr(text) {
+    return String(text ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function buildChildBootstrapHtml() {
+    if (!cfg.proxyBase || !cfg.token) return "";
+    const payload = {
+      proxyBase: cfg.proxyBase,
+      proxyPrefix: cfg.proxyPrefix,
+      token: cfg.token,
+      encodeTarget: cfg.encodeTarget,
+      documentUrl: currentTargetUrl,
+      baseUrl: getActiveBaseUrl(),
+      cookies: getCookieString(),
+    };
+    const safeJson = encodeSafeConfigJson(payload);
+    const escBase = escapeBootstrapAttr(cfg.proxyBase);
+    return (
+      `<script data-wormhole-config="1">window.__wormholeConfig=${safeJson};</script>` +
+      `<script data-wormhole-runtime="1" src="${escBase}/frame/v2-runtime.js"></script>`
+    );
+  }
+
   function rewriteHtmlFragment(html, opts = {}) {
     const base = opts.baseUrl || getActiveBaseUrl();
     const { rewriteJs, rewriteImportMap } = resolveJsRewriter();
+    const bootstrapHtml = opts.bootstrap ? buildChildBootstrapHtml() : "";
     return rewriteHtml(String(html ?? ""), base, {
       proxyBase: cfg.proxyBase,
       proxyPrefix: cfg.proxyPrefix,
       token: cfg.token,
       encodeTarget: cfg.encodeTarget,
       xml: Boolean(opts.xml),
+      bootstrapHtml,
       rewriteScript: rewriteJs
         ? (scriptCode, meta) =>
             rewriteJs(scriptCode, {
@@ -1493,13 +1567,13 @@ function getVirtualDomain(targetUrl) {
 export function installWormholeRuntime(global, config = {}) {
   const g = global || (typeof globalThis !== "undefined" ? globalThis : {});
   if (g[INSTALLED_MARK] && g.__wormholeRuntime) {
-    // Already installed on this global: update cookies/targetUrl if provided and return existing.
+    // Already installed on this global: update targetUrl/cookies if provided and return existing.
     const existing = g.__wormholeRuntime;
-    if (config && config.cookies) {
-      existing._cookieStore.seed(config.cookies, existing.targetUrl);
-    }
     if (config && (config.documentUrl || config.targetUrl || config.url)) {
       existing._updateTargetUrl(config.documentUrl || config.targetUrl || config.url);
+    }
+    if (config && config.cookies) {
+      existing._cookieStore.seed(config.cookies, existing.targetUrl);
     }
     return existing;
   }
@@ -1508,6 +1582,62 @@ export function installWormholeRuntime(global, config = {}) {
   defineNonEnumerable(g, runtime.runtimeName, runtime);
   defineNonEnumerable(g, "__wormholeRuntime", runtime);
   defineNonEnumerable(g, INSTALLED_MARK, true);
+
+  // --- 0. Global origin & frameElement virtualization ---
+  const origOriginProp = getPropDescriptor(g, "origin");
+  const originTargets = [];
+  if (origOriginProp && origOriginProp.owner) originTargets.push(origOriginProp.owner);
+  if (!originTargets.includes(g)) originTargets.push(g);
+  if (g.Window && g.Window.prototype && !originTargets.includes(g.Window.prototype)) {
+    originTargets.push(g.Window.prototype);
+  }
+  if (
+    g.WorkerGlobalScope &&
+    g.WorkerGlobalScope.prototype &&
+    !originTargets.includes(g.WorkerGlobalScope.prototype)
+  ) {
+    originTargets.push(g.WorkerGlobalScope.prototype);
+  }
+  patchProperty(originTargets, "origin", () => ({
+    get: () => runtime.location.origin,
+    set(val) {
+      try {
+        Object.defineProperty(this, "origin", {
+          value: val,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } catch {
+        // Ignore if non-configurable.
+      }
+    },
+  }));
+
+  const origFrameElProp = getPropDescriptor(g, "frameElement");
+  if (origFrameElProp || (g.Window && g.Window.prototype)) {
+    const frameElTargets = [];
+    if (origFrameElProp && origFrameElProp.owner) frameElTargets.push(origFrameElProp.owner);
+    if (!frameElTargets.includes(g)) frameElTargets.push(g);
+    if (g.Window && g.Window.prototype && !frameElTargets.includes(g.Window.prototype)) {
+      frameElTargets.push(g.Window.prototype);
+    }
+    patchProperty(frameElTargets, "frameElement", (origDesc) => ({
+      get() {
+        try {
+          if (runtime.checkTop() === g) {
+            return null;
+          }
+        } catch {
+          return null;
+        }
+        if (origDesc && typeof origDesc.get === "function") {
+          return origDesc.get.call(this);
+        }
+        return origDesc && "value" in origDesc ? origDesc.value : null;
+      },
+    }));
+  }
 
   // --- 1. Document properties & cookie ---
   const doc = g.document;
@@ -2303,6 +2433,8 @@ export function installWormholeRuntime(global, config = {}) {
           nextVal = rewriteSrcsetValue(nextVal);
         } else if (/^on[a-z]+$/.test(lower)) {
           nextVal = runtime.rewriteJs(nextVal, { inlineEvent: true });
+        } else if (tagUpper === "IFRAME" && lower === "srcdoc") {
+          nextVal = runtime.rewriteHtml(nextVal, { bootstrap: true });
         } else if (isUrlAttrForTag(tagUpper, lower)) {
           nextVal = runtime._rewriteAttrUrlOrJs(nextVal);
         }
@@ -2604,13 +2736,17 @@ export function installWormholeRuntime(global, config = {}) {
 
   hookUrlProp("HTMLIFrameElement", "src", "src");
   if (g.HTMLIFrameElement && g.HTMLIFrameElement.prototype) {
-    patchProperty([g.HTMLIFrameElement.prototype], "srcdoc", (origDesc) => ({
+    const iframeProto = g.HTMLIFrameElement.prototype;
+    patchProperty([iframeProto], "srcdoc", (origDesc) => ({
       get() {
         if (origDesc && typeof origDesc.get === "function") return origDesc.get.call(this);
         return typeof this.getAttribute === "function" ? this.getAttribute("srcdoc") || "" : "";
       },
       set(val) {
-        const rewritten = domHookDepth > 0 ? String(val ?? "") : runtime.rewriteHtml(String(val ?? ""));
+        const rewritten =
+          domHookDepth > 0
+            ? String(val ?? "")
+            : runtime.rewriteHtml(String(val ?? ""), { bootstrap: true });
         withDomHookGuard(() => {
           if (origDesc && typeof origDesc.set === "function") {
             origDesc.set.call(this, rewritten);
@@ -2620,6 +2756,66 @@ export function installWormholeRuntime(global, config = {}) {
         });
       },
     }));
+
+    const origCwDesc = getPropDescriptor(iframeProto, "contentWindow");
+    const origCdDesc = getPropDescriptor(iframeProto, "contentDocument");
+
+    function ensureBlankIframeRuntime(iframeEl) {
+      if (!origCwDesc || !origCwDesc.desc || typeof origCwDesc.desc.get !== "function") {
+        return null;
+      }
+      const cw = origCwDesc.desc.get.call(iframeEl);
+      if (!cw || (typeof cw !== "object" && typeof cw !== "function")) return cw;
+      try {
+        if (cw[INSTALLED_MARK]) return cw;
+        const srcAttr =
+          typeof iframeEl.getAttribute === "function" ? iframeEl.getAttribute("src") : "";
+        const srcTrimmed = String(srcAttr || "").trim();
+        const isBlankSrc = !srcTrimmed || /^about:blank$/i.test(srcTrimmed);
+        const cwLoc = cw.location;
+        const cwHref = cwLoc && typeof cwLoc.href === "string" ? cwLoc.href : "";
+        if (
+          isBlankSrc &&
+          (cwHref === "" || cwHref === "about:blank" || cwHref === "about:srcdoc")
+        ) {
+          installWormholeRuntime(cw, {
+            proxyBase: runtime.proxyBase,
+            proxyPrefix: runtime.proxyPrefix,
+            token: runtime.token,
+            encodeTarget: runtime.encodeTarget,
+            documentUrl: runtime.targetUrl,
+            baseUrl: runtime.baseUrl,
+            referrer: runtime.targetUrl,
+            cookies: runtime.getCookieString(),
+            realLoc: cwLoc,
+            serviceWorkerContainer:
+              runtime.config.serviceWorkerContainer ||
+              (g.navigator ? g.navigator.serviceWorker : null),
+            onCookieSet: runtime.config.onCookieSet,
+          });
+        }
+      } catch {
+        // Cross-origin or restricted iframe: ignore.
+      }
+      return cw;
+    }
+
+    if (origCwDesc && origCwDesc.desc && typeof origCwDesc.desc.get === "function") {
+      patchProperty([iframeProto], "contentWindow", () => ({
+        get() {
+          return ensureBlankIframeRuntime(this);
+        },
+      }));
+    }
+    if (origCdDesc && origCdDesc.desc && typeof origCdDesc.desc.get === "function") {
+      const origCdGet = origCdDesc.desc.get;
+      patchProperty([iframeProto], "contentDocument", () => ({
+        get() {
+          ensureBlankIframeRuntime(this);
+          return origCdGet.call(this);
+        },
+      }));
+    }
   }
 
   hookUrlProp("HTMLFormElement", "action", "action");

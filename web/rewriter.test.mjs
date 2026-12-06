@@ -281,6 +281,7 @@ test("browser rewriter filters <script> by MIME type, rewrites importmap, strips
     "<!DOCTYPE html><html><head>" +
     '<meta http-equiv="Content-Security-Policy" content="script-src \'self\'">' +
     '<meta http-equiv="Content-Security-Policy-Report-Only" content="default-src \'none\'">' +
+    '<meta name="referrer" content="origin">' +
     '<link rel="stylesheet" href="app.css" integrity="sha384-abc">' +
     '<script src="app.js" integrity="sha256-xyz"></script>' +
     '<script type="application/json">{"url":"https://example.com/data"}</script>' +
@@ -321,11 +322,13 @@ test("browser rewriter filters <script> by MIME type, rewrites importmap, strips
   assert.equal(out.passthrough, false);
   // bootstrapHtml injected right after <head>
   assert.ok(out.body.includes('<head><script data-wormhole-config="1">/*boot*/</script>'));
-  // meta CSP neutralized
+  // meta CSP & meta referrer neutralized when rewriteScript is active
   assert.equal(out.body.includes('http-equiv="Content-Security-Policy"'), false);
   assert.equal(out.body.includes('http-equiv="Content-Security-Policy-Report-Only"'), false);
+  assert.equal(out.body.includes('name="referrer"'), false);
   assert.ok(out.body.includes('data-wormhole-csp-disabled="Content-Security-Policy"'));
   assert.ok(out.body.includes('data-wormhole-csp-disabled="Content-Security-Policy-Report-Only"'));
+  assert.ok(out.body.includes('data-wormhole-referrer-disabled="referrer"'));
   // SRI integrity stripped from <link> and <script>
   assert.equal(out.body.includes("integrity="), false);
   assert.ok(out.body.includes(`<link rel="stylesheet" href="${v2Proxy("https://example.com/dir/app.css")}">`));

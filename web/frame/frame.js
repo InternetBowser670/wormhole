@@ -22,7 +22,7 @@ export function parseFrameParams(search) {
 export function parseTransportMode(search) {
   const params = new URLSearchParams(search || "");
   const raw = (params.get("transport") || params.get("mode") || "").trim().toLowerCase();
-  return raw === "v2" || raw === "tunnel" ? "v2" : "v1";
+  return raw === "v1" || raw === "http" ? "v1" : "v2";
 }
 
 export function resolveProxyBase(loc, fallbackOrigin = backendOrigin) {
@@ -65,7 +65,7 @@ export function buildFrameNavigationUrl({
   proxyBase,
   token,
   targetUrl,
-  transportMode = "v1",
+  transportMode = "v2",
   encodeTarget = false,
 }) {
   if (transportMode === "v2") {
@@ -233,7 +233,20 @@ export function initFrame(options = {}) {
   if (sessionSection) sessionSection.hidden = false;
 
   const proxyBase = resolveProxyBase(loc, backendOrigin);
-  const transportMode = parseTransportMode(loc.search);
+  const rawTransportParam = (() => {
+    const params = new URLSearchParams(loc.search || "");
+    return (params.get("transport") || params.get("mode") || "").trim().toLowerCase();
+  })();
+  const explicitV2 = rawTransportParam === "v2" || rawTransportParam === "tunnel";
+  const swContainer = options.serviceWorkerContainer || (nav && nav.serviceWorker) || null;
+  let transportMode = parseTransportMode(loc.search);
+  if (
+    transportMode === "v2" &&
+    !explicitV2 &&
+    (!swContainer || typeof swContainer.register !== "function")
+  ) {
+    transportMode = "v1";
+  }
   const v2Config = (win && win.wormholeV2Config) || {};
   const trustedCerts =
     options.trustedCerts !== undefined ? options.trustedCerts : v2Config.trustedCerts || null;
@@ -264,7 +277,6 @@ export function initFrame(options = {}) {
   let swReadyPromise = null;
   if (transportMode === "v2") {
     initNetWasm().catch(() => {});
-    const swContainer = options.serviceWorkerContainer || (nav && nav.serviceWorker) || null;
     if (swContainer && typeof swContainer.register === "function") {
       swReadyPromise = ensureV2ServiceWorker({
         proxyBase,
@@ -340,6 +352,20 @@ export function initFrame(options = {}) {
         try {
           await swReadyPromise;
         } catch (err) {
+          if (!explicitV2) {
+            const v1Fallback = buildFrameNavigationUrl({
+              proxyBase,
+              token,
+              targetUrl: input.value,
+              transportMode: "v1",
+              encodeTarget,
+            });
+            if (v1Fallback.ok) {
+              result.textContent = "";
+              loc.assign(v1Fallback.url);
+              return;
+            }
+          }
           result.textContent =
             err && err.message
               ? err.message

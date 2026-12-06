@@ -1023,19 +1023,30 @@ export function rewriteHtml(htmlText, documentUrl, options = {}) {
     let isRefresh = false;
     if (tag.name === "meta") {
       for (const attr of tag.attrs) {
-        if (attr.name !== "http-equiv" || !attr.hasValue) continue;
-        const val = decodeEntities(html.slice(attr.valueBegin, attr.valueEnd)).trim().toLowerCase();
-        if (val === "refresh") {
-          isRefresh = true;
-        } else if (
-          rewriteScript &&
-          (val === "content-security-policy" || val === "content-security-policy-report-only")
-        ) {
-          edits.push({
-            begin: attr.nameBegin,
-            end: attr.nameEnd,
-            repl: "data-wormhole-csp-disabled",
-          });
+        if (!attr.hasValue) continue;
+        if (attr.name === "http-equiv") {
+          const val = decodeEntities(html.slice(attr.valueBegin, attr.valueEnd)).trim().toLowerCase();
+          if (val === "refresh") {
+            isRefresh = true;
+          } else if (
+            rewriteScript &&
+            (val === "content-security-policy" || val === "content-security-policy-report-only")
+          ) {
+            edits.push({
+              begin: attr.nameBegin,
+              end: attr.nameEnd,
+              repl: "data-wormhole-csp-disabled",
+            });
+          }
+        } else if (rewriteScript && attr.name === "name") {
+          const val = decodeEntities(html.slice(attr.valueBegin, attr.valueEnd)).trim().toLowerCase();
+          if (val === "referrer") {
+            edits.push({
+              begin: attr.nameBegin,
+              end: attr.nameEnd,
+              repl: "data-wormhole-referrer-disabled",
+            });
+          }
         }
       }
     }

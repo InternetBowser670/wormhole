@@ -286,11 +286,14 @@ test("buildTunnelUrl and normalizeTunnelTarget support cleartext, encoded, IPv6,
   assert.deepEqual(buildTunnelUrl(origin, "", "example.com:443"), { ok: false, reason: "missing-token" });
 });
 
-test("parseTransportMode defaults to v1 and enables v2 for transport=v2 or mode=v2", () => {
-  assert.equal(parseTransportMode(""), "v1");
-  assert.equal(parseTransportMode("?token=abc"), "v1");
+test("parseTransportMode defaults to v2 and allows explicit v1 opt-out", () => {
+  assert.equal(parseTransportMode(""), "v2");
+  assert.equal(parseTransportMode("?token=abc"), "v2");
   assert.equal(parseTransportMode("?token=abc&transport=v2"), "v2");
   assert.equal(parseTransportMode("?token=abc&mode=tunnel"), "v2");
+  assert.equal(parseTransportMode("?token=abc&transport=v1"), "v1");
+  assert.equal(parseTransportMode("?token=abc&mode=v1"), "v1");
+  assert.equal(parseTransportMode("?token=abc&transport=http"), "v1");
 });
 
 class MockWebSocket {

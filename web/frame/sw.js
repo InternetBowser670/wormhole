@@ -32,6 +32,15 @@ const FORWARDED_REQUEST_HEADERS = [
   "range",
   "if-modified-since",
   "if-none-match",
+  "dnt",
+  "user-agent",
+  "sec-ch-ua",
+  "sec-ch-ua-mobile",
+  "sec-ch-ua-platform",
+  "upgrade-insecure-requests",
+  "sec-fetch-dest",
+  "sec-fetch-mode",
+  "sec-fetch-user",
 ];
 
 const STRIPPED_RESPONSE_HEADERS = new Set([
@@ -52,6 +61,8 @@ const STRIPPED_RESPONSE_HEADERS = new Set([
   "x-frame-options",
   "cross-origin-embedder-policy",
   "cross-origin-opener-policy",
+  "referrer-policy",
+  "clear-site-data",
 ]);
 
 function escapeHtml(text) {
@@ -290,12 +301,24 @@ export function createV2Runtime(defaultConfig = {}) {
             WebSocketImpl,
           });
 
+    const browserUserAgent =
+      typeof config.userAgent === "string"
+        ? config.userAgent
+        : typeof defaultConfig.userAgent === "string"
+          ? defaultConfig.userAgent
+          : typeof navigator !== "undefined" &&
+              typeof navigator.userAgent === "string" &&
+              navigator.userAgent.trim()
+            ? navigator.userAgent.trim()
+            : undefined;
+
     const httpClient = new WormholeHttpClient({
       transport,
       cookieJar,
       trustedCerts,
       rejectUnauthorized,
       now,
+      ...(browserUserAgent !== undefined ? { userAgent: browserUserAgent } : {}),
     });
 
     const entry = {
@@ -381,18 +404,49 @@ export function createV2Runtime(defaultConfig = {}) {
 
     const method = String(request.method || "GET").toUpperCase();
     const reqHeaders = [];
+    const rawReferer =
+      (request.headers && request.headers.get("referer")) ||
+      (typeof request.referrer === "string" ? request.referrer : "");
+    const refParsed = rawReferer ? parseV2ProxyUrl(rawReferer, parsed.proxyBase) : { ok: false };
+
     if (request.headers) {
       for (const name of FORWARDED_REQUEST_HEADERS) {
         const val = request.headers.get(name);
         if (val) reqHeaders.push([name, val]);
       }
-      const rawReferer = request.headers.get("referer");
-      if (rawReferer) {
-        const refParsed = parseV2ProxyUrl(rawReferer, parsed.proxyBase);
-        if (refParsed.ok) {
-          reqHeaders.push(["Referer", refParsed.targetWithoutFragment]);
+      const rawOrigin = request.headers.get("origin");
+      if (rawOrigin) {
+        if (rawOrigin === "null") {
+          reqHeaders.push(["Origin", "null"]);
+        } else if (refParsed.ok) {
+          try {
+            reqHeaders.push(["Origin", new URL(refParsed.targetWithoutFragment).origin]);
+          } catch {
+            // Ignore invalid referrer URL.
+          }
+        } else {
+          try {
+            const proxyOrigin = new URL(parsed.proxyBase).origin;
+            if (rawOrigin === proxyOrigin) {
+              reqHeaders.push(["Origin", new URL(parsed.targetWithoutFragment).origin]);
+            }
+          } catch {
+            // Ignore invalid proxyBase/target URL.
+          }
         }
       }
+      if (request.headers.get("sec-fetch-site") && refParsed.ok) {
+        try {
+          const refOrigin = new URL(refParsed.targetWithoutFragment).origin;
+          const targetOrigin = new URL(parsed.targetWithoutFragment).origin;
+          reqHeaders.push(["sec-fetch-site", refOrigin === targetOrigin ? "same-origin" : "cross-site"]);
+        } catch {
+          // Ignore invalid URL.
+        }
+      }
+    }
+    if (refParsed.ok) {
+      reqHeaders.push(["Referer", refParsed.targetWithoutFragment]);
     }
 
     let reqBody = null;

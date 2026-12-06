@@ -228,6 +228,14 @@ function createMockDomEnvironment(options = {}) {
   class MockHTMLIFrameElement extends MockHTMLElement {
     constructor() {
       super("IFRAME");
+      this._cw = null;
+      this._cd = null;
+    }
+    get contentWindow() {
+      return this._cw;
+    }
+    get contentDocument() {
+      return this._cd;
     }
   }
   class MockHTMLFormElement extends MockHTMLElement {
@@ -801,7 +809,8 @@ test("document, network, history, postMessage, eval/Function, DOM, and storage h
   assert.equal(rtAgain, rt);
   assert.ok(win.document.cookie.includes("extra=yes"));
 
-  // Document properties
+  // Document & Window origin / frameElement properties
+  assert.equal(win.origin, "https://app.example.com:8443");
   assert.equal(win.document.URL, DOC_URL);
   assert.equal(win.document.documentURI, DOC_URL);
   assert.equal(win.document.baseURI, "https://app.example.com:8443/dir/page.html?x=1");
@@ -928,7 +937,14 @@ test("document, network, history, postMessage, eval/Function, DOM, and storage h
   iframe.src = "/embed";
   iframe.srcdoc = '<a href="/inside">in</a>';
   assert.equal(iframe.src, "https://app.example.com:8443/embed");
-  assert.equal(iframe.srcdoc, `<a href="${proxyUrl("https://app.example.com:8443/inside")}">in</a>`);
+  assert.ok(iframe.srcdoc.includes('<script data-wormhole-config="1">window.__wormholeConfig='));
+  assert.ok(iframe.srcdoc.includes('<script data-wormhole-runtime="1" src="https://wormhole.test/frame/v2-runtime.js"></script>'));
+  assert.ok(iframe.srcdoc.includes(`<a href="${proxyUrl("https://app.example.com:8443/inside")}">in</a>`));
+
+  const attrIframe = new win.HTMLIFrameElement();
+  attrIframe.setAttribute("srcdoc", '<a href="/attr-inside">in</a>');
+  assert.ok(attrIframe._attrs.get("srcdoc").includes('<script data-wormhole-config="1">'));
+  assert.ok(attrIframe._attrs.get("srcdoc").includes(`<a href="${proxyUrl("https://app.example.com:8443/attr-inside")}">in</a>`));
 
   const form = new win.HTMLFormElement();
   form.action = "/submit";
@@ -1161,4 +1177,83 @@ test("buildClassicRuntimeBundle handles ESM syntax edge cases (ASI, multiline, r
   assert.equal(mods["rewriter.js"].reExportedA, 10);
   assert.equal(mods["rewriter.js"].urlNs.A, 10);
   assert.equal(ctx.__testOut, "ok/*rw:21*/");
+});
+
+test("window.origin, window.frameElement, ancestorOrigins, and about:blank child iframes virtualize nested framing", () => {
+  const outerHost = {
+    location: { href: `${PROXY_BASE}/frame/?token=${TOKEN}`, pathname: "/frame/" },
+  };
+  const outerRealFrameEl = { id: "outer-wormhole-iframe" };
+
+  // Top-level proxied window (e.g. google.com/sorry/index inside outer <WormholeFrame>)
+  const topEnv = createMockDomEnvironment({
+    parent: outerHost,
+    top: outerHost,
+  });
+  Object.defineProperty(topEnv.win, "frameElement", {
+    get: () => outerRealFrameEl,
+    configurable: true,
+  });
+  Object.defineProperty(topEnv.win, "origin", {
+    get: () => PROXY_BASE,
+    configurable: true,
+  });
+
+  const topRt = installWormholeRuntime(topEnv.win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://www.google.com/sorry/index",
+    rewriteJs: mockRewriteJs,
+  });
+
+  assert.equal(topEnv.win.origin, "https://www.google.com");
+  assert.equal(topEnv.win.frameElement, null);
+  assert.equal(topRt.location.ancestorOrigins.length, 0);
+
+  // Nested proxied iframe (e.g. recaptcha/api2/anchor inside google.com/sorry/index)
+  const childRealFrameEl = { id: "recaptcha-anchor-iframe" };
+  const childEnv = createMockDomEnvironment({
+    parent: topEnv.win,
+    top: outerHost,
+    realLocHref: proxyUrl("https://www.google.com/recaptcha/api2/anchor?k=test"),
+  });
+  Object.defineProperty(childEnv.win, "frameElement", {
+    get: () => childRealFrameEl,
+    configurable: true,
+  });
+  Object.defineProperty(childEnv.win, "origin", {
+    get: () => PROXY_BASE,
+    configurable: true,
+  });
+
+  const childRt = installWormholeRuntime(childEnv.win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://www.google.com/recaptcha/api2/anchor?k=test",
+    rewriteJs: mockRewriteJs,
+  });
+
+  assert.equal(childEnv.win.origin, "https://www.google.com");
+  assert.equal(childEnv.win.frameElement, childRealFrameEl);
+  assert.equal(childRt.checkTop(outerHost), topEnv.win);
+  assert.equal(childRt.location.ancestorOrigins.length, 1);
+  assert.equal(childRt.location.ancestorOrigins[0], "https://www.google.com");
+  assert.equal(childRt.location.ancestorOrigins.item(0), "https://www.google.com");
+  assert.equal(childRt.location.ancestorOrigins.contains("https://www.google.com"), true);
+  assert.equal(childRt.location.ancestorOrigins.contains(PROXY_BASE), false);
+
+  // about:blank child iframe lazily installs Wormhole runtime on contentWindow/contentDocument access
+  const blankEnv = createMockDomEnvironment({
+    realLocHref: "about:blank",
+  });
+  const blankIframe = new topEnv.win.HTMLIFrameElement();
+  blankIframe._cw = blankEnv.win;
+  blankIframe._cd = blankEnv.win.document;
+
+  const cw = blankIframe.contentWindow;
+  assert.ok(cw.__wormholeRuntime);
+  assert.equal(cw.origin, "https://www.google.com");
+  assert.equal(cw.__wh$.location.href, "https://www.google.com/sorry/index");
+  assert.equal(blankIframe.contentDocument.URL, "https://www.google.com/sorry/index");
+  assert.equal(blankIframe.contentDocument.referrer, "https://www.google.com/sorry/index");
 });
