@@ -5,10 +5,15 @@
 
 import { WormholeCookieJar } from "../cookie-jar.js";
 import { WormholeHttpClient, WormholeHttpError } from "../http-client.js";
+import { rewriteImportMap, rewriteJs } from "../js-rewriter.js";
 import { formatProxyUrl, rewriteDocument } from "../rewriter.js";
+import { buildClassicRuntimeBundle, RUNTIME_MODULE_ORDER } from "../runtime-bundle.js";
 import { WormholeByteLimitError, WormholeTlsError } from "../tls.js";
 import { WormholeTransport } from "../tunnel.js";
 import { parseV2ProxyUrl, V2_PROXY_PREFIX } from "../url.js";
+
+const textEncoder = new TextEncoder();
+const RUNTIME_NAME = "__wh$";
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const NULL_BODY_STATUSES = new Set([100, 101, 102, 103, 204, 205, 304]);
@@ -73,8 +78,123 @@ function sessionKey(proxyBase, token) {
   return `${String(proxyBase || "").replace(/\/+$/, "")}\0${String(token || "").trim()}`;
 }
 
+function safeRewriteJs(code, ctx) {
+  try {
+    return rewriteJs(code, {
+      ...ctx,
+      runtimeName: ctx && ctx.runtimeName ? ctx.runtimeName : RUNTIME_NAME,
+    });
+  } catch {
+    return code;
+  }
+}
+
+function safeRewriteImportMap(jsonText, ctx) {
+  try {
+    return rewriteImportMap(jsonText, ctx);
+  } catch {
+    return jsonText;
+  }
+}
+
+function encodeSafeConfigJson(configObj) {
+  return JSON.stringify(configObj)
+    .replace(/<\//g, "<\\/")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
+function buildHtmlBootstrap(proxyBase, configPayload) {
+  const safeJson = encodeSafeConfigJson(configPayload);
+  const cleanBase = escapeHtml(String(proxyBase || "").replace(/\/+$/, ""));
+  return (
+    `<script data-wormhole-config="1">window.__wormholeConfig=${safeJson};</script>` +
+    `<script data-wormhole-runtime="1" src="${cleanBase}/frame/v2-runtime.js"></script>`
+  );
+}
+
+function looksLikeEsModule(jsText) {
+  return /(?:^|[;\n])\s*(?:import\s+(?:[\w*{]|["'])|export\s+(?:default|const|let|var|function|class|\*|\{))/.test(
+    String(jsText || ""),
+  );
+}
+
+function buildWorkerBootstrap(proxyBase, configPayload, jsText) {
+  const safeJson = encodeSafeConfigJson(configPayload);
+  const cleanBase = String(proxyBase || "").replace(/\/+$/, "");
+  if (looksLikeEsModule(jsText)) {
+    const runtimeUrl = JSON.stringify(`${cleanBase}/js-runtime.js`);
+    return (
+      `import { installWormholeRuntime as __wh_install } from ${runtimeUrl};\n` +
+      `self.__wormholeConfig=${safeJson};\n` +
+      `__wh_install(self, self.__wormholeConfig);\n`
+    );
+  }
+  const runtimeUrl = JSON.stringify(`${cleanBase}/frame/v2-runtime.js`);
+  return `self.__wormholeConfig=${safeJson};importScripts(${runtimeUrl});\n`;
+}
+
+function isJsMediaType(mediaType) {
+  return (
+    mediaType === "application/javascript" ||
+    mediaType === "text/javascript" ||
+    mediaType === "application/x-javascript" ||
+    mediaType === "text/ecmascript" ||
+    mediaType === "application/ecmascript"
+  );
+}
+
 export function createV2Runtime(defaultConfig = {}) {
   const sessions = new Map();
+  let cachedRuntimeBundle = null;
+  let runtimeBundlePromise = null;
+
+  async function loadRuntimeBundle(baseForFetch) {
+    if (cachedRuntimeBundle !== null) {
+      return cachedRuntimeBundle;
+    }
+    if (runtimeBundlePromise) {
+      return runtimeBundlePromise;
+    }
+    runtimeBundlePromise = (async () => {
+      const provided =
+        typeof defaultConfig.runtimeBundleSources === "function"
+          ? await defaultConfig.runtimeBundleSources()
+          : defaultConfig.runtimeBundleSources;
+      const sources = {};
+      const fetchFn = defaultConfig.fetchImpl || (typeof fetch === "function" ? fetch : null);
+      const cleanFetchBase = String(baseForFetch || defaultConfig.proxyBase || "").replace(/\/+$/, "");
+
+      for (const fileName of RUNTIME_MODULE_ORDER) {
+        if (provided && typeof provided[fileName] === "string") {
+          sources[fileName] = provided[fileName];
+          continue;
+        }
+        if (provided instanceof Map && typeof provided.get(fileName) === "string") {
+          sources[fileName] = provided.get(fileName);
+          continue;
+        }
+        if (!fetchFn || !cleanFetchBase) {
+          throw new Error(`Missing runtime bundle source for ${fileName}`);
+        }
+        const resp = await fetchFn(`${cleanFetchBase}/${fileName}`);
+        if (!resp || !resp.ok) {
+          throw new Error(`Failed to load ${fileName} (${resp ? resp.status : "no response"})`);
+        }
+        sources[fileName] = await resp.text();
+      }
+      const bundled = buildClassicRuntimeBundle(sources);
+      cachedRuntimeBundle = bundled;
+      return bundled;
+    })();
+
+    try {
+      return await runtimeBundlePromise;
+    } catch (err) {
+      runtimeBundlePromise = null;
+      throw err;
+    }
+  }
 
   function configureSession(config = {}) {
     const proxyBase = String(config.proxyBase || defaultConfig.proxyBase || "").trim().replace(/\/+$/, "");
@@ -103,14 +223,38 @@ export function createV2Runtime(defaultConfig = {}) {
         : existing
           ? existing.rejectUnauthorized
           : defaultConfig.rejectUnauthorized !== false;
-    const rewriteScript =
+    const enableJsRewriting =
+      config.enableJsRewriting !== undefined
+        ? config.enableJsRewriting !== false
+        : existing
+          ? existing.enableJsRewriting
+          : defaultConfig.enableJsRewriting !== false;
+    const customRewriteScript =
       typeof config.rewriteScript === "function"
         ? config.rewriteScript
         : existing
-          ? existing.rewriteScript
+          ? existing.customRewriteScript
           : typeof defaultConfig.rewriteScript === "function"
             ? defaultConfig.rewriteScript
             : null;
+    const customRewriteImportMap =
+      typeof config.rewriteImportMap === "function"
+        ? config.rewriteImportMap
+        : existing
+          ? existing.customRewriteImportMap
+          : typeof defaultConfig.rewriteImportMap === "function"
+            ? defaultConfig.rewriteImportMap
+            : null;
+    const rewriteScript = customRewriteScript
+      ? customRewriteScript
+      : enableJsRewriting
+        ? safeRewriteJs
+        : null;
+    const rewriteImportMapFn = customRewriteImportMap
+      ? customRewriteImportMap
+      : enableJsRewriting
+        ? safeRewriteImportMap
+        : null;
 
     const cookieJar =
       config.cookieJar ||
@@ -146,7 +290,11 @@ export function createV2Runtime(defaultConfig = {}) {
       encodeTarget,
       trustedCerts,
       rejectUnauthorized,
+      enableJsRewriting,
+      customRewriteScript,
+      customRewriteImportMap,
       rewriteScript,
+      rewriteImportMap: rewriteImportMapFn,
       WebSocketImpl,
       now,
       cookieJar,
@@ -169,6 +317,34 @@ export function createV2Runtime(defaultConfig = {}) {
   }
 
   async function handleRequest(request) {
+    let reqUrlObj = null;
+    try {
+      reqUrlObj = new URL(request.url);
+    } catch {
+      reqUrlObj = null;
+    }
+    if (reqUrlObj && reqUrlObj.pathname.endsWith("/frame/v2-runtime.js")) {
+      const reqMethod = String(request.method || "GET").toUpperCase();
+      if (reqMethod !== "GET" && reqMethod !== "HEAD") {
+        return makeErrorResponse(405, "Method not allowed.");
+      }
+      const inferredBase =
+        reqUrlObj.origin + reqUrlObj.pathname.slice(0, -"/frame/v2-runtime.js".length);
+      const fetchBase = String(defaultConfig.proxyBase || "").replace(/\/+$/, "") || inferredBase;
+      try {
+        const bundleText = await loadRuntimeBundle(fetchBase);
+        return new Response(reqMethod === "HEAD" ? null : bundleText, {
+          status: 200,
+          headers: {
+            "Content-Type": "text/javascript; charset=utf-8",
+            "Cache-Control": "no-store",
+          },
+        });
+      } catch (err) {
+        return makeErrorResponse(502, err && err.message ? err.message : "Failed to build v2 runtime bundle.");
+      }
+    }
+
     const parsed = parseV2ProxyUrl(request.url, defaultConfig.proxyBase || "");
     if (!parsed.ok) {
       let pathname = "";
@@ -281,6 +457,29 @@ export function createV2Runtime(defaultConfig = {}) {
     }
 
     const contentType = upstream.headers.get("content-type") || "";
+    const dest = request && typeof request.destination === "string" ? request.destination : "";
+    const isWorkerRequest = dest === "worker" || dest === "sharedworker";
+
+    let configPayload = null;
+    let bootstrapHtml = "";
+    if (session.enableJsRewriting) {
+      const cookies =
+        typeof session.cookieJar.getCookieHeader === "function"
+          ? session.cookieJar.getCookieHeader(parsed.targetWithoutFragment, { includeHttpOnly: false })
+          : typeof session.cookieJar.getCookieString === "function"
+            ? session.cookieJar.getCookieString(parsed.targetWithoutFragment, { includeHttpOnly: false })
+            : "";
+      configPayload = {
+        proxyBase: parsed.proxyBase,
+        proxyPrefix: V2_PROXY_PREFIX,
+        token: parsed.token,
+        encodeTarget,
+        documentUrl: parsed.targetWithoutFragment,
+        cookies,
+      };
+      bootstrapHtml = buildHtmlBootstrap(parsed.proxyBase, configPayload);
+    }
+
     const rewritten = rewriteDocument({
       body: upstream.body,
       contentType,
@@ -290,14 +489,66 @@ export function createV2Runtime(defaultConfig = {}) {
       documentUrl: parsed.targetWithoutFragment,
       encodeTarget,
       rewriteScript: session.rewriteScript,
+      rewriteImportMap: session.rewriteImportMap,
+      bootstrapHtml,
     });
 
-    const outBody = rewritten.passthrough ? upstream.body : rewritten.bodyBytes;
+    let outBody = rewritten.passthrough ? upstream.body : rewritten.bodyBytes;
+    if (
+      isWorkerRequest &&
+      session.enableJsRewriting &&
+      configPayload &&
+      !rewritten.passthrough &&
+      isJsMediaType(rewritten.mediaType)
+    ) {
+      const workerPrefix = buildWorkerBootstrap(parsed.proxyBase, configPayload, rewritten.body);
+      outBody = textEncoder.encode(workerPrefix + rewritten.body);
+      outHeaders.set("Content-Type", `${rewritten.mediaType}; charset=utf-8`);
+    }
     return new Response(outBody, {
       status: upstream.status,
       statusText: upstream.statusText || "",
       headers: outHeaders,
     });
+  }
+
+  function handleMessage(data) {
+    if (!data || typeof data !== "object") return null;
+    if (data.type === "wormhole:v2-init") {
+      const configured = configureSession({
+        proxyBase: data.proxyBase || defaultConfig.proxyBase || "",
+        token: data.token,
+        encodeTarget: data.encodeTarget,
+        enableJsRewriting: data.enableJsRewriting,
+        trustedCerts: data.trustedCerts,
+        rejectUnauthorized: data.rejectUnauthorized,
+      });
+      return {
+        type: "wormhole:v2-ready",
+        ok: Boolean(configured),
+        proxyBase: configured
+          ? configured.proxyBase
+          : String(defaultConfig.proxyBase || "").replace(/\/+$/, ""),
+        token: configured ? configured.token : "",
+      };
+    }
+    if (data.type === "wormhole:v2-cookie-set") {
+      const proxyBase = data.proxyBase || defaultConfig.proxyBase || "";
+      if (!proxyBase || !data.token || !data.url || typeof data.cookie !== "string") {
+        return { type: "wormhole:v2-cookie-ack", ok: false };
+      }
+      const session = getOrCreateSession(proxyBase, data.token, Boolean(data.encodeTarget));
+      if (!session) {
+        return { type: "wormhole:v2-cookie-ack", ok: false };
+      }
+      const ok = session.cookieJar.setCookie(data.url, data.cookie);
+      return { type: "wormhole:v2-cookie-ack", ok: Boolean(ok) };
+    }
+    if (data.type === "wormhole:v2-close") {
+      closeAll(1000, "client-close");
+      return { type: "wormhole:v2-closed", ok: true };
+    }
+    return null;
   }
 
   function closeAll(code = 1000, reason = "sw-shutdown") {
@@ -311,6 +562,7 @@ export function createV2Runtime(defaultConfig = {}) {
     configureSession,
     getOrCreateSession,
     handleRequest,
+    handleMessage,
     closeAll,
   };
 }
@@ -338,27 +590,13 @@ if (isServiceWorker) {
   self.addEventListener("message", (event) => {
     const data = event && event.data;
     if (!data || typeof data !== "object") return;
-    if (data.type === "wormhole:v2-init") {
-      const configured = runtime.configureSession({
-        proxyBase: data.proxyBase || scopeBase,
-        token: data.token,
-        encodeTarget: data.encodeTarget,
-        trustedCerts: data.trustedCerts,
-        rejectUnauthorized: data.rejectUnauthorized,
-      });
-      const replyPayload = {
-        type: "wormhole:v2-ready",
-        ok: Boolean(configured),
-        proxyBase: configured ? configured.proxyBase : scopeBase,
-        token: configured ? configured.token : "",
-      };
+    const reply = runtime.handleMessage(data);
+    if (data.type === "wormhole:v2-init" && reply) {
       if (event.ports && event.ports[0]) {
-        event.ports[0].postMessage(replyPayload);
+        event.ports[0].postMessage(reply);
       } else if (event.source && typeof event.source.postMessage === "function") {
-        event.source.postMessage(replyPayload);
+        event.source.postMessage(reply);
       }
-    } else if (data.type === "wormhole:v2-close") {
-      runtime.closeAll(1000, "client-close");
     }
   });
 
@@ -371,7 +609,7 @@ if (isServiceWorker) {
     } catch {
       return;
     }
-    if (!pathname.includes(V2_PROXY_PREFIX + "/")) {
+    if (!pathname.endsWith("/frame/v2-runtime.js") && !pathname.includes(V2_PROXY_PREFIX + "/")) {
       return;
     }
     event.respondWith(

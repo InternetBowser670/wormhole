@@ -136,6 +136,7 @@ export async function ensureV2ServiceWorker({
   proxyBase,
   token,
   encodeTarget = false,
+  enableJsRewriting = undefined,
   trustedCerts = null,
   rejectUnauthorized = true,
   serviceWorkerContainer = typeof navigator !== "undefined" ? navigator.serviceWorker : null,
@@ -160,14 +161,18 @@ export async function ensureV2ServiceWorker({
     null;
 
   if (targetWorker) {
-    await sendSwInit(targetWorker, {
+    const initPayload = {
       type: "wormhole:v2-init",
       proxyBase: cleanBase,
       token,
       encodeTarget: Boolean(encodeTarget),
       trustedCerts,
       rejectUnauthorized: rejectUnauthorized !== false,
-    });
+    };
+    if (enableJsRewriting !== undefined) {
+      initPayload.enableJsRewriting = Boolean(enableJsRewriting);
+    }
+    await sendSwInit(targetWorker, initPayload);
   }
   return { registration: activeReg, worker: targetWorker };
 }
@@ -216,6 +221,10 @@ export function initFrame(options = {}) {
     options.rejectUnauthorized !== undefined
       ? options.rejectUnauthorized
       : v2Config.rejectUnauthorized !== false;
+  const enableJsRewriting =
+    options.enableJsRewriting !== undefined
+      ? options.enableJsRewriting
+      : v2Config.enableJsRewriting;
 
   const transport = new WormholeTransport({
     proxyBase,
@@ -239,6 +248,7 @@ export function initFrame(options = {}) {
         proxyBase,
         token,
         encodeTarget,
+        enableJsRewriting,
         trustedCerts,
         rejectUnauthorized,
         serviceWorkerContainer: swContainer,

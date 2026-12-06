@@ -14,6 +14,30 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "1.11.0",
+    date: "2026-12-06",
+    displayDate: "6 December 2026",
+    summary:
+      "Wormhole v1.11.0 ships v2 browser-side JavaScript rewriting (web/js-rewriter.js), synchronous runtime API virtualization (web/js-runtime.js, web/runtime-bundle.js), and HTML/Service Worker/custom-domain wiring (web/rewriter.js, web/frame/sw.js, server/src/http/main.cpp) for browser feature-parity.",
+    notes: [
+      {
+        id: "v1-11-browser-js-rewriter",
+        title: "Zero-dependency ECMAScript tokenizer, parser, and rewriter (web/js-rewriter.js)",
+        body: "Added web/js-rewriter.js (rewriteJs, rewriteImportMap) to tokenize and rewrite ES module static/dynamic imports, import.meta.url/resolve, direct eval(), scope-safe location reads/assignments/destructuring, top/parent frame isolation, inline event handlers, and <script type=\"importmap\"> entries without third-party or Scramjet code.",
+      },
+      {
+        id: "v1-11-browser-runtime-virtualization",
+        title: "Browser runtime virtualization and classic script bundling (web/js-runtime.js, web/runtime-bundle.js)",
+        body: "Added web/js-runtime.js (WormholeLocation, createWormholeRuntime, installWormholeRuntime) virtualizing window.location, synchronous document.cookie (with SW cookie-jar sync), document metadata, fetch/Response.url, XHR, sendBeacon, EventSource, Worker/SharedWorker/importScripts, guarded navigator.serviceWorker.register, window.open, history.pushState/replaceState, postMessage, Function/eval/timers, DOM URL/HTML setters, SRI stripping, and target-origin-scoped Storage, linked synchronously for /frame/v2-runtime.js via buildClassicRuntimeBundle in web/runtime-bundle.js.",
+      },
+      {
+        id: "v1-11-html-sw-and-custom-domain-wiring",
+        title: "HTML script/SRI/CSP filtering, Service Worker runtime wiring, and custom-domain allowlist",
+        body: "Updated web/rewriter.js to filter <script> rewriting to JS/module types (preserving JSON scripts and rewriting import maps), strip integrity attributes, neutralize meta CSP tags, rewrite on*/javascript: handlers, and inject bootstrapHtml; updated web/frame/sw.js to enable rewriteJs by default, serve/cache /frame/v2-runtime.js, bootstrap Workers, and handle wormhole:v2-cookie-set sync; allowlisted /js-rewriter.js, /js-runtime.js, and /runtime-bundle.js on verified custom domains in server/src/http/main.cpp.",
+      },
+    ],
+  },
+  {
     version: "1.10.0",
     date: "2026-12-06",
     displayDate: "6 December 2026",

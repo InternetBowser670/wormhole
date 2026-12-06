@@ -67,7 +67,15 @@ Missing charsets default to UTF-8. If charset decoding fails, raw bytes pass thr
 - **`<base href>` & `<meta http-equiv="refresh">`:** rewritten to proxy URLs so relative links and meta redirects stay inside the session.
 - **CSS & `<style>` blocks:** rewrites `url(...)` tokens (quoted or unquoted) and `@import` strings.
 - **Redirects (`3xx`):** Wormhole re-runs the SSRF address guard on the resolved `Location` target, rewrites `Location` to `/p/<token>/<absolute-target>`, and returns the `3xx` to the iframe rather than following hops silently inside the server.
-- **Left unchanged:** `data:`, `blob:`, `javascript:`, `mailto:`, fragment-only `#id` links, and **all `<script>` source code / inline event handlers**.
+- **Left unchanged in v1:** `data:`, `blob:`, `javascript:`, `mailto:`, fragment-only `#id` links, and **all `<script>` source code / inline event handlers**.
+
+## v2 browser-side rewriter & JS runtime (`?transport=v2`)
+
+When the iframe shell runs in v2 mode (`?transport=v2`), requests route through the `/frame/sw.js` Service Worker, `web/http-client.js`, `web/tls.js`, `web/cookie-jar.js`, and the raw `/t/<token>/...` encrypted byte tunnel instead of `/p/*`:
+
+- **HTML/CSS/URL rewriter (`web/rewriter.js`):** mirrors the v1 rules targeting `/frame/v2/<token>/...` (or `/frame/v2/<token>/e/<base64url>`), filters `<script>` rewriting to JS/module types (skipping `application/json`), rewrites `<script type="importmap">`, strips SRI `integrity` attributes on `<script>`/`<link>`, neutralizes `<meta http-equiv="Content-Security-Policy*">`, rewrites `on*` inline event handlers and `javascript:` URLs, and injects the synchronous runtime bootstrap.
+- **ECMAScript rewriter (`web/js-rewriter.js`):** tokenizes and rewrites static ES module `import`/`export ... from` specifiers, dynamic `import(...)`, `import.meta.url` / `import.meta.resolve`, direct `eval(...)`, scope-safe `location` reads/assignments/destructuring, and `top`/`parent` frame-boundary accesses while preserving strings, regex literals, template literals, object keys, declarations, and shadowed parameters.
+- **Browser runtime virtualization (`web/js-runtime.js`, `web/runtime-bundle.js`):** served synchronously by the Service Worker at `/frame/v2-runtime.js`, virtualizing `WormholeLocation`, synchronous `document.cookie` (seeded with non-`HttpOnly` cookies and synced back to `WormholeCookieJar`), `document.URL`/`referrer`/`domain`, `fetch`, `XMLHttpRequest`, `sendBeacon`, `EventSource`, `Worker`/`SharedWorker`/`importScripts`, guarded `navigator.serviceWorker.register`, `window.open`, `history.pushState`/`replaceState`, `postMessage`, `Function`/`eval`/string timers, DOM URL/HTML setters (`setAttribute`, `innerHTML`, `DOMParser`, `document.write`), and target-origin-scoped `localStorage`/`sessionStorage`.
 
 ## SSRF address guard
 

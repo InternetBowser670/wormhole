@@ -4,10 +4,10 @@ description: "Official Wormhole API documentation for v1 ({{VERSION}}): architec
 eyebrow: Getting Started
 ---
 
-:::info Wormhole v1 ({{VERSION}}) scope
-You are reading documentation for **Wormhole `{{VERSION}}`**. v1 is free (`POST /v1/topup` remains unmounted and returns `404`) and includes the core embedder APIs (`POST /v1/users`, `POST /v1/sessions`), hashed API secret rotation, admin balance editing, per-session concurrency metering, the live iframe shell, and TypeScript `<WormholeFrame>`.
+:::info Wormhole ({{VERSION}}) scope
+You are reading documentation for **Wormhole `{{VERSION}}`**. v1 (`/p/<token>/...`) is free and includes the core embedder APIs (`POST /v1/users`, `POST /v1/sessions`), hashed API secret rotation, custom domains, egress rotation, admin balance editing, per-session concurrency metering, the live iframe shell, and TypeScript `<WormholeFrame>`. **v2 (`?transport=v2`)** adds the encrypted byte tunnel (`/t/<token>/...`), browser-side TLS/HTTP/cookie jar, HTML/CSS/URL rewriter, JavaScript rewriter & runtime instrumentation, Operator Trial, and x402 v2 billing (`POST /v1/topup`).
 
-**Planned for v1.x & v2:** Multi-instance load balancing (v1.x), custom-domain serving, egress IP rotation, JavaScript rewriting, WebSockets, in-proxy OAuth/Google sign-in, and v2 encrypted byte tunneling / billing. Read [Limitations & Roadmap](/docs/roadmap) before shipping to production users.
+**Remaining for v2:** Proxied WebSockets and in-proxy OAuth/Google sign-in. Read [Limitations & Roadmap](/docs/roadmap) before shipping to production users.
 :::
 
 Wormhole is a hosted **C++20 web proxy** built for site operators running browser-in-a-page experiences (similar in shape to CroxyProxy or PeteZah). You authenticate your backend with a hashed API secret, mint short-lived browse sessions for your visitors, and render one iframe component on your page:
@@ -90,8 +90,10 @@ Visitor Browser                  Your Backend Server                 Wormhole C+
 | SSRF guard blocking private, loopback, link-local, and unspecified IPs on targets & redirects | **Live** |
 | Live iframe URL-bar browse shell (`web/frame/`) & TypeScript `<WormholeFrame>` | **Live** |
 | Free-Tier Browser Demo (`/demo`) with DuckDuckGo, Google Search, and 3 tabs | **Live** |
-| Billing / `POST /v1/topup` (x402 v2) | **Unmounted (`404`) — v2** |
-| JavaScript rewriting, WebSockets, in-proxy OAuth | **Planned — v2** |
+| Egress IP rotation & browser-aligned TLS/HTTP2 transport | **Live (1.5.0)** |
+| Operator x402 v2 billing (`POST /v1/topup`) & Operator Trial (`POST /dashboard/trial`) | **Live (1.6.0 / 1.10.0)** |
+| v2 encrypted byte tunnel (`/t/<token>/...`), browser TLS/HTTP/cookie jar, HTML/CSS/JS rewriter & runtime (`?transport=v2`) | **Live (1.7.0–1.11.0)** |
+| Proxied WebSockets & in-proxy OAuth | **Planned — v2** |
 
 ## Where to go next
 

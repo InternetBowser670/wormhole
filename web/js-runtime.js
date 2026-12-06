@@ -1,0 +1,2697 @@
+// Browser-side v2 runtime instrumentation for Wormhole.
+// Provides WormholeLocation, scope-safe location/top/parent traps, synchronous
+// document.cookie backed by RFC 6265 subset + SW sync, network/navigation/eval/DOM/storage
+// virtualization, all with zero external dependencies and safe guards for Worker/Node scopes.
+
+import { V2_PROXY_PREFIX, parseV2ProxyUrl } from "./url.js";
+import {
+  formatProxyUrl,
+  parseDocumentBase,
+  resolveReference,
+  rewriteCss,
+  rewriteHtml,
+} from "./rewriter.js";
+
+export const DEFAULT_RUNTIME_NAME = "__wh$";
+const STORAGE_KEY_PREFIX = "wh_v2:";
+const INSTALLED_MARK = Symbol.for("wormhole.v2.runtimeInstalled");
+const REAL_LOC_FALLBACK = Object.freeze({
+  href: "about:blank",
+  origin: "null",
+  protocol: "about:",
+  host: "",
+  hostname: "",
+  port: "",
+  pathname: "blank",
+  search: "",
+  hash: "",
+  assign() {},
+  replace() {},
+  reload() {},
+  toString() {
+    return this.href;
+  },
+});
+
+let lazyLoadedJsRewriter = null;
+let attemptedLazyLoad = false;
+
+function getJsRewriterModule() {
+  if (
+    typeof __wh_bundle_modules__ !== "undefined" &&
+    __wh_bundle_modules__ &&
+    __wh_bundle_modules__["js-rewriter.js"]
+  ) {
+    return __wh_bundle_modules__["js-rewriter.js"];
+  }
+  if (lazyLoadedJsRewriter) {
+    return lazyLoadedJsRewriter;
+  }
+  if (!attemptedLazyLoad && typeof __wh_bundle_modules__ === "undefined") {
+    attemptedLazyLoad = true;
+    try {
+      Promise.resolve(import("./js-rewriter.js"))
+        .then((mod) => {
+          if (mod) lazyLoadedJsRewriter = mod;
+        })
+        .catch(() => {});
+    } catch {
+      // Ignore in environments without dynamic import support.
+    }
+  }
+  return null;
+}
+
+function cleanBase(rawBase) {
+  return String(rawBase || "").trim().replace(/\/+$/, "");
+}
+
+function cleanPrefix(rawPrefix) {
+  let p = String(rawPrefix || V2_PROXY_PREFIX).trim();
+  if (!p.startsWith("/")) p = "/" + p;
+  if (p.length > 1) p = p.replace(/\/+$/, "");
+  return p;
+}
+
+function isLeftAloneScheme(url) {
+  return /^(?:data|blob|mailto|about|tel|sms):/i.test(String(url || "").trim());
+}
+
+function isJavaScriptUrl(url) {
+  return /^javascript:/i.test(String(url || "").trim());
+}
+
+function isBareModuleSpecifier(specifier) {
+  const s = String(specifier || "").trim();
+  if (!s) return false;
+  if (
+    s.startsWith("/") ||
+    s.startsWith("./") ||
+    s.startsWith("../") ||
+    s === "." ||
+    s === ".."
+  ) {
+    return false;
+  }
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)) {
+    return false;
+  }
+  return true;
+}
+
+function isHtmlWs(c) {
+  return c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d || c === 0x0c;
+}
+
+function mapSrcsetUrls(srcset, mapper) {
+  const input = String(srcset ?? "");
+  let out = "";
+  let i = 0;
+  const n = input.length;
+  while (i < n) {
+    const sep = i;
+    while (i < n && (isHtmlWs(input.charCodeAt(i)) || input[i] === ",")) i += 1;
+    out += input.slice(sep, i);
+    if (i >= n) break;
+
+    const tokenStart = i;
+    while (i < n && !isHtmlWs(input.charCodeAt(i))) i += 1;
+    const tokenEnd = i;
+    let urlEnd = tokenEnd;
+    while (urlEnd > tokenStart && input[urlEnd - 1] === ",") urlEnd -= 1;
+    const endedWithComma = urlEnd !== tokenEnd;
+    const rawUrl = input.slice(tokenStart, urlEnd);
+    out += mapper(rawUrl);
+
+    if (endedWithComma) {
+      i = urlEnd;
+      continue;
+    }
+    const descStart = i;
+    while (i < n && input[i] !== ",") i += 1;
+    out += input.slice(descStart, i);
+  }
+  return out;
+}
+
+function makeSecurityError(global, message) {
+  if (global && typeof global.DOMException === "function") {
+    return new global.DOMException(message, "SecurityError");
+  }
+  if (typeof DOMException === "function") {
+    return new DOMException(message, "SecurityError");
+  }
+  const err = new Error(message);
+  err.name = "SecurityError";
+  return err;
+}
+
+// --- RFC 6265 subset for synchronous document.cookie ---
+
+function isIpv4(host) {
+  if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return false;
+  return host.split(".").every((p) => Number(p) <= 255);
+}
+
+function isIpAddress(host) {
+  return host.includes(":") || isIpv4(host);
+}
+
+function canonicalHost(rawHost) {
+  let host = String(rawHost || "").trim();
+  if (!host) return "";
+  if (host.startsWith("[")) {
+    const close = host.indexOf("]");
+    if (close < 2) return "";
+    host = host.slice(1, close);
+  }
+  host = host.toLowerCase();
+  const firstColon = host.indexOf(":");
+  if (firstColon !== -1 && firstColon === host.lastIndexOf(":")) {
+    const portPart = host.slice(firstColon + 1);
+    if (/^\d+$/.test(portPart)) {
+      host = host.slice(0, firstColon);
+    }
+  }
+  if (host.endsWith(".")) host = host.slice(0, -1);
+  return host;
+}
+
+function domainMatches(reqHost, cookieDomain) {
+  const host = canonicalHost(reqHost);
+  const domain = canonicalHost(cookieDomain);
+  if (!host || !domain) return false;
+  if (host === domain) return true;
+  if (isIpAddress(host) || host.length <= domain.length) return false;
+  return host.endsWith("." + domain);
+}
+
+function defaultCookiePath(uriPath) {
+  if (typeof uriPath !== "string" || !uriPath.startsWith("/")) return "/";
+  const secondSlash = uriPath.indexOf("/", 1);
+  if (secondSlash === -1) return "/";
+  const lastSlash = uriPath.lastIndexOf("/");
+  if (lastSlash <= 0) return "/";
+  return uriPath.slice(0, lastSlash);
+}
+
+function pathMatches(reqPath, cookiePath) {
+  const rp = typeof reqPath === "string" && reqPath.startsWith("/") ? reqPath : "/";
+  const cp = typeof cookiePath === "string" && cookiePath ? cookiePath : "/";
+  if (rp === cp) return true;
+  if (rp.startsWith(cp)) {
+    if (cp.endsWith("/")) return true;
+    if (rp.charCodeAt(cp.length) === 47) return true;
+  }
+  return false;
+}
+
+function createMemoryCookieStore(getTargetUrl, nowFn) {
+  const cookies = new Map();
+  let seq = 0;
+
+  function keyFor(c) {
+    return `${c.hostOnly ? "H" : "D"}\t${c.domain}\t${c.path}\t${c.name}`;
+  }
+
+  function pruneExpired(nowMs) {
+    for (const [k, c] of cookies.entries()) {
+      if (c.expiresAt !== null && c.expiresAt <= nowMs) {
+        cookies.delete(k);
+      }
+    }
+  }
+
+  function seedFromCookieString(cookieString, urlStr) {
+    if (!cookieString || typeof cookieString !== "string") return;
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(urlStr);
+    } catch {
+      return;
+    }
+    const host = canonicalHost(parsedUrl.hostname);
+    if (!host) return;
+    const nowMs = nowFn();
+    for (const rawPart of cookieString.split(";")) {
+      const part = rawPart.trim();
+      if (!part) continue;
+      const eq = part.indexOf("=");
+      if (eq <= 0) continue;
+      const name = part.slice(0, eq).trim();
+      const value = part.slice(eq + 1).trim();
+      if (!name) continue;
+      const entry = {
+        name,
+        value,
+        domain: host,
+        hostOnly: true,
+        path: "/",
+        expiresAt: null,
+        secure: false,
+        httpOnly: false,
+        creationTime: nowMs,
+        _order: ++seq,
+      };
+      cookies.set(keyFor(entry), entry);
+    }
+  }
+
+  function seed(initialCookies, urlStr) {
+    if (!initialCookies) return;
+    if (typeof initialCookies === "string") {
+      seedFromCookieString(initialCookies, urlStr);
+      return;
+    }
+    if (Array.isArray(initialCookies)) {
+      for (const item of initialCookies) {
+        if (typeof item === "string") {
+          set(item, urlStr, { allowHttpOnly: false });
+        } else if (item && typeof item === "object" && typeof item.name === "string") {
+          if (item.httpOnly) continue;
+          const entry = {
+            name: item.name,
+            value: String(item.value ?? ""),
+            domain: canonicalHost(item.domain || new URL(urlStr).hostname),
+            hostOnly: item.hostOnly !== false,
+            path: typeof item.path === "string" && item.path.startsWith("/") ? item.path : "/",
+            expiresAt: typeof item.expiresAt === "number" ? item.expiresAt : null,
+            secure: Boolean(item.secure),
+            httpOnly: false,
+            creationTime: typeof item.creationTime === "number" ? item.creationTime : nowFn(),
+            _order: ++seq,
+          };
+          if (entry.name && entry.domain) {
+            cookies.set(keyFor(entry), entry);
+          }
+        }
+      }
+    }
+  }
+
+  function set(cookieHeaderLine, urlStr = getTargetUrl(), options = {}) {
+    if (typeof cookieHeaderLine !== "string") return false;
+    const line = cookieHeaderLine.trim();
+    if (!line) return false;
+
+    let url;
+    try {
+      url = new URL(urlStr);
+    } catch {
+      return false;
+    }
+    const reqHost = canonicalHost(url.hostname);
+    if (!reqHost) return false;
+    const reqPath = url.pathname || "/";
+    const reqSecure = url.protocol === "https:" || url.protocol === "wss:";
+    const nowMs = nowFn();
+
+    const parts = line.split(";");
+    const nv = parts[0];
+    const eqIdx = nv.indexOf("=");
+    if (eqIdx <= 0) return false;
+    const name = nv.slice(0, eqIdx).trim();
+    const value = nv.slice(eqIdx + 1).trim();
+    if (!name || /[\x00-\x1f\x7f]/.test(name) || /[\x00-\x1f\x7f]/.test(value)) {
+      return false;
+    }
+
+    let domainAttr = "";
+    let pathAttr = "";
+    let expiresAt = null;
+    let hasMaxAge = false;
+    let secure = false;
+    let httpOnly = false;
+
+    for (let i = 1; i < parts.length; i += 1) {
+      const rawAttr = parts[i].trim();
+      if (!rawAttr) continue;
+      const eq = rawAttr.indexOf("=");
+      const attrName = (eq === -1 ? rawAttr : rawAttr.slice(0, eq)).trim().toLowerCase();
+      const attrVal = eq === -1 ? "" : rawAttr.slice(eq + 1).trim();
+
+      if (attrName === "domain") {
+        if (attrVal) domainAttr = attrVal.startsWith(".") ? attrVal.slice(1) : attrVal;
+      } else if (attrName === "path") {
+        if (attrVal.startsWith("/")) pathAttr = attrVal;
+      } else if (attrName === "max-age") {
+        if (/^-?\d+$/.test(attrVal)) {
+          const secs = Number(attrVal);
+          hasMaxAge = true;
+          expiresAt = secs <= 0 ? 0 : nowMs + secs * 1000;
+        }
+      } else if (attrName === "expires") {
+        if (!hasMaxAge && attrVal) {
+          const ms = Date.parse(attrVal);
+          if (!Number.isNaN(ms)) expiresAt = ms;
+        }
+      } else if (attrName === "secure") {
+        secure = true;
+      } else if (attrName === "httponly") {
+        httpOnly = true;
+      }
+    }
+
+    if (httpOnly && !options.allowHttpOnly) {
+      return false;
+    }
+    if (name.startsWith("__Secure-") && (!secure || !reqSecure)) {
+      return false;
+    }
+    if (name.startsWith("__Host-") && (!secure || !reqSecure || domainAttr !== "" || pathAttr !== "/")) {
+      return false;
+    }
+
+    let hostOnly = true;
+    let domain = reqHost;
+    if (domainAttr) {
+      const canon = canonicalHost(domainAttr);
+      if (!canon) return false;
+      if (isIpAddress(canon) && canon !== reqHost) return false;
+      if (!domainMatches(reqHost, canon)) return false;
+      if (!canon.includes(".") && reqHost.includes(".")) return false;
+      hostOnly = false;
+      domain = canon;
+    }
+
+    const path = pathAttr || defaultCookiePath(reqPath);
+    const entry = {
+      name,
+      value,
+      domain,
+      hostOnly,
+      path,
+      expiresAt,
+      secure,
+      httpOnly: false,
+      creationTime: nowMs,
+      _order: ++seq,
+    };
+    const key = keyFor(entry);
+    if (expiresAt !== null && expiresAt <= nowMs) {
+      cookies.delete(key);
+      return true;
+    }
+
+    const existing = cookies.get(key);
+    if (existing) {
+      entry.creationTime = existing.creationTime;
+      entry._order = existing._order;
+    }
+    cookies.set(key, entry);
+    return true;
+  }
+
+  function getHeader(urlStr = getTargetUrl()) {
+    const nowMs = nowFn();
+    pruneExpired(nowMs);
+    let url;
+    try {
+      url = new URL(urlStr);
+    } catch {
+      return "";
+    }
+    const reqHost = canonicalHost(url.hostname);
+    if (!reqHost) return "";
+    const reqPath = url.pathname || "/";
+    const reqSecure = url.protocol === "https:" || url.protocol === "wss:";
+
+    const matched = [];
+    for (const c of cookies.values()) {
+      if (c.secure && !reqSecure) continue;
+      if (c.hostOnly) {
+        if (reqHost !== c.domain) continue;
+      } else {
+        if (!domainMatches(reqHost, c.domain)) continue;
+      }
+      if (!pathMatches(reqPath, c.path)) continue;
+      matched.push(c);
+    }
+
+    matched.sort((a, b) => {
+      if (b.path.length !== a.path.length) return b.path.length - a.path.length;
+      if (a.creationTime !== b.creationTime) return a.creationTime - b.creationTime;
+      return a._order - b._order;
+    });
+
+    return matched.map((c) => `${c.name}=${c.value}`).join("; ");
+  }
+
+  return { seed, set, getHeader, _map: cookies };
+}
+
+// --- WormholeLocation ---
+
+function createEmptyAncestorOrigins() {
+  const list = [];
+  Object.defineProperties(list, {
+    item: {
+      value(index) {
+        return index >= 0 && index < this.length ? this[index] : null;
+      },
+      enumerable: false,
+    },
+    contains: {
+      value(origin) {
+        return this.includes(String(origin));
+      },
+      enumerable: false,
+    },
+  });
+  return Object.freeze(list);
+}
+
+export class WormholeLocation {
+  constructor(options = {}) {
+    const initialTarget = String(options.targetUrl || "https://example.invalid/");
+    this._url = new URL(initialTarget);
+    this._proxyBase = cleanBase(options.proxyBase);
+    this._proxyPrefix = cleanPrefix(options.proxyPrefix);
+    this._token = String(options.token || "").trim();
+    this._encodeTarget = Boolean(options.encodeTarget);
+    this._realLoc = options.realLoc || REAL_LOC_FALLBACK;
+    this._onNavigate = typeof options.onNavigate === "function" ? options.onNavigate : null;
+    this._onStateUpdate = typeof options.onStateUpdate === "function" ? options.onStateUpdate : null;
+    this._ancestorOrigins = createEmptyAncestorOrigins();
+  }
+
+  _setTargetUrl(newTargetUrl) {
+    try {
+      const parsed = new URL(String(newTargetUrl), this._url.href);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        this._url = parsed;
+        if (this._onStateUpdate) this._onStateUpdate(this._url.href);
+        return true;
+      }
+    } catch {
+      // Ignore invalid URL updates.
+    }
+    return false;
+  }
+
+  _resolveToTarget(rawUrl) {
+    const raw = String(rawUrl ?? "");
+    if (isJavaScriptUrl(raw)) {
+      return { kind: "javascript", url: raw };
+    }
+    if (this._proxyBase) {
+      let candidate = raw;
+      if (raw.startsWith("/")) {
+        try {
+          candidate = new URL(this._proxyBase).origin + raw;
+        } catch {
+          candidate = raw;
+        }
+      }
+      const parsedProxy = parseV2ProxyUrl(candidate, this._proxyBase);
+      if (parsedProxy.ok) {
+        return { kind: "http", url: new URL(parsedProxy.target) };
+      }
+    }
+    const next = new URL(raw, this._url.href);
+    if (next.protocol !== "http:" && next.protocol !== "https:") {
+      throw new TypeError(`Unsupported navigation scheme: ${next.protocol}`);
+    }
+    return { kind: "http", url: next };
+  }
+
+  _navigateToUrl(nextUrl, mode) {
+    this._url = nextUrl;
+    if (this._onStateUpdate) this._onStateUpdate(nextUrl.href);
+    const proxyUrl = formatProxyUrl(
+      this._proxyBase,
+      this._proxyPrefix,
+      this._token,
+      nextUrl.href,
+      this._encodeTarget,
+    );
+    if (this._onNavigate) {
+      this._onNavigate(proxyUrl, nextUrl.href, mode);
+      return;
+    }
+    if (mode === "replace" && this._realLoc && typeof this._realLoc.replace === "function") {
+      this._realLoc.replace(proxyUrl);
+      return;
+    }
+    if (this._realLoc && typeof this._realLoc.assign === "function") {
+      this._realLoc.assign(proxyUrl);
+      return;
+    }
+    if (this._realLoc && "href" in this._realLoc) {
+      this._realLoc.href = proxyUrl;
+    }
+  }
+
+  assign(url) {
+    const resolved = this._resolveToTarget(url);
+    if (resolved.kind === "javascript") return;
+    this._navigateToUrl(resolved.url, "assign");
+  }
+
+  replace(url) {
+    const resolved = this._resolveToTarget(url);
+    if (resolved.kind === "javascript") return;
+    this._navigateToUrl(resolved.url, "replace");
+  }
+
+  reload(forceReload) {
+    const proxyUrl = formatProxyUrl(
+      this._proxyBase,
+      this._proxyPrefix,
+      this._token,
+      this._url.href,
+      this._encodeTarget,
+    );
+    if (this._onNavigate) {
+      this._onNavigate(proxyUrl, this._url.href, "reload");
+      return;
+    }
+    if (this._realLoc && typeof this._realLoc.reload === "function") {
+      this._realLoc.reload(forceReload);
+    }
+  }
+
+  get href() {
+    return this._url.href;
+  }
+  set href(val) {
+    this.assign(val);
+  }
+
+  get origin() {
+    return this._url.origin;
+  }
+
+  get protocol() {
+    return this._url.protocol;
+  }
+  set protocol(val) {
+    const next = new URL(this._url.href);
+    next.protocol = String(val);
+    if (next.protocol === "http:" || next.protocol === "https:") {
+      this._navigateToUrl(next, "assign");
+    }
+  }
+
+  get host() {
+    return this._url.host;
+  }
+  set host(val) {
+    const next = new URL(this._url.href);
+    next.host = String(val);
+    this._navigateToUrl(next, "assign");
+  }
+
+  get hostname() {
+    return this._url.hostname;
+  }
+  set hostname(val) {
+    const next = new URL(this._url.href);
+    next.hostname = String(val);
+    this._navigateToUrl(next, "assign");
+  }
+
+  get port() {
+    return this._url.port;
+  }
+  set port(val) {
+    const next = new URL(this._url.href);
+    next.port = String(val);
+    this._navigateToUrl(next, "assign");
+  }
+
+  get pathname() {
+    return this._url.pathname;
+  }
+  set pathname(val) {
+    const next = new URL(this._url.href);
+    next.pathname = String(val);
+    this._navigateToUrl(next, "assign");
+  }
+
+  get search() {
+    return this._url.search;
+  }
+  set search(val) {
+    const next = new URL(this._url.href);
+    next.search = String(val);
+    this._navigateToUrl(next, "assign");
+  }
+
+  get hash() {
+    return this._url.hash;
+  }
+  set hash(val) {
+    const next = new URL(this._url.href);
+    next.hash = String(val);
+    this._navigateToUrl(next, "assign");
+  }
+
+  get ancestorOrigins() {
+    return this._ancestorOrigins;
+  }
+
+  toString() {
+    return this._url.href;
+  }
+
+  valueOf() {
+    return this;
+  }
+
+  [Symbol.toPrimitive](hint) {
+    if (hint === "number") return NaN;
+    return this._url.href;
+  }
+}
+
+// --- URL helpers & runtime factory ---
+
+function inferConfigFromGlobal(globalObj, rawConfig = {}) {
+  const cfg = rawConfig && typeof rawConfig === "object" ? rawConfig : {};
+  const realLoc = cfg.realLoc || (globalObj && globalObj.location) || REAL_LOC_FALLBACK;
+  let inferred = { ok: false };
+  if (realLoc && typeof realLoc.href === "string") {
+    inferred = parseV2ProxyUrl(realLoc.href, cfg.proxyBase || "");
+  }
+
+  const proxyBase = cleanBase(cfg.proxyBase || (inferred.ok ? inferred.proxyBase : ""));
+  const proxyPrefix = cleanPrefix(cfg.proxyPrefix || V2_PROXY_PREFIX);
+  const token = String(cfg.token || (inferred.ok ? inferred.token : "") || "").trim();
+  const encodeTarget =
+    cfg.encodeTarget !== undefined
+      ? Boolean(cfg.encodeTarget)
+      : inferred.ok
+        ? Boolean(inferred.encodeTarget)
+        : false;
+  const documentUrl = String(
+    cfg.documentUrl ||
+      cfg.targetUrl ||
+      cfg.url ||
+      (inferred.ok ? inferred.target : "") ||
+      "https://example.invalid/",
+  );
+  const baseUrl = String(cfg.baseUrl || documentUrl);
+
+  return {
+    ...cfg,
+    realLoc,
+    proxyBase,
+    proxyPrefix,
+    token,
+    encodeTarget,
+    documentUrl,
+    baseUrl,
+    runtimeName: String(cfg.runtimeName || DEFAULT_RUNTIME_NAME),
+  };
+}
+
+export function createWormholeRuntime(rawConfig = {}) {
+  const globalObj = rawConfig.global || (typeof globalThis !== "undefined" ? globalThis : {});
+  const cfg = inferConfigFromGlobal(globalObj, rawConfig);
+  const nowFn = typeof cfg.now === "function" ? cfg.now : () => Date.now();
+  const runtimeName = cfg.runtimeName;
+
+  let currentTargetUrl = cfg.documentUrl;
+  let currentBaseUrl = cfg.baseUrl;
+  const parsedDocBase = parseDocumentBase(currentBaseUrl);
+  if (parsedDocBase) {
+    currentBaseUrl = parsedDocBase.href;
+  }
+
+  const virtualLocation = new WormholeLocation({
+    targetUrl: currentTargetUrl,
+    proxyBase: cfg.proxyBase,
+    proxyPrefix: cfg.proxyPrefix,
+    token: cfg.token,
+    encodeTarget: cfg.encodeTarget,
+    realLoc: cfg.realLoc,
+    onNavigate: cfg.onNavigate,
+    onStateUpdate(nextHref) {
+      currentTargetUrl = nextHref;
+      currentBaseUrl = nextHref.split("#")[0];
+    },
+  });
+
+  function getActiveBaseUrl() {
+    if (globalObj && globalObj.document && typeof globalObj.document.querySelector === "function") {
+      try {
+        const baseEl = globalObj.document.querySelector("base[href]");
+        if (baseEl) {
+          const href = baseEl.href;
+          if (href && /^https?:/i.test(href)) {
+            return href.split("#")[0];
+          }
+        }
+      } catch {
+        // Ignore querySelector errors in partial mocks.
+      }
+    }
+    return currentBaseUrl || currentTargetUrl;
+  }
+
+  function getProxyOrigin() {
+    if (cfg.proxyBase) {
+      try {
+        return new URL(cfg.proxyBase).origin;
+      } catch {
+        // Ignore invalid proxyBase.
+      }
+    }
+    if (cfg.realLoc && typeof cfg.realLoc.origin === "string" && cfg.realLoc.origin !== "null") {
+      return cfg.realLoc.origin;
+    }
+    return "";
+  }
+
+  function unwrapUrl(rawUrl, options = {}) {
+    if (typeof rawUrl !== "string" || !rawUrl) return rawUrl;
+    let candidate = rawUrl;
+    if (rawUrl.startsWith("/")) {
+      const origin = getProxyOrigin();
+      if (origin) candidate = origin + rawUrl;
+    }
+    const parsed = parseV2ProxyUrl(candidate, cfg.proxyBase);
+    if (!parsed.ok) return rawUrl;
+    return options.stripFragment ? parsed.targetWithoutFragment : parsed.target;
+  }
+
+  function toProxyUrl(rawUrl, baseOverride) {
+    const str = String(rawUrl ?? "");
+    const trimmed = str.trim();
+    if (!trimmed) {
+      const base = baseOverride || getActiveBaseUrl();
+      return formatProxyUrl(cfg.proxyBase, cfg.proxyPrefix, cfg.token, base, cfg.encodeTarget);
+    }
+    if (isLeftAloneScheme(trimmed) || isJavaScriptUrl(trimmed) || trimmed.startsWith("#")) {
+      return str;
+    }
+
+    // Already proxied? Avoid double-wrapping.
+    let proxyCandidate = trimmed;
+    if (trimmed.startsWith("/")) {
+      const origin = getProxyOrigin();
+      if (origin) proxyCandidate = origin + trimmed;
+    }
+    const already = parseV2ProxyUrl(proxyCandidate, cfg.proxyBase);
+    if (already.ok) {
+      return formatProxyUrl(
+        cfg.proxyBase,
+        cfg.proxyPrefix,
+        cfg.token,
+        already.target,
+        cfg.encodeTarget,
+      );
+    }
+
+    const base = baseOverride || getActiveBaseUrl();
+    const resolved = resolveReference(trimmed, base);
+    if (!resolved) return str;
+    return formatProxyUrl(cfg.proxyBase, cfg.proxyPrefix, cfg.token, resolved, cfg.encodeTarget);
+  }
+
+  function resolveJsRewriter() {
+    if (typeof cfg.rewriteJs === "function") {
+      return {
+        rewriteJs: cfg.rewriteJs,
+        rewriteImportMap:
+          typeof cfg.rewriteImportMap === "function" ? cfg.rewriteImportMap : null,
+      };
+    }
+    const mod = getJsRewriterModule();
+    if (mod && typeof mod.rewriteJs === "function") {
+      return {
+        rewriteJs: mod.rewriteJs,
+        rewriteImportMap:
+          typeof cfg.rewriteImportMap === "function"
+            ? cfg.rewriteImportMap
+            : typeof mod.rewriteImportMap === "function"
+              ? mod.rewriteImportMap
+              : null,
+      };
+    }
+    return { rewriteJs: null, rewriteImportMap: null };
+  }
+
+  function rewriteJsCode(code, opts = {}) {
+    if (typeof code !== "string") return code;
+    const { rewriteJs } = resolveJsRewriter();
+    if (!rewriteJs) return code;
+    return rewriteJs(code, {
+      runtimeName,
+      documentUrl: currentTargetUrl,
+      baseUrl: opts.baseUrl || getActiveBaseUrl(),
+      proxyBase: cfg.proxyBase,
+      proxyPrefix: cfg.proxyPrefix,
+      token: cfg.token,
+      encodeTarget: cfg.encodeTarget,
+      isModule: Boolean(opts.isModule ?? cfg.isModule),
+      inlineEvent: Boolean(opts.inlineEvent),
+    });
+  }
+
+  function rewriteImportMapJson(jsonText, opts = {}) {
+    if (typeof jsonText !== "string") return jsonText;
+    const { rewriteImportMap } = resolveJsRewriter();
+    if (!rewriteImportMap) return jsonText;
+    return rewriteImportMap(jsonText, {
+      documentUrl: currentTargetUrl,
+      baseUrl: opts.baseUrl || getActiveBaseUrl(),
+      proxyBase: cfg.proxyBase,
+      proxyPrefix: cfg.proxyPrefix,
+      token: cfg.token,
+      encodeTarget: cfg.encodeTarget,
+    });
+  }
+
+  function rewriteHtmlFragment(html, opts = {}) {
+    const base = opts.baseUrl || getActiveBaseUrl();
+    const { rewriteJs, rewriteImportMap } = resolveJsRewriter();
+    return rewriteHtml(String(html ?? ""), base, {
+      proxyBase: cfg.proxyBase,
+      proxyPrefix: cfg.proxyPrefix,
+      token: cfg.token,
+      encodeTarget: cfg.encodeTarget,
+      xml: Boolean(opts.xml),
+      rewriteScript: rewriteJs
+        ? (scriptCode, meta) =>
+            rewriteJs(scriptCode, {
+              runtimeName,
+              documentUrl: meta.documentUrl || currentTargetUrl,
+              baseUrl: meta.baseUrl || base,
+              proxyBase: cfg.proxyBase,
+              proxyPrefix: cfg.proxyPrefix,
+              token: cfg.token,
+              encodeTarget: cfg.encodeTarget,
+              isModule: Boolean(meta.isModule),
+              inlineEvent: Boolean(meta.inlineEvent),
+            })
+        : null,
+      rewriteImportMap: rewriteImportMap || null,
+    });
+  }
+
+  function rewriteCssText(css, opts = {}) {
+    return rewriteCss(String(css ?? ""), opts.baseUrl || getActiveBaseUrl(), {
+      proxyBase: cfg.proxyBase,
+      proxyPrefix: cfg.proxyPrefix,
+      token: cfg.token,
+      encodeTarget: cfg.encodeTarget,
+    });
+  }
+
+  function rewriteAttrUrlOrJs(rawVal) {
+    const str = String(rawVal ?? "");
+    if (isJavaScriptUrl(str)) {
+      const body = str.slice("javascript:".length);
+      if (!body.trim()) return str;
+      const rewritten = rewriteJsCode(body, { inlineEvent: true });
+      return "javascript:" + rewritten;
+    }
+    return toProxyUrl(str);
+  }
+
+  // --- Window / frame isolation helpers ---
+
+  function isProxiedWormholeWindow(win) {
+    if (!win) return false;
+    if (win === globalObj) return true;
+    try {
+      if (win.__wormholeRuntime) return true;
+      const loc = win.location;
+      if (loc && typeof loc.href === "string") {
+        const parsed = parseV2ProxyUrl(loc.href, cfg.proxyBase);
+        if (parsed.ok) return true;
+      }
+      if (loc && typeof loc.pathname === "string" && loc.pathname.includes(cfg.proxyPrefix + "/")) {
+        return true;
+      }
+    } catch {
+      // Cross-origin access throws SecurityError -> definitely not a same-origin proxied window.
+      return false;
+    }
+    return false;
+  }
+
+  function isWindowLike(obj) {
+    if (!obj || typeof obj !== "object") return false;
+    if (obj === globalObj) return true;
+    if (typeof globalObj.Window === "function" && obj instanceof globalObj.Window) return true;
+    try {
+      if (obj.window === obj || obj.self === obj) return true;
+      if (obj.__wormholeRuntime) return true;
+    } catch {
+      return true;
+    }
+    return false;
+  }
+
+  function isLocationTarget(obj) {
+    if (!obj) return false;
+    if (obj === cfg.realLoc || obj === virtualLocation) return true;
+    if (typeof globalObj.Location === "function" && obj instanceof globalObj.Location) return true;
+    return false;
+  }
+
+  function getRuntimeForWindow(obj) {
+    if (!obj) return null;
+    if (obj === globalObj || obj === globalObj.document) return runtime;
+    try {
+      if (obj.__wormholeRuntime && obj.__wormholeRuntime.location) {
+        return obj.__wormholeRuntime;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  // --- Trap methods matching js-rewriter.js contract ---
+
+  function checkLoc(val) {
+    if (isLocationTarget(val)) return virtualLocation;
+    return val;
+  }
+
+  function getLoc(obj) {
+    if (obj === null || obj === undefined) {
+      return obj.location;
+    }
+    const rt = getRuntimeForWindow(obj);
+    if (rt) return rt.location;
+    const val = obj.location;
+    if (isLocationTarget(val)) return virtualLocation;
+    return val;
+  }
+
+  function getLocOpt(obj) {
+    if (obj === null || obj === undefined) return undefined;
+    return getLoc(obj);
+  }
+
+  function setLoc(obj, val) {
+    if (arguments.length === 1) {
+      virtualLocation.href = obj;
+      return obj;
+    }
+    if (obj === null || obj === undefined) {
+      obj.location = val;
+      return val;
+    }
+    const rt = getRuntimeForWindow(obj);
+    if (rt) {
+      rt.location.href = val;
+      return val;
+    }
+    if (isLocationTarget(obj)) {
+      virtualLocation.href = val;
+      return val;
+    }
+    obj.location = val;
+    return val;
+  }
+
+  function addLoc(obj, val) {
+    if (arguments.length === 1) {
+      const next = String(virtualLocation.href) + String(obj);
+      virtualLocation.href = next;
+      return next;
+    }
+    if (obj === null || obj === undefined) {
+      return (obj.location += val);
+    }
+    const rt = getRuntimeForWindow(obj);
+    if (rt) {
+      const next = String(rt.location.href) + String(val);
+      rt.location.href = next;
+      return next;
+    }
+    if (isLocationTarget(obj)) {
+      const next = String(virtualLocation.href) + String(val);
+      virtualLocation.href = next;
+      return next;
+    }
+    return (obj.location += val);
+  }
+
+  function setLocHref(target, val) {
+    if (arguments.length === 1) {
+      virtualLocation.href = target;
+      return target;
+    }
+    if (isLocationTarget(target)) {
+      virtualLocation.href = val;
+      return val;
+    }
+    const rt = getRuntimeForWindow(target);
+    if (rt) {
+      rt.location.href = val;
+      return val;
+    }
+    target.href = val;
+    return val;
+  }
+
+  function addLocHref(target, val) {
+    if (arguments.length === 1) {
+      const next = String(virtualLocation.href) + String(target);
+      virtualLocation.href = next;
+      return next;
+    }
+    if (isLocationTarget(target)) {
+      const next = String(virtualLocation.href) + String(val);
+      virtualLocation.href = next;
+      return next;
+    }
+    const rt = getRuntimeForWindow(target);
+    if (rt) {
+      const next = String(rt.location.href) + String(val);
+      rt.location.href = next;
+      return next;
+    }
+    return (target.href += val);
+  }
+
+  function wrapLoc(obj) {
+    if (obj === null || obj === undefined || (typeof obj !== "object" && typeof obj !== "function")) {
+      return obj;
+    }
+    if (isLocationTarget(obj)) {
+      return virtualLocation;
+    }
+    const rt = getRuntimeForWindow(obj);
+    if (!rt && !isWindowLike(obj)) {
+      return obj;
+    }
+    return new Proxy(obj, {
+      get(target, prop) {
+        if (prop === "location") {
+          return rt ? rt.location : getLoc(target);
+        }
+        if (prop === "top") {
+          return checkTop(target.top);
+        }
+        if (prop === "parent") {
+          return checkParent(target.parent);
+        }
+        const value = Reflect.get(target, prop, target);
+        if (typeof value === "function" && target === globalObj.document) {
+          return value.bind(target);
+        }
+        return value;
+      },
+      set(target, prop, value) {
+        if (prop === "location") {
+          setLoc(target, value);
+          return true;
+        }
+        return Reflect.set(target, prop, value, target);
+      },
+    });
+  }
+
+  function resolveSandboxedTop(val) {
+    if (isProxiedWormholeWindow(val)) return val;
+    let cur = globalObj;
+    const seen = new Set();
+    while (cur && !seen.has(cur)) {
+      seen.add(cur);
+      let p = null;
+      try {
+        p = cur.parent;
+      } catch {
+        break;
+      }
+      if (!p || p === cur || !isProxiedWormholeWindow(p)) {
+        break;
+      }
+      cur = p;
+    }
+    return cur || globalObj;
+  }
+
+  function checkTop(val) {
+    const candidate = arguments.length === 0 ? globalObj.top : val;
+    if (candidate === globalObj.top || arguments.length === 0) {
+      return resolveSandboxedTop(candidate);
+    }
+    return isProxiedWormholeWindow(candidate) ? candidate : globalObj;
+  }
+
+  function getTop(obj) {
+    if (obj === null || obj === undefined) {
+      return obj.top;
+    }
+    const v = obj.top;
+    if (isWindowLike(obj)) {
+      return checkTop(v);
+    }
+    return v;
+  }
+
+  function getTopOpt(obj) {
+    if (obj === null || obj === undefined) return undefined;
+    return getTop(obj);
+  }
+
+  function checkParent(val) {
+    const candidate = arguments.length === 0 ? globalObj.parent : val;
+    if (isProxiedWormholeWindow(candidate)) return candidate;
+    return globalObj;
+  }
+
+  function getParent(obj) {
+    if (obj === null || obj === undefined) {
+      return obj.parent;
+    }
+    const v = obj.parent;
+    if (isWindowLike(obj)) {
+      return checkParent(v);
+    }
+    return v;
+  }
+
+  function getParentOpt(obj) {
+    if (obj === null || obj === undefined) return undefined;
+    return getParent(obj);
+  }
+
+  function importUrl(specifier, baseUrl) {
+    const s = String(specifier ?? "");
+    const trimmed = s.trim();
+    if (!trimmed || isLeftAloneScheme(trimmed) || isBareModuleSpecifier(trimmed)) {
+      return s;
+    }
+    return toProxyUrl(trimmed, baseUrl || getActiveBaseUrl());
+  }
+
+  function metaUrl(rawMetaUrl) {
+    if (typeof rawMetaUrl !== "string" || !rawMetaUrl) {
+      return currentTargetUrl;
+    }
+    return unwrapUrl(rawMetaUrl);
+  }
+
+  function metaResolve(metaObj, specifier, baseUrl) {
+    if (typeof metaObj === "string") {
+      // Fallback if called as metaResolve(specifier, baseUrl)
+      const base = typeof specifier === "string" && specifier ? specifier : getActiveBaseUrl();
+      return new URL(metaObj, base).href;
+    }
+    const spec = String(specifier ?? "");
+    const unwrappedMeta =
+      metaObj && typeof metaObj.url === "string"
+        ? metaUrl(metaObj.url)
+        : baseUrl || getActiveBaseUrl();
+    if (metaObj && typeof metaObj.resolve === "function") {
+      try {
+        const resolved = metaObj.resolve(spec);
+        return unwrapUrl(resolved);
+      } catch (err) {
+        if (!isBareModuleSpecifier(spec)) {
+          return new URL(spec, unwrappedMeta).href;
+        }
+        throw err;
+      }
+    }
+    return new URL(spec, unwrappedMeta).href;
+  }
+
+  function rewriteEval(code, baseUrl, isModule) {
+    if (typeof code !== "string") return code;
+    return rewriteJsCode(code, {
+      baseUrl: baseUrl || getActiveBaseUrl(),
+      isModule: Boolean(isModule),
+    });
+  }
+
+  // --- Synchronous cookie store ---
+
+  const cookieStore = createMemoryCookieStore(() => currentTargetUrl, nowFn);
+  cookieStore.seed(cfg.cookies, currentTargetUrl);
+
+  const swContainer =
+    cfg.serviceWorkerContainer ||
+    (globalObj && globalObj.navigator ? globalObj.navigator.serviceWorker : null);
+
+  function notifyCookieSet(cookieHeader) {
+    const payload = {
+      type: "wormhole:v2-cookie-set",
+      proxyBase: cfg.proxyBase,
+      token: cfg.token,
+      url: currentTargetUrl,
+      cookie: String(cookieHeader),
+    };
+    if (typeof cfg.onCookieSet === "function") {
+      try {
+        cfg.onCookieSet(payload);
+      } catch {
+        // Ignore user callback failures.
+      }
+    }
+    try {
+      if (
+        swContainer &&
+        swContainer.controller &&
+        typeof swContainer.controller.postMessage === "function"
+      ) {
+        swContainer.controller.postMessage(payload);
+      }
+    } catch {
+      // Ignore postMessage failures when SW controller is unavailable.
+    }
+  }
+
+  function getCookieString() {
+    return cookieStore.getHeader(currentTargetUrl);
+  }
+
+  function setCookieString(val) {
+    const str = String(val ?? "");
+    if (cookieStore.set(str, currentTargetUrl, { allowHttpOnly: false })) {
+      notifyCookieSet(str);
+    }
+  }
+
+  const runtime = {
+    runtimeName,
+    realLoc: cfg.realLoc,
+    location: virtualLocation,
+    config: cfg,
+    get proxyBase() {
+      return cfg.proxyBase;
+    },
+    get proxyPrefix() {
+      return cfg.proxyPrefix;
+    },
+    get token() {
+      return cfg.token;
+    },
+    get encodeTarget() {
+      return cfg.encodeTarget;
+    },
+    get targetUrl() {
+      return currentTargetUrl;
+    },
+    get baseUrl() {
+      return getActiveBaseUrl();
+    },
+    checkLoc,
+    getLoc,
+    getLocOpt,
+    setLoc,
+    addLoc,
+    setLocHref,
+    addLocHref,
+    wrapLoc,
+    checkTop,
+    getTop,
+    getTopOpt,
+    checkParent,
+    getParent,
+    getParentOpt,
+    importUrl,
+    metaUrl,
+    metaResolve,
+    rewriteEval,
+    rewriteUrl: toProxyUrl,
+    unwrapUrl,
+    rewriteHtml: rewriteHtmlFragment,
+    rewriteCss: rewriteCssText,
+    rewriteJs: rewriteJsCode,
+    rewriteImportMap: rewriteImportMapJson,
+    getCookieString,
+    setCookieString,
+    _cookieStore: cookieStore,
+    _updateTargetUrl(nextUrl) {
+      return virtualLocation._setTargetUrl(nextUrl);
+    },
+    _rewriteAttrUrlOrJs: rewriteAttrUrlOrJs,
+  };
+
+  return runtime;
+}
+
+// --- Installation onto global Window / Worker / Node test object ---
+
+function defineNonEnumerable(obj, key, value) {
+  try {
+    Object.defineProperty(obj, key, {
+      value,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+  } catch {
+    obj[key] = value;
+  }
+}
+
+function getPropDescriptor(obj, prop) {
+  let cur = obj;
+  while (cur) {
+    const desc = Object.getOwnPropertyDescriptor(cur, prop);
+    if (desc) return { owner: cur, desc };
+    cur = Object.getPrototypeOf(cur);
+  }
+  return null;
+}
+
+function patchProperty(targets, prop, descriptorFactory) {
+  for (const target of targets) {
+    if (!target || (typeof target !== "object" && typeof target !== "function")) continue;
+    const own = Object.getOwnPropertyDescriptor(target, prop);
+    if (own && !own.configurable) continue;
+    const orig = getPropDescriptor(target, prop);
+    const nextDesc = descriptorFactory(orig ? orig.desc : null);
+    if (!nextDesc) continue;
+    try {
+      Object.defineProperty(target, prop, {
+        configurable: true,
+        enumerable: own ? own.enumerable : true,
+        ...nextDesc,
+      });
+      return true;
+    } catch {
+      // Try next target if this target rejects redefinition.
+    }
+  }
+  return false;
+}
+
+function createScopedStorage(realStorage, getPrefix) {
+  const methods = {
+    getItem(key) {
+      return realStorage.getItem(getPrefix() + String(key));
+    },
+    setItem(key, value) {
+      realStorage.setItem(getPrefix() + String(key), String(value));
+    },
+    removeItem(key) {
+      realStorage.removeItem(getPrefix() + String(key));
+    },
+    clear() {
+      const prefix = getPrefix();
+      const toRemove = [];
+      for (let i = 0; i < realStorage.length; i += 1) {
+        const k = realStorage.key(i);
+        if (typeof k === "string" && k.startsWith(prefix)) {
+          toRemove.push(k);
+        }
+      }
+      for (const k of toRemove) {
+        realStorage.removeItem(k);
+      }
+    },
+    key(index) {
+      const prefix = getPrefix();
+      let count = 0;
+      for (let i = 0; i < realStorage.length; i += 1) {
+        const k = realStorage.key(i);
+        if (typeof k === "string" && k.startsWith(prefix)) {
+          if (count === index) return k.slice(prefix.length);
+          count += 1;
+        }
+      }
+      return null;
+    },
+  };
+
+  function scopedKeys() {
+    const prefix = getPrefix();
+    const out = [];
+    for (let i = 0; i < realStorage.length; i += 1) {
+      const k = realStorage.key(i);
+      if (typeof k === "string" && k.startsWith(prefix)) {
+        out.push(k.slice(prefix.length));
+      }
+    }
+    return out;
+  }
+
+  return new Proxy(methods, {
+    get(target, prop) {
+      if (prop === "length") {
+        return scopedKeys().length;
+      }
+      if (prop in target) {
+        return target[prop];
+      }
+      if (typeof prop === "string") {
+        const v = target.getItem(prop);
+        return v === null ? undefined : v;
+      }
+      return undefined;
+    },
+    set(target, prop, value) {
+      if (typeof prop === "string" && !(prop in target) && prop !== "length") {
+        target.setItem(prop, value);
+        return true;
+      }
+      return false;
+    },
+    has(target, prop) {
+      if (prop in target || prop === "length") return true;
+      if (typeof prop === "string") return target.getItem(prop) !== null;
+      return false;
+    },
+    deleteProperty(target, prop) {
+      if (typeof prop === "string" && !(prop in target) && prop !== "length") {
+        target.removeItem(prop);
+        return true;
+      }
+      return false;
+    },
+    ownKeys() {
+      return scopedKeys();
+    },
+    getOwnPropertyDescriptor(target, prop) {
+      if (typeof prop === "string" && !(prop in target) && prop !== "length") {
+        const v = target.getItem(prop);
+        if (v !== null) {
+          return {
+            value: v,
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          };
+        }
+      }
+      return undefined;
+    },
+  });
+}
+
+function getVirtualDomain(targetUrl) {
+  try {
+    return new URL(targetUrl).hostname;
+  } catch {
+    return "";
+  }
+}
+
+export function installWormholeRuntime(global, config = {}) {
+  const g = global || (typeof globalThis !== "undefined" ? globalThis : {});
+  if (g[INSTALLED_MARK] && g.__wormholeRuntime) {
+    // Already installed on this global: update cookies/targetUrl if provided and return existing.
+    const existing = g.__wormholeRuntime;
+    if (config && config.cookies) {
+      existing._cookieStore.seed(config.cookies, existing.targetUrl);
+    }
+    if (config && (config.documentUrl || config.targetUrl || config.url)) {
+      existing._updateTargetUrl(config.documentUrl || config.targetUrl || config.url);
+    }
+    return existing;
+  }
+
+  const runtime = createWormholeRuntime({ ...config, global: g });
+  defineNonEnumerable(g, runtime.runtimeName, runtime);
+  defineNonEnumerable(g, "__wormholeRuntime", runtime);
+  defineNonEnumerable(g, INSTALLED_MARK, true);
+
+  // --- 1. Document properties & cookie ---
+  const doc = g.document;
+  if (doc && typeof doc === "object") {
+    const docProto = g.Document && g.Document.prototype;
+    const nodeProto = g.Node && g.Node.prototype;
+    const docTargets = [
+      ...(Object.prototype.hasOwnProperty.call(doc, "URL") ? [doc] : []),
+      ...(docProto ? [docProto] : []),
+      doc,
+    ];
+
+    let virtualDomain = null;
+    const origReferrer = getPropDescriptor(doc, "referrer");
+    let initialReferrer = "";
+    if (config.referrer !== undefined) {
+      initialReferrer = runtime.unwrapUrl(String(config.referrer || ""), { stripFragment: true });
+    } else if (origReferrer && origReferrer.desc) {
+      try {
+        const rawRef =
+          typeof origReferrer.desc.get === "function"
+            ? origReferrer.desc.get.call(doc)
+            : origReferrer.desc.value;
+        if (typeof rawRef === "string" && rawRef) {
+          const parsedRef = parseV2ProxyUrl(rawRef, runtime.proxyBase);
+          initialReferrer = parsedRef.ok ? parsedRef.targetWithoutFragment : "";
+        }
+      } catch {
+        initialReferrer = "";
+      }
+    }
+
+    patchProperty(
+      Object.prototype.hasOwnProperty.call(doc, "cookie") ? [doc] : docTargets,
+      "cookie",
+      () => ({
+        get: () => runtime.getCookieString(),
+        set: (val) => runtime.setCookieString(val),
+      }),
+    );
+
+    patchProperty(
+      Object.prototype.hasOwnProperty.call(doc, "URL") ? [doc] : docTargets,
+      "URL",
+      () => ({ get: () => runtime.targetUrl }),
+    );
+    patchProperty(
+      Object.prototype.hasOwnProperty.call(doc, "documentURI") ? [doc] : docTargets,
+      "documentURI",
+      () => ({ get: () => runtime.targetUrl }),
+    );
+    patchProperty(
+      Object.prototype.hasOwnProperty.call(doc, "baseURI")
+        ? [doc]
+        : [doc, ...(nodeProto ? [nodeProto] : [])],
+      "baseURI",
+      () => ({ get: () => runtime.baseUrl }),
+    );
+    patchProperty(
+      Object.prototype.hasOwnProperty.call(doc, "referrer") ? [doc] : docTargets,
+      "referrer",
+      () => ({ get: () => initialReferrer }),
+    );
+    patchProperty(
+      Object.prototype.hasOwnProperty.call(doc, "domain") ? [doc] : docTargets,
+      "domain",
+      () => ({
+        get: () => (virtualDomain !== null ? virtualDomain : getVirtualDomain(runtime.targetUrl)),
+        set: (val) => {
+          const host = getVirtualDomain(runtime.targetUrl);
+          const next = String(val ?? "").trim().toLowerCase();
+          if (next && (next === host || host.endsWith("." + next))) {
+            virtualDomain = next;
+          }
+        },
+      }),
+    );
+
+    // document.write & document.writeln
+    for (const methodName of ["write", "writeln"]) {
+      const origDesc = getPropDescriptor(doc, methodName);
+      const origFn =
+        origDesc && typeof origDesc.desc.value === "function"
+          ? origDesc.desc.value
+          : typeof doc[methodName] === "function"
+            ? doc[methodName]
+            : null;
+      if (origFn) {
+        const target = Object.prototype.hasOwnProperty.call(doc, methodName)
+          ? doc
+          : docProto || doc;
+        try {
+          Object.defineProperty(target, methodName, {
+            value(...args) {
+              const joined = args.map((a) => String(a ?? "")).join("");
+              const rewritten = runtime.rewriteHtml(joined);
+              return origFn.call(this, rewritten);
+            },
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } catch {
+          // Ignore non-configurable write/writeln.
+        }
+      }
+    }
+  }
+
+  // --- 2. Fetch, Request, Response.prototype.url ---
+  const OrigRequest = typeof g.Request === "function" ? g.Request : null;
+  const origReqUrlDesc = OrigRequest ? getPropDescriptor(OrigRequest.prototype, "url") : null;
+  const INTERNAL_REQ_URL = Symbol("wormhole.requestRawUrl");
+
+  if (OrigRequest) {
+    if (origReqUrlDesc && origReqUrlDesc.desc && typeof origReqUrlDesc.desc.get === "function") {
+      const origGet = origReqUrlDesc.desc.get;
+      patchProperty([OrigRequest.prototype], "url", () => ({
+        get() {
+          const raw = origGet.call(this);
+          return runtime.unwrapUrl(raw, { stripFragment: true });
+        },
+      }));
+    }
+
+    const WrappedRequest = function Request(input, init) {
+      let nextInput = input;
+      if (typeof input === "string" || (typeof URL === "function" && input instanceof URL)) {
+        nextInput = runtime.rewriteUrl(String(input));
+      } else if (input && typeof input === "object" && typeof input.url === "string") {
+        const rawUrl =
+          origReqUrlDesc && origReqUrlDesc.desc && typeof origReqUrlDesc.desc.get === "function"
+            ? origReqUrlDesc.desc.get.call(input)
+            : input.url;
+        const proxied = runtime.rewriteUrl(rawUrl);
+        if (proxied !== rawUrl) {
+          nextInput = proxied;
+        }
+      }
+      const req = new OrigRequest(nextInput, init);
+      if (
+        !origReqUrlDesc &&
+        typeof req === "object" &&
+        typeof req.url === "string"
+      ) {
+        const rawStored = req.url;
+        req[INTERNAL_REQ_URL] = rawStored;
+        try {
+          Object.defineProperty(req, "url", {
+            get: () => runtime.unwrapUrl(rawStored, { stripFragment: true }),
+            configurable: true,
+          });
+        } catch {
+          // Ignore if non-configurable.
+        }
+      }
+      return req;
+    };
+    WrappedRequest.prototype = OrigRequest.prototype;
+    try {
+      Object.defineProperty(OrigRequest.prototype, "constructor", {
+        value: WrappedRequest,
+        writable: true,
+        configurable: true,
+      });
+    } catch {
+      // Ignore.
+    }
+    defineNonEnumerable(g, "Request", WrappedRequest);
+  }
+
+  if (typeof g.Response === "function" && g.Response.prototype) {
+    const origResUrlDesc = getPropDescriptor(g.Response.prototype, "url");
+    if (origResUrlDesc && origResUrlDesc.desc && typeof origResUrlDesc.desc.get === "function") {
+      const origGet = origResUrlDesc.desc.get;
+      patchProperty([g.Response.prototype], "url", () => ({
+        get() {
+          return runtime.unwrapUrl(origGet.call(this), { stripFragment: true });
+        },
+      }));
+    }
+  }
+
+  if (typeof g.fetch === "function") {
+    const origFetch = g.fetch;
+    g.fetch = function fetch(input, init) {
+      let nextInput = input;
+      let nextInit = init;
+      if (typeof input === "string" || (typeof URL === "function" && input instanceof URL)) {
+        nextInput = runtime.rewriteUrl(String(input));
+      } else if (input && typeof input === "object") {
+        const rawUrl =
+          input[INTERNAL_REQ_URL] !== undefined
+            ? input[INTERNAL_REQ_URL]
+            : origReqUrlDesc &&
+                origReqUrlDesc.desc &&
+                typeof origReqUrlDesc.desc.get === "function" &&
+                OrigRequest &&
+                input instanceof OrigRequest
+              ? origReqUrlDesc.desc.get.call(input)
+              : typeof input.url === "string"
+                ? input.url
+                : null;
+        if (typeof rawUrl === "string") {
+          const proxied = runtime.rewriteUrl(rawUrl);
+          if (proxied !== rawUrl) {
+            if (OrigRequest) {
+              try {
+                nextInput =
+                  init !== undefined
+                    ? new OrigRequest(new OrigRequest(proxied, input), init)
+                    : new OrigRequest(proxied, input);
+                nextInit = undefined;
+              } catch {
+                nextInput = init !== undefined ? new OrigRequest(proxied, init) : new OrigRequest(proxied);
+                nextInit = undefined;
+              }
+            } else {
+              nextInput = proxied;
+            }
+          }
+        }
+      }
+      const resPromise =
+        nextInit !== undefined
+          ? origFetch.call(this === undefined ? g : this, nextInput, nextInit)
+          : origFetch.call(this === undefined ? g : this, nextInput);
+      if (resPromise && typeof resPromise.then === "function") {
+        return resPromise.then((res) => {
+          if (
+            res &&
+            typeof res === "object" &&
+            typeof res.url === "string" &&
+            Object.prototype.hasOwnProperty.call(res, "url")
+          ) {
+            const rawResUrl = res.url;
+            const unwrapped = runtime.unwrapUrl(rawResUrl, { stripFragment: true });
+            if (unwrapped !== rawResUrl) {
+              try {
+                Object.defineProperty(res, "url", {
+                  get: () => unwrapped,
+                  configurable: true,
+                });
+              } catch {
+                // Ignore non-configurable mock response url.
+              }
+            }
+          }
+          return res;
+        });
+      }
+      return resPromise;
+    };
+  }
+
+  // --- 3. XMLHttpRequest ---
+  if (typeof g.XMLHttpRequest === "function" && g.XMLHttpRequest.prototype) {
+    const xhrProto = g.XMLHttpRequest.prototype;
+    if (typeof xhrProto.open === "function") {
+      const origOpen = xhrProto.open;
+      xhrProto.open = function open(method, url, ...rest) {
+        const proxied = runtime.rewriteUrl(String(url ?? ""));
+        return origOpen.call(this, method, proxied, ...rest);
+      };
+    }
+    const origRespUrlDesc = getPropDescriptor(xhrProto, "responseURL");
+    if (origRespUrlDesc && origRespUrlDesc.desc && typeof origRespUrlDesc.desc.get === "function") {
+      const origGet = origRespUrlDesc.desc.get;
+      patchProperty([xhrProto], "responseURL", () => ({
+        get() {
+          return runtime.unwrapUrl(origGet.call(this), { stripFragment: true });
+        },
+      }));
+    }
+  }
+
+  // --- 4. navigator.sendBeacon & navigator.serviceWorker.register ---
+  if (g.navigator && typeof g.navigator === "object") {
+    const navProto = g.Navigator && g.Navigator.prototype;
+    if (typeof g.navigator.sendBeacon === "function") {
+      const origBeacon = g.navigator.sendBeacon;
+      const target = Object.prototype.hasOwnProperty.call(g.navigator, "sendBeacon")
+        ? g.navigator
+        : navProto || g.navigator;
+      try {
+        Object.defineProperty(target, "sendBeacon", {
+          value(url, data) {
+            return origBeacon.call(this, runtime.rewriteUrl(String(url ?? "")), data);
+          },
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } catch {
+        // Ignore.
+      }
+    }
+
+    const swTargets = [];
+    if (g.ServiceWorkerContainer && g.ServiceWorkerContainer.prototype) {
+      swTargets.push(g.ServiceWorkerContainer.prototype);
+    }
+    if (g.navigator.serviceWorker && typeof g.navigator.serviceWorker === "object") {
+      swTargets.push(g.navigator.serviceWorker);
+    }
+    for (const swObj of swTargets) {
+      if (typeof swObj.register === "function") {
+        try {
+          Object.defineProperty(swObj, "register", {
+            value() {
+              return Promise.reject(
+                makeSecurityError(
+                  g,
+                  "ServiceWorker registration is disabled inside Wormhole proxy sessions.",
+                ),
+              );
+            },
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } catch {
+          // Ignore non-configurable.
+        }
+      }
+    }
+  }
+
+  // --- 5. EventSource ---
+  if (typeof g.EventSource === "function") {
+    const OrigEventSource = g.EventSource;
+    const origEsUrlDesc = getPropDescriptor(OrigEventSource.prototype, "url");
+    if (origEsUrlDesc && origEsUrlDesc.desc && typeof origEsUrlDesc.desc.get === "function") {
+      const origGet = origEsUrlDesc.desc.get;
+      patchProperty([OrigEventSource.prototype], "url", () => ({
+        get() {
+          return runtime.unwrapUrl(origGet.call(this));
+        },
+      }));
+    }
+    const WrappedEventSource = function EventSource(url, eventSourceInitDict) {
+      const proxied = runtime.rewriteUrl(String(url ?? ""));
+      const es =
+        eventSourceInitDict !== undefined
+          ? new OrigEventSource(proxied, eventSourceInitDict)
+          : new OrigEventSource(proxied);
+      if (
+        !origEsUrlDesc &&
+        es &&
+        typeof es === "object" &&
+        typeof es.url === "string" &&
+        Object.prototype.hasOwnProperty.call(es, "url")
+      ) {
+        const rawEsUrl = es.url;
+        try {
+          Object.defineProperty(es, "url", {
+            get: () => runtime.unwrapUrl(rawEsUrl),
+            configurable: true,
+          });
+        } catch {
+          // Ignore.
+        }
+      }
+      return es;
+    };
+    WrappedEventSource.prototype = OrigEventSource.prototype;
+    for (const k of ["CONNECTING", "OPEN", "CLOSED"]) {
+      if (k in OrigEventSource) WrappedEventSource[k] = OrigEventSource[k];
+    }
+    defineNonEnumerable(g, "EventSource", WrappedEventSource);
+  }
+
+  // --- 6. Worker, SharedWorker, importScripts ---
+  for (const ctorName of ["Worker", "SharedWorker"]) {
+    if (typeof g[ctorName] === "function") {
+      const OrigWorker = g[ctorName];
+      const WrappedWorker = function (scriptURL, options) {
+        const s = String(scriptURL ?? "");
+        const rewritten = isLeftAloneScheme(s) ? s : runtime.rewriteUrl(s);
+        return options !== undefined ? new OrigWorker(rewritten, options) : new OrigWorker(rewritten);
+      };
+      WrappedWorker.prototype = OrigWorker.prototype;
+      defineNonEnumerable(g, ctorName, WrappedWorker);
+    }
+  }
+
+  if (typeof g.importScripts === "function") {
+    const origImportScripts = g.importScripts;
+    g.importScripts = function importScripts(...urls) {
+      const rewritten = urls.map((u) => {
+        const s = String(u ?? "");
+        return isLeftAloneScheme(s) ? s : runtime.rewriteUrl(s);
+      });
+      return origImportScripts.apply(this === undefined ? g : this, rewritten);
+    };
+  }
+
+  // --- 7. window.open ---
+  if (typeof g.open === "function") {
+    const origOpen = g.open;
+    g.open = function open(url, target, features) {
+      let rewrittenUrl = url;
+      if (url !== undefined && url !== null) {
+        const str = String(url);
+        if (str !== "" && !/^about:blank$/i.test(str.trim())) {
+          rewrittenUrl = runtime._rewriteAttrUrlOrJs(str);
+        }
+      }
+      let safeTarget = target;
+      if (typeof target === "string") {
+        const lower = target.trim().toLowerCase();
+        if (lower === "_top" || lower === "_parent") {
+          safeTarget = "_self";
+        }
+      }
+      return origOpen.call(this === undefined ? g : this, rewrittenUrl, safeTarget, features);
+    };
+  }
+
+  // --- 8. History pushState / replaceState + popstate/hashchange sync ---
+  if (g.history && typeof g.history === "object") {
+    const histProto = g.History && g.History.prototype;
+    for (const methodName of ["pushState", "replaceState"]) {
+      const origDesc = getPropDescriptor(g.history, methodName);
+      const origFn =
+        origDesc && typeof origDesc.desc.value === "function"
+          ? origDesc.desc.value
+          : typeof g.history[methodName] === "function"
+            ? g.history[methodName]
+            : null;
+      if (origFn) {
+        const target = Object.prototype.hasOwnProperty.call(g.history, methodName)
+          ? g.history
+          : histProto || g.history;
+        try {
+          Object.defineProperty(target, methodName, {
+            value(state, unused, url) {
+              if (url !== undefined && url !== null && String(url) !== "") {
+                const rawUrl = String(url);
+                const resolvedTarget = new URL(
+                  runtime.unwrapUrl(rawUrl),
+                  runtime.targetUrl,
+                );
+                if (resolvedTarget.protocol === "http:" || resolvedTarget.protocol === "https:") {
+                  if (resolvedTarget.origin !== runtime.location.origin) {
+                    throw makeSecurityError(
+                      g,
+                      `Failed to execute '${methodName}' on 'History': cross-origin URL '${resolvedTarget.href}'.`,
+                    );
+                  }
+                  const proxied = formatProxyUrl(
+                    runtime.proxyBase,
+                    runtime.proxyPrefix,
+                    runtime.token,
+                    resolvedTarget.href,
+                    runtime.encodeTarget,
+                  );
+                  runtime._updateTargetUrl(resolvedTarget.href);
+                  return origFn.call(this, state, unused, proxied);
+                }
+              }
+              return origFn.apply(this, arguments);
+            },
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } catch {
+          // Ignore.
+        }
+      }
+    }
+  }
+
+  if (typeof g.addEventListener === "function") {
+    const syncFromRealLoc = () => {
+      try {
+        const href = runtime.realLoc && runtime.realLoc.href;
+        if (typeof href === "string" && href) {
+          const parsed = parseV2ProxyUrl(href, runtime.proxyBase);
+          if (parsed.ok) {
+            runtime._updateTargetUrl(parsed.target);
+          }
+        }
+      } catch {
+        // Ignore.
+      }
+    };
+    try {
+      g.addEventListener("popstate", syncFromRealLoc);
+      g.addEventListener("hashchange", syncFromRealLoc);
+    } catch {
+      // Ignore if addEventListener rejects in restricted contexts.
+    }
+  }
+
+  // --- 9. postMessage & MessageEvent.prototype.origin ---
+  function isInternalWormholeMessage(data) {
+    return (
+      data &&
+      typeof data === "object" &&
+      typeof data.type === "string" &&
+      data.type.startsWith("wormhole:")
+    );
+  }
+
+  function getProxyOriginSafe() {
+    if (runtime.proxyBase) {
+      try {
+        return new URL(runtime.proxyBase).origin;
+      } catch {
+        // Ignore.
+      }
+    }
+    if (runtime.realLoc && typeof runtime.realLoc.origin === "string" && runtime.realLoc.origin !== "null") {
+      return runtime.realLoc.origin;
+    }
+    return "";
+  }
+
+  const winPostTarget =
+    g.Window && g.Window.prototype && typeof g.Window.prototype.postMessage === "function"
+      ? g.Window.prototype
+      : typeof g.postMessage === "function"
+        ? g
+        : null;
+  if (winPostTarget && typeof winPostTarget.postMessage === "function") {
+    const origPostMessage = winPostTarget.postMessage;
+    try {
+      Object.defineProperty(winPostTarget, "postMessage", {
+        value(message, targetOriginOrOptions, transfer) {
+          if (isInternalWormholeMessage(message)) {
+            return origPostMessage.apply(this, arguments);
+          }
+          const proxyOrigin = getProxyOriginSafe();
+          let nextTargetOrigin = targetOriginOrOptions;
+          if (
+            typeof targetOriginOrOptions === "string" &&
+            targetOriginOrOptions !== "*" &&
+            targetOriginOrOptions !== "/" &&
+            proxyOrigin
+          ) {
+            let wantOrigin = null;
+            try {
+              wantOrigin = new URL(targetOriginOrOptions, runtime.targetUrl).origin;
+            } catch {
+              wantOrigin = null;
+            }
+            let receiverTargetOrigin = null;
+            try {
+              if (this && this.__wormholeRuntime && this.__wormholeRuntime.location) {
+                receiverTargetOrigin = this.__wormholeRuntime.location.origin;
+              } else if (this === g) {
+                receiverTargetOrigin = runtime.location.origin;
+              }
+            } catch {
+              receiverTargetOrigin = null;
+            }
+            if (receiverTargetOrigin) {
+              if (wantOrigin && wantOrigin !== receiverTargetOrigin) {
+                return;
+              }
+              nextTargetOrigin = proxyOrigin;
+            }
+          } else if (
+            targetOriginOrOptions &&
+            typeof targetOriginOrOptions === "object" &&
+            typeof targetOriginOrOptions.targetOrigin === "string" &&
+            targetOriginOrOptions.targetOrigin !== "*" &&
+            targetOriginOrOptions.targetOrigin !== "/" &&
+            proxyOrigin
+          ) {
+            let receiverTargetOrigin = null;
+            try {
+              if (this && this.__wormholeRuntime && this.__wormholeRuntime.location) {
+                receiverTargetOrigin = this.__wormholeRuntime.location.origin;
+              } else if (this === g) {
+                receiverTargetOrigin = runtime.location.origin;
+              }
+            } catch {
+              receiverTargetOrigin = null;
+            }
+            if (receiverTargetOrigin) {
+              let wantOrigin = null;
+              try {
+                wantOrigin = new URL(targetOriginOrOptions.targetOrigin, runtime.targetUrl).origin;
+              } catch {
+                wantOrigin = null;
+              }
+              if (wantOrigin && wantOrigin !== receiverTargetOrigin) {
+                return;
+              }
+              nextTargetOrigin = { ...targetOriginOrOptions, targetOrigin: proxyOrigin };
+            }
+          }
+          if (arguments.length >= 3) {
+            return origPostMessage.call(this, message, nextTargetOrigin, transfer);
+          }
+          return origPostMessage.call(this, message, nextTargetOrigin);
+        },
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } catch {
+      // Ignore.
+    }
+  }
+
+  if (typeof g.MessageEvent === "function" && g.MessageEvent.prototype) {
+    const origOriginDesc = getPropDescriptor(g.MessageEvent.prototype, "origin");
+    if (origOriginDesc && origOriginDesc.desc && typeof origOriginDesc.desc.get === "function") {
+      const origGet = origOriginDesc.desc.get;
+      patchProperty([g.MessageEvent.prototype], "origin", () => ({
+        get() {
+          const rawOrigin = origGet.call(this);
+          try {
+            if (isInternalWormholeMessage(this.data)) {
+              return rawOrigin;
+            }
+          } catch {
+            // Ignore getter error on data.
+          }
+          let src = null;
+          try {
+            src = this.source;
+          } catch {
+            src = null;
+          }
+          if (src) {
+            try {
+              if (src.__wormholeRuntime && src.__wormholeRuntime.location) {
+                return src.__wormholeRuntime.location.origin;
+              }
+            } catch {
+              return rawOrigin;
+            }
+            return rawOrigin;
+          }
+          const proxyOrigin = getProxyOriginSafe();
+          if (proxyOrigin && rawOrigin === proxyOrigin) {
+            return runtime.location.origin;
+          }
+          return rawOrigin;
+        },
+      }));
+    }
+  }
+
+  // --- 10. Dynamic JS execution: Function, Async/Generator ctors, eval, setTimeout/setInterval ---
+  const OrigFunction = typeof g.Function === "function" ? g.Function : null;
+  if (OrigFunction) {
+    function wrapFunctionCtor(OrigCtor, kindPrefix) {
+      const WrappedCtor = function (...args) {
+        if (args.length === 0) {
+          return OrigCtor();
+        }
+        const params = args.slice(0, -1).map((a) => String(a)).join(",");
+        const body = String(args[args.length - 1] ?? "");
+        const expr = `(${kindPrefix}(${params}\n){\n${body}\n})`;
+        const rewritten = runtime.rewriteEval(expr, runtime.baseUrl, false);
+        try {
+          const factory = new OrigFunction(`return (${rewritten});`);
+          return factory();
+        } catch {
+          const rewrittenBody = runtime.rewriteEval(body, runtime.baseUrl, false);
+          return OrigCtor(...args.slice(0, -1), rewrittenBody);
+        }
+      };
+      WrappedCtor.prototype = OrigCtor.prototype;
+      try {
+        Object.defineProperty(OrigCtor.prototype, "constructor", {
+          value: WrappedCtor,
+          writable: true,
+          configurable: true,
+        });
+      } catch {
+        // Ignore.
+      }
+      return WrappedCtor;
+    }
+
+    const WrappedFunction = wrapFunctionCtor(OrigFunction, "function");
+    defineNonEnumerable(g, "Function", WrappedFunction);
+
+    for (const [probe, prefix] of [
+      ["return Object.getPrototypeOf(async function(){}).constructor", "async function"],
+      ["return Object.getPrototypeOf(function*(){}).constructor", "function*"],
+      ["return Object.getPrototypeOf(async function*(){}).constructor", "async function*"],
+    ]) {
+      try {
+        const SpecialCtor = new OrigFunction(probe)();
+        if (typeof SpecialCtor === "function" && SpecialCtor !== OrigFunction) {
+          wrapFunctionCtor(SpecialCtor, prefix);
+        }
+      } catch {
+        // Ignore if runtime disables generator/async eval probe.
+      }
+    }
+  }
+
+  if (typeof g.eval === "function") {
+    const origEval = g.eval;
+    const wrappedEval = function wormholeEval(code) {
+      if (typeof code !== "string") {
+        return origEval.call(g, code);
+      }
+      return origEval.call(g, runtime.rewriteEval(code, runtime.baseUrl, false));
+    };
+    try {
+      Object.defineProperty(wrappedEval, "name", { value: "eval", configurable: true });
+    } catch {
+      // Ignore.
+    }
+    defineNonEnumerable(g, "eval", wrappedEval);
+  }
+
+  for (const timerName of ["setTimeout", "setInterval"]) {
+    if (typeof g[timerName] === "function") {
+      const origTimer = g[timerName];
+      g[timerName] = function (handler, timeout, ...rest) {
+        const nextHandler =
+          typeof handler === "string"
+            ? runtime.rewriteEval(handler, runtime.baseUrl, false)
+            : handler;
+        return origTimer.call(this === undefined ? g : this, nextHandler, timeout, ...rest);
+      };
+    }
+  }
+
+  // --- 11. DOM Traps ---
+  let domHookDepth = 0;
+  function withDomHookGuard(fn) {
+    domHookDepth += 1;
+    try {
+      return fn();
+    } finally {
+      domHookDepth -= 1;
+    }
+  }
+
+  function isUrlAttrForTag(tagUpper, attrLower) {
+    if (
+      attrLower === "href" ||
+      attrLower === "src" ||
+      attrLower === "action" ||
+      attrLower === "poster" ||
+      attrLower === "cite" ||
+      attrLower === "formaction" ||
+      attrLower === "background" ||
+      attrLower === "xlink:href"
+    ) {
+      return true;
+    }
+    return attrLower === "data" && tagUpper === "OBJECT";
+  }
+
+  function rewriteSrcsetValue(val) {
+    return mapSrcsetUrls(val, (u) => runtime.rewriteUrl(u));
+  }
+
+  function unwrapSrcsetValue(val) {
+    return mapSrcsetUrls(val, (u) => runtime.unwrapUrl(u));
+  }
+
+  if (typeof g.Element === "function" && g.Element.prototype) {
+    const elProto = g.Element.prototype;
+    const origSetAttr = typeof elProto.setAttribute === "function" ? elProto.setAttribute : null;
+    const origGetAttr = typeof elProto.getAttribute === "function" ? elProto.getAttribute : null;
+    const origRemoveAttr = typeof elProto.removeAttribute === "function" ? elProto.removeAttribute : null;
+
+    if (origSetAttr) {
+      elProto.setAttribute = function setAttribute(name, value) {
+        if (domHookDepth > 0) {
+          return origSetAttr.call(this, name, value);
+        }
+        const lower = String(name || "").toLowerCase();
+        const tagUpper = String(this.tagName || "").toUpperCase();
+        if (lower === "integrity") {
+          if (origRemoveAttr) {
+            try {
+              origRemoveAttr.call(this, name);
+            } catch {
+              // Ignore.
+            }
+          }
+          return;
+        }
+        let nextVal = String(value ?? "");
+        if (lower === "style") {
+          nextVal = runtime.rewriteCss(nextVal);
+        } else if (lower === "srcset" || lower === "imagesrcset") {
+          nextVal = rewriteSrcsetValue(nextVal);
+        } else if (/^on[a-z]+$/.test(lower)) {
+          nextVal = runtime.rewriteJs(nextVal, { inlineEvent: true });
+        } else if (isUrlAttrForTag(tagUpper, lower)) {
+          nextVal = runtime._rewriteAttrUrlOrJs(nextVal);
+        }
+        return withDomHookGuard(() => origSetAttr.call(this, name, nextVal));
+      };
+    }
+
+    if (origGetAttr) {
+      elProto.getAttribute = function getAttribute(name) {
+        const val = origGetAttr.call(this, name);
+        if (val === null || val === undefined) return val;
+        const lower = String(name || "").toLowerCase();
+        const tagUpper = String(this.tagName || "").toUpperCase();
+        if (lower === "srcset" || lower === "imagesrcset") {
+          return unwrapSrcsetValue(String(val));
+        }
+        if (isUrlAttrForTag(tagUpper, lower)) {
+          return runtime.unwrapUrl(String(val));
+        }
+        return val;
+      };
+    }
+
+    if (typeof elProto.setAttributeNS === "function") {
+      const origSetAttrNS = elProto.setAttributeNS;
+      elProto.setAttributeNS = function setAttributeNS(ns, name, value) {
+        if (domHookDepth > 0) {
+          return origSetAttrNS.call(this, ns, name, value);
+        }
+        const lower = String(name || "").toLowerCase();
+        if (lower === "integrity") return;
+        let nextVal = String(value ?? "");
+        if (lower === "href" || lower === "xlink:href" || lower === "src") {
+          nextVal = runtime._rewriteAttrUrlOrJs(nextVal);
+        }
+        return withDomHookGuard(() => origSetAttrNS.call(this, ns, name, nextVal));
+      };
+    }
+
+    // innerHTML, outerHTML, insertAdjacentHTML
+    const htmlContainerProtos = [elProto];
+    if (g.HTMLElement && g.HTMLElement.prototype && g.HTMLElement.prototype !== elProto) {
+      htmlContainerProtos.push(g.HTMLElement.prototype);
+    }
+
+    for (const propName of ["innerHTML", "outerHTML"]) {
+      const found = getPropDescriptor(elProto, propName) ||
+        (g.HTMLElement && g.HTMLElement.prototype ? getPropDescriptor(g.HTMLElement.prototype, propName) : null);
+      if (found && found.desc && typeof found.desc.set === "function") {
+        const origGet = found.desc.get;
+        const origSet = found.desc.set;
+        patchProperty([found.owner], propName, () => ({
+          get: origGet,
+          set(htmlVal) {
+            if (domHookDepth > 0) {
+              return origSet.call(this, htmlVal);
+            }
+            let next = String(htmlVal ?? "");
+            if (propName === "innerHTML") {
+              const tag = String(this.tagName || "").toUpperCase();
+              if (tag === "SCRIPT") {
+                const t = String(this.type || "").split(";")[0].trim().toLowerCase();
+                if (t === "importmap") {
+                  next = runtime.rewriteImportMap(next);
+                } else if (
+                  !t ||
+                  t === "module" ||
+                  t === "text/javascript" ||
+                  t === "application/javascript" ||
+                  t === "application/x-javascript" ||
+                  t === "text/ecmascript" ||
+                  t === "application/ecmascript"
+                ) {
+                  next = runtime.rewriteJs(next, { isModule: t === "module" });
+                }
+                return withDomHookGuard(() => origSet.call(this, next));
+              }
+              if (tag === "STYLE") {
+                return withDomHookGuard(() => origSet.call(this, runtime.rewriteCss(next)));
+              }
+            }
+            return withDomHookGuard(() => origSet.call(this, runtime.rewriteHtml(next)));
+          },
+        }));
+      }
+    }
+
+    if (typeof elProto.insertAdjacentHTML === "function") {
+      const origInsertAdj = elProto.insertAdjacentHTML;
+      elProto.insertAdjacentHTML = function insertAdjacentHTML(position, text) {
+        if (domHookDepth > 0) {
+          return origInsertAdj.call(this, position, text);
+        }
+        return withDomHookGuard(() => origInsertAdj.call(this, position, runtime.rewriteHtml(String(text ?? ""))));
+      };
+    }
+  }
+
+  if (typeof g.Range === "function" && g.Range.prototype && typeof g.Range.prototype.createContextualFragment === "function") {
+    const origFrag = g.Range.prototype.createContextualFragment;
+    g.Range.prototype.createContextualFragment = function createContextualFragment(tagString) {
+      if (domHookDepth > 0) return origFrag.call(this, tagString);
+      return withDomHookGuard(() => origFrag.call(this, runtime.rewriteHtml(String(tagString ?? ""))));
+    };
+  }
+
+  if (typeof g.DOMParser === "function" && g.DOMParser.prototype && typeof g.DOMParser.prototype.parseFromString === "function") {
+    const origParse = g.DOMParser.prototype.parseFromString;
+    g.DOMParser.prototype.parseFromString = function parseFromString(str, type) {
+      if (domHookDepth > 0) return origParse.call(this, str, type);
+      const media = String(type || "").trim().toLowerCase();
+      if (media === "text/html" || media === "application/xhtml+xml") {
+        const rewritten = runtime.rewriteHtml(String(str ?? ""), {
+          xml: media === "application/xhtml+xml",
+        });
+        return withDomHookGuard(() => origParse.call(this, rewritten, type));
+      }
+      return origParse.call(this, str, type);
+    };
+  }
+
+  // Element URL property descriptors
+  function hookUrlProp(ctorName, propName, attrName, mode = "url") {
+    const Ctor = g[ctorName];
+    if (!Ctor || !Ctor.prototype) return;
+    const proto = Ctor.prototype;
+    const existing = Object.getOwnPropertyDescriptor(proto, propName);
+    if (existing && !existing.configurable) return;
+
+    const fallbackStore = new WeakMap();
+
+    patchProperty([proto], propName, (origDesc) => ({
+      get() {
+        let raw;
+        if (origDesc && typeof origDesc.get === "function") {
+          raw = origDesc.get.call(this);
+        } else if (typeof this.getAttribute === "function") {
+          raw = this.getAttribute(attrName) || "";
+        } else {
+          raw = fallbackStore.get(this) || "";
+        }
+        const s = String(raw ?? "");
+        if (mode === "srcset") return unwrapSrcsetValue(s);
+        return runtime.unwrapUrl(s);
+      },
+      set(val) {
+        const s = String(val ?? "");
+        const rewritten =
+          domHookDepth > 0
+            ? s
+            : mode === "srcset"
+              ? rewriteSrcsetValue(s)
+              : runtime._rewriteAttrUrlOrJs(s);
+        if (origDesc && typeof origDesc.set === "function") {
+          withDomHookGuard(() => origDesc.set.call(this, rewritten));
+        } else if (typeof this.setAttribute === "function") {
+          withDomHookGuard(() => this.setAttribute(attrName, rewritten));
+        } else {
+          fallbackStore.set(this, rewritten);
+        }
+      },
+    }));
+  }
+
+  function hookAnchorUrlParts(ctorName) {
+    const Ctor = g[ctorName];
+    if (!Ctor || !Ctor.prototype) return;
+    const proto = Ctor.prototype;
+
+    function parseAnchorUrl(el) {
+      try {
+        const href = el.href;
+        if (!href) return null;
+        return new URL(href);
+      } catch {
+        return null;
+      }
+    }
+
+    patchProperty([proto], "origin", () => ({
+      get() {
+        const u = parseAnchorUrl(this);
+        return u ? u.origin : "";
+      },
+    }));
+
+    for (const part of ["protocol", "host", "hostname", "port", "pathname", "search", "hash"]) {
+      patchProperty([proto], part, () => ({
+        get() {
+          const u = parseAnchorUrl(this);
+          return u ? u[part] : "";
+        },
+        set(val) {
+          const u = parseAnchorUrl(this);
+          if (!u) return;
+          u[part] = String(val ?? "");
+          this.href = u.href;
+        },
+      }));
+    }
+  }
+
+  hookUrlProp("HTMLAnchorElement", "href", "href");
+  hookAnchorUrlParts("HTMLAnchorElement");
+  hookUrlProp("HTMLAreaElement", "href", "href");
+  hookAnchorUrlParts("HTMLAreaElement");
+
+  hookUrlProp("HTMLImageElement", "src", "src");
+  hookUrlProp("HTMLImageElement", "srcset", "srcset", "srcset");
+
+  hookUrlProp("HTMLScriptElement", "src", "src");
+  if (g.HTMLScriptElement && g.HTMLScriptElement.prototype) {
+    const scriptProto = g.HTMLScriptElement.prototype;
+    function rewriteScriptBodyForElement(el, val) {
+      const t = String(el.type || "").split(";")[0].trim().toLowerCase();
+      const raw = String(val ?? "");
+      if (t === "importmap") {
+        return runtime.rewriteImportMap(raw);
+      }
+      if (
+        !t ||
+        t === "module" ||
+        t === "text/javascript" ||
+        t === "application/javascript" ||
+        t === "application/x-javascript" ||
+        t === "text/ecmascript" ||
+        t === "application/ecmascript"
+      ) {
+        return runtime.rewriteJs(raw, { isModule: t === "module" });
+      }
+      return raw;
+    }
+
+    patchProperty([scriptProto], "text", (origDesc) => ({
+      get() {
+        if (origDesc && typeof origDesc.get === "function") return origDesc.get.call(this);
+        return this.textContent || "";
+      },
+      set(val) {
+        const next = domHookDepth > 0 ? String(val ?? "") : rewriteScriptBodyForElement(this, val);
+        withDomHookGuard(() => {
+          if (origDesc && typeof origDesc.set === "function") {
+            origDesc.set.call(this, next);
+          } else {
+            this.textContent = next;
+          }
+        });
+      },
+    }));
+
+    const nodeTextDesc = g.Node && g.Node.prototype ? getPropDescriptor(g.Node.prototype, "textContent") : null;
+    if (nodeTextDesc && nodeTextDesc.desc && typeof nodeTextDesc.desc.set === "function") {
+      const origGet = nodeTextDesc.desc.get;
+      const origSet = nodeTextDesc.desc.set;
+      patchProperty([scriptProto], "textContent", () => ({
+        get() {
+          return origGet.call(this);
+        },
+        set(val) {
+          const next = domHookDepth > 0 ? String(val ?? "") : rewriteScriptBodyForElement(this, val);
+          withDomHookGuard(() => origSet.call(this, next));
+        },
+      }));
+    }
+    patchProperty([scriptProto], "integrity", () => ({
+      get: () => "",
+      set() {
+        if (typeof this.removeAttribute === "function") {
+          try {
+            this.removeAttribute("integrity");
+          } catch {
+            // Ignore.
+          }
+        }
+      },
+    }));
+  }
+
+  hookUrlProp("HTMLLinkElement", "href", "href");
+  hookUrlProp("HTMLLinkElement", "imageSrcset", "imagesrcset", "srcset");
+  if (g.HTMLLinkElement && g.HTMLLinkElement.prototype) {
+    const linkProto = g.HTMLLinkElement.prototype;
+    if ("imagesrcset" in linkProto) {
+      hookUrlProp("HTMLLinkElement", "imagesrcset", "imagesrcset", "srcset");
+    }
+    patchProperty([linkProto], "integrity", () => ({
+      get: () => "",
+      set() {
+        if (typeof this.removeAttribute === "function") {
+          try {
+            this.removeAttribute("integrity");
+          } catch {
+            // Ignore.
+          }
+        }
+      },
+    }));
+  }
+
+  hookUrlProp("HTMLIFrameElement", "src", "src");
+  if (g.HTMLIFrameElement && g.HTMLIFrameElement.prototype) {
+    patchProperty([g.HTMLIFrameElement.prototype], "srcdoc", (origDesc) => ({
+      get() {
+        if (origDesc && typeof origDesc.get === "function") return origDesc.get.call(this);
+        return typeof this.getAttribute === "function" ? this.getAttribute("srcdoc") || "" : "";
+      },
+      set(val) {
+        const rewritten = domHookDepth > 0 ? String(val ?? "") : runtime.rewriteHtml(String(val ?? ""));
+        withDomHookGuard(() => {
+          if (origDesc && typeof origDesc.set === "function") {
+            origDesc.set.call(this, rewritten);
+          } else if (typeof this.setAttribute === "function") {
+            this.setAttribute("srcdoc", rewritten);
+          }
+        });
+      },
+    }));
+  }
+
+  hookUrlProp("HTMLFormElement", "action", "action");
+  hookUrlProp("HTMLButtonElement", "formAction", "formaction");
+  hookUrlProp("HTMLInputElement", "formAction", "formaction");
+  hookUrlProp("HTMLInputElement", "src", "src");
+  hookUrlProp("HTMLMediaElement", "src", "src");
+  hookUrlProp("HTMLVideoElement", "poster", "poster");
+  hookUrlProp("HTMLSourceElement", "src", "src");
+  hookUrlProp("HTMLSourceElement", "srcset", "srcset", "srcset");
+  hookUrlProp("HTMLObjectElement", "data", "data");
+  hookUrlProp("HTMLEmbedElement", "src", "src");
+  hookUrlProp("HTMLBaseElement", "href", "href");
+
+  // CSSStyleDeclaration.prototype.setProperty & .cssText
+  if (typeof g.CSSStyleDeclaration === "function" && g.CSSStyleDeclaration.prototype) {
+    const cssProto = g.CSSStyleDeclaration.prototype;
+    if (typeof cssProto.setProperty === "function") {
+      const origSetProperty = cssProto.setProperty;
+      cssProto.setProperty = function setProperty(propName, value, priority) {
+        if (domHookDepth > 0) {
+          return origSetProperty.call(this, propName, value, priority);
+        }
+        let nextVal = value;
+        if (typeof value === "string" && /url\s*\(/i.test(value)) {
+          nextVal = runtime.rewriteCss(value);
+        }
+        return withDomHookGuard(() => origSetProperty.call(this, propName, nextVal, priority));
+      };
+    }
+    patchProperty([cssProto], "cssText", (origDesc) => {
+      if (!origDesc) return null;
+      return {
+        get: origDesc.get,
+        set(val) {
+          if (domHookDepth > 0) {
+            return origDesc.set.call(this, val);
+          }
+          const rewritten = runtime.rewriteCss(String(val ?? ""));
+          return withDomHookGuard(() => origDesc.set.call(this, rewritten));
+        },
+      };
+    });
+  }
+
+  // --- 12. Target-origin-scoped localStorage & sessionStorage ---
+  const getStoragePrefix = () => STORAGE_KEY_PREFIX + runtime.location.origin + ":";
+  for (const storageName of ["localStorage", "sessionStorage"]) {
+    let realStorage = null;
+    try {
+      realStorage = g[storageName];
+    } catch {
+      realStorage = null;
+    }
+    if (
+      realStorage &&
+      typeof realStorage.getItem === "function" &&
+      typeof realStorage.setItem === "function" &&
+      typeof realStorage.removeItem === "function"
+    ) {
+      const scoped = createScopedStorage(realStorage, getStoragePrefix);
+      try {
+        Object.defineProperty(g, storageName, {
+          get: () => scoped,
+          configurable: true,
+          enumerable: true,
+        });
+      } catch {
+        // Ignore if storage property is non-configurable.
+      }
+    }
+  }
+
+  return runtime;
+}

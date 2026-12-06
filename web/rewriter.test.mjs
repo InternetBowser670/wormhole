@@ -235,7 +235,7 @@ test("browser rewriter leaves script text and event handlers unchanged and expos
       `<body onload="location='https://example.com/load'">`,
   );
 
-  // Script instrumentation seam works for both inline <script> and standalone JS documents.
+  // Script instrumentation seam works for inline <script>, inline on* handlers, and standalone JS documents.
   const calls = [];
   const outHooked = rewriteDocument({
     body: html,
@@ -244,13 +244,16 @@ test("browser rewriter leaves script text and event handlers unchanged and expos
     proxyBase,
     token,
     rewriteScript: (code, meta) => {
-      calls.push({ inline: meta.inline, baseUrl: meta.baseUrl });
+      calls.push({ inline: meta.inline, inlineEvent: Boolean(meta.inlineEvent), baseUrl: meta.baseUrl });
       return `/*instrumented*/${code}`;
     },
   });
   assert.equal(outHooked.passthrough, false);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 4);
+  assert.equal(calls.filter((c) => !c.inlineEvent).length, 2);
+  assert.equal(calls.filter((c) => c.inlineEvent).length, 2);
   assert.ok(outHooked.body.includes('/*instrumented*/var x = "https://example.com/nope.js";'));
+  assert.ok(outHooked.body.includes(`onclick="/*instrumented*/go('https://example.com/click')"`));
 
   const jsPassthrough = rewriteDocument({
     body: 'fetch("/api");',
@@ -271,6 +274,109 @@ test("browser rewriter leaves script text and event handlers unchanged and expos
   });
   assert.equal(jsHooked.passthrough, false);
   assert.equal(jsHooked.body, '/*sw-hook*/fetch("/api");');
+});
+
+test("browser rewriter filters <script> by MIME type, rewrites importmap, strips SRI, neutralizes meta CSP, rewrites on* & javascript: URLs, and injects bootstrapHtml", () => {
+  const html =
+    "<!DOCTYPE html><html><head>" +
+    '<meta http-equiv="Content-Security-Policy" content="script-src \'self\'">' +
+    '<meta http-equiv="Content-Security-Policy-Report-Only" content="default-src \'none\'">' +
+    '<link rel="stylesheet" href="app.css" integrity="sha384-abc">' +
+    '<script src="app.js" integrity="sha256-xyz"></script>' +
+    '<script type="application/json">{"url":"https://example.com/data"}</script>' +
+    '<script type="application/ld+json">{"@id":"https://example.com/ld"}</script>' +
+    '<script type="text/template"><div>https://example.com/tpl</div></script>' +
+    '<script type="text/javascript; charset=utf-8">a();</script>' +
+    '<script type="module">import "./m.js";</script>' +
+    '<script type="importmap">{"imports":{"lib":"/vendor/lib.js","bare":"bare-pkg"},"scopes":{"/sub/":{"x":"./x.js"}}}</script>' +
+    "</head><body>" +
+    '<button onclick="location=\'/clicked\'">Click</button>' +
+    '<a href="javascript:location=\'/nav\'">Go</a>' +
+    '<a href="JavaScript:void(0)">Noop</a>' +
+    "</body></html>";
+
+  const scriptCalls = [];
+  const out = rewriteDocument({
+    body: html,
+    contentType: "text/html; charset=utf-8",
+    documentUrl: docUrl,
+    proxyBase,
+    token,
+    bootstrapHtml: '<script data-wormhole-config="1">/*boot*/</script>',
+    rewriteScript: (code, ctx) => {
+      scriptCalls.push({
+        code,
+        isModule: Boolean(ctx.isModule),
+        inlineEvent: Boolean(ctx.inlineEvent),
+      });
+      return `RW(${code})`;
+    },
+    rewriteImportMap: (jsonText, ctx) => {
+      const parsed = JSON.parse(jsonText);
+      parsed.imports.lib = formatProxyUrl(ctx.proxyBase, ctx.proxyPrefix, ctx.token, "https://example.com/vendor/lib.js", ctx.encodeTarget);
+      return JSON.stringify(parsed);
+    },
+  });
+
+  assert.equal(out.passthrough, false);
+  // bootstrapHtml injected right after <head>
+  assert.ok(out.body.includes('<head><script data-wormhole-config="1">/*boot*/</script>'));
+  // meta CSP neutralized
+  assert.equal(out.body.includes('http-equiv="Content-Security-Policy"'), false);
+  assert.equal(out.body.includes('http-equiv="Content-Security-Policy-Report-Only"'), false);
+  assert.ok(out.body.includes('data-wormhole-csp-disabled="Content-Security-Policy"'));
+  assert.ok(out.body.includes('data-wormhole-csp-disabled="Content-Security-Policy-Report-Only"'));
+  // SRI integrity stripped from <link> and <script>
+  assert.equal(out.body.includes("integrity="), false);
+  assert.ok(out.body.includes(`<link rel="stylesheet" href="${v2Proxy("https://example.com/dir/app.css")}">`));
+  assert.ok(out.body.includes(`<script src="${v2Proxy("https://example.com/dir/app.js")}"></script>`));
+  // Non-JS script types left untouched
+  assert.ok(out.body.includes('<script type="application/json">{"url":"https://example.com/data"}</script>'));
+  assert.ok(out.body.includes('<script type="application/ld+json">{"@id":"https://example.com/ld"}</script>'));
+  assert.ok(out.body.includes('<script type="text/template"><div>https://example.com/tpl</div></script>'));
+  // JS MIME types and module rewritten with proper flags
+  assert.ok(out.body.includes('<script type="text/javascript; charset=utf-8">RW(a();)</script>'));
+  assert.ok(out.body.includes('<script type="module">RW(import "./m.js";)</script>'));
+  // importmap rewritten via rewriteImportMap
+  assert.ok(out.body.includes(v2Proxy("https://example.com/vendor/lib.js")));
+  assert.ok(out.body.includes('"bare":"bare-pkg"'));
+  // Inline on* handler and non-trivial javascript: URL rewritten with inlineEvent: true
+  assert.ok(out.body.includes(`onclick="RW(location='/clicked')"`));
+  assert.ok(out.body.includes(`href="javascript:RW(location='/nav')"`));
+  // Trivial JavaScript:void(0) untouched
+  assert.ok(out.body.includes('<a href="JavaScript:void(0)">Noop</a>'));
+
+  assert.deepEqual(
+    scriptCalls.map((c) => ({ isModule: c.isModule, inlineEvent: c.inlineEvent, code: c.code })),
+    [
+      { isModule: false, inlineEvent: false, code: "a();" },
+      { isModule: true, inlineEvent: false, code: 'import "./m.js";' },
+      { isModule: false, inlineEvent: true, code: "location='/clicked'" },
+      { isModule: false, inlineEvent: true, code: "location='/nav'" },
+    ],
+  );
+
+  // bootstrapHtml fallback insertion order when <head> is absent: <html> -> <!DOCTYPE> -> start of doc
+  const noHead = rewriteHtml("<!DOCTYPE html><html><body>hi</body></html>", docUrl, {
+    proxyBase,
+    token,
+    bootstrapHtml: "<script>boot()</script>",
+  });
+  assert.equal(noHead, "<!DOCTYPE html><html><script>boot()</script><body>hi</body></html>");
+
+  const onlyDoctype = rewriteHtml("<!DOCTYPE html><p>hi</p>", docUrl, {
+    proxyBase,
+    token,
+    bootstrapHtml: "<script>boot()</script>",
+  });
+  assert.equal(onlyDoctype, "<!DOCTYPE html><script>boot()</script><p>hi</p>");
+
+  const fragment = rewriteHtml("<div>hi</div>", docUrl, {
+    proxyBase,
+    token,
+    bootstrapHtml: "<script>boot()</script>",
+  });
+  assert.equal(fragment, "<script>boot()</script><div>hi</div>");
 });
 
 test("rewriteDocument handles charsets, passthrough types, XHTML CDATA, and invalid UTF-8", () => {

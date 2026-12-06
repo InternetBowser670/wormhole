@@ -1,0 +1,1164 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+
+import {
+  WormholeLocation,
+  createWormholeRuntime,
+  installWormholeRuntime,
+} from "./js-runtime.js";
+import {
+  RUNTIME_MODULE_ORDER,
+  buildClassicRuntimeBundle,
+} from "./runtime-bundle.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const PROXY_BASE = "https://wormhole.test";
+const TOKEN = "tok_runtime_test";
+const DOC_URL = "https://app.example.com:8443/dir/page.html?x=1#top";
+
+function proxyUrl(target, { base = PROXY_BASE, token = TOKEN } = {}) {
+  return `${base}/frame/v2/${token}/${target}`;
+}
+
+// Lightweight mock JS rewriter matching js-rewriter.js contract for standalone tests.
+function mockRewriteJs(code, opts = {}) {
+  const rt = opts.runtimeName || "__wh$";
+  let out = String(code);
+  // Skip rewriting if inside function parameter list `function(location)`
+  if (/^\s*\((?:async\s+)?function\*?\s*\(\s*location\b/.test(out)) {
+    return out;
+  }
+  out = out.replace(/\blocation\.href\s*=\s*([^;\n}]+)/g, `${rt}.setLocHref($1)`);
+  out = out.replace(/\blocation\s*=\s*([^;\n}]+)/g, `(location === ${rt}.realLoc ? ${rt}.setLocHref($1) : (location = $1))`);
+  out = out.replace(/\blocation\.pathname\b/g, `${rt}.checkLoc(location).pathname`);
+  return out;
+}
+
+function mockRewriteImportMap(jsonText, opts = {}) {
+  const obj = JSON.parse(jsonText);
+  if (obj.imports) {
+    for (const [k, v] of Object.entries(obj.imports)) {
+      if (typeof v === "string" && (v.startsWith("./") || v.startsWith("/") || v.startsWith("https://"))) {
+        const abs = new URL(v, opts.baseUrl || DOC_URL).href;
+        obj.imports[k] = proxyUrl(abs, { base: opts.proxyBase, token: opts.token });
+      }
+    }
+  }
+  return JSON.stringify(obj);
+}
+
+function createMockStorage() {
+  const map = new Map();
+  return {
+    _map: map,
+    get length() {
+      return map.size;
+    },
+    key(index) {
+      let i = 0;
+      for (const k of map.keys()) {
+        if (i === index) return k;
+        i += 1;
+      }
+      return null;
+    },
+    getItem(k) {
+      return map.has(String(k)) ? map.get(String(k)) : null;
+    },
+    setItem(k, v) {
+      map.set(String(k), String(v));
+    },
+    removeItem(k) {
+      map.delete(String(k));
+    },
+    clear() {
+      map.clear();
+    },
+  };
+}
+
+function createMockDomEnvironment(options = {}) {
+  const navCalls = [];
+  const fetchCalls = [];
+  const xhrCalls = [];
+  const beaconCalls = [];
+  const workerCalls = [];
+  const openCalls = [];
+  const historyCalls = [];
+  const postMessageCalls = [];
+  const swMessages = [];
+  const timerCalls = [];
+  const writes = [];
+  const parseCalls = [];
+
+  class MockLocation {
+    constructor(href) {
+      this._u = new URL(href);
+    }
+    get href() {
+      return this._u.href;
+    }
+    set href(v) {
+      navCalls.push({ mode: "href", url: String(v) });
+      this._u = new URL(String(v), this._u.href);
+    }
+    get origin() {
+      return this._u.origin;
+    }
+    get pathname() {
+      return this._u.pathname;
+    }
+    assign(v) {
+      navCalls.push({ mode: "assign", url: String(v) });
+      this._u = new URL(String(v), this._u.href);
+    }
+    replace(v) {
+      navCalls.push({ mode: "replace", url: String(v) });
+      this._u = new URL(String(v), this._u.href);
+    }
+    reload(force) {
+      navCalls.push({ mode: "reload", force });
+    }
+    toString() {
+      return this._u.href;
+    }
+  }
+
+  class MockNode {
+    constructor(tagName = "") {
+      this.tagName = tagName.toUpperCase();
+      this._textContent = "";
+    }
+    get textContent() {
+      return this._textContent;
+    }
+    set textContent(v) {
+      this._textContent = String(v ?? "");
+    }
+  }
+
+  class MockElement extends MockNode {
+    constructor(tagName = "DIV") {
+      super(tagName);
+      this._attrs = new Map();
+      this._innerHTML = "";
+      this._outerHTML = "";
+      this.adjacentCalls = [];
+      this.type = "";
+    }
+    setAttribute(name, value) {
+      this._attrs.set(String(name).toLowerCase(), String(value));
+    }
+    getAttribute(name) {
+      const k = String(name).toLowerCase();
+      return this._attrs.has(k) ? this._attrs.get(k) : null;
+    }
+    removeAttribute(name) {
+      this._attrs.delete(String(name).toLowerCase());
+    }
+    setAttributeNS(_ns, name, value) {
+      this.setAttribute(name, value);
+    }
+    get innerHTML() {
+      return this._innerHTML;
+    }
+    set innerHTML(v) {
+      this._innerHTML = String(v ?? "");
+    }
+    get outerHTML() {
+      return this._outerHTML;
+    }
+    set outerHTML(v) {
+      this._outerHTML = String(v ?? "");
+    }
+    insertAdjacentHTML(pos, html) {
+      this.adjacentCalls.push({ pos, html });
+    }
+  }
+
+  class MockHTMLElement extends MockElement {}
+  class MockHTMLAnchorElement extends MockHTMLElement {
+    constructor() {
+      super("A");
+    }
+    get href() {
+      return this._attrs.get("href") || "";
+    }
+    set href(v) {
+      this.setAttribute("href", v);
+    }
+  }
+  class MockHTMLAreaElement extends MockHTMLElement {
+    constructor() {
+      super("AREA");
+    }
+    get href() {
+      return this._attrs.get("href") || "";
+    }
+    set href(v) {
+      this.setAttribute("href", v);
+    }
+  }
+  class MockHTMLImageElement extends MockHTMLElement {
+    constructor() {
+      super("IMG");
+    }
+  }
+  class MockHTMLScriptElement extends MockHTMLElement {
+    constructor() {
+      super("SCRIPT");
+    }
+    get text() {
+      return this.textContent;
+    }
+    set text(v) {
+      this.textContent = v;
+    }
+  }
+  class MockHTMLLinkElement extends MockHTMLElement {
+    constructor() {
+      super("LINK");
+    }
+  }
+  class MockHTMLIFrameElement extends MockHTMLElement {
+    constructor() {
+      super("IFRAME");
+    }
+  }
+  class MockHTMLFormElement extends MockHTMLElement {
+    constructor() {
+      super("FORM");
+    }
+  }
+  class MockHTMLButtonElement extends MockHTMLElement {
+    constructor() {
+      super("BUTTON");
+    }
+  }
+  class MockHTMLInputElement extends MockHTMLElement {
+    constructor() {
+      super("INPUT");
+    }
+  }
+  class MockHTMLMediaElement extends MockHTMLElement {}
+  class MockHTMLVideoElement extends MockHTMLMediaElement {
+    constructor() {
+      super("VIDEO");
+    }
+  }
+  class MockHTMLSourceElement extends MockHTMLElement {
+    constructor() {
+      super("SOURCE");
+    }
+  }
+  class MockHTMLObjectElement extends MockHTMLElement {
+    constructor() {
+      super("OBJECT");
+    }
+  }
+  class MockHTMLEmbedElement extends MockHTMLElement {
+    constructor() {
+      super("EMBED");
+    }
+  }
+  class MockHTMLBaseElement extends MockHTMLElement {
+    constructor() {
+      super("BASE");
+    }
+  }
+
+  class MockRange {
+    createContextualFragment(html) {
+      return { fragmentHtml: html };
+    }
+  }
+
+  class MockDOMParser {
+    parseFromString(str, type) {
+      parseCalls.push({ str, type });
+      return { parsed: str, type };
+    }
+  }
+
+  class MockCSSStyleDeclaration {
+    constructor() {
+      this._props = new Map();
+      this._cssText = "";
+    }
+    setProperty(name, val, prio) {
+      this._props.set(name, { val, prio });
+    }
+    get cssText() {
+      return this._cssText;
+    }
+    set cssText(v) {
+      this._cssText = v;
+    }
+  }
+
+  class MockRequest {
+    constructor(input, init = {}) {
+      this._url = typeof input === "string" ? input : input.url;
+      this.method = init.method || (typeof input === "object" && input.method) || "GET";
+      this.headers = init.headers || {};
+    }
+    get url() {
+      return this._url;
+    }
+  }
+
+  class MockResponse {
+    constructor(url) {
+      this._url = url;
+    }
+    get url() {
+      return this._url;
+    }
+  }
+
+  class MockXMLHttpRequest {
+    constructor() {
+      this._responseURL = "";
+    }
+    open(method, url, ...rest) {
+      xhrCalls.push({ method, url, rest });
+      this._responseURL = url;
+    }
+    get responseURL() {
+      return this._responseURL;
+    }
+  }
+
+  class MockEventSource {
+    constructor(url, init) {
+      this._url = url;
+      this.init = init;
+    }
+    get url() {
+      return this._url;
+    }
+  }
+  MockEventSource.CONNECTING = 0;
+  MockEventSource.OPEN = 1;
+  MockEventSource.CLOSED = 2;
+
+  class MockWorker {
+    constructor(url, opts) {
+      workerCalls.push({ kind: "Worker", url, opts });
+    }
+  }
+  class MockSharedWorker {
+    constructor(url, opts) {
+      workerCalls.push({ kind: "SharedWorker", url, opts });
+    }
+  }
+
+  class MockMessageEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.data = init.data;
+      this._origin = init.origin || "";
+      this.source = init.source ?? null;
+    }
+    get origin() {
+      return this._origin;
+    }
+  }
+
+  class MockDocument {
+    constructor() {
+      this._referrer = options.rawReferrer || "";
+      this._cookie = "";
+    }
+    get referrer() {
+      return this._referrer;
+    }
+    get cookie() {
+      return this._cookie;
+    }
+    set cookie(v) {
+      this._cookie = v;
+    }
+    get URL() {
+      return "real-doc-url";
+    }
+    get documentURI() {
+      return "real-doc-uri";
+    }
+    get baseURI() {
+      return "real-base-uri";
+    }
+    get domain() {
+      return "wormhole.test";
+    }
+    set domain(_v) {}
+    write(...args) {
+      writes.push({ fn: "write", args });
+    }
+    writeln(...args) {
+      writes.push({ fn: "writeln", args });
+    }
+    querySelector() {
+      return options.baseHrefElement || null;
+    }
+  }
+
+  const realLoc = new MockLocation(
+    options.realLocHref || proxyUrl(DOC_URL, { base: options.proxyBase || PROXY_BASE, token: options.token || TOKEN }),
+  );
+
+  class MockWindow {
+    postMessage(message, targetOrigin, transfer) {
+      postMessageCalls.push({ receiver: this, message, targetOrigin, transfer });
+    }
+  }
+
+  const listeners = new Map();
+  const win = new MockWindow();
+  Object.assign(win, {
+    Window: MockWindow,
+    Location: MockLocation,
+    location: realLoc,
+    document: new MockDocument(),
+    Node: MockNode,
+    Element: MockElement,
+    HTMLElement: MockHTMLElement,
+    HTMLAnchorElement: MockHTMLAnchorElement,
+    HTMLAreaElement: MockHTMLAreaElement,
+    HTMLImageElement: MockHTMLImageElement,
+    HTMLScriptElement: MockHTMLScriptElement,
+    HTMLLinkElement: MockHTMLLinkElement,
+    HTMLIFrameElement: MockHTMLIFrameElement,
+    HTMLFormElement: MockHTMLFormElement,
+    HTMLButtonElement: MockHTMLButtonElement,
+    HTMLInputElement: MockHTMLInputElement,
+    HTMLMediaElement: MockHTMLMediaElement,
+    HTMLVideoElement: MockHTMLVideoElement,
+    HTMLSourceElement: MockHTMLSourceElement,
+    HTMLObjectElement: MockHTMLObjectElement,
+    HTMLEmbedElement: MockHTMLEmbedElement,
+    HTMLBaseElement: MockHTMLBaseElement,
+    Range: MockRange,
+    DOMParser: MockDOMParser,
+    CSSStyleDeclaration: MockCSSStyleDeclaration,
+    Request: MockRequest,
+    Response: MockResponse,
+    XMLHttpRequest: MockXMLHttpRequest,
+    EventSource: MockEventSource,
+    Worker: MockWorker,
+    SharedWorker: MockSharedWorker,
+    MessageEvent: MockMessageEvent,
+    DOMException: class MockDOMException extends Error {
+      constructor(msg, name) {
+        super(msg);
+        this.name = name;
+      }
+    },
+    fetch: async (input, init) => {
+      const url = typeof input === "string" ? input : input._url !== undefined ? input._url : input.url;
+      fetchCalls.push({ input, url, init });
+      return new MockResponse(url);
+    },
+    navigator: {
+      sendBeacon(url, data) {
+        beaconCalls.push({ url, data });
+        return true;
+      },
+      serviceWorker: {
+        controller: {
+          postMessage(msg) {
+            swMessages.push(msg);
+          },
+        },
+        register() {
+          return Promise.resolve({ ok: true });
+        },
+      },
+    },
+    open(url, target, features) {
+      openCalls.push({ url, target, features });
+      return { closed: false };
+    },
+    history: {
+      pushState(state, unused, url) {
+        historyCalls.push({ op: "pushState", state, unused, url });
+      },
+      replaceState(state, unused, url) {
+        historyCalls.push({ op: "replaceState", state, unused, url });
+      },
+    },
+    Function: function MockRealFunction(...args) {
+      const params = args.slice(0, -1).map(String).join(",");
+      const body = String(args.at(-1) ?? "");
+      return vm.runInNewContext(`(function(${params}){\n${body}\n})`, {
+        __wh$: win.__wh$,
+        location: win.location,
+        top: win.top,
+        parent: win.parent,
+      });
+    },
+    eval: (code) => vm.runInNewContext(code, {
+      __wh$: win.__wh$,
+      location: win.location,
+      top: win.top,
+      parent: win.parent,
+    }),
+    setTimeout(handler, delay, ...rest) {
+      timerCalls.push({ fn: "setTimeout", handler, delay, rest });
+      return 1;
+    },
+    setInterval(handler, delay, ...rest) {
+      timerCalls.push({ fn: "setInterval", handler, delay, rest });
+      return 2;
+    },
+    localStorage: createMockStorage(),
+    sessionStorage: createMockStorage(),
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    dispatchMockEvent(type) {
+      for (const fn of listeners.get(type) || []) fn();
+    },
+  });
+  win.window = win;
+  win.self = win;
+  win.top = options.top || win;
+  win.parent = options.parent || win;
+
+  return {
+    win,
+    realLoc,
+    navCalls,
+    fetchCalls,
+    xhrCalls,
+    beaconCalls,
+    workerCalls,
+    openCalls,
+    historyCalls,
+    postMessageCalls,
+    swMessages,
+    timerCalls,
+    writes,
+    parseCalls,
+  };
+}
+
+test("WormholeLocation reflects target URL and navigates via proxy URLs", () => {
+  const navs = [];
+  const realNavs = [];
+  const loc = new WormholeLocation({
+    targetUrl: DOC_URL,
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    onNavigate: (pUrl, tUrl, mode) => navs.push({ pUrl, tUrl, mode }),
+  });
+
+  assert.equal(loc.href, DOC_URL);
+  assert.equal(loc.origin, "https://app.example.com:8443");
+  assert.equal(loc.protocol, "https:");
+  assert.equal(loc.host, "app.example.com:8443");
+  assert.equal(loc.hostname, "app.example.com");
+  assert.equal(loc.port, "8443");
+  assert.equal(loc.pathname, "/dir/page.html");
+  assert.equal(loc.search, "?x=1");
+  assert.equal(loc.hash, "#top");
+  assert.equal(loc.ancestorOrigins.length, 0);
+  assert.equal(loc.ancestorOrigins.item(0), null);
+  assert.equal(loc.ancestorOrigins.contains("https://wormhole.test"), false);
+  assert.equal(loc.toString(), DOC_URL);
+  assert.equal(loc.valueOf(), loc);
+  assert.equal(`${loc}`, DOC_URL);
+  assert.equal(String(loc), DOC_URL);
+  assert.equal(Number.isNaN(Number(loc)), true);
+
+  loc.assign("next.html?k=2#sec");
+  assert.deepEqual(navs[0], {
+    pUrl: proxyUrl("https://app.example.com:8443/dir/next.html?k=2#sec"),
+    tUrl: "https://app.example.com:8443/dir/next.html?k=2#sec",
+    mode: "assign",
+  });
+
+  loc.pathname = "/other";
+  assert.equal(navs[1].tUrl, "https://app.example.com:8443/other?k=2#sec");
+  loc.search = "?z=9";
+  assert.equal(navs[2].tUrl, "https://app.example.com:8443/other?z=9#sec");
+  loc.hash = "#end";
+  assert.equal(navs[3].tUrl, "https://app.example.com:8443/other?z=9#end");
+
+  loc.replace("https://other.example/home");
+  assert.deepEqual(navs[4], {
+    pUrl: proxyUrl("https://other.example/home"),
+    tUrl: "https://other.example/home",
+    mode: "replace",
+  });
+
+  loc.reload();
+  assert.equal(navs[5].mode, "reload");
+
+  // Encoded mode + custom proxyBase path prefix + native realLoc fallback
+  const encLoc = new WormholeLocation({
+    targetUrl: "https://hidden.example/a",
+    proxyBase: "https://embedder.example/portal",
+    token: "tok_enc",
+    encodeTarget: true,
+    realLoc: {
+      assign: (u) => realNavs.push({ op: "assign", u }),
+      replace: (u) => realNavs.push({ op: "replace", u }),
+      reload: () => realNavs.push({ op: "reload" }),
+    },
+  });
+  encLoc.href = "/search?q=1#h";
+  assert.equal(realNavs.length, 1);
+  assert.equal(realNavs[0].op, "assign");
+  assert.ok(realNavs[0].u.startsWith("https://embedder.example/portal/frame/v2/tok_enc/e/"));
+  assert.ok(!realNavs[0].u.includes("hidden.example"));
+  assert.ok(realNavs[0].u.endsWith("#h"));
+
+  // Already-proxied input is not double-wrapped
+  encLoc.replace(realNavs[0].u);
+  assert.equal(realNavs[1].op, "replace");
+  assert.equal(realNavs[1].u, realNavs[0].u);
+});
+
+test("runtime helper traps match js-rewriter contract for location, top, parent, import, meta, eval", () => {
+  const outerShell = {
+    location: { href: `${PROXY_BASE}/frame/?token=${TOKEN}`, pathname: "/frame/" },
+  };
+  const crossOriginEmbedder = {
+    get location() {
+      throw new Error("SecurityError: cross-origin");
+    },
+  };
+  const { win, realLoc, navCalls } = createMockDomEnvironment({
+    top: crossOriginEmbedder,
+    parent: outerShell,
+  });
+
+  const rt = installWormholeRuntime(win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: DOC_URL,
+    rewriteJs: mockRewriteJs,
+  });
+
+  assert.equal(win.__wh$, rt);
+  assert.equal(win.__wormholeRuntime, rt);
+  assert.equal(Object.prototype.propertyIsEnumerable.call(win, "__wh$"), false);
+  assert.equal(Object.prototype.propertyIsEnumerable.call(win, "__wormholeRuntime"), false);
+  assert.equal(rt.realLoc, realLoc);
+
+  // Location traps
+  assert.equal(rt.checkLoc(realLoc), rt.location);
+  assert.equal(rt.checkLoc("local-var"), "local-var");
+  assert.equal(rt.getLoc(win), rt.location);
+  assert.equal(rt.getLoc(win.document), rt.location);
+  assert.equal(rt.getLoc({ location: "NYC" }), "NYC");
+  assert.equal(rt.getLocOpt(null), undefined);
+  assert.equal(rt.getLocOpt(win), rt.location);
+
+  rt.setLoc(win, "/login");
+  assert.equal(navCalls.at(-1).url, proxyUrl("https://app.example.com:8443/login"));
+  rt.addLoc(win, "#anchor");
+  assert.equal(navCalls.at(-1).url, proxyUrl("https://app.example.com:8443/login#anchor"));
+  rt.setLocHref(realLoc, "/v2");
+  assert.equal(navCalls.at(-1).url, proxyUrl("https://app.example.com:8443/v2"));
+  rt.addLocHref("/sub");
+  assert.equal(navCalls.at(-1).url, proxyUrl("https://app.example.com:8443/v2/sub"));
+
+  const plainObj = { location: "LA" };
+  rt.setLoc(plainObj, "SF");
+  assert.equal(plainObj.location, "SF");
+
+  // wrapLoc destructuring
+  const { location: destructuredLoc } = rt.wrapLoc(win);
+  assert.equal(destructuredLoc, rt.location);
+  const { location: plainDestructured } = rt.wrapLoc({ location: "Boston" });
+  assert.equal(plainDestructured, "Boston");
+
+  // Frame isolation: outerShell and crossOriginEmbedder are sandboxed to self (win)
+  assert.equal(rt.checkTop(crossOriginEmbedder), win);
+  assert.equal(rt.checkParent(outerShell), win);
+  assert.equal(rt.getTop(win), win);
+  assert.equal(rt.getParent(win), win);
+  assert.equal(rt.getTopOpt(undefined), undefined);
+  assert.equal(rt.getParentOpt(null), undefined);
+  assert.equal(rt.getTop({ top: 99 }), 99);
+  assert.equal(rt.getParent({ parent: "ok" }), "ok");
+
+  // Nested proxied iframe sees proxied parent & stops top at highest proxied frame
+  const proxiedParent = {
+    window: null,
+    location: { href: proxyUrl("https://app.example.com:8443/shell"), pathname: `/frame/v2/${TOKEN}/https://app.example.com:8443/shell` },
+    parent: outerShell,
+    __wormholeRuntime: { location: { origin: "https://app.example.com:8443" } },
+  };
+  proxiedParent.window = proxiedParent;
+  win.parent = proxiedParent;
+  assert.equal(rt.checkParent(proxiedParent), proxiedParent);
+  assert.equal(rt.checkTop(crossOriginEmbedder), proxiedParent);
+
+  // importUrl, metaUrl, metaResolve, rewriteEval
+  assert.equal(rt.importUrl("./mod.js"), proxyUrl("https://app.example.com:8443/v2/mod.js"));
+  assert.equal(rt.importUrl("data:text/javascript,export default 1"), "data:text/javascript,export default 1");
+  assert.equal(rt.importUrl("blob:https://example.com/1"), "blob:https://example.com/1");
+  assert.equal(rt.importUrl("react"), "react");
+
+  assert.equal(
+    rt.metaUrl(proxyUrl("https://app.example.com:8443/js/app.js")),
+    "https://app.example.com:8443/js/app.js",
+  );
+  const mockMeta = {
+    url: proxyUrl("https://app.example.com:8443/js/app.js"),
+    resolve: (spec) => proxyUrl(new URL(spec, "https://app.example.com:8443/js/app.js").href),
+  };
+  assert.equal(rt.metaResolve(mockMeta, "./worker.js"), "https://app.example.com:8443/js/worker.js");
+  assert.equal(rt.metaResolve({ url: mockMeta.url }, "../lib.js"), "https://app.example.com:8443/lib.js");
+
+  assert.equal(rt.rewriteEval(123), 123);
+  assert.ok(rt.rewriteEval("location.href = '/x'").includes("__wh$.setLocHref('/x')"));
+});
+
+test("synchronous document.cookie enforces RFC 6265 subset and syncs updates to SW", () => {
+  let nowMs = 1_700_000_000_000;
+  const cookieSyncEvents = [];
+  const { win, swMessages } = createMockDomEnvironment();
+
+  installWormholeRuntime(win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://sub.example.com/app/home",
+    cookies: "seed=initial; theme=dark",
+    now: () => nowMs,
+    onCookieSet: (evt) => cookieSyncEvents.push(evt),
+  });
+
+  assert.equal(win.document.cookie, "seed=initial; theme=dark");
+
+  // Write path-specific cookie + domain cookie + verify longest-path-first sorting
+  win.document.cookie = "p=1; Path=/app; Domain=example.com; Secure";
+  assert.equal(win.document.cookie, "p=1; seed=initial; theme=dark");
+  assert.equal(cookieSyncEvents.length, 1);
+  assert.equal(swMessages.length, 1);
+  assert.deepEqual(swMessages[0], {
+    type: "wormhole:v2-cookie-set",
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    url: "https://sub.example.com/app/home",
+    cookie: "p=1; Path=/app; Domain=example.com; Secure",
+  });
+
+  // HttpOnly cannot be set via document.cookie; public suffix Domain rejected; __Host- rules enforced
+  win.document.cookie = "secret=1; HttpOnly";
+  win.document.cookie = "bad=1; Domain=com";
+  win.document.cookie = "__Host-bad=1; Domain=sub.example.com; Path=/";
+  win.document.cookie = "__Host-ok=yes; Path=/; Secure";
+  assert.equal(win.document.cookie, "p=1; seed=initial; theme=dark; __Host-ok=yes");
+
+  // Max-Age expiration & deletion
+  win.document.cookie = "ephemeral=soon; Max-Age=10; Path=/";
+  assert.ok(win.document.cookie.includes("ephemeral=soon"));
+  nowMs += 11_000;
+  assert.equal(win.document.cookie.includes("ephemeral=soon"), false);
+
+  win.document.cookie = "seed=; Max-Age=0; Path=/";
+  assert.equal(win.document.cookie.includes("seed="), false);
+  assert.equal(swMessages.at(-1).cookie, "seed=; Max-Age=0; Path=/");
+});
+
+test("document, network, history, postMessage, eval/Function, DOM, and storage hooks work end-to-end", async () => {
+  const {
+    win,
+    fetchCalls,
+    xhrCalls,
+    beaconCalls,
+    workerCalls,
+    openCalls,
+    historyCalls,
+    postMessageCalls,
+    timerCalls,
+    writes,
+    parseCalls,
+  } = createMockDomEnvironment({
+    rawReferrer: proxyUrl("https://ref.example/from#frag"),
+  });
+
+  const rt = installWormholeRuntime(win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: DOC_URL,
+    rewriteJs: mockRewriteJs,
+    rewriteImportMap: mockRewriteImportMap,
+  });
+
+  // Idempotent install updates cookies/targetUrl without double-wrapping
+  const rtAgain = installWormholeRuntime(win, { cookies: "extra=yes" });
+  assert.equal(rtAgain, rt);
+  assert.ok(win.document.cookie.includes("extra=yes"));
+
+  // Document properties
+  assert.equal(win.document.URL, DOC_URL);
+  assert.equal(win.document.documentURI, DOC_URL);
+  assert.equal(win.document.baseURI, "https://app.example.com:8443/dir/page.html?x=1");
+  assert.equal(win.document.referrer, "https://ref.example/from");
+  assert.equal(win.document.domain, "app.example.com");
+  win.document.domain = "example.com";
+  assert.equal(win.document.domain, "example.com");
+  win.document.domain = "evil.org";
+  assert.equal(win.document.domain, "example.com");
+
+  // fetch + Request + Response.url + init preservation
+  const req = new win.Request("/api/items?a=1#frag", { method: "POST" });
+  assert.equal(req.url, "https://app.example.com:8443/api/items?a=1");
+  const res1 = await win.fetch(req);
+  assert.equal(fetchCalls[0].url, proxyUrl("https://app.example.com:8443/api/items?a=1#frag"));
+  assert.equal(res1.url, "https://app.example.com:8443/api/items?a=1");
+
+  const res2 = await win.fetch("sub/data.json", { method: "PUT", headers: { "X-Test": "1" } });
+  assert.equal(fetchCalls[1].url, proxyUrl("https://app.example.com:8443/dir/sub/data.json"));
+  assert.deepEqual(fetchCalls[1].init, { method: "PUT", headers: { "X-Test": "1" } });
+  assert.equal(res2.url, "https://app.example.com:8443/dir/sub/data.json");
+
+  // XHR
+  const xhr = new win.XMLHttpRequest();
+  xhr.open("GET", "/xhr/endpoint");
+  assert.equal(xhrCalls[0].url, proxyUrl("https://app.example.com:8443/xhr/endpoint"));
+  assert.equal(xhr.responseURL, "https://app.example.com:8443/xhr/endpoint");
+
+  // sendBeacon & EventSource
+  win.navigator.sendBeacon("/beacon", "ping");
+  assert.equal(beaconCalls[0].url, proxyUrl("https://app.example.com:8443/beacon"));
+  const es = new win.EventSource("/events");
+  assert.equal(es.url, "https://app.example.com:8443/events");
+
+  // Worker, SharedWorker, and guarded serviceWorker.register
+  new win.Worker("/worker.js", { type: "module" });
+  new win.SharedWorker("blob:https://app.example.com/123");
+  assert.equal(workerCalls[0].url, proxyUrl("https://app.example.com:8443/worker.js"));
+  assert.equal(workerCalls[1].url, "blob:https://app.example.com/123");
+  await assert.rejects(() => win.navigator.serviceWorker.register("/evil-sw.js"), {
+    name: "SecurityError",
+  });
+
+  // window.open
+  win.open("/popup", "_top", "width=400");
+  assert.equal(openCalls[0].url, proxyUrl("https://app.example.com:8443/popup"));
+  assert.equal(openCalls[0].target, "_self");
+
+  // history.pushState / replaceState + cross-origin guard
+  win.history.pushState({ page: 2 }, "", "/app/step2?ok=1");
+  assert.equal(historyCalls[0].url, proxyUrl("https://app.example.com:8443/app/step2?ok=1"));
+  assert.equal(rt.location.pathname, "/app/step2");
+  assert.equal(win.document.URL, "https://app.example.com:8443/app/step2?ok=1");
+  assert.throws(() => win.history.replaceState({}, "", "https://other.example/bad"), {
+    name: "SecurityError",
+  });
+
+  // postMessage & MessageEvent.origin
+  win.postMessage({ type: "wormhole:v2-cookie-set", data: 1 }, "*");
+  assert.equal(postMessageCalls.length, 1);
+  win.postMessage("hello", "https://evil.example");
+  assert.equal(postMessageCalls.length, 1); // dropped on mismatch
+  win.postMessage("hello", "https://app.example.com:8443");
+  assert.equal(postMessageCalls.length, 2);
+  assert.equal(postMessageCalls[1].targetOrigin, PROXY_BASE);
+
+  const peerSource = { __wormholeRuntime: { location: { origin: "https://peer.example" } } };
+  const evPeer = new win.MessageEvent("message", { data: "hi", origin: PROXY_BASE, source: peerSource });
+  assert.equal(evPeer.origin, "https://peer.example");
+  const evInternal = new win.MessageEvent("message", {
+    data: { type: "wormhole:tunnel-data" },
+    origin: PROXY_BASE,
+    source: peerSource,
+  });
+  assert.equal(evInternal.origin, PROXY_BASE);
+
+  // Function, eval, setTimeout/setInterval
+  const fn1 = new win.Function("return location.pathname");
+  assert.equal(fn1(), "/app/step2");
+  const fnShadow = win.Function("location", "return location + '!'");
+  assert.equal(fnShadow("custom"), "custom!");
+  assert.equal(win.eval("location.pathname"), "/app/step2");
+  win.setTimeout("location.href = '/timed'", 10);
+  assert.ok(timerCalls[0].handler.includes("__wh$.setLocHref('/timed')"));
+
+  // DOM traps
+  const a = new win.HTMLAnchorElement();
+  a.href = "/docs#intro";
+  assert.equal(a.getAttribute("href"), "https://app.example.com:8443/docs#intro");
+  assert.equal(a.href, "https://app.example.com:8443/docs#intro");
+  assert.equal(a.origin, "https://app.example.com:8443");
+  assert.equal(a.pathname, "/docs");
+  assert.equal(a.hash, "#intro");
+  a.pathname = "/updated";
+  assert.equal(a.href, "https://app.example.com:8443/updated#intro");
+
+  const img = new win.HTMLImageElement();
+  img.setAttribute("srcset", "a.png 1x, https://cdn.example/b.png 2x");
+  assert.equal(img._attrs.get("srcset"), `${proxyUrl("https://app.example.com:8443/app/a.png")} 1x, ${proxyUrl("https://cdn.example/b.png")} 2x`);
+  assert.equal(img.getAttribute("srcset"), "https://app.example.com:8443/app/a.png 1x, https://cdn.example/b.png 2x");
+
+  const s = new win.HTMLScriptElement();
+  s.setAttribute("integrity", "sha256-deadbeef");
+  assert.equal(s.getAttribute("integrity"), null);
+  s.integrity = "sha384-abc";
+  assert.equal(s.integrity, "");
+  s.text = "location.href = '/dyn'";
+  assert.ok(s.text.includes("__wh$.setLocHref('/dyn')"));
+
+  const jsonScript = new win.HTMLScriptElement();
+  jsonScript.type = "application/json";
+  jsonScript.text = '{"location":"/raw"}';
+  assert.equal(jsonScript.text, '{"location":"/raw"}');
+
+  const link = new win.HTMLLinkElement();
+  link.href = "/styles/site.css";
+  link.imageSrcset = "icon1.png 1x, icon2.png 2x";
+  link.integrity = "sha256-ignored";
+  assert.equal(link.href, "https://app.example.com:8443/styles/site.css");
+  assert.equal(link.imageSrcset, "https://app.example.com:8443/app/icon1.png 1x, https://app.example.com:8443/app/icon2.png 2x");
+  assert.equal(link.integrity, "");
+
+  const iframe = new win.HTMLIFrameElement();
+  iframe.src = "/embed";
+  iframe.srcdoc = '<a href="/inside">in</a>';
+  assert.equal(iframe.src, "https://app.example.com:8443/embed");
+  assert.equal(iframe.srcdoc, `<a href="${proxyUrl("https://app.example.com:8443/inside")}">in</a>`);
+
+  const form = new win.HTMLFormElement();
+  form.action = "/submit";
+  assert.equal(form.action, "https://app.example.com:8443/submit");
+  const btn = new win.HTMLButtonElement();
+  btn.formAction = "/alt-submit";
+  assert.equal(btn.formAction, "https://app.example.com:8443/alt-submit");
+  const objEl = new win.HTMLObjectElement();
+  objEl.setAttribute("data", "/movie.swf");
+  assert.equal(objEl._attrs.get("data"), proxyUrl("https://app.example.com:8443/movie.swf"));
+  assert.equal(objEl.data, "https://app.example.com:8443/movie.swf");
+
+  const div = new win.HTMLElement("DIV");
+  div.setAttribute("onclick", "location.href='/clicked'");
+  assert.ok(div.getAttribute("onclick").includes("__wh$.setLocHref('/clicked')"));
+  div.setAttribute("style", "background: url(bg.png)");
+  assert.equal(div.getAttribute("style"), `background: url(${proxyUrl("https://app.example.com:8443/app/bg.png")})`);
+  div.innerHTML = '<a href="/frag">go</a>';
+  assert.equal(div.innerHTML, `<a href="${proxyUrl("https://app.example.com:8443/frag")}">go</a>`);
+  div.insertAdjacentHTML("beforeend", '<img src="/pic.png">');
+  assert.equal(div.adjacentCalls[0].html, `<img src="${proxyUrl("https://app.example.com:8443/pic.png")}">`);
+
+  const range = new win.Range();
+  assert.equal(
+    range.createContextualFragment('<a href="/r">x</a>').fragmentHtml,
+    `<a href="${proxyUrl("https://app.example.com:8443/r")}">x</a>`,
+  );
+  new win.DOMParser().parseFromString('<img src="/dp.png">', "text/html");
+  assert.equal(parseCalls[0].str, `<img src="${proxyUrl("https://app.example.com:8443/dp.png")}">`);
+  win.document.write('<a href="/dw">w</a>');
+  assert.equal(writes[0].args[0], `<a href="${proxyUrl("https://app.example.com:8443/dw")}">w</a>`);
+
+  const cssDecl = new win.CSSStyleDeclaration();
+  cssDecl.setProperty("background-image", "url(hero.png)");
+  assert.equal(
+    cssDecl._props.get("background-image").val,
+    `url(${proxyUrl("https://app.example.com:8443/app/hero.png")})`,
+  );
+  cssDecl.cssText = "background: url('/css.png')";
+  assert.equal(cssDecl.cssText, `background: url('${proxyUrl("https://app.example.com:8443/css.png")}')`);
+
+  // Target-origin-scoped localStorage / sessionStorage
+  win.localStorage.setItem("token", "secret123");
+  win.localStorage.customProp = "propVal";
+  assert.equal(win.localStorage.getItem("token"), "secret123");
+  assert.equal(win.localStorage.customProp, "propVal");
+  assert.equal(win.localStorage.length, 2);
+  assert.equal(win.localStorage.key(0), "token");
+
+  // Check underlying storage keys have wh_v2:<origin>: prefix and foreign keys survive .clear()
+  const rawLocalGetter = Object.getOwnPropertyDescriptor(win, "localStorage").get;
+  assert.equal(rawLocalGetter(), win.localStorage);
+  win.sessionStorage.setItem("s1", "v1");
+  assert.equal(win.sessionStorage.getItem("s1"), "v1");
+  // Inject a foreign key directly on underlying mock storage via another origin runtime
+  const foreignStorage = createMockStorage();
+  foreignStorage.setItem("wormhole:frame:state", "keep-me");
+  foreignStorage.setItem("wh_v2:https://other.example:k", "keep-other");
+  const scopedForeignTest = { localStorage: foreignStorage, location: { href: proxyUrl("https://one.example/") } };
+  installWormholeRuntime(scopedForeignTest, { proxyBase: PROXY_BASE, token: TOKEN, documentUrl: "https://one.example/" });
+  scopedForeignTest.localStorage.setItem("a", "1");
+  assert.equal(scopedForeignTest.localStorage.length, 1);
+  scopedForeignTest.localStorage.clear();
+  assert.equal(scopedForeignTest.localStorage.length, 0);
+  assert.equal(foreignStorage.getItem("wormhole:frame:state"), "keep-me");
+  assert.equal(foreignStorage.getItem("wh_v2:https://other.example:k"), "keep-other");
+});
+
+test("installWormholeRuntime works cleanly in Worker-like global without document/DOM", () => {
+  const imported = [];
+  const workerGlobal = {
+    importScripts(...urls) {
+      imported.push(...urls);
+    },
+    fetch: async (u) => ({ url: u }),
+    location: { href: proxyUrl("https://worker.example/app/worker.js") },
+  };
+  workerGlobal.self = workerGlobal;
+
+  const rt = installWormholeRuntime(workerGlobal, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://worker.example/app/worker.js",
+  });
+  assert.equal(rt.location.origin, "https://worker.example");
+  workerGlobal.importScripts("./helper.js", "data:text/javascript,1");
+  assert.deepEqual(imported, [
+    proxyUrl("https://worker.example/app/helper.js"),
+    "data:text/javascript,1",
+  ]);
+});
+
+test("buildClassicRuntimeBundle links real web/ modules and executes in node:vm", async () => {
+  assert.deepEqual(RUNTIME_MODULE_ORDER, [
+    "url.js",
+    "rewriter.js",
+    "js-rewriter.js",
+    "js-runtime.js",
+  ]);
+
+  assert.throws(() => buildClassicRuntimeBundle({ "url.js": "export const x = 1;" }), {
+    message: /Missing required Wormhole runtime module source/,
+  });
+
+  const urlSrc = fs.readFileSync(path.join(__dirname, "url.js"), "utf8");
+  const rewriterSrc = fs.readFileSync(path.join(__dirname, "rewriter.js"), "utf8");
+  const jsRuntimeSrc = fs.readFileSync(path.join(__dirname, "js-runtime.js"), "utf8");
+  const realJsRewriterPath = path.join(__dirname, "js-rewriter.js");
+  const jsRewriterSrc = fs.existsSync(realJsRewriterPath)
+    ? fs.readFileSync(realJsRewriterPath, "utf8")
+    : `
+      import { formatProxyUrl, resolveReference } from "./rewriter.js";
+      export const DEFAULT_RUNTIME_NAME = "__wh$";
+      export function rewriteJs(code, opts = {}) {
+        const rt = opts.runtimeName || "__wh$";
+        if (/^\\s*\\((?:async\\s+)?function\\*?\\s*\\(\\s*location\\b/.test(code)) return code;
+        return String(code)
+          .replace(/\\blocation\\.href\\s*=\\s*([^;\\n}]+)/g, rt + ".setLocHref($1)")
+          .replace(/\\blocation\\.pathname\\b/g, rt + ".checkLoc(location).pathname");
+      }
+      export function rewriteImportMap(jsonText, opts = {}) {
+        const obj = JSON.parse(jsonText);
+        if (obj.imports) {
+          for (const [k, v] of Object.entries(obj.imports)) {
+            const abs = resolveReference(v, opts.baseUrl);
+            if (abs) obj.imports[k] = formatProxyUrl(opts.proxyBase, opts.proxyPrefix, opts.token, abs, opts.encodeTarget);
+          }
+        }
+        return JSON.stringify(obj);
+      }
+    `;
+
+  const bundleCode = buildClassicRuntimeBundle({
+    "url.js": urlSrc,
+    "rewriter.js": rewriterSrc,
+    "js-rewriter.js": jsRewriterSrc,
+    "js-runtime.js": jsRuntimeSrc,
+  });
+
+  // Bundle must be deterministic and classic-script valid (no top-level import/export syntax)
+  const bundleCode2 = buildClassicRuntimeBundle({
+    "url.js": urlSrc,
+    "rewriter.js": rewriterSrc,
+    "js-rewriter.js": jsRewriterSrc,
+    "js-runtime.js": jsRuntimeSrc,
+  });
+  assert.equal(bundleCode, bundleCode2);
+
+  const { win, navCalls, swMessages } = createMockDomEnvironment();
+  delete win.Function;
+  delete win.eval;
+  Object.assign(win, {
+    URL: globalThis.URL,
+    TextEncoder: globalThis.TextEncoder,
+    TextDecoder: globalThis.TextDecoder,
+    btoa: globalThis.btoa,
+    atob: globalThis.atob,
+  });
+  win.__wormholeConfig = {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: DOC_URL,
+    cookies: "vm_cookie=ok",
+  };
+  win.globalThis = win;
+  const ctx = vm.createContext(win);
+
+  const linkedModules = vm.runInContext(bundleCode, ctx);
+  assert.ok(linkedModules["url.js"].buildV2ProxyUrl);
+  assert.ok(linkedModules["rewriter.js"].rewriteHtml);
+  assert.ok(linkedModules["js-rewriter.js"].rewriteJs);
+  assert.ok(linkedModules["js-runtime.js"].installWormholeRuntime);
+
+  assert.ok(ctx.__wh$);
+  assert.equal(ctx.__wh$.location.href, DOC_URL);
+  assert.equal(ctx.document.cookie, "vm_cookie=ok");
+  ctx.document.cookie = "from_vm=1; Path=/";
+  assert.equal(swMessages.length, 1);
+
+  // Bundled js-rewriter.js automatically powers Function / AsyncFunction / GeneratorFunction / eval
+  const fn = new ctx.Function("location.href = '/from-vm'");
+  fn();
+  assert.equal(navCalls.at(-1).url, proxyUrl("https://app.example.com:8443/from-vm"));
+
+  const afn = vm.runInContext(
+    "Object.getPrototypeOf(async function(){}).constructor('return location.pathname')",
+    ctx,
+  );
+  assert.equal(await afn(), "/from-vm");
+
+  const gfn = vm.runInContext(
+    "Object.getPrototypeOf(function*(){}).constructor('yield location.pathname')",
+    ctx,
+  );
+  assert.equal(gfn().next().value, "/from-vm");
+
+  assert.equal(vm.runInContext("eval('location.pathname')", ctx), "/from-vm");
+});
+
+test("buildClassicRuntimeBundle handles ESM syntax edge cases (ASI, multiline, re-exports, regex/templates)", () => {
+  const bundle = buildClassicRuntimeBundle({
+    "url.js": [
+      "const re = /import\\s+x/g",
+      'const tpl = `export const fake = ${"1"}`',
+      "export const A = 10",
+      "export default function defFn(v) { return v + A }",
+    ].join("\n"),
+    "rewriter.js": [
+      "import defFn, {",
+      "  A as valA",
+      "} from './url.js'",
+      "export * as urlNs from './url.js'",
+      "export { A as reExportedA } from './url.js'",
+      "export function compute(x) { return defFn(x) + valA }",
+    ].join("\n"),
+    "js-rewriter.js": [
+      "import * as rw from './rewriter.js';",
+      "export const rewriteJs = (c) => c + '/*rw:' + rw.compute(1) + '*/';",
+    ].join("\n"),
+    "js-runtime.js": [
+      "import { rewriteJs } from './js-rewriter.js';",
+      "export function installWormholeRuntime(g, cfg) { g.__testOut = rewriteJs(cfg.in); }",
+    ].join("\n"),
+  });
+
+  const sandbox = { __wormholeConfig: { in: "ok" } };
+  sandbox.globalThis = sandbox;
+  const ctx = vm.createContext(sandbox);
+  const mods = vm.runInContext(bundle, ctx);
+  assert.equal(mods["rewriter.js"].reExportedA, 10);
+  assert.equal(mods["rewriter.js"].urlNs.A, 10);
+  assert.equal(ctx.__testOut, "ok/*rw:21*/");
+});

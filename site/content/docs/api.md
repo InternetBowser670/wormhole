@@ -104,7 +104,8 @@ Content-Type: application/json
   "userId": "usr_7f9a3d02b1c4e8a91234567890abcdef",
   "expiresAt": "2026-12-03T12:30:00Z",
   "expiresIn": 3600,
-  "iframeUrl": "https://wormhole-api.internetbowser.com/frame/?token=64_lowercase_hex_characters"
+  "iframeUrl": "https://wormhole-api.internetbowser.com/frame/?token=64_lowercase_hex_characters",
+  "tunnelUrl": "wss://wormhole-api.internetbowser.com/t/64_lowercase_hex_characters"
 }
 ```
 
@@ -132,6 +133,10 @@ In encoded mode (`/p/<token>/e/<base64url>[#fragment]`), the target URL without 
 | `502` | Upstream connection error or response exceeded `--max-body` cap. |
 | `503` | Per-session in-flight concurrency cap reached (`busy`). |
 
+## `GET /t/<token>/<host:port>` (and `/t/<token>/e/<base64url>`) — v2 encrypted tunnel
+
+WebSocket (`Sec-WebSocket-Protocol: wormhole-tunnel-v2`) byte tunnel used by the `?transport=v2` browser engine (`web/frame/sw.js`, `web/tls.js`, `web/http-client.js`, `web/rewriter.js`, `web/js-rewriter.js`, `web/js-runtime.js`). Validates the token (`401`), session host (`403`), byte budgets (`403`), SSRF IP-pinned `host:port` (`403`), and in-flight cap (`503`) before opening an outbound TCP socket and relaying raw ciphertext frames without terminating target TLS. When budgets reach `0`, the server closes the stream with WebSocket Close `1008` (`byte limit`).
+
 ## `GET | HEAD /internal/tls-check?domain=<host>`
 
 Internal Caddy `on_demand_tls` (`ask`) check. Allowed only from direct loopback peers (no forwarded headers) or callers presenting `--tls-check-token` (`Authorization: Bearer <token>` or `?token=<token>`). Returns `200` `{"allowed":true,"domain":"..."}` only when `domain` matches Wormhole's primary host or a verified `subdomain`-mode embedder host in the ledger, and `403` otherwise.
@@ -157,6 +162,7 @@ These routes authenticate via the `HttpOnly` `wh_dashboard` Google OAuth session
 | `POST /dashboard/secret` | Signed-in embedder | Generates or rotates the embedder API secret (`whk_...`) and returns it once. |
 | `POST /dashboard/domain` | Signed-in embedder | Saves (`action=save`, with `mode`, `host`, optional `prefix`, `encodeTargets`) or clears (`action=clear`) the embedder's custom proxy base (`409` if already verified by another embedder). |
 | `POST /dashboard/domain/verify` | Signed-in embedder | Verifies ownership of the saved custom domain via DNS TXT (`_wormhole-verify.<host>`) and/or HTTP challenge (`/.well-known/wormhole-verify.txt`), returning `422` if not yet matched. |
+| `POST /dashboard/trial` | Signed-in embedder | Activates the once-per-account Operator Trial (10 minutes or 40 MB, whichever comes first). |
 | `POST /dashboard/logout` | Signed-in embedder | Deletes the dashboard session cookie and revokes active free-demo sessions. |
 | `POST /dashboard/balance` | Saved admin | Sets remaining byte balance on a stored embedder (`404` if missing). |
 | `POST /dashboard/users` | Saved admin | Sets remaining bytes on a stored end user (`404` if missing). |
@@ -165,8 +171,8 @@ These routes authenticate via the `HttpOnly` `wh_dashboard` Google OAuth session
 | `GET /dashboard/demo/status` | Signed-in embedder | Returns 24h free-tier browser demo quota usage and limits. |
 | `POST /dashboard/demo/session` | Signed-in embedder | Mints a 10-minute hashed free-demo browse token (12-hour TTL for admins). |
 
-## `POST /v1/topup` (unmounted in v1)
+## `POST /v1/topup` (x402 v2 billing)
 
-:::info Billing stays in v2
-`POST /v1/topup` (x402 v2 payment handshake) is intentionally **unmounted** in v1 and returns `404 Not Found`. HTTP `402` remains reserved for v2 billing; byte-limit refusals in v1 always return HTTP `403`.
+:::info x402 v2 top-up availability
+`POST /v1/topup` is mounted by default on loopback origins (`127.0.0.1`, `localhost`, `[::1]`) using the in-process dev facilitator, and on production origins when `--x402-facilitator-url` / `WORMHOLE_X402_FACILITATOR_URL` or `--topup` / `WORMHOLE_X402_ENABLED=1` is configured (`--no-topup` disables it anywhere, returning `404 TOPUP_UNMOUNTED`). Unpaid requests return HTTP `402` with `PAYMENT-REQUIRED`; paid retries present `PAYMENT-SIGNATURE` (ERC-3009 `TransferWithAuthorization`) and credit `amount * bytesPerUnit` bytes after verify and settle succeed. Byte-limit refusals on `/p/*` and `/t/*` always return HTTP `403`.
 :::

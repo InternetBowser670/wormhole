@@ -597,6 +597,103 @@ function isSrcsetAttr(attrName) {
   return attrName === "srcset" || attrName === "imagesrcset";
 }
 
+const JS_SCRIPT_TYPES = new Set([
+  "",
+  "text/javascript",
+  "application/javascript",
+  "application/x-javascript",
+  "text/ecmascript",
+  "application/ecmascript",
+  "module",
+]);
+
+function normalizeScriptType(rawType) {
+  if (!rawType) return "";
+  const semi = rawType.indexOf(";");
+  const media = semi === -1 ? rawType : rawType.slice(0, semi);
+  return media.trim().toLowerCase();
+}
+
+function extractJavaScriptUrlCode(decoded) {
+  const cleaned = preprocessUrlInput(decoded);
+  const scheme = extractScheme(cleaned);
+  if (!scheme || scheme.toLowerCase() !== "javascript") return null;
+  const colon = decoded.indexOf(":");
+  if (colon === -1) return null;
+  return decoded.slice(colon + 1);
+}
+
+function isTrivialJavaScriptUrl(jsCode) {
+  const trimmed = jsCode.trim();
+  if (!trimmed) return true;
+  return /^void\s*(?:\(\s*0\s*\)|0)\s*;?$/i.test(trimmed);
+}
+
+function rewriteImportMapValue(val, baseUrl, proxyBase, proxyPrefix, token, encodeTarget) {
+  if (typeof val !== "string" || !val) return val;
+  const trimmed = val.trim();
+  const isPathOrUrl =
+    trimmed.startsWith("./") ||
+    trimmed.startsWith("../") ||
+    trimmed.startsWith("/") ||
+    /^https?:\/\//i.test(trimmed);
+  if (!isPathOrUrl) return val;
+  const abs = resolveReference(trimmed, baseUrl);
+  if (!abs) return val;
+  return formatProxyUrl(proxyBase, proxyPrefix, token, abs, encodeTarget);
+}
+
+function rewriteImportMapFallback(jsonText, options = {}) {
+  let parsed;
+  try {
+    parsed = JSON.parse(jsonText);
+  } catch {
+    return jsonText;
+  }
+  if (!parsed || typeof parsed !== "object") return jsonText;
+  const baseUrl = options.baseUrl || options.documentUrl || "";
+  const proxyBase = options.proxyBase ?? "";
+  const proxyPrefix = options.proxyPrefix ?? V2_PROXY_PREFIX;
+  const token = options.token ?? "";
+  const encodeTarget = Boolean(options.encodeTarget);
+
+  const rewriteRecord = (rec) => {
+    if (!rec || typeof rec !== "object" || Array.isArray(rec)) return rec;
+    const out = {};
+    for (const [k, v] of Object.entries(rec)) {
+      out[k] = typeof v === "string"
+        ? rewriteImportMapValue(v, baseUrl, proxyBase, proxyPrefix, token, encodeTarget)
+        : v;
+    }
+    return out;
+  };
+
+  let changed = false;
+  const clone = { ...parsed };
+  if (parsed.imports && typeof parsed.imports === "object" && !Array.isArray(parsed.imports)) {
+    clone.imports = rewriteRecord(parsed.imports);
+    changed = true;
+  }
+  if (parsed.scopes && typeof parsed.scopes === "object" && !Array.isArray(parsed.scopes)) {
+    const nextScopes = {};
+    for (const [scopeKey, scopeMap] of Object.entries(parsed.scopes)) {
+      const rewrittenKey = rewriteImportMapValue(
+        scopeKey,
+        baseUrl,
+        proxyBase,
+        proxyPrefix,
+        token,
+        encodeTarget,
+      );
+      nextScopes[rewrittenKey] = rewriteRecord(scopeMap);
+    }
+    clone.scopes = nextScopes;
+    changed = true;
+  }
+  if (!changed) return jsonText;
+  return JSON.stringify(clone);
+}
+
 const VOID_ELEMENTS = new Set([
   "area", "base", "br", "col", "embed", "hr", "img", "input",
   "link", "meta", "param", "source", "track", "wbr",
@@ -717,6 +814,7 @@ function parseHtmlTag(html, i) {
   let selfClosing = false;
 
   while (p < html.length) {
+    const spaceBegin = p;
     while (p < html.length && isHtmlWsCode(html.charCodeAt(p))) p += 1;
     if (p >= html.length) break;
     if (html[p] === ">") {
@@ -742,7 +840,8 @@ function parseHtmlTag(html, i) {
       p += 1;
       continue;
     }
-    const attrName = html.slice(nameAt, p).toLowerCase();
+    const nameEnd = p;
+    const attrName = html.slice(nameAt, nameEnd).toLowerCase();
     let hasValue = false;
     let quote = "";
     let valueBegin = 0;
@@ -768,7 +867,18 @@ function parseHtmlTag(html, i) {
         valueEnd = p;
       }
     }
-    attrs.push({ name: attrName, hasValue, quote, valueBegin, valueEnd });
+    const attrEnd = p;
+    attrs.push({
+      name: attrName,
+      spaceBegin,
+      nameBegin: nameAt,
+      nameEnd,
+      attrEnd,
+      hasValue,
+      quote,
+      valueBegin,
+      valueEnd,
+    });
   }
 
   return { endTag, selfClosing, name, end: p, attrs };
@@ -797,8 +907,15 @@ export function rewriteHtml(htmlText, documentUrl, options = {}) {
   const encodeTarget = Boolean(options.encodeTarget);
   const xml = Boolean(options.xml);
   const rewriteScript = typeof options.rewriteScript === "function" ? options.rewriteScript : null;
+  const rewriteImportMap = typeof options.rewriteImportMap === "function" ? options.rewriteImportMap : null;
+  const bootstrapHtml = typeof options.bootstrapHtml === "string" && options.bootstrapHtml
+    ? options.bootstrapHtml
+    : "";
 
   let seenBase = false;
+  let headInsertPos = -1;
+  let htmlInsertPos = -1;
+  let doctypeInsertPos = -1;
   const edits = [];
 
   const addValueEdit = (attr, formatted) => {
@@ -826,7 +943,11 @@ export function rewriteHtml(htmlText, documentUrl, options = {}) {
     }
     if (i + 1 < html.length && (html[i + 1] === "!" || html[i + 1] === "?")) {
       const end = html.indexOf(">", i + 2);
-      i = end === -1 ? html.length : end + 1;
+      const nextPos = end === -1 ? html.length : end + 1;
+      if (doctypeInsertPos === -1 && startsWithCi(html, i, "<!doctype")) {
+        doctypeInsertPos = nextPos;
+      }
+      i = nextPos;
       continue;
     }
 
@@ -838,6 +959,12 @@ export function rewriteHtml(htmlText, documentUrl, options = {}) {
     i = tag.end;
     if (tag.endTag) continue;
 
+    if (tag.name === "head" && headInsertPos === -1) {
+      headInsertPos = tag.end;
+    } else if (tag.name === "html" && htmlInsertPos === -1) {
+      htmlInsertPos = tag.end;
+    }
+
     let isRefresh = false;
     if (tag.name === "meta") {
       for (const attr of tag.attrs) {
@@ -845,12 +972,44 @@ export function rewriteHtml(htmlText, documentUrl, options = {}) {
         const val = decodeEntities(html.slice(attr.valueBegin, attr.valueEnd)).trim().toLowerCase();
         if (val === "refresh") {
           isRefresh = true;
-          break;
+        } else if (
+          rewriteScript &&
+          (val === "content-security-policy" || val === "content-security-policy-report-only")
+        ) {
+          edits.push({
+            begin: attr.nameBegin,
+            end: attr.nameEnd,
+            repl: "data-wormhole-csp-disabled",
+          });
         }
       }
     }
 
+    let attrsObj = null;
+    const getAttrsObj = () => {
+      if (attrsObj) return attrsObj;
+      attrsObj = {};
+      for (const a of tag.attrs) {
+        attrsObj[a.name] = a.hasValue ? decodeEntities(html.slice(a.valueBegin, a.valueEnd)) : "";
+      }
+      return attrsObj;
+    };
+
     for (const attr of tag.attrs) {
+      if (rewriteScript && (tag.name === "script" || tag.name === "link") && attr.name === "integrity") {
+        const canEatSpace =
+          attr.spaceBegin < attr.nameBegin &&
+          (attr.attrEnd >= html.length ||
+            isHtmlWsCode(html.charCodeAt(attr.attrEnd)) ||
+            html[attr.attrEnd] === ">" ||
+            html[attr.attrEnd] === "/");
+        edits.push({
+          begin: canEatSpace ? attr.spaceBegin : attr.nameBegin,
+          end: attr.attrEnd,
+          repl: "",
+        });
+        continue;
+      }
       if (!attr.hasValue) continue;
       const raw = html.slice(attr.valueBegin, attr.valueEnd);
       const isBaseHref = tag.name === "base" && attr.name === "href";
@@ -872,10 +1031,50 @@ export function rewriteHtml(htmlText, documentUrl, options = {}) {
         }
       } else if (isPlainUrlAttr(tag.name, attr.name)) {
         const decoded = decodeEntities(raw);
-        const resolved = resolveReference(decoded, baseFor);
-        if (resolved) {
-          const proxied = formatProxyUrl(proxyBase, proxyPrefix, token, resolved, encodeTarget);
-          addValueEdit(attr, formatAttrValue(proxied, attr.quote));
+        const jsCode = rewriteScript ? extractJavaScriptUrlCode(decoded) : null;
+        if (jsCode !== null) {
+          if (!isTrivialJavaScriptUrl(jsCode)) {
+            const rewrittenJs = rewriteScript(jsCode, {
+              documentUrl,
+              baseUrl: currentBase ? currentBase.href : documentUrl,
+              proxyBase,
+              proxyPrefix,
+              token,
+              encodeTarget,
+              attrs: getAttrsObj(),
+              inline: true,
+              inlineEvent: true,
+              isModule: false,
+            });
+            if (typeof rewrittenJs === "string" && rewrittenJs !== jsCode) {
+              addValueEdit(attr, formatAttrValue("javascript:" + rewrittenJs, attr.quote));
+            }
+          }
+        } else {
+          const resolved = resolveReference(decoded, baseFor);
+          if (resolved) {
+            const proxied = formatProxyUrl(proxyBase, proxyPrefix, token, resolved, encodeTarget);
+            addValueEdit(attr, formatAttrValue(proxied, attr.quote));
+          }
+        }
+      } else if (rewriteScript && /^on[a-z]+$/.test(attr.name)) {
+        const decoded = decodeEntities(raw);
+        if (decoded.trim()) {
+          const rewrittenEvent = rewriteScript(decoded, {
+            documentUrl,
+            baseUrl: currentBase ? currentBase.href : documentUrl,
+            proxyBase,
+            proxyPrefix,
+            token,
+            encodeTarget,
+            attrs: getAttrsObj(),
+            inline: true,
+            inlineEvent: true,
+            isModule: false,
+          });
+          if (typeof rewrittenEvent === "string" && rewrittenEvent !== decoded) {
+            addValueEdit(attr, formatAttrValue(rewrittenEvent, attr.quote));
+          }
         }
       }
     }
@@ -912,25 +1111,51 @@ export function rewriteHtml(htmlText, documentUrl, options = {}) {
       if (css !== body) {
         edits.push({ begin: contentBegin, end: contentEnd, repl: css });
       }
-    } else if (tag.name === "script" && rewriteScript) {
-      // Seam for browser-side JS script instrumentation (next milestone).
-      const body = html.slice(contentBegin, contentEnd);
-      const attrsObj = {};
-      for (const a of tag.attrs) {
-        attrsObj[a.name] = a.hasValue ? decodeEntities(html.slice(a.valueBegin, a.valueEnd)) : "";
-      }
-      const rewrittenScript = rewriteScript(body, {
-        documentUrl,
-        baseUrl: currentBase ? currentBase.href : documentUrl,
-        proxyBase,
-        proxyPrefix,
-        token,
-        encodeTarget,
-        attrs: attrsObj,
-        inline: true,
-      });
-      if (typeof rewrittenScript === "string" && rewrittenScript !== body) {
-        edits.push({ begin: contentBegin, end: contentEnd, repl: rewrittenScript });
+    } else if (tag.name === "script" && (rewriteScript || rewriteImportMap)) {
+      const attrs = getAttrsObj();
+      const scriptType = normalizeScriptType(attrs.type);
+      const baseUrl = currentBase ? currentBase.href : documentUrl;
+      if (scriptType === "importmap") {
+        const body = html.slice(contentBegin, contentEnd);
+        const rewrittenMap = rewriteImportMap
+          ? rewriteImportMap(body, {
+              documentUrl,
+              baseUrl,
+              proxyBase,
+              proxyPrefix,
+              token,
+              encodeTarget,
+            })
+          : rewriteImportMapFallback(body, {
+              documentUrl,
+              baseUrl,
+              proxyBase,
+              proxyPrefix,
+              token,
+              encodeTarget,
+            });
+        if (typeof rewrittenMap === "string" && rewrittenMap !== body) {
+          edits.push({ begin: contentBegin, end: contentEnd, repl: rewrittenMap });
+        }
+      } else if (rewriteScript && JS_SCRIPT_TYPES.has(scriptType)) {
+        const body = html.slice(contentBegin, contentEnd);
+        if (body.trim()) {
+          const rewrittenScript = rewriteScript(body, {
+            documentUrl,
+            baseUrl,
+            proxyBase,
+            proxyPrefix,
+            token,
+            encodeTarget,
+            attrs,
+            inline: true,
+            inlineEvent: false,
+            isModule: scriptType === "module",
+          });
+          if (typeof rewrittenScript === "string" && rewrittenScript !== body) {
+            edits.push({ begin: contentBegin, end: contentEnd, repl: rewrittenScript });
+          }
+        }
       }
     }
 
@@ -942,8 +1167,20 @@ export function rewriteHtml(htmlText, documentUrl, options = {}) {
     i = endTag ? endTag.end : endAt;
   }
 
+  if (bootstrapHtml) {
+    const insertPos =
+      headInsertPos !== -1
+        ? headInsertPos
+        : htmlInsertPos !== -1
+          ? htmlInsertPos
+          : doctypeInsertPos !== -1
+            ? doctypeInsertPos
+            : 0;
+    edits.push({ begin: insertPos, end: insertPos, repl: bootstrapHtml });
+  }
+
   if (edits.length === 0) return html;
-  edits.sort((a, b) => b.begin - a.begin);
+  edits.sort((a, b) => b.begin - a.begin || b.end - a.end);
   let out = html;
   for (const edit of edits) {
     if (edit.begin > edit.end || edit.end > out.length) continue;
@@ -1130,6 +1367,8 @@ export function rewriteDocument(input = {}) {
   const mediaType = parsedCt.mediaType;
   const charsetRaw = input.charset !== undefined && input.charset !== "" ? input.charset : parsedCt.charset;
   const rewriteScript = typeof input.rewriteScript === "function" ? input.rewriteScript : null;
+  const rewriteImportMap = typeof input.rewriteImportMap === "function" ? input.rewriteImportMap : null;
+  const bootstrapHtml = typeof input.bootstrapHtml === "string" ? input.bootstrapHtml : "";
 
   const isHtml = mediaType === "text/html" || mediaType === "application/xhtml+xml";
   const isCss = mediaType === "text/css";
@@ -1192,6 +1431,7 @@ export function rewriteDocument(input = {}) {
       encodeTarget,
       contentType: mediaType,
       inline: false,
+      isModule: Boolean(input.isModule),
     });
     if (typeof result !== "string") {
       return { passthrough: true };
@@ -1205,6 +1445,8 @@ export function rewriteDocument(input = {}) {
       encodeTarget,
       xml: mediaType === "application/xhtml+xml",
       rewriteScript,
+      rewriteImportMap,
+      bootstrapHtml,
     });
   }
 

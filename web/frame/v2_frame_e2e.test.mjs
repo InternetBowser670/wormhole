@@ -227,6 +227,48 @@ function createTlsHtmlFixture(pki) {
         return;
       }
 
+      if (req.url === "/js-page") {
+        const html =
+          "<!DOCTYPE html><html><head>" +
+          '<meta charset="utf-8">' +
+          '<meta http-equiv="Content-Security-Policy" content="script-src \'none\'">' +
+          '<link rel="stylesheet" href="/style.css" integrity="sha384-test">' +
+          '<script src="/app.js" integrity="sha256-test"></script>' +
+          '<script type="application/json">{"location":"stay"}</script>' +
+          '<script type="importmap">{"imports":{"pkg":"/vendor/pkg.js","bare":"bare-pkg"}}</script>' +
+          '<script>var cur = location.href; location = "/after-js";</script>' +
+          "</head><body>" +
+          '<button onclick="location=\'/btn\'">Btn</button>' +
+          '<a href="javascript:location=\'/jslink\'">JS</a>' +
+          "</body></html>";
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Length": Buffer.byteLength(html),
+        });
+        res.end(html);
+        return;
+      }
+
+      if (req.url === "/worker.js") {
+        const js = "var loc = location.href; postMessage(loc);";
+        res.writeHead(200, {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Content-Length": Buffer.byteLength(js),
+        });
+        res.end(js);
+        return;
+      }
+
+      if (req.url === "/bad.js") {
+        const js = "function broken( {";
+        res.writeHead(200, {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Content-Length": Buffer.byteLength(js),
+        });
+        res.end(js);
+        return;
+      }
+
       if (req.url === "/style.css") {
         const css = 'body { background: url("/img/bg.png"); } @import "fonts/face.css";';
         res.writeHead(200, {
@@ -504,7 +546,14 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
 
   try {
     const proxyBase = `http://${server.host}:${server.port}`;
-    const runtime = createV2Runtime({ proxyBase });
+    let runtimeFetchCount = 0;
+    const runtime = createV2Runtime({
+      proxyBase,
+      fetchImpl: async (url, init) => {
+        runtimeFetchCount += 1;
+        return fetch(url, init);
+      },
+    });
     const swBridge = createMockServiceWorkerBridge(runtime);
 
     // 1. Wire web/frame/frame.js with ?transport=v2
@@ -533,7 +582,9 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     assert.equal(pageResp.headers.get("content-security-policy"), null);
     const pageHtml = await pageResp.text();
 
-    // Verify HTML/CSS/URL rewriter rules (including <base>, meta refresh, srcset, inline style, <style>, and unchanged <script>)
+    // Verify HTML/CSS/URL rewriter rules (including bootstrapHtml, <base>, meta refresh, srcset, inline style, <style>, and safe <script>)
+    assert.ok(pageHtml.includes('<head><script data-wormhole-config="1">window.__wormholeConfig='));
+    assert.ok(pageHtml.includes(`<script data-wormhole-runtime="1" src="${proxyBase}/frame/v2-runtime.js"></script>`));
     assert.ok(pageHtml.includes(`content="30; url=${proxyBase}/frame/v2/v2frame/https://fixture.local/refreshed"`));
     assert.ok(pageHtml.includes(`href="${proxyBase}/frame/v2/v2frame/https://fixture.local/style.css"`));
     assert.ok(pageHtml.includes(`@import '${proxyBase}/frame/v2/v2frame/https://fixture.local/extra.css'`));
@@ -636,7 +687,7 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     assert.equal(tinyResp.status, 403);
     assert.match(await tinyResp.text(), /Byte limit reached/);
 
-    // 10. Static serving of /rewriter.js and /frame/sw.js plus v1 /p/* route remain intact
+    // 10. Static serving of /rewriter.js, /js-rewriter.js, /js-runtime.js, /runtime-bundle.js, /frame/sw.js plus v1 /p/* route
     const swStatic = await fetch(`${proxyBase}/frame/sw.js`);
     assert.equal(swStatic.status, 200);
     assert.match(await swStatic.text(), /createV2Runtime/);
@@ -645,9 +696,147 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     assert.equal(rewriterStatic.status, 200);
     assert.match(await rewriterStatic.text(), /rewriteDocument/);
 
+    const jsRewriterStatic = await fetch(`${proxyBase}/js-rewriter.js`);
+    assert.equal(jsRewriterStatic.status, 200);
+    assert.match(await jsRewriterStatic.text(), /rewriteJs/);
+
+    const jsRuntimeStatic = await fetch(`${proxyBase}/js-runtime.js`);
+    assert.equal(jsRuntimeStatic.status, 200);
+    assert.match(await jsRuntimeStatic.text(), /installWormholeRuntime/);
+
+    const bundleStatic = await fetch(`${proxyBase}/runtime-bundle.js`);
+    assert.equal(bundleStatic.status, 200);
+    assert.match(await bundleStatic.text(), /buildClassicRuntimeBundle/);
+
     const v1Static = await fetch(`${proxyBase}/p/v2frame/https://fixture.local/page`);
     assert.equal(v1Static.status, 200);
     assert.match(await v1Static.text(), /https:\/\/fixture\.local\/style\.css/);
+
+    // 11. JS rewriting, importmap, SRI/CSP stripping, on*/javascript:, Worker bootstrap, /frame/v2-runtime.js caching, cookie sync, and opt-out
+    runtime.configureSession({
+      proxyBase,
+      token: "v2frame",
+      encodeTarget: false,
+      trustedCerts: pki.caPem,
+    });
+    runtime.handleMessage({
+      type: "wormhole:v2-cookie-set",
+      proxyBase,
+      token: "v2frame",
+      url: "https://fixture.local/page",
+      cookie: "js_c=hello_from_page; Path=/",
+    });
+
+    const jsPageUrl = `${proxyBase}/frame/v2/v2frame/https://fixture.local/js-page`;
+    const jsPageResp = await runtime.handleRequest(new Request(jsPageUrl));
+    assert.equal(jsPageResp.status, 200);
+    const jsPageHtml = await jsPageResp.text();
+    assert.ok(jsPageHtml.includes('<head><script data-wormhole-config="1">window.__wormholeConfig='));
+    assert.ok(jsPageHtml.includes('"cookies":"js_c=hello_from_page"'));
+    assert.equal(jsPageHtml.includes("secret_cookie_42"), false);
+    assert.equal(jsPageHtml.includes("integrity="), false);
+    assert.equal(jsPageHtml.includes('http-equiv="Content-Security-Policy"'), false);
+    assert.ok(jsPageHtml.includes('data-wormhole-csp-disabled="Content-Security-Policy"'));
+    assert.ok(jsPageHtml.includes('<script type="application/json">{"location":"stay"}</script>'));
+    assert.ok(jsPageHtml.includes(`${proxyBase}/frame/v2/v2frame/https://fixture.local/vendor/pkg.js`));
+    assert.ok(jsPageHtml.includes('"bare":"bare-pkg"'));
+    assert.ok(jsPageHtml.includes("__wh$.checkLoc(location)"));
+    assert.ok(jsPageHtml.includes("__wh$.setLocHref("));
+    assert.ok(jsPageHtml.includes(`onclick="`));
+    assert.ok(jsPageHtml.includes(`href="javascript:`));
+
+    // Subsequent upstream request carries both HttpOnly v2_sid and JS-synced js_c
+    const profileAfterCookie = await runtime.handleRequest(
+      new Request(`${proxyBase}/frame/v2/v2frame/https://fixture.local/account/profile`),
+    );
+    const profileAfterJson = await profileAfterCookie.json();
+    assert.match(profileAfterJson.cookie, /v2_sid=secret_cookie_42/);
+    assert.match(profileAfterJson.cookie, /js_c=hello_from_page/);
+
+    // /frame/v2-runtime.js served & cached across calls
+    const rtResp1 = await runtime.handleRequest(new Request(`${proxyBase}/frame/v2-runtime.js`));
+    assert.equal(rtResp1.status, 200);
+    assert.equal(rtResp1.headers.get("content-type"), "text/javascript; charset=utf-8");
+    const rtBody1 = await rtResp1.text();
+    assert.ok(rtBody1.includes("WormholeLocation"));
+    assert.equal(runtimeFetchCount, 4);
+
+    const rtResp2 = await runtime.handleRequest(new Request(`${proxyBase}/frame/v2-runtime.js`));
+    assert.equal(rtResp2.status, 200);
+    assert.equal(await rtResp2.text(), rtBody1);
+    assert.equal(runtimeFetchCount, 4);
+
+    // Worker script request prepends synchronous worker runtime bootstrap
+    const workerResp = await runtime.handleRequest({
+      url: `${proxyBase}/frame/v2/v2frame/https://fixture.local/worker.js`,
+      method: "GET",
+      headers: new Headers(),
+      body: null,
+      destination: "worker",
+    });
+    assert.equal(workerResp.status, 200);
+    const workerText = await workerResp.text();
+    assert.ok(workerText.startsWith("self.__wormholeConfig="));
+    assert.ok(workerText.includes(`importScripts("${proxyBase}/frame/v2-runtime.js")`));
+    assert.ok(workerText.includes("__wh$.checkLoc(location)"));
+
+    // Malformed upstream JS falls back cleanly without crashing
+    const badJsResp = await runtime.handleRequest(
+      new Request(`${proxyBase}/frame/v2/v2frame/https://fixture.local/bad.js`),
+    );
+    assert.equal(badJsResp.status, 200);
+    assert.equal(await badJsResp.text(), "function broken( {");
+
+    // Opt-out via enableJsRewriting: false leaves scripts, SRI, CSP, and handlers untouched
+    const noJsRuntime = createV2Runtime({ proxyBase, enableJsRewriting: false });
+    noJsRuntime.configureSession({ proxyBase, token: "v2frame", trustedCerts: pki.caPem });
+    const noJsResp = await noJsRuntime.handleRequest(new Request(jsPageUrl));
+    assert.equal(noJsResp.status, 200);
+    const noJsHtml = await noJsResp.text();
+    assert.equal(noJsHtml.includes("data-wormhole-config"), false);
+    assert.equal(noJsHtml.includes("v2-runtime.js"), false);
+    assert.ok(noJsHtml.includes('integrity="sha384-test"'));
+    assert.ok(noJsHtml.includes('http-equiv="Content-Security-Policy"'));
+    assert.ok(noJsHtml.includes('var cur = location.href; location = "/after-js";'));
+
+    // 12. Custom-domain static allowlist serves /js-rewriter.js, /js-runtime.js, and /runtime-bundle.js
+    const dbWrite = new DatabaseSync(dbPath);
+    try {
+      dbWrite
+        .prepare(
+          "UPDATE embedders SET custom_domain_mode='subdomain', custom_domain_scheme='https', custom_domain_host='proxy.embedder.test', custom_domain_verified=1 WHERE id='emb_tiny'",
+        )
+        .run();
+    } finally {
+      dbWrite.close();
+    }
+    const fetchWithCustomHost = (reqPath) =>
+      new Promise((resolve, reject) => {
+        const req = http.request(
+          {
+            host: server.host,
+            port: server.port,
+            path: reqPath,
+            headers: { Host: "proxy.embedder.test" },
+          },
+          (res) => {
+            const chunks = [];
+            res.on("data", (c) => chunks.push(c));
+            res.on("end", () =>
+              resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString("utf8") }),
+            );
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+
+    for (const staticPath of ["/js-rewriter.js", "/js-runtime.js", "/runtime-bundle.js"]) {
+      const hit = await fetchWithCustomHost(staticPath);
+      assert.equal(hit.status, 200, `Expected 200 for custom-domain ${staticPath}`);
+    }
+    const blockedDash = await fetchWithCustomHost("/dashboard/");
+    assert.equal(blockedDash.status, 403);
   } finally {
     await Promise.all([stopProc(server.proc), tlsFixture.close()]);
     rmSync(tmpDir, { recursive: true, force: true });
