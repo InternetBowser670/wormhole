@@ -14,6 +14,49 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "1.9.0",
+    date: "2026-12-06",
+    displayDate: "6 December 2026",
+    summary:
+      "Wormhole v1.9.0 ships the v2 browser-side HTML/CSS/URL rewriter (web/rewriter.js) and Service Worker navigation runtime (web/frame/sw.js), wiring ?transport=v2 end-to-end through browser TLS, HTTP/1.1, and cookie storage over /t/<token>/... while keeping v1 /p/* and <WormholeFrame sessionUrl> unchanged.",
+    notes: [
+      {
+        id: "v1-9-browser-rewriter",
+        title: "Browser-side HTML/CSS/URL rewriter with script instrumentation seam",
+        body: "Added web/rewriter.js and v2 proxy URL helpers in web/url.js (/frame/v2/<token>/... and /frame/v2/<token>/e/<base64url>), mirroring Wormhole's v1 URL resolution, HTML attribute/srcset/base/meta-refresh/inline-style rewriting, CSS url()/@import rewriting, and UTF-8/Windows-1252/UTF-16 charset handling in zero-dependency browser ESM while leaving script text unchanged behind a clean rewriteScript seam.",
+      },
+      {
+        id: "v1-9-service-worker-and-frame-v2-wiring",
+        title: "Service Worker proxy runtime and ?transport=v2 frame navigation",
+        body: "Added web/frame/sw.js (createV2Runtime + Service Worker fetch/message handlers) and wired ?transport=v2 in web/frame/frame.js so navigations, subresources, form submissions, and 3xx redirects route through the Service Worker -> WormholeHttpClient -> WormholeTlsStream / WormholeCookieJar -> WormholeTransport (/t/<token>/...), falling back cleanly to v1 /p/* when transport=v1 and allowlisting /rewriter.js and /frame/sw.js on verified custom domains in server/src/http/main.cpp.",
+      },
+    ],
+  },
+  {
+    version: "1.8.0",
+    date: "2026-12-06",
+    displayDate: "6 December 2026",
+    summary:
+      "Wormhole v1.8.0 ships the v2 browser-side TLS 1.2/1.3 client, X.509 certificate verifier, HTTP/1.1 client, and browser-side RFC 6265 cookie jar built directly on top of WormholeTunnelStream with zero third-party or Node runtime dependencies.",
+    notes: [
+      {
+        id: "v1-8-browser-tls-and-x509",
+        title: "Browser-side TLS 1.2/1.3 stream wrapper and X.509v3 certificate verifier",
+        body: "Added web/tls.js (WormholeTlsStream, connectTls, pure-JS RFC 7748 X25519 plus WebCrypto P-256/P-384 ECDHE and AES-128/256-GCM for both TLS 1.3 and TLS 1.2, SNI, HelloRetryRequest, KeyUpdate, and downgrade detection) and web/x509.js (ASN.1/DER parser, PEM decoder, RFC 6125/9525 SAN/CN hostname and IP verification, validity/BasicConstraints/KeyUsage checks, and WebCrypto ECDSA/RSA-PSS/RSA-PKCS1/Ed25519 chain verification).",
+      },
+      {
+        id: "v1-8-browser-http-client-and-cookie-jar",
+        title: "Browser-side HTTP/1.1 client and RFC 6265 cookie jar over WormholeTunnelStream",
+        body: "Added web/http-client.js (WormholeHttpClient supporting both http:// plain TCP tunnels and https:// TLS tunnels, Content-Length, Transfer-Encoding: chunked, gzip/deflate decompression, 301/302/303/307/308 redirects, and clean stream teardown with WormholeByteLimitError on WebSocket 1008 byte-limit closes) and web/cookie-jar.js (WormholeCookieJar matching Domain, Path, Expires/Max-Age, Secure, __Secure-/__Host- prefixes, and HttpOnly so v2 target cookies stay strictly in the visitor's browser).",
+      },
+      {
+        id: "v1-8-frame-wiring-and-custom-domain-allowlist",
+        title: "Iframe shell v2 client wiring and custom-domain static allowlist",
+        body: "Exposed window.wormholeCookieJar and window.wormholeHttpClient alongside window.wormholeTransport in web/frame/frame.js and allowlisted /x509.js, /tls.js, /cookie-jar.js, and /http-client.js on verified custom domains in server/src/http/main.cpp while keeping <WormholeFrame sessionUrl> and v1 /p/* completely unchanged.",
+      },
+    ],
+  },
+  {
     version: "1.7.0",
     date: "2026-12-06",
     displayDate: "6 December 2026",

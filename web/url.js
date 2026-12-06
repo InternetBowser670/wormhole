@@ -53,7 +53,9 @@ export function decodeTargetUrl(encoded) {
   }
 }
 
-export function buildSessionProxyUrl(frameOrigin, token, rawInput, options = {}) {
+export const V2_PROXY_PREFIX = "/frame/v2";
+
+function buildPrefixedProxyUrl(frameOrigin, proxyPrefix, token, rawInput, options = {}) {
   const trimmed = typeof rawInput === "string" ? rawInput.trim() : "";
   if (!trimmed) {
     return { ok: false, reason: "empty" };
@@ -99,6 +101,7 @@ export function buildSessionProxyUrl(frameOrigin, token, rawInput, options = {})
     return { ok: false, reason: "invalid-url" };
   }
 
+  const cleanPrefix = proxyPrefix.startsWith("/") ? proxyPrefix.replace(/\/+$/, "") : "/" + proxyPrefix.replace(/\/+$/, "");
   const encodeTarget = Boolean(options && options.encodeTarget);
   if (encodeTarget) {
     const hashIdx = parsed.href.indexOf("#");
@@ -106,15 +109,130 @@ export function buildSessionProxyUrl(frameOrigin, token, rawInput, options = {})
     const fragment = hashIdx === -1 ? "" : parsed.href.slice(hashIdx);
     return {
       ok: true,
-      url: origin + "/p/" + encodeURIComponent(cleanToken) + "/e/" + encodeTargetUrl(bare) + fragment,
+      url: origin + cleanPrefix + "/" + encodeURIComponent(cleanToken) + "/e/" + encodeTargetUrl(bare) + fragment,
       target: parsed.href,
     };
   }
 
   return {
     ok: true,
-    url: origin + "/p/" + encodeURIComponent(cleanToken) + "/" + parsed.href,
+    url: origin + cleanPrefix + "/" + encodeURIComponent(cleanToken) + "/" + parsed.href,
     target: parsed.href,
+  };
+}
+
+export function buildSessionProxyUrl(frameOrigin, token, rawInput, options = {}) {
+  return buildPrefixedProxyUrl(frameOrigin, "/p", token, rawInput, options);
+}
+
+export function buildV2ProxyUrl(proxyBase, token, rawInput, options = {}) {
+  return buildPrefixedProxyUrl(proxyBase, V2_PROXY_PREFIX, token, rawInput, options);
+}
+
+export function parseV2ProxyUrl(rawProxyUrl, expectedProxyBase = "") {
+  let parsed;
+  try {
+    parsed = rawProxyUrl instanceof URL ? rawProxyUrl : new URL(String(rawProxyUrl));
+  } catch {
+    return { ok: false, reason: "invalid-url" };
+  }
+
+  const cleanExpectedBase = (typeof expectedProxyBase === "string" ? expectedProxyBase.trim() : "").replace(/\/+$/, "");
+  const fullHref = parsed.origin + parsed.pathname + parsed.search + parsed.hash;
+
+  let markerIdx = -1;
+  let proxyBase = "";
+  if (cleanExpectedBase) {
+    const expectedMarker = cleanExpectedBase + V2_PROXY_PREFIX + "/";
+    if (!fullHref.startsWith(expectedMarker)) {
+      return { ok: false, reason: "not-v2-proxy-url" };
+    }
+    proxyBase = cleanExpectedBase;
+    markerIdx = expectedMarker.length;
+  } else {
+    const pathMarker = V2_PROXY_PREFIX + "/";
+    const idx = parsed.pathname.indexOf(pathMarker);
+    if (idx === -1) {
+      return { ok: false, reason: "not-v2-proxy-url" };
+    }
+    const prefix = parsed.pathname.slice(0, idx);
+    proxyBase = parsed.origin + prefix;
+    markerIdx = (parsed.origin + prefix + pathMarker).length;
+  }
+
+  const rest = fullHref.slice(markerIdx);
+  const slashIdx = rest.indexOf("/");
+  if (slashIdx <= 0) {
+    return { ok: false, reason: "missing-token" };
+  }
+
+  let token;
+  try {
+    token = decodeURIComponent(rest.slice(0, slashIdx));
+  } catch {
+    return { ok: false, reason: "invalid-token" };
+  }
+  if (!token) {
+    return { ok: false, reason: "missing-token" };
+  }
+
+  const rawTargetWithFrag = rest.slice(slashIdx + 1);
+  if (!rawTargetWithFrag) {
+    return { ok: false, reason: "missing-target" };
+  }
+
+  const hashIdx = rawTargetWithFrag.indexOf("#");
+  const rawTarget = hashIdx === -1 ? rawTargetWithFrag : rawTargetWithFrag.slice(0, hashIdx);
+  const fragment = hashIdx === -1 ? "" : rawTargetWithFrag.slice(hashIdx);
+
+  let target;
+  let encodeTarget = false;
+  if (rawTarget.startsWith("e/")) {
+    encodeTarget = true;
+    let encodedRest = rawTarget.slice(2);
+    let extraQuery = "";
+    const qIdx = encodedRest.indexOf("?");
+    if (qIdx !== -1) {
+      extraQuery = encodedRest.slice(qIdx + 1);
+      encodedRest = encodedRest.slice(0, qIdx);
+    }
+    const decoded = decodeTargetUrl(encodedRest);
+    if (!decoded) {
+      return { ok: false, reason: "invalid-encoded-target" };
+    }
+    target = decoded;
+    if (extraQuery) {
+      const innerHash = target.indexOf("#");
+      if (innerHash !== -1) target = target.slice(0, innerHash);
+      target += (target.includes("?") ? "&" : "?") + extraQuery;
+    }
+  } else {
+    target = rawTarget;
+    if (/^https:\/[^/]/i.test(target)) {
+      target = "https://" + target.slice(7);
+    } else if (/^http:\/[^/]/i.test(target)) {
+      target = "http://" + target.slice(6);
+    }
+  }
+
+  let targetUrl;
+  try {
+    targetUrl = new URL(target);
+  } catch {
+    return { ok: false, reason: "invalid-target" };
+  }
+  if (targetUrl.protocol !== "http:" && targetUrl.protocol !== "https:") {
+    return { ok: false, reason: "bad-scheme" };
+  }
+
+  return {
+    ok: true,
+    proxyBase,
+    token,
+    encodeTarget,
+    target: targetUrl.href + fragment,
+    targetWithoutFragment: targetUrl.href,
+    fragment,
   };
 }
 

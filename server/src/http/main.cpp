@@ -1351,7 +1351,9 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
       StaticHit file = res.static_cache.serve("/frame/index.html", query);
       return make_simple_response(file.status, std::move(file.content_type), {}, std::move(file.body), head);
     }
-    if (path == "/frame/frame.css" || path == "/frame/frame.js" || path == "/url.js" || path == "/tunnel.js") {
+    if (path == "/frame/frame.css" || path == "/frame/frame.js" || path == "/frame/sw.js" ||
+        path == "/url.js" || path == "/rewriter.js" || path == "/tunnel.js" || path == "/x509.js" ||
+        path == "/tls.js" || path == "/cookie-jar.js" || path == "/http-client.js") {
       if (!read_method) {
         return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
       }

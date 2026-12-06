@@ -1,6 +1,8 @@
 import { backendOrigin } from "../backend.js";
+import { WormholeCookieJar } from "../cookie-jar.js";
+import { WormholeHttpClient } from "../http-client.js";
 import { attachTunnelBridge, WormholeTransport } from "../tunnel.js";
-import { buildSessionProxyUrl, proxyCall } from "../url.js";
+import { buildSessionProxyUrl, buildV2ProxyUrl, proxyCall } from "../url.js";
 
 export function parseFrameParams(search) {
   const params = new URLSearchParams(search || "");
@@ -58,17 +60,135 @@ export function formatSessionError(reason) {
   }
 }
 
-function initFrame() {
-  const { token, isLiveSession, initialUrl, encodeTarget } = parseFrameParams(location.search);
-  const demoSection = document.querySelector("#demo-mode");
-  const sessionSection = document.querySelector("#session-mode");
-  const result = document.querySelector("#result");
+export function buildFrameNavigationUrl({
+  proxyBase,
+  token,
+  targetUrl,
+  transportMode = "v1",
+  encodeTarget = false,
+}) {
+  if (transportMode === "v2") {
+    return buildV2ProxyUrl(proxyBase, token, targetUrl, { encodeTarget });
+  }
+  return buildSessionProxyUrl(proxyBase, token, targetUrl, { encodeTarget });
+}
+
+function sendSwInit(worker, payload) {
+  if (!worker || typeof worker.postMessage !== "function") {
+    return Promise.resolve({ ok: false });
+  }
+  if (typeof MessageChannel === "undefined") {
+    worker.postMessage(payload);
+    return Promise.resolve({ ok: true });
+  }
+  return new Promise((resolve) => {
+    const channel = new MessageChannel();
+    const timer = setTimeout(() => {
+      channel.port1.onmessage = null;
+      resolve({ ok: true, timedOut: true });
+    }, 2000);
+    if (typeof timer.unref === "function") timer.unref();
+    channel.port1.onmessage = (event) => {
+      clearTimeout(timer);
+      channel.port1.onmessage = null;
+      resolve(event && event.data ? event.data : { ok: true });
+    };
+    worker.postMessage(payload, [channel.port2]);
+  });
+}
+
+async function waitForController(swContainer, registration) {
+  if (swContainer.controller) {
+    return swContainer.controller;
+  }
+  if (typeof swContainer.addEventListener !== "function") {
+    return (registration && (registration.active || registration.installing || registration.waiting)) || null;
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (worker) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (typeof swContainer.removeEventListener === "function") {
+        swContainer.removeEventListener("controllerchange", onChange);
+      }
+      resolve(worker);
+    };
+    const onChange = () => {
+      if (swContainer.controller) {
+        finish(swContainer.controller);
+      }
+    };
+    const timer = setTimeout(() => {
+      finish(
+        swContainer.controller ||
+          (registration && (registration.active || registration.installing || registration.waiting)) ||
+          null,
+      );
+    }, 2000);
+    if (typeof timer.unref === "function") timer.unref();
+    swContainer.addEventListener("controllerchange", onChange);
+  });
+}
+
+export async function ensureV2ServiceWorker({
+  proxyBase,
+  token,
+  encodeTarget = false,
+  trustedCerts = null,
+  rejectUnauthorized = true,
+  serviceWorkerContainer = typeof navigator !== "undefined" ? navigator.serviceWorker : null,
+} = {}) {
+  if (!serviceWorkerContainer || typeof serviceWorkerContainer.register !== "function") {
+    throw new Error("Service Worker is not available in this browser context.");
+  }
+  const cleanBase = (typeof proxyBase === "string" ? proxyBase.trim() : "").replace(/\/+$/, "");
+  const swUrl = `${cleanBase}/frame/sw.js`;
+  const scope = `${cleanBase}/frame/`;
+
+  const registration = await serviceWorkerContainer.register(swUrl, {
+    type: "module",
+    scope,
+  });
+  const readyReg = serviceWorkerContainer.ready ? await serviceWorkerContainer.ready : registration;
+  const activeReg = readyReg || registration;
+  const controller = await waitForController(serviceWorkerContainer, activeReg);
+  const targetWorker =
+    controller ||
+    (activeReg && (activeReg.active || activeReg.waiting || activeReg.installing)) ||
+    null;
+
+  if (targetWorker) {
+    await sendSwInit(targetWorker, {
+      type: "wormhole:v2-init",
+      proxyBase: cleanBase,
+      token,
+      encodeTarget: Boolean(encodeTarget),
+      trustedCerts,
+      rejectUnauthorized: rejectUnauthorized !== false,
+    });
+  }
+  return { registration: activeReg, worker: targetWorker };
+}
+
+export function initFrame(options = {}) {
+  const doc = options.doc || (typeof document !== "undefined" ? document : null);
+  const loc = options.loc || (typeof location !== "undefined" ? location : null);
+  const win = options.win || (typeof window !== "undefined" ? window : null);
+  const nav = options.nav || (typeof navigator !== "undefined" ? navigator : null);
+  if (!doc || !loc) return null;
+
+  const { token, isLiveSession, initialUrl, encodeTarget } = parseFrameParams(loc.search);
+  const demoSection = doc.querySelector("#demo-mode");
+  const sessionSection = doc.querySelector("#session-mode");
+  const result = doc.querySelector("#result");
 
   if (!isLiveSession) {
     if (demoSection) demoSection.hidden = false;
     if (sessionSection) sessionSection.hidden = true;
 
-    const openFixture = document.querySelector("#open-fixture");
+    const openFixture = doc.querySelector("#open-fixture");
     if (openFixture) {
       openFixture.addEventListener("click", () => {
         const call = proxyCall(backendOrigin, token);
@@ -78,37 +198,90 @@ function initFrame() {
             : "The fixture is the only target.";
           return;
         }
-        location.assign(call.url);
+        loc.assign(call.url);
       });
     }
-    return;
+    return { isLiveSession: false, token };
   }
 
   if (demoSection) demoSection.hidden = true;
   if (sessionSection) sessionSection.hidden = false;
 
-  const proxyBase = resolveProxyBase(location, backendOrigin);
-  const transportMode = parseTransportMode(location.search);
+  const proxyBase = resolveProxyBase(loc, backendOrigin);
+  const transportMode = parseTransportMode(loc.search);
+  const v2Config = (win && win.wormholeV2Config) || {};
+  const trustedCerts =
+    options.trustedCerts !== undefined ? options.trustedCerts : v2Config.trustedCerts || null;
+  const rejectUnauthorized =
+    options.rejectUnauthorized !== undefined
+      ? options.rejectUnauthorized
+      : v2Config.rejectUnauthorized !== false;
+
   const transport = new WormholeTransport({
     proxyBase,
     token,
     encodeTarget,
     mode: transportMode,
   });
-  if (typeof window !== "undefined") {
-    window.wormholeTransport = transport;
-    const detachBridge = attachTunnelBridge(window, transport);
-    window.addEventListener("pagehide", () => {
-      detachBridge();
-      transport.closeAll(1000, "pagehide");
-    });
+  const cookieJar = new WormholeCookieJar();
+  const httpClient = new WormholeHttpClient({
+    transport,
+    cookieJar,
+    trustedCerts,
+    rejectUnauthorized,
+  });
+
+  let swReadyPromise = null;
+  if (transportMode === "v2") {
+    const swContainer = options.serviceWorkerContainer || (nav && nav.serviceWorker) || null;
+    if (swContainer && typeof swContainer.register === "function") {
+      swReadyPromise = ensureV2ServiceWorker({
+        proxyBase,
+        token,
+        encodeTarget,
+        trustedCerts,
+        rejectUnauthorized,
+        serviceWorkerContainer: swContainer,
+      });
+    } else {
+      swReadyPromise = Promise.reject(
+        new Error("Service Worker is required for ?transport=v2 navigation."),
+      );
+    }
+    // Avoid unhandled rejection if user hasn't submitted yet.
+    swReadyPromise.catch(() => {});
   }
-  const form = document.querySelector("#browse-form");
-  const input = document.querySelector("#target-url");
+
+  if (win) {
+    win.wormholeTransport = transport;
+    win.wormholeCookieJar = cookieJar;
+    win.wormholeHttpClient = httpClient;
+    win.wormholeV2 = {
+      mode: transportMode,
+      ensureServiceWorker: () => swReadyPromise,
+      buildNavigationUrl: (targetUrl) =>
+        buildFrameNavigationUrl({ proxyBase, token, targetUrl, transportMode, encodeTarget }),
+    };
+    const detachBridge = attachTunnelBridge(win, transport);
+    if (typeof win.addEventListener === "function") {
+      win.addEventListener("pagehide", () => {
+        detachBridge();
+        transport.closeAll(1000, "pagehide");
+      });
+    }
+  }
+  const form = doc.querySelector("#browse-form");
+  const input = doc.querySelector("#target-url");
 
   if (input && initialUrl) {
     input.value = initialUrl;
-    const precheck = buildSessionProxyUrl(proxyBase, token, initialUrl, { encodeTarget });
+    const precheck = buildFrameNavigationUrl({
+      proxyBase,
+      token,
+      targetUrl: initialUrl,
+      transportMode,
+      encodeTarget,
+    });
     if (!precheck.ok) {
       result.textContent = formatSessionError(precheck.reason);
     } else {
@@ -117,17 +290,46 @@ function initFrame() {
   }
 
   if (form && input) {
-    form.addEventListener("submit", (event) => {
+    form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const call = buildSessionProxyUrl(proxyBase, token, input.value, { encodeTarget });
+      const call = buildFrameNavigationUrl({
+        proxyBase,
+        token,
+        targetUrl: input.value,
+        transportMode,
+        encodeTarget,
+      });
       if (!call.ok) {
         result.textContent = formatSessionError(call.reason);
         return;
       }
+      if (transportMode === "v2") {
+        try {
+          await swReadyPromise;
+        } catch (err) {
+          result.textContent =
+            err && err.message
+              ? err.message
+              : "Service Worker is required for v2 tunnel browsing.";
+          return;
+        }
+      }
       result.textContent = "";
-      location.assign(call.url);
+      loc.assign(call.url);
     });
   }
+
+  return {
+    isLiveSession: true,
+    token,
+    proxyBase,
+    transportMode,
+    encodeTarget,
+    transport,
+    cookieJar,
+    httpClient,
+    swReadyPromise,
+  };
 }
 
 if (typeof document !== "undefined" && typeof location !== "undefined") {
