@@ -1,5 +1,7 @@
 #include "api_http.hpp"
+#include "config.hpp"
 #include "dashboard_http.hpp"
+#include "egress.hpp"
 #include "http_wire.hpp"
 #include "upstream.hpp"
 
@@ -406,10 +408,19 @@ bool set_nonblocking(Socket socket) {
 bool is_would_block() { return errno == EAGAIN || errno == EWOULDBLOCK; }
 
 volatile std::sig_atomic_t g_stop = 0;
+volatile std::sig_atomic_t g_reload = 0;
 int g_signal_wake_fd = -1;
 
 void handle_stop_signal(int) {
   g_stop = 1;
+  if (g_signal_wake_fd >= 0) {
+    const std::uint64_t one = 1;
+    if (::write(g_signal_wake_fd, &one, sizeof one) < 0) {
+    }
+  }
+}
+void handle_reload_signal(int) {
+  g_reload = 1;
   if (g_signal_wake_fd >= 0) {
     const std::uint64_t one = 1;
     if (::write(g_signal_wake_fd, &one, sizeof one) < 0) {
@@ -448,52 +459,14 @@ struct OwnedSocket {
   }
 };
 
-struct Options {
-  std::string listen = "127.0.0.1:8080";
-  std::string public_origin;
-  std::string dashboard_origin;
-  bool dashboard_origin_set = false;
-  std::string db_path = "wormhole.sqlite";
-  std::string web = "web";
-  std::string fixture_upstream;
-  proxy::TrustedProxyList trusted_proxies;
-  std::vector<std::string> allow;
-  struct Seed {
-    std::string token;
-    std::string user;
-    std::string embedder;
-    std::int64_t user_remaining = 0;
-    std::int64_t embedder_remaining = 0;
-  };
-  std::vector<Seed> sessions;
-  std::int64_t max_body = 2 * 1024 * 1024;
-  int inflight = 16;
-  int drain_seconds = 10;
-  bool demo = false;
-  bool max_body_set = false;
-  bool inflight_set = false;
-  std::int64_t free_demo_bytes = 5 * 1024 * 1024;
-  std::int64_t free_demo_requests = 60;
-  int free_demo_rpm = 15;
-  std::int64_t free_demo_max_body = 512 * 1024;
-  int free_demo_ttl = 600;
-  int free_demo_inflight = 2;
-  std::string google_client_id;
-  std::string google_client_secret;
-  std::string oauth_issuer;
-  std::string oauth_token_url = "https://oauth2.googleapis.com/token";
-  std::string oauth_jwks_url = "https://www.googleapis.com/oauth2/v3/certs";
-  std::string oauth_jwks_file;
-  std::string verify_dns_file;
-  std::string verify_http_origin;
-  std::string tls_check_token;
-};
+using Options = ServerConfig;
 
 void fail(const std::string& message) { throw std::runtime_error(message); }
 
 void usage() {
   std::cerr
-      << "wormhole --listen HOST:PORT --public-origin ORIGIN --db FILE|postgres://URL --web DIR\n"
+      << "wormhole [--config FILE.json] --listen HOST:PORT --public-origin ORIGIN --db FILE|postgres://URL --web DIR\n"
+      << "  --config FILE.json      load reproducible JSON config (CLI flags override JSON values)\n"
       << "  --demo                  fixture allowlist (demo token capped at 1 in-flight, 256 KiB, 1 MiB balance)\n"
       << "  --allow URL             repeatable; required unless --demo adds one\n"
       << "  --session TOK,USER,EMB,BYTES\n"
@@ -503,6 +476,15 @@ void usage() {
       << "  --inflight N\n"
       << "  --drain-seconds N       on SIGTERM, /status returns 503 and the process waits up to N s (default 10) for in-flight requests\n"
       << "  --trust-proxy CIDR|IP   repeatable (or comma-separated) trusted reverse-proxy CIDRs/IPs for X-Forwarded-* headers\n"
+      << "  --egress-ip SPEC        repeatable (or comma-separated) local IPv4, IPv6, or IPv6 CIDR (e.g. 2001:db8::/64) source pool\n"
+      << "  --egress-peer URL       repeatable (or comma-separated) egress peer (http[s]:// or socks5[h]://[user:pass@]host[:port])\n"
+      << "  --egress-peer-file FILE hot-reloaded newline-separated egress peer list (mtime + SIGHUP)\n"
+      << "  --egress-policy MODE    sticky (per-session, default), per-request, or per-host\n"
+      << "  --egress-cooldown SEC   cooldown seconds after connect error or 429 (default 60)\n"
+      << "  --egress-max-failures N consecutive failures before cooling down an egress entry (default 1)\n"
+      << "  --egress-freebind       set IP_FREEBIND/IPV6_FREEBIND when binding local IPv4/IPv6 source addresses\n"
+      << "  --tls-profile MODE      browser (default: modern TLS 1.2/1.3 + ALPN + session reuse) or default\n"
+      << "  --no-http2              disable HTTP/2 ALPN negotiation (use HTTP/1.1 only)\n"
       << "  --free-demo-bytes BYTES           default 5242880 (5 MiB / 24h)\n"
       << "  --free-demo-requests N            default 60 / 24h\n"
       << "  --free-demo-rpm N                 default 15 / min\n"
@@ -549,6 +531,14 @@ Options parse_args(int argc, char** argv) {
   Options options;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
+    if (arg == "--config") {
+      if (i + 1 >= argc) fail("--config needs a file path");
+      std::string err;
+      if (!load_server_config_file(argv[++i], options, err)) fail(err);
+    }
+  }
+  for (int i = 1; i < argc; ++i) {
+    const std::string_view arg = argv[i];
     auto need = [&](std::string_view flag) {
       if (i + 1 >= argc) fail(std::string(flag) + " needs a value");
       return std::string(argv[++i]);
@@ -556,6 +546,8 @@ Options parse_args(int argc, char** argv) {
     if (arg == "--help" || arg == "-h") {
       usage();
       std::exit(0);
+    } else if (arg == "--config") {
+      (void)need(arg);
     } else if (arg == "--listen") {
       options.listen = need(arg);
     } else if (arg == "--public-origin") {
@@ -572,6 +564,51 @@ Options parse_args(int argc, char** argv) {
       if (!options.trusted_proxies.add(spec)) {
         fail("--trust-proxy must be a valid IPv4/IPv6 address or CIDR (comma-separated allowed): " + spec);
       }
+    } else if (arg == "--egress-ip") {
+      const std::string spec = need(arg);
+      EgressPool probe;
+      if (!probe.add_ip_spec(spec)) {
+        fail("--egress-ip must be valid IPv4, IPv6, or IPv6 CIDR addresses (comma-separated allowed): " + spec);
+      }
+      options.egress_ip_specs.push_back(spec);
+    } else if (arg == "--egress-peer") {
+      const std::string spec = need(arg);
+      EgressPool probe;
+      if (!probe.add_peer_spec(spec)) {
+        fail("--egress-peer must be valid http[s]:// or socks5[h]://[user:pass@]host[:port] URLs: " + spec);
+      }
+      options.egress_peer_specs.push_back(spec);
+    } else if (arg == "--egress-peer-file") {
+      options.egress_peer_file = need(arg);
+    } else if (arg == "--egress-policy") {
+      const std::string spec = need(arg);
+      if (!parse_egress_policy(spec, options.egress_config.policy)) {
+        fail("--egress-policy must be sticky, per-request, or per-host");
+      }
+    } else if (arg == "--tls-profile") {
+      const std::string spec = need(arg);
+      if (spec != "browser" && spec != "default") {
+        fail("--tls-profile must be browser or default");
+      }
+      options.tls_profile = spec;
+    } else if (arg == "--http2") {
+      options.http2_enabled = true;
+    } else if (arg == "--no-http2") {
+      options.http2_enabled = false;
+    } else if (arg == "--egress-cooldown") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value) || value < 1 || value > 3600) {
+        fail("--egress-cooldown must be 1..3600");
+      }
+      options.egress_config.cooldown_seconds = static_cast<int>(value);
+    } else if (arg == "--egress-max-failures") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value) || value < 1 || value > 1000) {
+        fail("--egress-max-failures must be 1..1000");
+      }
+      options.egress_config.max_failures = static_cast<int>(value);
+    } else if (arg == "--egress-freebind") {
+      options.egress_config.freebind = true;
     } else if (arg == "--fixture-upstream") {
       options.fixture_upstream = need(arg);
     } else if (arg == "--allow") {
@@ -959,6 +996,9 @@ struct ServerResources {
   proxy::TrustedProxyList trusted_proxies;
   std::string status_body;
   std::string status_draining_body;
+  EgressPool* egress = nullptr;
+  std::string tls_profile = "browser";
+  bool http2_enabled = true;
 };
 
 HttpResponse make_simple_response(int status, std::string content_type, proxy::Headers extra, std::string body,
@@ -1104,7 +1144,11 @@ HttpResponse dispatch_proxy(Incoming incoming, const ServerResources& res, const
   request.primary_host = primary_host;
   proxy::Response response;
   try {
-    response = res.service.handle(request, fetch_upstream);
+    const UpstreamOptions opts{res.egress, res.tls_profile, res.http2_enabled};
+    auto upstream_fn = [&opts](const proxy::UpstreamCall& call) {
+      return fetch_upstream(call, opts);
+    };
+    response = res.service.handle(request, upstream_fn);
   } catch (const std::exception& ex) {
     response.status = 500;
     response.content_type = "text/html; charset=utf-8";
@@ -1644,6 +1688,12 @@ class Reactor {
     bool draining = false;
     std::chrono::steady_clock::time_point drain_deadline{};
     while (true) {
+      if (g_reload) {
+        g_reload = 0;
+        if (resources_.egress != nullptr && !resources_.egress->peer_file().empty()) {
+          resources_.egress->reload_peer_file(true);
+        }
+      }
       if (g_stop && !draining) {
         // Graceful shutdown: /status answers 503 so the load balancer pulls this host, while the listener stays up
         // until in-flight requests finish (or --drain-seconds elapses).
@@ -2140,6 +2190,7 @@ std::size_t configure_process_limits() {
   std::signal(SIGPIPE, SIG_IGN);
   std::signal(SIGTERM, handle_stop_signal);
   std::signal(SIGINT, handle_stop_signal);
+  std::signal(SIGHUP, handle_reload_signal);
   rlimit rl{};
   if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
     const rlim_t target = 65536;
@@ -2222,6 +2273,19 @@ int run(int argc, char** argv) {
     auth_context.service = &service;
     StaticCache static_cache(std::filesystem::path(options.web));
 
+    EgressPool egress_pool(options.egress_config);
+    for (const std::string& spec : options.egress_ip_specs) {
+      if (!egress_pool.add_ip_spec(spec)) fail("invalid --egress-ip specification");
+    }
+    for (const std::string& spec : options.egress_peer_specs) {
+      if (!egress_pool.add_peer_spec(spec)) fail("invalid --egress-peer specification");
+    }
+    if (!options.egress_peer_file.empty()) {
+      if (!egress_pool.set_peer_file(options.egress_peer_file)) {
+        fail("could not load egress peer file: " + options.egress_peer_file);
+      }
+    }
+
     ServerResources resources{
         service,
         static_cache,
@@ -2233,7 +2297,102 @@ int run(int argc, char** argv) {
         options.trusted_proxies,
         "{\"ok\":true,\"version\":" + js_quote(server_version()) + "}\n",
         "{\"ok\":false,\"status\":\"draining\",\"version\":" + js_quote(server_version()) + "}\n",
+        &egress_pool,
+        options.tls_profile,
+        options.http2_enabled,
     };
+
+    // Optional in-process C++20 egress peer feed sync & prober (no Python runtime required).
+    std::atomic<bool> stop_feed{false};
+    std::mutex feed_mu;
+    std::condition_variable feed_cv;
+    struct FeedThreadGuard {
+      std::atomic<bool>& stop;
+      std::mutex& mu;
+      std::condition_variable& cv;
+      std::thread worker;
+      ~FeedThreadGuard() {
+        if (worker.joinable()) {
+          {
+            std::lock_guard<std::mutex> lock(mu);
+            stop.store(true);
+          }
+          cv.notify_all();
+          worker.join();
+        }
+      }
+    } feed_guard{stop_feed, feed_mu, feed_cv, {}};
+
+    if (!options.egress_peer_feed_url.empty()) {
+      auto run_feed_sync = [&]() {
+        proxy::UpstreamCall call;
+        call.method = "GET";
+        call.connect_url = options.egress_peer_feed_url;
+        const auto scheme_end = call.connect_url.find("://");
+        if (scheme_end != std::string::npos) {
+          const auto slash = call.connect_url.find('/', scheme_end + 3);
+          if (slash != std::string::npos) {
+            call.path_and_query = call.connect_url.substr(slash);
+            call.connect_url.resize(slash);
+          } else {
+            call.path_and_query = "/";
+          }
+          call.host_header = call.connect_url.substr(scheme_end + 3);
+        }
+        call.max_body = 512 * 1024;
+        if (!options.egress_peer_feed_auth_header.empty()) {
+          call.headers.emplace_back("Authorization", options.egress_peer_feed_auth_header);
+        }
+        const proxy::UpstreamReply feed_reply = fetch_upstream(call);
+        if (!feed_reply.error.empty() || feed_reply.status < 200 || feed_reply.status >= 300) return;
+
+        std::vector<std::string> candidates;
+        std::size_t pos = 0;
+        while (pos <= feed_reply.body.size()) {
+          auto nl = feed_reply.body.find('\n', pos);
+          if (nl == std::string::npos) nl = feed_reply.body.size();
+          std::string line = feed_reply.body.substr(pos, nl - pos);
+          while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t' ||
+                                   line.back() == ',')) {
+            line.pop_back();
+          }
+          std::size_t lead = 0;
+          while (lead < line.size() && (line[lead] == ' ' || line[lead] == '\t')) ++lead;
+          if (lead > 0) line.erase(0, lead);
+          if (line.size() >= 2 && line.front() == '"' && line.back() == '"') {
+            line = line.substr(1, line.size() - 2);
+          }
+          if (!line.empty() && line.front() != '#' && line.front() != '[' && line.front() != ']') {
+            candidates.push_back(std::move(line));
+          }
+          if (nl == feed_reply.body.size()) break;
+          pos = nl + 1;
+        }
+        if (options.egress_peer_feed_probe) {
+          std::vector<std::string> healthy;
+          healthy.reserve(candidates.size());
+          for (std::string& c : candidates) {
+            if (probe_egress_peer(c, 2000)) healthy.push_back(std::move(c));
+          }
+          egress_pool.set_dynamic_peers(healthy);
+        } else {
+          egress_pool.set_dynamic_peers(candidates);
+        }
+      };
+      run_feed_sync();
+      const int interval_s = std::clamp(options.egress_peer_feed_interval_seconds, 5, 86400);
+      feed_guard.worker = std::thread([&]() {
+        std::unique_lock<std::mutex> lock(feed_mu);
+        while (!stop_feed.load()) {
+          if (feed_cv.wait_for(lock, std::chrono::seconds(interval_s), [&]() { return stop_feed.load(); })) {
+            break;
+          }
+          lock.unlock();
+          run_feed_sync();
+          lock.lock();
+        }
+      });
+    }
 
     const std::size_t hw = std::thread::hardware_concurrency();
     const std::size_t desired_workers =

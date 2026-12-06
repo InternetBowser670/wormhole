@@ -923,20 +923,56 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
             ? settings_.demo_max_body
             : settings_.max_body;
     call.max_body = is_admin ? -1 : (free_demo ? limits.max_body : normal_max_body);
+    call.session_key = free_demo ? ("free-demo:" + embedder) : session_key;
+    call.target_host = target_parts.host;
     if (operator_upstream) {
       call.connect_url = settings_.fixture_upstream;
     } else {
       call.connect_url = target_parts.scheme + "://" + target_parts.host + ":" + std::to_string(target_parts.port);
       call.resolved_addresses = std::move(pinned_addresses);
     }
-    const std::string_view accept = header_value_view(request.headers, "accept");
-    const std::string_view language = header_value_view(request.headers, "accept-language");
-    const std::string_view type = header_value_view(request.headers, "content-type");
-    const std::string_view user_agent = header_value_view(request.headers, "user-agent");
-    if (!accept.empty()) call.headers.emplace_back("Accept", std::string(accept));
-    if (!language.empty()) call.headers.emplace_back("Accept-Language", std::string(language));
-    if (!type.empty()) call.headers.emplace_back("Content-Type", std::string(type));
-    if (!user_agent.empty()) call.headers.emplace_back("User-Agent", std::string(user_agent));
+    constexpr std::string_view kForwardHeaders[] = {
+        "accept",
+        "accept-language",
+        "content-type",
+        "user-agent",
+        "upgrade-insecure-requests",
+        "cache-control",
+        "pragma",
+        "dnt",
+        "sec-ch-ua",
+        "sec-ch-ua-mobile",
+        "sec-ch-ua-platform",
+        "sec-ch-ua-arch",
+        "sec-ch-ua-bitness",
+        "sec-ch-ua-full-version-list",
+        "sec-ch-ua-model",
+        "sec-ch-ua-platform-version",
+        "sec-fetch-dest",
+        "sec-fetch-mode",
+        "sec-fetch-site",
+        "sec-fetch-user",
+    };
+    for (const std::string_view hdr_name : kForwardHeaders) {
+      const std::string_view val = header_value_view(request.headers, hdr_name);
+      if (!val.empty()) {
+        call.headers.emplace_back(std::string(hdr_name), std::string(val));
+      }
+    }
+    const std::string_view raw_referer = header_value_view(request.headers, "referer");
+    if (!raw_referer.empty()) {
+      const std::string proxy_marker = "/p/" + std::string(token) + "/";
+      const auto pos = raw_referer.find(proxy_marker);
+      if (pos != std::string_view::npos) {
+        const std::string_view encoded_ref = raw_referer.substr(pos + proxy_marker.size());
+        if (auto decoded_ref = rewriter::decode_proxy_target(encoded_ref)) {
+          const std::string_view clean_ref = without_fragment_view(*decoded_ref);
+          if (http_scheme(clean_ref)) {
+            call.headers.emplace_back("referer", std::string(clean_ref));
+          }
+        }
+      }
+    }
     if (!cookie.empty()) call.headers.emplace_back("Cookie", std::move(cookie));
     upstream = fetch(call);
     if (!upstream.error.empty()) return page(502, upstream.error);

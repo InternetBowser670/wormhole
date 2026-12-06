@@ -1,10 +1,14 @@
 #include "upstream.hpp"
+#include "h2.hpp"
+#include "inflate.hpp"
 #include "version.hpp"
 
+#include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -14,6 +18,8 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <vector>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -136,13 +142,13 @@ bool wait_writable(Socket socket, std::chrono::steady_clock::time_point deadline
   }
 }
 
-bool connect_timeout(Socket socket, const sockaddr* addr, int addrlen) {
+bool connect_timeout(Socket socket, const sockaddr* addr, int addrlen, int timeout_ms = 5000) {
   if (!set_blocking(socket, false)) return false;
   const int rc = ::connect(socket, addr, addrlen);
   if (rc != 0) {
     const int err = last_error();
     if (!connect_in_progress(err)) return false;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     if (!wait_writable(socket, deadline)) return false;
     int so_error = 0;
     socklen_t length = sizeof so_error;
@@ -243,14 +249,7 @@ bool parse_connect(std::string_view url, ConnectTarget& out) {
   return !out.host.empty() && out.port > 0 && out.port < 65536;
 }
 
-class Stream {
- public:
-  virtual ~Stream() = default;
-  virtual int read_some(char* dest, int cap) = 0;
-  virtual bool write_all(std::string_view data) = 0;
-};
-
-class TcpStream : public Stream {
+class TcpStream : public H2Stream {
  public:
   explicit TcpStream(Socket socket) : socket_(socket) {}
 
@@ -279,7 +278,7 @@ class TcpStream : public Stream {
   Socket socket_;
 };
 
-class TlsStream : public Stream {
+class TlsStream : public H2Stream {
  public:
   explicit TlsStream(SSL* ssl) : ssl_(ssl) {}
 
@@ -305,8 +304,53 @@ class TlsStream : public Stream {
   SSL* ssl_;
 };
 
+// OpenSSL BIO adapter over H2Stream so TLS-over-TLS works through https:// egress peers.
+int bio_stream_write(BIO* bio, const char* data, int len) {
+  if (bio == nullptr || data == nullptr || len < 0) return -1;
+  auto* stream = static_cast<H2Stream*>(BIO_get_data(bio));
+  if (stream == nullptr) return -1;
+  if (!stream->write_all(std::string_view(data, static_cast<std::size_t>(len)))) return -1;
+  return len;
+}
+
+int bio_stream_read(BIO* bio, char* data, int len) {
+  if (bio == nullptr || data == nullptr || len < 0) return -1;
+  auto* stream = static_cast<H2Stream*>(BIO_get_data(bio));
+  if (stream == nullptr) return -1;
+  return stream->read_some(data, len);
+}
+
+long bio_stream_ctrl(BIO* /*bio*/, int cmd, long /*num*/, void* /*ptr*/) {
+  return cmd == BIO_CTRL_FLUSH ? 1 : 0;
+}
+
+int bio_stream_create(BIO* bio) {
+  BIO_set_init(bio, 1);
+  return 1;
+}
+
+int bio_stream_destroy(BIO* bio) {
+  if (bio != nullptr) BIO_set_data(bio, nullptr);
+  return 1;
+}
+
+const BIO_METHOD* stream_bio_method() {
+  static BIO_METHOD* method = [] {
+    BIO_METHOD* m = BIO_meth_new(BIO_TYPE_SOURCE_SINK, "wormhole_h2stream");
+    if (m != nullptr) {
+      BIO_meth_set_write(m, bio_stream_write);
+      BIO_meth_set_read(m, bio_stream_read);
+      BIO_meth_set_ctrl(m, bio_stream_ctrl);
+      BIO_meth_set_create(m, bio_stream_create);
+      BIO_meth_set_destroy(m, bio_stream_destroy);
+    }
+    return m;
+  }();
+  return method;
+}
+
 struct Reader {
-  Stream* stream = nullptr;
+  H2Stream* stream = nullptr;
   std::string pending;
   bool eof = false;
   bool failed = false;
@@ -446,7 +490,7 @@ bool read_chunked(Reader& reader, std::int64_t cap, proxy::UpstreamReply& reply)
   }
 }
 
-void read_response(Stream& stream, std::string_view method, std::int64_t cap, proxy::UpstreamReply& reply) {
+void read_response(H2Stream& stream, std::string_view method, std::int64_t cap, proxy::UpstreamReply& reply) {
   Reader reader;
   reader.stream = &stream;
   std::string raw;
@@ -622,7 +666,50 @@ void load_trust(SSL_CTX* ctx) {
   }
 }
 
-bool dial_numeric(int family, const char* numeric, int port, OwnedSocket& owned) {
+bool bind_source(Socket sock, int family, const char* source_ip, bool freebind) {
+#ifdef IP_BIND_ADDRESS_NO_PORT
+  {
+    const int one = 1;
+    setsockopt(sock, IPPROTO_IP, IP_BIND_ADDRESS_NO_PORT, reinterpret_cast<const char*>(&one), sizeof one);
+  }
+#endif
+  if (family == 4) {
+    sockaddr_in src4{};
+    if (inet_pton(AF_INET, source_ip, &src4.sin_addr) != 1) return false;
+    src4.sin_family = AF_INET;
+    src4.sin_port = 0;
+#ifdef IP_FREEBIND
+    if (freebind) {
+      const int one = 1;
+      setsockopt(sock, IPPROTO_IP, IP_FREEBIND, reinterpret_cast<const char*>(&one), sizeof one);
+    }
+#else
+    (void)freebind;
+#endif
+    return ::bind(sock, reinterpret_cast<const sockaddr*>(&src4), static_cast<int>(sizeof src4)) == 0;
+  }
+  if (family == 6) {
+    sockaddr_in6 src6{};
+    if (inet_pton(AF_INET6, source_ip, &src6.sin6_addr) != 1) return false;
+    src6.sin6_family = AF_INET6;
+    src6.sin6_port = 0;
+    if (freebind) {
+#ifdef IPV6_FREEBIND
+      const int one = 1;
+      setsockopt(sock, IPPROTO_IPV6, IPV6_FREEBIND, reinterpret_cast<const char*>(&one), sizeof one);
+#elif defined(IP_FREEBIND)
+      const int one = 1;
+      setsockopt(sock, IPPROTO_IP, IP_FREEBIND, reinterpret_cast<const char*>(&one), sizeof one);
+#endif
+    }
+    return ::bind(sock, reinterpret_cast<const sockaddr*>(&src6), static_cast<int>(sizeof src6)) == 0;
+  }
+  return false;
+}
+
+bool dial_numeric_bound(int family, const char* numeric, int port, const char* source_ip, bool freebind,
+                        OwnedSocket& owned, bool& bind_failed, int timeout_ms = 5000) {
+  bind_failed = false;
   if (family == 4) {
     sockaddr_in addr4{};
     if (inet_pton(AF_INET, numeric, &addr4.sin_addr) != 1) return false;
@@ -630,8 +717,15 @@ bool dial_numeric(int family, const char* numeric, int port, OwnedSocket& owned)
     addr4.sin_port = htons(static_cast<std::uint16_t>(port));
     OwnedSocket candidate;
     candidate.socket = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (candidate.socket != k_bad &&
-        connect_timeout(candidate.socket, reinterpret_cast<const sockaddr*>(&addr4), static_cast<int>(sizeof addr4))) {
+    if (candidate.socket == k_bad) return false;
+    if (source_ip != nullptr && *source_ip != '\0') {
+      if (!bind_source(candidate.socket, 4, source_ip, freebind)) {
+        bind_failed = true;
+        return false;
+      }
+    }
+    if (connect_timeout(candidate.socket, reinterpret_cast<const sockaddr*>(&addr4), static_cast<int>(sizeof addr4),
+                        timeout_ms)) {
       owned.socket = candidate.socket;
       candidate.socket = k_bad;
       return true;
@@ -645,8 +739,15 @@ bool dial_numeric(int family, const char* numeric, int port, OwnedSocket& owned)
     addr6.sin6_port = htons(static_cast<std::uint16_t>(port));
     OwnedSocket candidate;
     candidate.socket = ::socket(AF_INET6, SOCK_STREAM, IPPROTO_TCP);
-    if (candidate.socket != k_bad &&
-        connect_timeout(candidate.socket, reinterpret_cast<const sockaddr*>(&addr6), static_cast<int>(sizeof addr6))) {
+    if (candidate.socket == k_bad) return false;
+    if (source_ip != nullptr && *source_ip != '\0') {
+      if (!bind_source(candidate.socket, 6, source_ip, freebind)) {
+        bind_failed = true;
+        return false;
+      }
+    }
+    if (connect_timeout(candidate.socket, reinterpret_cast<const sockaddr*>(&addr6), static_cast<int>(sizeof addr6),
+                        timeout_ms)) {
       owned.socket = candidate.socket;
       candidate.socket = k_bad;
       return true;
@@ -656,51 +757,312 @@ bool dial_numeric(int family, const char* numeric, int port, OwnedSocket& owned)
   return false;
 }
 
-bool dial(const ConnectTarget& target, const std::vector<guard::Address>& pinned_addresses, OwnedSocket& owned,
-          std::string& error) {
+bool resolve_destinations(const ConnectTarget& target, const std::vector<guard::Address>& pinned_addresses,
+                          std::vector<guard::Address>& destinations, int& family_mask, std::string& error) {
+  destinations.clear();
+  family_mask = 0;
+
   if (!pinned_addresses.empty()) {
-    for (const guard::Address& addr : pinned_addresses) {
-      if (dial_numeric(addr.family, addr.numeric.c_str(), target.port, owned)) {
-        return true;
+    destinations = pinned_addresses;
+  } else {
+    sockaddr_in addr4{};
+    sockaddr_in6 addr6{};
+    if (inet_pton(AF_INET, target.host.c_str(), &addr4.sin_addr) == 1) {
+      destinations.push_back(guard::Address{4, target.host});
+    } else if (inet_pton(AF_INET6, target.host.c_str(), &addr6.sin6_addr) == 1) {
+      destinations.push_back(guard::Address{6, target.host});
+    } else {
+      AddrInfo resolved;
+      addrinfo hints{};
+      hints.ai_family = AF_UNSPEC;
+      hints.ai_socktype = SOCK_STREAM;
+      const std::string port_text = std::to_string(target.port);
+      if (getaddrinfo(target.host.c_str(), port_text.c_str(), &hints, &resolved.info) != 0) {
+        error = "The upstream host did not resolve.";
+        return false;
+      }
+      for (addrinfo* item = resolved.info; item != nullptr; item = item->ai_next) {
+        char numeric[INET6_ADDRSTRLEN] = {};
+        if (item->ai_family == AF_INET) {
+          const auto* sin = reinterpret_cast<const sockaddr_in*>(item->ai_addr);
+          if (inet_ntop(AF_INET, &sin->sin_addr, numeric, sizeof numeric) != nullptr) {
+            destinations.push_back(guard::Address{4, numeric});
+          }
+        } else if (item->ai_family == AF_INET6) {
+          const auto* sin6 = reinterpret_cast<const sockaddr_in6*>(item->ai_addr);
+          if (inet_ntop(AF_INET6, &sin6->sin6_addr, numeric, sizeof numeric) != nullptr) {
+            destinations.push_back(guard::Address{6, numeric});
+          }
+        }
+      }
+      if (destinations.empty()) {
+        error = "The upstream host did not resolve.";
+        return false;
       }
     }
+  }
+
+  for (const guard::Address& addr : destinations) {
+    if (addr.family == 4) family_mask |= kFamilyV4;
+    if (addr.family == 6) family_mask |= kFamilyV6;
+  }
+  if (family_mask == 0) {
     error = "The upstream connection failed.";
     return false;
   }
+  return true;
+}
 
+bool dial_direct(const std::vector<guard::Address>& destinations, int port, int required_family,
+                 const char* source_ip, bool freebind, OwnedSocket& owned, bool& bind_failed) {
+  bind_failed = false;
+  for (const guard::Address& addr : destinations) {
+    if (required_family != 0 && addr.family != required_family) continue;
+    bool this_bind_failed = false;
+    if (dial_numeric_bound(addr.family, addr.numeric.c_str(), port, source_ip, freebind, owned, this_bind_failed)) {
+      return true;
+    }
+    if (this_bind_failed) {
+      bind_failed = true;
+      return false;
+    }
+  }
+  return false;
+}
+
+bool dial_peer_host(const std::string& host, int port, OwnedSocket& owned, int timeout_ms = 5000) {
   sockaddr_in addr4{};
   sockaddr_in6 addr6{};
-  if (inet_pton(AF_INET, target.host.c_str(), &addr4.sin_addr) == 1) {
-    if (dial_numeric(4, target.host.c_str(), target.port, owned)) return true;
-    error = "The upstream connection failed.";
-    return false;
+  bool unused = false;
+  if (inet_pton(AF_INET, host.c_str(), &addr4.sin_addr) == 1) {
+    return dial_numeric_bound(4, host.c_str(), port, nullptr, false, owned, unused, timeout_ms);
   }
-  if (inet_pton(AF_INET6, target.host.c_str(), &addr6.sin6_addr) == 1) {
-    if (dial_numeric(6, target.host.c_str(), target.port, owned)) return true;
-    error = "The upstream connection failed.";
-    return false;
+  if (inet_pton(AF_INET6, host.c_str(), &addr6.sin6_addr) == 1) {
+    return dial_numeric_bound(6, host.c_str(), port, nullptr, false, owned, unused, timeout_ms);
   }
-
   AddrInfo resolved;
   addrinfo hints{};
   hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
-  const std::string port_text = std::to_string(target.port);
-  if (getaddrinfo(target.host.c_str(), port_text.c_str(), &hints, &resolved.info) != 0) {
-    error = "The upstream host did not resolve.";
+  const std::string port_text = std::to_string(port);
+  if (getaddrinfo(host.c_str(), port_text.c_str(), &hints, &resolved.info) != 0) {
     return false;
   }
   for (addrinfo* item = resolved.info; item != nullptr; item = item->ai_next) {
     OwnedSocket candidate;
     candidate.socket = ::socket(item->ai_family, item->ai_socktype, item->ai_protocol);
     if (candidate.socket == k_bad) continue;
-    if (!connect_timeout(candidate.socket, item->ai_addr, static_cast<int>(item->ai_addrlen))) continue;
+    if (!connect_timeout(candidate.socket, item->ai_addr, static_cast<int>(item->ai_addrlen), timeout_ms)) continue;
     owned.socket = candidate.socket;
     candidate.socket = k_bad;
     return true;
   }
-  error = "The upstream connection failed.";
   return false;
+}
+
+int parse_retry_after_value(std::string_view value) {
+  const std::string trimmed = trim_ows(value);
+  if (trimmed.empty() || trimmed.size() > 6) return 0;
+  int seconds = 0;
+  for (char ch : trimmed) {
+    if (ch < '0' || ch > '9') return 0;
+    seconds = seconds * 10 + (ch - '0');
+    if (seconds > 3600) return 3600;
+  }
+  return seconds;
+}
+
+int parse_retry_after_headers(const proxy::Headers& headers) {
+  for (const auto& header : headers) {
+    if (ascii_iequal(header.first, "retry-after")) {
+      const int val = parse_retry_after_value(header.second);
+      if (val > 0) return val;
+    }
+  }
+  return 0;
+}
+
+bool read_exact_stream(H2Stream& stream, char* dst, std::size_t n) {
+  std::size_t got = 0;
+  while (got < n) {
+    const int k = stream.read_some(dst + got, static_cast<int>(n - got));
+    if (k <= 0) return false;
+    got += static_cast<std::size_t>(k);
+  }
+  return true;
+}
+
+bool establish_socks5_tunnel(H2Stream& stream, const EgressCandidate& cand, const ConnectTarget& target,
+                             const std::vector<guard::Address>& destinations) {
+  const bool has_auth = !cand.peer_username.empty() || !cand.peer_password.empty();
+  if (cand.peer_username.size() > 255 || cand.peer_password.size() > 255) return false;
+
+  // 1. Greeting: offer no-auth (0x00) and optionally user/pass (0x02).
+  std::string greet;
+  greet.push_back(0x05);
+  if (has_auth) {
+    greet.push_back(0x02);
+    greet.push_back(0x00);
+    greet.push_back(0x02);
+  } else {
+    greet.push_back(0x01);
+    greet.push_back(0x00);
+  }
+  if (!stream.write_all(greet)) return false;
+
+  char method_reply[2] = {};
+  if (!read_exact_stream(stream, method_reply, 2) || method_reply[0] != 0x05) return false;
+  const unsigned char chosen_method = static_cast<unsigned char>(method_reply[1]);
+  if (chosen_method == 0xFF) return false;
+
+  // 2. RFC 1929 username/password authentication if selected.
+  if (chosen_method == 0x02) {
+    if (!has_auth) return false;
+    std::string auth;
+    auth.reserve(3 + cand.peer_username.size() + cand.peer_password.size());
+    auth.push_back(0x01);
+    auth.push_back(static_cast<char>(cand.peer_username.size()));
+    auth.append(cand.peer_username);
+    auth.push_back(static_cast<char>(cand.peer_password.size()));
+    auth.append(cand.peer_password);
+    if (!stream.write_all(auth)) return false;
+    char auth_reply[2] = {};
+    if (!read_exact_stream(stream, auth_reply, 2) || auth_reply[1] != 0x00) return false;
+  } else if (chosen_method != 0x00) {
+    return false;
+  }
+
+  // 3. CONNECT request. Use pinned IP for socks5:// when available, or hostname for socks5h://.
+  std::string req;
+  req.push_back(0x05);  // VER
+  req.push_back(0x01);  // CMD = CONNECT
+  req.push_back(0x00);  // RSV
+
+  bool encoded_dest = false;
+  struct in_addr v4{};
+  struct in6_addr v6{};
+  if (cand.peer_protocol == EgressPeerProtocol::Socks5 && !destinations.empty()) {
+    const guard::Address& dst = destinations.front();
+    if (dst.family == 4 && inet_pton(AF_INET, dst.numeric.c_str(), &v4) == 1) {
+      req.push_back(0x01);
+      req.append(reinterpret_cast<const char*>(&v4), 4);
+      encoded_dest = true;
+    } else if (dst.family == 6 && inet_pton(AF_INET6, dst.numeric.c_str(), &v6) == 1) {
+      req.push_back(0x04);
+      req.append(reinterpret_cast<const char*>(&v6), 16);
+      encoded_dest = true;
+    }
+  }
+  if (!encoded_dest) {
+    if (inet_pton(AF_INET, target.host.c_str(), &v4) == 1) {
+      req.push_back(0x01);
+      req.append(reinterpret_cast<const char*>(&v4), 4);
+    } else if (inet_pton(AF_INET6, target.host.c_str(), &v6) == 1) {
+      req.push_back(0x04);
+      req.append(reinterpret_cast<const char*>(&v6), 16);
+    } else {
+      if (target.host.empty() || target.host.size() > 255) return false;
+      req.push_back(0x03);
+      req.push_back(static_cast<char>(target.host.size()));
+      req.append(target.host);
+    }
+  }
+  req.push_back(static_cast<char>((target.port >> 8) & 0xff));
+  req.push_back(static_cast<char>(target.port & 0xff));
+  if (!stream.write_all(req)) return false;
+
+  // 4. Read CONNECT reply: VER(1) REP(1) RSV(1) ATYP(1) BND.ADDR BND.PORT(2).
+  char head[4] = {};
+  if (!read_exact_stream(stream, head, 4) || head[0] != 0x05) return false;
+  const unsigned char rep = static_cast<unsigned char>(head[1]);
+  const unsigned char atyp = static_cast<unsigned char>(head[3]);
+
+  std::size_t addr_len = 0;
+  if (atyp == 0x01) {
+    addr_len = 4;
+  } else if (atyp == 0x04) {
+    addr_len = 16;
+  } else if (atyp == 0x03) {
+    char dlen = 0;
+    if (!read_exact_stream(stream, &dlen, 1)) return false;
+    addr_len = static_cast<unsigned char>(dlen);
+  } else {
+    return false;
+  }
+  std::string discard(addr_len + 2, '\0');
+  if (!read_exact_stream(stream, discard.data(), discard.size())) return false;
+  return rep == 0x00;
+}
+
+bool establish_peer_connect_tunnel(H2Stream& stream, const ConnectTarget& target, const std::string& peer_auth,
+                                   int& peer_status, int& peer_retry_after) {
+  peer_status = 0;
+  peer_retry_after = 0;
+  const std::string host_fmt =
+      target.host.find(':') != std::string::npos ? ("[" + target.host + "]") : target.host;
+  const std::string authority = host_fmt + ":" + std::to_string(target.port);
+  std::string req;
+  req.reserve(128 + authority.size() * 2 + peer_auth.size());
+  req += "CONNECT ";
+  req += authority;
+  req += " HTTP/1.1\r\nHost: ";
+  req += authority;
+  req += "\r\nProxy-Connection: close\r\n";
+  if (!peer_auth.empty()) {
+    req += "Proxy-Authorization: ";
+    req += peer_auth;
+    req += "\r\n";
+  }
+  req += "\r\n";
+
+  if (!stream.write_all(req)) return false;
+
+  // Read 1 byte at a time until "\r\n\r\n" so zero post-header TLS handshake bytes are consumed.
+  std::string raw;
+  raw.reserve(256);
+  while (raw.size() < 64 * 1024) {
+    char ch = 0;
+    const int n = stream.read_some(&ch, 1);
+    if (n <= 0) return false;
+    raw.push_back(ch);
+    if (raw.size() >= 4 && raw.compare(raw.size() - 4, 4, "\r\n\r\n") == 0) {
+      break;
+    }
+  }
+  if (raw.size() < 4 || raw.compare(raw.size() - 4, 4, "\r\n\r\n") != 0) {
+    return false;
+  }
+
+  const std::string_view header_block(raw.data(), raw.size() - 4);
+  const auto first_end = header_block.find("\r\n");
+  const std::string_view status_line =
+      first_end == std::string_view::npos ? header_block : header_block.substr(0, first_end);
+  const auto sp = status_line.find(' ');
+  if (sp == std::string_view::npos) return false;
+  try {
+    std::size_t used = 0;
+    const int code = std::stoi(std::string(status_line.substr(sp + 1)), &used, 10);
+    if (used != 3 || code < 100 || code > 599) return false;
+    peer_status = code;
+  } catch (...) {
+    return false;
+  }
+
+  if (first_end != std::string_view::npos) {
+    std::size_t pos = first_end + 2;
+    while (pos < header_block.size()) {
+      auto next = header_block.find("\r\n", pos);
+      if (next == std::string_view::npos) next = header_block.size();
+      const std::string_view line = header_block.substr(pos, next - pos);
+      const auto colon = line.find(':');
+      if (colon != std::string_view::npos && ascii_iequal(line.substr(0, colon), "retry-after")) {
+        peer_retry_after = parse_retry_after_value(line.substr(colon + 1));
+      }
+      if (next == header_block.size()) break;
+      pos = next + 2;
+    }
+  }
+  return peer_status >= 200 && peer_status < 300;
 }
 
 void init_ssl_once() {
@@ -715,17 +1077,118 @@ void init_ssl_once() {
   });
 }
 
-SSL_CTX* shared_ssl_ctx() {
+void configure_browser_tls(SSL_CTX* ctx, bool enable_h2) {
+  SSL_CTX_set_min_proto_version(ctx, TLS1_2_VERSION);
+  SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION);
+  SSL_CTX_set_options(ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 | SSL_OP_NO_TLSv1_1 |
+                               SSL_OP_NO_COMPRESSION);
+  SSL_CTX_set_ciphersuites(
+      ctx, "TLS_AES_128_GCM_SHA256:TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256");
+  SSL_CTX_set_cipher_list(
+      ctx,
+      "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:"
+      "ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:"
+      "ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305");
+  if (SSL_CTX_set1_groups_list(ctx, "X25519MLKEM768:X25519:P-256:P-384") != 1) {
+    SSL_CTX_set1_groups_list(ctx, "X25519:P-256:P-384");
+  }
+  SSL_CTX_set1_sigalgs_list(
+      ctx,
+      "ecdsa_secp256r1_sha256:rsa_pss_rsae_sha256:rsa_pkcs1_sha256:"
+      "ecdsa_secp384r1_sha384:rsa_pss_rsae_sha384:rsa_pkcs1_sha384:"
+      "rsa_pss_rsae_sha512:rsa_pkcs1_sha512");
+  SSL_CTX_set_tlsext_status_type(ctx, TLSEXT_STATUSTYPE_ocsp);
+
+  if (enable_h2) {
+    static constexpr unsigned char kAlpnH2[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    SSL_CTX_set_alpn_protos(ctx, kAlpnH2, sizeof kAlpnH2);
+  } else {
+    static constexpr unsigned char kAlpnH1[] = {8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    SSL_CTX_set_alpn_protos(ctx, kAlpnH1, sizeof kAlpnH1);
+  }
+}
+
+SSL_CTX* make_ssl_ctx(bool browser_profile, bool enable_h2) {
+  SSL_CTX* raw = SSL_CTX_new(TLS_client_method());
+  if (raw == nullptr) return nullptr;
+  SSL_CTX_set_verify(raw, SSL_VERIFY_PEER, nullptr);
+  load_trust(raw);
+  if (browser_profile) {
+    configure_browser_tls(raw, enable_h2);
+  } else if (enable_h2) {
+    static constexpr unsigned char kAlpnH2[] = {2, 'h', '2', 8, 'h', 't', 't', 'p', '/', '1', '.', '1'};
+    SSL_CTX_set_alpn_protos(raw, kAlpnH2, sizeof kAlpnH2);
+  }
+  return raw;
+}
+
+SSL_CTX* shared_ssl_ctx(bool browser_profile, bool enable_h2) {
   init_ssl_once();
-  static std::unique_ptr<SSL_CTX, SslCtxFree> cached = [] {
-    std::unique_ptr<SSL_CTX, SslCtxFree> ctx(SSL_CTX_new(TLS_client_method()));
-    if (ctx) {
-      SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
-      load_trust(ctx.get());
+  if (browser_profile && enable_h2) {
+    static std::unique_ptr<SSL_CTX, SslCtxFree> c(make_ssl_ctx(true, true));
+    return c.get();
+  }
+  if (browser_profile && !enable_h2) {
+    static std::unique_ptr<SSL_CTX, SslCtxFree> c(make_ssl_ctx(true, false));
+    return c.get();
+  }
+  if (!browser_profile && enable_h2) {
+    static std::unique_ptr<SSL_CTX, SslCtxFree> c(make_ssl_ctx(false, true));
+    return c.get();
+  }
+  static std::unique_ptr<SSL_CTX, SslCtxFree> c(make_ssl_ctx(false, false));
+  return c.get();
+}
+
+// Per-origin TLS session resumption cache for realistic browser PSK/ticket reuse.
+class TlsSessionCache {
+ public:
+  ~TlsSessionCache() {
+    std::lock_guard<std::mutex> lock(mu_);
+    for (auto& [k, sess] : sessions_) {
+      SSL_SESSION_free(sess);
     }
-    return ctx;
-  }();
-  return cached.get();
+    sessions_.clear();
+  }
+
+  void apply(const std::string& key, SSL* ssl) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = sessions_.find(key);
+    if (it != sessions_.end() && it->second != nullptr) {
+      SSL_set_session(ssl, it->second);
+    }
+  }
+
+  void store(const std::string& key, SSL* ssl) {
+    SSL_SESSION* sess = SSL_get1_session(ssl);
+    if (sess == nullptr) return;
+    if (!SSL_SESSION_is_resumable(sess)) {
+      SSL_SESSION_free(sess);
+      return;
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = sessions_.find(key);
+    if (it != sessions_.end()) {
+      SSL_SESSION_free(it->second);
+      it->second = sess;
+      return;
+    }
+    if (sessions_.size() >= 256) {
+      auto victim = sessions_.begin();
+      SSL_SESSION_free(victim->second);
+      sessions_.erase(victim);
+    }
+    sessions_.emplace(key, sess);
+  }
+
+ private:
+  std::mutex mu_;
+  std::unordered_map<std::string, SSL_SESSION*> sessions_;
+};
+
+TlsSessionCache& tls_session_cache() {
+  static TlsSessionCache cache;
+  return cache;
 }
 
 bool is_ip_literal(const std::string& host) {
@@ -734,24 +1197,46 @@ bool is_ip_literal(const std::string& host) {
   return inet_pton(AF_INET, host.c_str(), &v4) == 1 || inet_pton(AF_INET6, host.c_str(), &v6) == 1;
 }
 
-std::string build_request_head(const proxy::UpstreamCall& call, const ConnectTarget& target) {
+std::string build_request_head(const proxy::UpstreamCall& call, const ConnectTarget& target, bool proxy_form,
+                               const std::string& peer_auth) {
   const std::string verb = call.method.empty() ? "GET" : call.method;
   std::string host_header = call.host_header;
   if (host_header.empty()) {
     host_header = target.host.find(':') != std::string::npos ? ("[" + target.host + "]") : target.host;
   }
+  const std::string path_part = call.path_and_query.empty() ? "/" : call.path_and_query;
+  std::string request_target = path_part;
+  if (proxy_form) {
+    const std::string host_fmt =
+        target.host.find(':') != std::string::npos ? ("[" + target.host + "]") : target.host;
+    request_target = "http://" + host_fmt;
+    if (target.port != 80) {
+      request_target += ":" + std::to_string(target.port);
+    }
+    request_target += path_part;
+  }
+
   std::string wire;
-  wire.reserve(256 + call.path_and_query.size());
+  wire.reserve(256 + request_target.size() + peer_auth.size());
   wire += verb;
   wire += " ";
-  wire += call.path_and_query.empty() ? "/" : call.path_and_query;
+  wire += request_target;
   wire += " HTTP/1.1\r\nHost: ";
   wire += host_header;
-  wire += "\r\nConnection: close\r\nAccept-Encoding: identity\r\n";
+  wire += "\r\nConnection: close\r\nAccept-Encoding: gzip, deflate\r\n";
+  if (proxy_form) {
+    wire += "Proxy-Connection: close\r\n";
+    if (!peer_auth.empty()) {
+      wire += "Proxy-Authorization: ";
+      wire += peer_auth;
+      wire += "\r\n";
+    }
+  }
 
   bool has_user_agent = false;
   for (const auto& header : call.headers) {
     if (ascii_iequal(header.first, "host") || ascii_iequal(header.first, "connection") ||
+        ascii_iequal(header.first, "proxy-connection") || ascii_iequal(header.first, "proxy-authorization") ||
         ascii_iequal(header.first, "accept-encoding") || ascii_iequal(header.first, "content-length")) {
       continue;
     }
@@ -775,9 +1260,174 @@ std::string build_request_head(const proxy::UpstreamCall& call, const ConnectTar
   return wire;
 }
 
+void apply_content_encoding(std::int64_t cap, proxy::UpstreamReply& reply) {
+  if (reply.status == 0 || reply.too_big || reply.body.empty()) return;
+
+  std::string encoding;
+  for (const auto& h : reply.headers) {
+    if (ascii_iequal(h.first, "content-encoding")) {
+      encoding = lower_copy(trim_ows(h.second));
+      break;
+    }
+  }
+  if (encoding.empty() || encoding == "identity") return;
+
+  const std::int64_t max_out =
+      cap < 0 ? (64LL * 1024 * 1024) : std::max<std::int64_t>(cap * 8, 8LL * 1024 * 1024);
+
+  InflateResult dec;
+  if (encoding == "gzip" || encoding == "x-gzip") {
+    dec = decompress_gzip(reply.body, max_out);
+  } else if (encoding == "deflate") {
+    dec = decompress_deflate(reply.body, max_out);
+  } else {
+    return;
+  }
+
+  if (dec.too_big) {
+    reply.too_big = true;
+    reply.body.clear();
+    return;
+  }
+  if (!dec.ok) {
+    reply.status = 0;
+    reply.body.clear();
+    reply.error = "The upstream compressed response was unreadable.";
+    return;
+  }
+  reply.body = std::move(dec.body);
+  std::erase_if(reply.headers, [](const auto& h) {
+    return ascii_iequal(h.first, "content-encoding") || ascii_iequal(h.first, "content-length");
+  });
+}
+
+void perform_http1_exchange(H2Stream& stream, const proxy::UpstreamCall& call, const ConnectTarget& target,
+                            const std::string& method, std::int64_t cap, bool proxy_form,
+                            const std::string& peer_auth, proxy::UpstreamReply& reply) {
+  const std::string wire = build_request_head(call, target, proxy_form, peer_auth);
+  if (!stream.write_all(wire) || (!call.body.empty() && !stream.write_all(call.body))) {
+    reply.error = "The upstream request was not sent.";
+    return;
+  }
+  read_response(stream, method, cap, reply);
+  apply_content_encoding(cap, reply);
+}
+
+void perform_target_tls_exchange(H2Stream* underlying_stream, Socket raw_sock, const proxy::UpstreamCall& call,
+                                 const ConnectTarget& target, const std::string& method, std::int64_t cap,
+                                 const UpstreamOptions& opts, proxy::UpstreamReply& reply) {
+  const bool browser = (opts.tls_profile != "default");
+  SSL_CTX* ctx = shared_ssl_ctx(browser, opts.http2_enabled);
+  if (ctx == nullptr) {
+    reply.error = "TLS setup failed.";
+    return;
+  }
+  std::unique_ptr<SSL, SslFree> ssl(SSL_new(ctx));
+  if (!ssl) {
+    reply.error = "TLS setup failed.";
+    return;
+  }
+  if (is_ip_literal(target.host)) {
+    if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl.get()), target.host.c_str()) != 1) {
+      reply.error = "TLS setup failed.";
+      return;
+    }
+  } else {
+    if (SSL_set_tlsext_host_name(ssl.get(), target.host.c_str()) != 1 ||
+        SSL_set1_host(ssl.get(), target.host.c_str()) != 1) {
+      reply.error = "TLS setup failed.";
+      return;
+    }
+  }
+
+  const std::string cache_key = (browser ? "b:" : "d:") + target.host + ":" + std::to_string(target.port);
+  if (browser) {
+    tls_session_cache().apply(cache_key, ssl.get());
+  }
+
+  BIO* bio = nullptr;
+  if (underlying_stream != nullptr) {
+    bio = BIO_new(stream_bio_method());
+    if (bio != nullptr) BIO_set_data(bio, underlying_stream);
+  } else {
+    bio = BIO_new_socket(static_cast<int>(raw_sock), BIO_NOCLOSE);
+  }
+  if (bio == nullptr) {
+    reply.error = "TLS setup failed.";
+    return;
+  }
+  SSL_set_bio(ssl.get(), bio, bio);
+  ERR_clear_error();
+  if (SSL_connect(ssl.get()) != 1) {
+    reply.error = "TLS handshake failed.";
+    return;
+  }
+  if (browser) {
+    tls_session_cache().store(cache_key, ssl.get());
+  }
+
+  const unsigned char* alpn = nullptr;
+  unsigned int alpn_len = 0;
+  SSL_get0_alpn_selected(ssl.get(), &alpn, &alpn_len);
+  const bool negotiated_h2 =
+      opts.http2_enabled && alpn != nullptr && alpn_len == 2 && alpn[0] == 'h' && alpn[1] == '2';
+
+  TlsStream tls_stream(ssl.get());
+  if (negotiated_h2) {
+    H2Request h2req;
+    h2req.method = method;
+    h2req.scheme = "https";
+    h2req.authority = call.host_header.empty()
+                          ? (target.host.find(':') != std::string::npos ? ("[" + target.host + "]") : target.host)
+                          : call.host_header;
+    h2req.path_and_query = call.path_and_query.empty() ? "/" : call.path_and_query;
+    h2req.headers = call.headers;
+    bool has_ua = false;
+    for (const auto& h : h2req.headers) {
+      if (ascii_iequal(h.first, "user-agent")) {
+        has_ua = true;
+        break;
+      }
+    }
+    if (!has_ua) {
+      h2req.headers.emplace_back(
+          "user-agent", "Mozilla/5.0 (compatible; Wormhole/" + std::string(server_version()) + ")");
+    }
+    h2req.headers.emplace_back("accept-encoding", "gzip, deflate");
+    h2req.body = call.body;
+    h2req.max_body = cap;
+    reply = fetch_h2(tls_stream, h2req);
+    apply_content_encoding(cap, reply);
+    return;
+  }
+
+  perform_http1_exchange(tls_stream, call, target, method, cap, false, {}, reply);
+}
+
+void perform_direct_exchange(OwnedSocket& owned, const proxy::UpstreamCall& call, const ConnectTarget& target,
+                             const std::string& method, std::int64_t cap, const UpstreamOptions& opts,
+                             proxy::UpstreamReply& reply) {
+  if (target.https) {
+    perform_target_tls_exchange(nullptr, owned.socket, call, target, method, cap, opts, reply);
+    return;
+  }
+  TcpStream stream(owned.socket);
+  perform_http1_exchange(stream, call, target, method, cap, false, {}, reply);
+}
+
 }  // namespace
 
 proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call) {
+  return fetch_upstream(call, UpstreamOptions{});
+}
+
+proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call, EgressPool* egress) {
+  UpstreamOptions opts;
+  opts.egress = egress;
+  return fetch_upstream(call, opts);
+}
+
+proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call, const UpstreamOptions& options) {
   proxy::UpstreamReply reply;
   ConnectTarget target;
   if (!parse_connect(call.connect_url, target)) {
@@ -787,63 +1437,211 @@ proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call) {
 
   const std::int64_t cap = call.max_body < 0 ? -1 : (call.max_body > 0 ? call.max_body : 256 * 1024);
   const std::string method = call.method.empty() ? "GET" : call.method;
-  const std::string wire = build_request_head(call, target);
+  const std::string_view rate_host = call.target_host.empty() ? std::string_view(target.host)
+                                                              : std::string_view(call.target_host);
 
-  if (target.https) {
-    SSL_CTX* ctx = shared_ssl_ctx();
-    if (ctx == nullptr) {
-      reply.error = "TLS setup failed.";
-      return reply;
-    }
-    OwnedSocket owned;
-    if (!dial(target, call.resolved_addresses, owned, reply.error)) return reply;
-
-    std::unique_ptr<SSL, SslFree> ssl(SSL_new(ctx));
-    if (!ssl) {
-      reply.error = "TLS setup failed.";
-      return reply;
-    }
-    if (is_ip_literal(target.host)) {
-      if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl.get()), target.host.c_str()) != 1) {
-        reply.error = "TLS setup failed.";
-        return reply;
-      }
-    } else {
-      if (SSL_set_tlsext_host_name(ssl.get(), target.host.c_str()) != 1 ||
-          SSL_set1_host(ssl.get(), target.host.c_str()) != 1) {
-        reply.error = "TLS setup failed.";
-        return reply;
-      }
-    }
-    BIO* bio = BIO_new_socket(static_cast<int>(owned.socket), BIO_NOCLOSE);
-    if (bio == nullptr) {
-      reply.error = "TLS setup failed.";
-      return reply;
-    }
-    SSL_set_bio(ssl.get(), bio, bio);
-    ERR_clear_error();
-    if (SSL_connect(ssl.get()) != 1) {
-      reply.error = "TLS handshake failed.";
-      return reply;
-    }
-    TlsStream stream(ssl.get());
-    if (!stream.write_all(wire) || (!call.body.empty() && !stream.write_all(call.body))) {
-      reply.error = "The upstream request was not sent.";
-      return reply;
-    }
-    read_response(stream, method, cap, reply);
+  std::vector<guard::Address> destinations;
+  int family_mask = 0;
+  if (!resolve_destinations(target, call.resolved_addresses, destinations, family_mask, reply.error)) {
     return reply;
   }
+
+  EgressPool* egress = options.egress;
+  if (egress != nullptr && !egress->peer_file().empty()) {
+    egress->reload_peer_file(false);
+  }
+
+  // No egress pool configured: dial directly from the host's default outbound route.
+  if (egress == nullptr || egress->empty()) {
+    OwnedSocket owned;
+    bool unused_bind = false;
+    if (!dial_direct(destinations, target.port, 0, nullptr, false, owned, unused_bind)) {
+      reply.error = "The upstream connection failed.";
+      return reply;
+    }
+    perform_direct_exchange(owned, call, target, method, cap, options, reply);
+    return reply;
+  }
+
+  const std::vector<EgressCandidate> candidates =
+      egress->select(family_mask, call.session_key, std::chrono::steady_clock::now(), rate_host);
+  if (candidates.empty()) {
+    // No configured egress entry matches the destination's address family (e.g., IPv6-only target
+    // with an IPv4-only local pool): fall back safely to the OS default route for the pinned target.
+    OwnedSocket owned;
+    bool unused_bind = false;
+    if (!dial_direct(destinations, target.port, 0, nullptr, false, owned, unused_bind)) {
+      reply.error = "The upstream connection failed.";
+      return reply;
+    }
+    perform_direct_exchange(owned, call, target, method, cap, options, reply);
+    return reply;
+  }
+
+  constexpr std::size_t kMaxNetworkAttempts = 3;
+  std::size_t network_attempts = 0;
+
+  for (const EgressCandidate& cand : candidates) {
+    if (network_attempts >= kMaxNetworkAttempts) break;
+
+    OwnedSocket owned;
+    if (cand.kind == EgressKind::Peer) {
+      ++network_attempts;
+      if (!dial_peer_host(cand.peer_host, cand.peer_port, owned)) {
+        egress->record_connect_error(cand, call.session_key);
+        continue;
+      }
+
+      if (cand.peer_protocol == EgressPeerProtocol::Socks5 ||
+          cand.peer_protocol == EgressPeerProtocol::Socks5h) {
+        TcpStream peer_stream(owned.socket);
+        if (!establish_socks5_tunnel(peer_stream, cand, target, destinations)) {
+          egress->record_connect_error(cand, call.session_key);
+          continue;
+        }
+        if (target.https) {
+          perform_target_tls_exchange(nullptr, owned.socket, call, target, method, cap, options, reply);
+        } else {
+          perform_http1_exchange(peer_stream, call, target, method, cap, false, {}, reply);
+        }
+      } else if (cand.peer_protocol == EgressPeerProtocol::Https) {
+        SSL_CTX* peer_ctx = shared_ssl_ctx(false, false);
+        if (peer_ctx == nullptr) {
+          egress->record_connect_error(cand, call.session_key);
+          continue;
+        }
+        std::unique_ptr<SSL, SslFree> peer_ssl(SSL_new(peer_ctx));
+        if (!peer_ssl) {
+          egress->record_connect_error(cand, call.session_key);
+          continue;
+        }
+        if (is_ip_literal(cand.peer_host)) {
+          if (X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(peer_ssl.get()), cand.peer_host.c_str()) != 1) {
+            egress->record_connect_error(cand, call.session_key);
+            continue;
+          }
+        } else {
+          if (SSL_set_tlsext_host_name(peer_ssl.get(), cand.peer_host.c_str()) != 1 ||
+              SSL_set1_host(peer_ssl.get(), cand.peer_host.c_str()) != 1) {
+            egress->record_connect_error(cand, call.session_key);
+            continue;
+          }
+        }
+        BIO* peer_bio = BIO_new_socket(static_cast<int>(owned.socket), BIO_NOCLOSE);
+        if (peer_bio == nullptr) {
+          egress->record_connect_error(cand, call.session_key);
+          continue;
+        }
+        SSL_set_bio(peer_ssl.get(), peer_bio, peer_bio);
+        ERR_clear_error();
+        if (SSL_connect(peer_ssl.get()) != 1) {
+          egress->record_connect_error(cand, call.session_key);
+          continue;
+        }
+        TlsStream peer_tls_stream(peer_ssl.get());
+        if (target.https) {
+          int peer_status = 0;
+          int peer_retry = 0;
+          if (!establish_peer_connect_tunnel(peer_tls_stream, target, cand.peer_auth, peer_status, peer_retry)) {
+            if (peer_status == 429) {
+              egress->record_rate_limit(cand, call.session_key, peer_retry, rate_host);
+            } else {
+              egress->record_connect_error(cand, call.session_key);
+            }
+            continue;
+          }
+          perform_target_tls_exchange(&peer_tls_stream, k_bad, call, target, method, cap, options, reply);
+        } else {
+          perform_http1_exchange(peer_tls_stream, call, target, method, cap, true, cand.peer_auth, reply);
+        }
+      } else {
+        // Plaintext HTTP egress peer.
+        TcpStream peer_stream(owned.socket);
+        if (target.https) {
+          int peer_status = 0;
+          int peer_retry = 0;
+          if (!establish_peer_connect_tunnel(peer_stream, target, cand.peer_auth, peer_status, peer_retry)) {
+            if (peer_status == 429) {
+              egress->record_rate_limit(cand, call.session_key, peer_retry, rate_host);
+            } else {
+              egress->record_connect_error(cand, call.session_key);
+            }
+            continue;
+          }
+          perform_target_tls_exchange(nullptr, owned.socket, call, target, method, cap, options, reply);
+        } else {
+          perform_http1_exchange(peer_stream, call, target, method, cap, true, cand.peer_auth, reply);
+        }
+      }
+
+      if (reply.status == 429) {
+        egress->record_rate_limit(cand, call.session_key, parse_retry_after_headers(reply.headers), rate_host);
+      } else if (reply.status > 0) {
+        egress->record_success(cand);
+      } else if (!reply.error.empty()) {
+        egress->record_connect_error(cand, call.session_key);
+      }
+      return reply;
+    }
+
+    // Local IPv4 / IPv6 / IPv6-subnet source binding matched to the pinned destination's address family.
+    bool bind_failed = false;
+    if (!dial_direct(destinations, target.port, cand.family, cand.source_ip.c_str(), cand.freebind, owned,
+                     bind_failed)) {
+      if (bind_failed) {
+        // Local bind failure (e.g., EADDRNOTAVAIL) does not hit the network: cool down immediately
+        // and fail over to the next egress candidate without consuming a connect-attempt slot.
+        egress->record_connect_error(cand, call.session_key, std::chrono::steady_clock::now(), true);
+        continue;
+      }
+      ++network_attempts;
+      egress->record_connect_error(cand, call.session_key);
+      continue;
+    }
+
+    perform_direct_exchange(owned, call, target, method, cap, options, reply);
+    if (reply.status == 429) {
+      egress->record_rate_limit(cand, call.session_key, parse_retry_after_headers(reply.headers), rate_host);
+    } else if (reply.status > 0) {
+      egress->record_success(cand);
+    }
+    return reply;
+  }
+
+  reply.error = "The upstream connection failed.";
+  return reply;
+}
+
+bool probe_egress_peer(std::string_view peer_spec, int timeout_ms) {
+  EgressPool probe;
+  if (!probe.add_peer_spec(peer_spec)) return false;
+  const auto cands = probe.select(kFamilyAny);
+  if (cands.empty()) return false;
+  const EgressCandidate& cand = cands.front();
 
   OwnedSocket owned;
-  if (!dial(target, call.resolved_addresses, owned, reply.error)) return reply;
-  TcpStream stream(owned.socket);
-  if (!stream.write_all(wire) || (!call.body.empty() && !stream.write_all(call.body))) {
-    reply.error = "The upstream request was not sent.";
-    return reply;
+  if (!dial_peer_host(cand.peer_host, cand.peer_port, owned, timeout_ms)) return false;
+  if (cand.peer_protocol == EgressPeerProtocol::Socks5 ||
+      cand.peer_protocol == EgressPeerProtocol::Socks5h) {
+    TcpStream stream(owned.socket);
+    const bool has_auth = !cand.peer_username.empty() || !cand.peer_password.empty();
+    std::string greet;
+    greet.push_back(0x05);
+    if (has_auth) {
+      greet.push_back(0x02);
+      greet.push_back(0x00);
+      greet.push_back(0x02);
+    } else {
+      greet.push_back(0x01);
+      greet.push_back(0x00);
+    }
+    if (!stream.write_all(greet)) return false;
+    char rep[2] = {};
+    if (!read_exact_stream(stream, rep, 2) || rep[0] != 0x05 || static_cast<unsigned char>(rep[1]) == 0xFF) {
+      return false;
+    }
   }
-  read_response(stream, method, cap, reply);
-  return reply;
+  return true;
 }
 
 }  // namespace wormhole::http

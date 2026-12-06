@@ -9,6 +9,8 @@ PY := python
 AUTH_BIN := ../auth/auth_check.exe
 FWD_RUN := $(BUILD)\forwarded_test.exe
 CD_RUN := $(BUILD)\custom_domain_test.exe
+EG_RUN := $(BUILD)\egress_test.exe
+H2_RUN := $(BUILD)\h2_inflate_test.exe
 else
 EXE :=
 CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -pipe -I.. -I../guard -I../jar -I../rewriter $(if $(strip $(shell pg_config --includedir 2>/dev/null)),-I$(shell pg_config --includedir 2>/dev/null))
@@ -17,11 +19,13 @@ PY := python3
 AUTH_BIN := ../auth/auth_test
 FWD_RUN := ./$(BUILD)/forwarded_test
 CD_RUN := ./$(BUILD)/custom_domain_test
+EG_RUN := ./$(BUILD)/egress_test
+H2_RUN := ./$(BUILD)/h2_inflate_test
 endif
 
 vpath %.cpp . ../auth ../proxy ../guard ../jar ../store ../meter ../rewriter ../session
 
-NAMES := main api_http dashboard_http domain_verify version upstream oauth_http auth proxy forwarded custom_domain guard jar db meter charset css html rewriter url session
+NAMES := main api_http dashboard_http domain_verify version config upstream h2 inflate egress oauth_http auth proxy forwarded custom_domain guard jar db meter charset css html rewriter url session
 OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(NAMES)))
 DEPS := $(OBJS:.o=.d)
 RELEASE_FILE := ../../../site/lib/release.ts
@@ -64,9 +68,17 @@ $(BUILD)/forwarded_test$(EXE): $(BUILD)/forwarded.o ../../tests/proxy/forwarded_
 $(BUILD)/custom_domain_test$(EXE): $(BUILD)/custom_domain.o $(BUILD)/forwarded.o $(BUILD)/charset.o $(BUILD)/css.o $(BUILD)/html.o $(BUILD)/rewriter.o $(BUILD)/url.o ../../tests/proxy/custom_domain_test.cpp ../proxy/custom_domain.hpp ../rewriter/rewriter.hpp ../rewriter/url.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) ../../tests/proxy/custom_domain_test.cpp $(BUILD)/custom_domain.o $(BUILD)/forwarded.o $(BUILD)/charset.o $(BUILD)/css.o $(BUILD)/html.o $(BUILD)/rewriter.o $(BUILD)/url.o -o $@
 
-test: wormhole$(EXE) $(BUILD)/forwarded_test$(EXE) $(BUILD)/custom_domain_test$(EXE)
+$(BUILD)/egress_test$(EXE): $(BUILD)/egress.o ../../tests/proxy/egress_test.cpp egress.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) ../../tests/proxy/egress_test.cpp $(BUILD)/egress.o -o $@
+
+$(BUILD)/h2_inflate_test$(EXE): $(BUILD)/h2.o $(BUILD)/inflate.o ../../tests/proxy/h2_inflate_test.cpp h2.hpp inflate.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) ../../tests/proxy/h2_inflate_test.cpp $(BUILD)/h2.o $(BUILD)/inflate.o -o $@
+
+test: wormhole$(EXE) $(BUILD)/forwarded_test$(EXE) $(BUILD)/custom_domain_test$(EXE) $(BUILD)/egress_test$(EXE) $(BUILD)/h2_inflate_test$(EXE)
 	$(FWD_RUN)
 	$(CD_RUN)
+	$(EG_RUN)
+	$(H2_RUN)
 	$(MAKE) -C ../rewriter test
 	$(PY) ../../tests/proxy/proxy_test.py wormhole$(EXE)
 	$(MAKE) -C ../auth test
@@ -76,6 +88,7 @@ test: wormhole$(EXE) $(BUILD)/forwarded_test$(EXE) $(BUILD)/custom_domain_test$(
 	$(PY) ../../tests/lb/drain_test.py wormhole$(EXE)
 	$(PY) ../../tests/lb/lb_shared_state_test.py wormhole$(EXE)
 	$(PY) ../../tests/proxy/custom_domain_test.py wormhole$(EXE)
+	$(PY) ../../tests/proxy/egress_test.py wormhole$(EXE)
 
 clean:
 ifeq ($(OS),Windows_NT)

@@ -1,0 +1,31 @@
+{
+  "listen": "127.0.0.1:8080",
+  "publicOrigin": "http://127.0.0.1:8080",
+  "dashboardOrigin": "",
+  "db": "wormhole.sqlite",
+  "web": "web",
+  "demo": true,
+  "maxBody": 2097152,
+  "inflight": 16,
+  "drainSeconds": 10,
+  "trustProxy": [],
+  "egress": {
+    "ips": [],
+    "peers": [],
+    "peerFile": "",
+    "peerFeed": {
+      "url": "",
+      "authHeader": "",
+      "intervalSeconds": 60,
+      "probe": true
+    },
+    "policy": "per-host",
+    "cooldownSeconds": 60,
+    "maxFailures": 1,
+    "freebind": false
+  },
+  "tls": {
+    "profile": "browser",
+    "http2": true
+  }
+}

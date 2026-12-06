@@ -14,6 +14,25 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "1.5.0",
+    date: "2026-12-05",
+    displayDate: "5 December 2026",
+    summary:
+      "Wormhole v1.5.0 ships outbound egress IP rotation (Milestone 3), reproducible JSON config (--config), multi-protocol SOCKS5/HTTPS egress peers, and a browser-aligned TLS 1.3 + HTTP/2 + gzip/deflate C++ upstream client.",
+    notes: [
+      {
+        id: "v1-5-egress-pool-and-json-config",
+        title: "JSON config (--config), multi-protocol egress pools, and hot-reload",
+        body: "Added --config <file.json> (wormhole.example.json), --egress-ip (IPv4, IPv6, routed IPv6 CIDRs), --egress-peer (http://, https://, socks5://, socks5h:// with auth), --egress-peer-file (mtime + SIGHUP hot-reload), in-process C++20 egress.peerFeed sync + probing, per-host/sticky/per-request policies, and host-scoped 429 cooldown failover.",
+      },
+      {
+        id: "v1-5-browser-tls-h2-and-compression",
+        title: "Browser-aligned TLS, native HTTP/2 + HPACK, gzip/deflate, and header alignment",
+        body: "Added a browser-aligned OpenSSL TLS 1.2/1.3 cipher/curve/sigalg/OCSP profile with per-origin TLS session resumption caching, ALPN h2 negotiation backed by a zero-dependency C++20 RFC 9113/7541 HTTP/2 + HPACK client, C++20 RFC 1951/1952 gzip/deflate decompression (while billing compressed upstream wire bytes), and safe browser header forwarding (Sec-CH-UA*, Sec-Fetch-*, Upgrade-Insecure-Requests, unwrapped target Referer) with SSRF IP pinning unchanged.",
+      },
+    ],
+  },
+  {
     version: "1.4.0",
     date: "2026-12-05",
     displayDate: "5 December 2026",

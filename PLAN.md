@@ -105,8 +105,8 @@ Google sign-in inside a proxied page is a later project of its own. It needs scr
 ## Later
 
 - Load balancing (v1.x) in [Later: load balancing (v1.x)](#later-load-balancing-v1x), so multiple C++ server instances can run behind Caddy, Nginx, HAProxy, or a cloud LB with shared state and graceful drain.
-- Custom-domain serving in [Later: custom-domain serving](#later-custom-domain-serving), so embedders can serve the proxy under their own domain without running custom backend code.
-- Egress IP rotation in [Later: egress IP rotation](#later-egress-ip-rotation), so outbound upstream fetches can rotate across configured IPv4/IPv6 egress pools rather than sharing one datacenter IP.
+- Custom-domain serving in [Custom-domain serving (shipped in 1.4.0)](#custom-domain-serving-shipped-in-140), so embedders can serve the proxy under their own domain without running custom backend code.
+- Egress IP rotation in [Egress IP rotation (shipped in 1.5.0)](#egress-ip-rotation-shipped-in-150), so outbound upstream fetches can rotate across configured IPv4/IPv6 pools or egress peers rather than sharing one datacenter IP.
 - The encrypted byte tunnel in [Encryption](#encryption). This is the v2 transport.
 - Script rewriting in the operator's page, so `fetch`, `location`, and imports stay inside the proxy and the proxied origin stays the operator's domain.
 - WebSockets, then the rest of a normal browser's network surface.
@@ -192,20 +192,22 @@ Server behavior when custom domains are enabled:
 
 Milestone 2 (custom-domain serving) is complete as of 1.4.0.
 
-## Later: egress IP rotation
+## Egress IP rotation & browser-aligned upstream transport (shipped in 1.5.0)
 
-Today every outbound upstream fetch leaves from the single IP address assigned to the Wormhole host. When many users share one cloud VPS IP, upstream sites frequently rate-limit or throttle that address.
+When many visitors share one cloud VPS IP or a server speaks an HTTP/1.1 `Accept-Encoding: identity` OpenSSL fingerprint, upstream sites frequently rate-limit or challenge that traffic. Starting in 1.5.0, the C++ upstream dialer supports reproducible JSON configuration (`--config wormhole.json`), multi-protocol egress pools, and a browser-aligned TLS/HTTP2 client:
 
-When egress IP rotation starts:
+- **Reproducible JSON config (`--config <file.json>`)**: loads listener, origins, DB, allowlist, sessions, `trustProxy`, `egress`, and `tls` settings from a documented JSON file ([wormhole.example.json](wormhole.example.json)), with CLI flags supported as overrides.
+- **Configurable pool (`--egress-ip`, `--egress-peer`, `--egress-peer-file`, `egress.peerFeed`)**: accepts repeatable or comma-separated local IPv4 addresses, local IPv6 addresses, routed IPv6 CIDR subnets (such as `/64` or `/56`, binding synthesized host addresses with `IP_FREEBIND`/`IPV6_FREEBIND`), and upstream egress peers over `http://`, `https://`, `socks5://`, or `socks5h://` (`http[s]://` or `socks5[h]://[user:pass@]host[:port]`). Supports mtime/`SIGHUP` hot-reload via `--egress-peer-file` and native C++20 periodic peer-feed syncing + reachability probing via `egress.peerFeed`.
+- **Rotation policies & host-scoped cooldowns (`--egress-policy`, `--egress-cooldown`, `--egress-max-failures`, `--egress-freebind`)**: supports `sticky` (per-session deterministic FNV-1a pinning, default), `per-request` (round-robin), and `per-host` (`sticky-host`, per `(session, targetHost)` pinning). Transport/bind errors cool down an entry globally past `--egress-max-failures`, while HTTP `429` responses (honoring `Retry-After`) cool down the entry scoped to the target hostname so one site's rate limit rotates traffic away without blacklisting that IP for other sites.
+- **Browser-aligned TLS, HTTP/2, compression, and headers (`--tls-profile`, `--no-http2`)**: configures OpenSSL with a modern TLS 1.2/1.3 cipher/curve/sigalg profile, OCSP stapling, per-origin TLS session resumption caching, ALPN (`h2,http/1.1`), a native C++20 RFC 9113/7541 HTTP/2 + HPACK client when ALPN selects `h2`, pure C++20 RFC 1951/1952 `gzip`/`deflate` decompression (billing compressed upstream wire bytes), and safe forwarding of browser headers (`Sec-CH-UA*`, `Sec-Fetch-*`, `Upgrade-Insecure-Requests`, and unwrapped target `Referer`) while keeping Wormhole cookies/tokens/`Authorization` stripped.
+- **Unchanged embed & SSRF boundaries**: `<WormholeFrame sessionUrl>` and the HTML/CSS rewriter do not change, and the SSRF address guard still validates every target and redirect hop and pins public destination IPs before dialing.
 
-- The C++ upstream dialer binds outbound sockets to a configured pool of source addresses (multiple IPv4 interfaces, a routed IPv6 subnet such as `/64`, or configured upstream egress peers) with per-session or per-request rotation and health/cooldown tracking.
-- Outbound source binding remains strictly inside the C++ transport layer so neither `<WormholeFrame>` nor the HTML/CSS rewriter changes, and the SSRF address guard still runs on every target and redirect hop before dialing.
-- This item is not the current deploy. v1 still dials from the host's default outbound address.
+Milestone 3 (egress IP rotation) is complete as of 1.5.0.
 
 ## Remaining build order
 
 1. ~~v1.x load balancing and shared state~~ (**shipped in 1.1.0–1.3.0**): `/status` health/drain readiness, graceful shutdown, trusted forwarded-header handling (`--trust-proxy`), and shared cookie/session/ledger storage (SQLite WAL with busy timeout for single-host multi-process and PostgreSQL behind `store` for multi-host deploys behind Caddy/Nginx/HAProxy/cloud LB).
 2. ~~Custom-domain serving~~ (**shipped in 1.4.0**): declarative host path-rewrite bases with configurable neutral prefixes and encoded target segments, plus verified embedder subdomains (shared-IP edge or Caddy on-demand TLS via `/internal/tls-check`).
-3. Egress IP rotation: configurable IPv4/IPv6 outbound source-address pools and per-session/per-request rotation in the C++ dialer.
+3. ~~Egress IP rotation~~ (**shipped in 1.5.0**): configurable IPv4/IPv6/subnet/peer outbound pools (`--egress-ip`, `--egress-peer`) and sticky/per-request rotation with cooldown failover (`--egress-policy`, `--egress-cooldown`, `--egress-max-failures`, `--egress-freebind`) in the C++ dialer.
 4. C++ x402 top-up (`POST /v1/topup`): quote, verify, credit, settle, replay refusal (v2 billing).
 5. v2 encrypted tunnel, script rewriting, WebSockets, and in-proxy OAuth sign-in.

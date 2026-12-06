@@ -29,6 +29,8 @@ struct UpstreamCall {
   std::string body;
   std::int64_t max_body = 0;
   std::vector<guard::Address> resolved_addresses;
+  std::string session_key;
+  std::string target_host;
 };
 
 struct UpstreamReply {
