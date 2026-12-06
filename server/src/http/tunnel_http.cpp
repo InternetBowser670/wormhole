@@ -168,17 +168,13 @@ bool is_tunnel_path(std::string_view target, AuthContext* auth, std::string_view
   const auto q = target.find('?');
   const std::string_view path = q == std::string_view::npos ? target : target.substr(0, q);
   if (path.rfind("/t/", 0) == 0) return true;
-  if (auth != nullptr && !request_host.empty() && request_host != primary_host) {
-    std::optional<store::EmbedderIdentity> owner;
-    {
-      std::lock_guard<std::mutex> lock(auth->db_mutex);
-      owner = auth->db->lookup_embedder_by_custom_domain_host(request_host);
-    }
-    if (owner && owner->custom_domain.active() && !owner->custom_domain.prefix.empty() &&
-        path_has_prefix_segment(path, owner->custom_domain.prefix)) {
-      const std::string_view stripped = path.substr(owner->custom_domain.prefix.size());
-      if (stripped.rfind("/t/", 0) == 0) return true;
-    }
+  if (auth == nullptr || request_host.empty() || request_host == primary_host) return false;
+  if (path.find("/t/") == std::string_view::npos) return false;
+  const std::optional<store::EmbedderIdentity> owner = auth->lookup_custom_domain(request_host);
+  if (owner && owner->custom_domain.active() && !owner->custom_domain.prefix.empty() &&
+      path_has_prefix_segment(path, owner->custom_domain.prefix)) {
+    const std::string_view stripped = path.substr(owner->custom_domain.prefix.size());
+    if (stripped.rfind("/t/", 0) == 0) return true;
   }
   return false;
 }
@@ -203,11 +199,7 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
 
   // Resolve custom domain prefix if this tunnel arrived on a verified embedder custom domain.
   if (auth != nullptr && !incoming.request_host.empty() && incoming.request_host != primary_host) {
-    std::optional<store::EmbedderIdentity> custom_owner;
-    {
-      std::lock_guard<std::mutex> lock(auth->db_mutex);
-      custom_owner = auth->db->lookup_embedder_by_custom_domain_host(incoming.request_host);
-    }
+    const std::optional<store::EmbedderIdentity> custom_owner = auth->lookup_custom_domain(incoming.request_host);
     if (custom_owner) {
       if (!custom_owner->custom_domain.active()) {
         write_http_error(client_fd, 403, "CUSTOM_DOMAIN_UNVERIFIED", "Custom domain is not verified.");

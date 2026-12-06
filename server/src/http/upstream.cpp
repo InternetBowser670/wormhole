@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -352,11 +353,30 @@ const BIO_METHOD* stream_bio_method() {
 struct Reader {
   H2Stream* stream = nullptr;
   std::string pending;
+  std::size_t pos = 0;
   bool eof = false;
   bool failed = false;
 
+  std::size_t avail() const { return pending.size() - pos; }
+  std::string_view view() const { return std::string_view(pending.data() + pos, pending.size() - pos); }
+
+  void compact_if_needed() {
+    if (pos == 0) return;
+    if (pos >= pending.size()) {
+      pending.clear();
+      pos = 0;
+    } else if (pos >= 32768) {
+      pending.erase(0, pos);
+      pos = 0;
+    }
+  }
+
   bool fill() {
     if (failed || eof) return false;
+    if (pos >= pending.size()) {
+      pending.clear();
+      pos = 0;
+    }
     char buf[16384];
     const int n = stream->read_some(buf, static_cast<int>(sizeof buf));
     if (n < 0) {
@@ -372,11 +392,12 @@ struct Reader {
   }
 
   bool take(std::size_t n, std::string& out) {
-    while (pending.size() < n) {
+    while (avail() < n) {
       if (!fill()) return false;
     }
-    out.append(pending, 0, n);
-    pending.erase(0, n);
+    out.append(pending.data() + pos, n);
+    pos += n;
+    compact_if_needed();
     return true;
   }
 
@@ -384,25 +405,28 @@ struct Reader {
     line.clear();
     too_long = false;
     while (true) {
-      const auto nl = pending.find('\n');
-      if (nl != std::string::npos) {
+      const std::string_view cur = view();
+      const auto nl = cur.find('\n');
+      if (nl != std::string_view::npos) {
         if (line.size() + nl > k_max_chunk_line) {
           too_long = true;
           return false;
         }
-        line.append(pending, 0, nl + 1);
-        pending.erase(0, nl + 1);
+        line.append(cur.data(), nl + 1);
+        pos += nl + 1;
+        compact_if_needed();
         if (!line.empty() && line.back() == '\n') line.pop_back();
         if (!line.empty() && line.back() == '\r') line.pop_back();
         return true;
       }
-      if (!pending.empty()) {
-        if (line.size() + pending.size() > k_max_chunk_line) {
+      if (!cur.empty()) {
+        if (line.size() + cur.size() > k_max_chunk_line) {
           too_long = true;
           return false;
         }
-        line.append(pending);
+        line.append(cur.data(), cur.size());
         pending.clear();
+        pos = 0;
       }
       if (!fill()) return false;
     }
@@ -472,7 +496,7 @@ bool read_chunked(Reader& reader, std::int64_t cap, proxy::UpstreamReply& reply)
     }
     const std::int64_t current = static_cast<std::int64_t>(body.size());
     if (cap >= 0 && (size > static_cast<std::uint64_t>(cap) || static_cast<std::int64_t>(size) > cap - current)) {
-      const std::int64_t buffered = static_cast<std::int64_t>(body.size() + reader.pending.size());
+      const std::int64_t buffered = static_cast<std::int64_t>(body.size() + reader.avail());
       reply.too_big = true;
       reply.bytes_read = std::max<std::int64_t>(buffered, cap + 1);
       reply.body.clear();
@@ -490,38 +514,62 @@ bool read_chunked(Reader& reader, std::int64_t cap, proxy::UpstreamReply& reply)
   }
 }
 
-void read_response(H2Stream& stream, std::string_view method, std::int64_t cap, proxy::UpstreamReply& reply) {
+struct Http1ResponseMeta {
+  bool can_keep_alive = false;
+  bool got_any_bytes = false;
+};
+
+bool header_has_token_ci(std::string_view value, std::string_view token) {
+  std::size_t pos = 0;
+  while (pos < value.size()) {
+    auto comma = value.find(',', pos);
+    if (comma == std::string_view::npos) comma = value.size();
+    std::string_view part = value.substr(pos, comma - pos);
+    while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) part.remove_prefix(1);
+    while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) part.remove_suffix(1);
+    if (ascii_iequal(part, token)) return true;
+    if (comma == value.size()) break;
+    pos = comma + 1;
+  }
+  return false;
+}
+
+void read_response(H2Stream& stream, std::string_view method, std::int64_t cap, proxy::UpstreamReply& reply,
+                   Http1ResponseMeta* meta = nullptr) {
   Reader reader;
   reader.stream = &stream;
-  std::string raw;
-  raw.reserve(4096);
+  reader.pending.reserve(4096);
   std::size_t scan_from = 0;
   std::size_t header_end = std::string::npos;
   while (header_end == std::string::npos) {
     if (!reader.fill()) break;
-    raw.append(reader.pending);
-    reader.pending.clear();
-    header_end = raw.find("\r\n\r\n", scan_from);
+    header_end = reader.pending.find("\r\n\r\n", scan_from);
     if (header_end == std::string::npos) {
-      scan_from = raw.size() >= 3 ? raw.size() - 3 : 0;
-      if (raw.size() > k_max_headers) {
+      scan_from = reader.pending.size() >= 3 ? reader.pending.size() - 3 : 0;
+      if (reader.pending.size() > k_max_headers) {
+        if (meta != nullptr) meta->got_any_bytes = true;
         reply.error = "The upstream headers were too large.";
         return;
       }
     }
+  }
+  if (meta != nullptr) {
+    meta->got_any_bytes = !reader.pending.empty();
   }
   if (header_end == std::string::npos) {
     reply.error = "The upstream response had no header.";
     return;
   }
 
-  const std::string_view header_block(raw.data(), header_end);
-  reader.pending = raw.substr(header_end + 4);
+  const std::string_view header_block(reader.pending.data(), header_end);
+  reader.pos = header_end + 4;
 
   std::string_view status_line;
   bool chunked = false;
   bool saw_length = false;
   std::int64_t content_length = -1;
+  bool conn_close = false;
+  bool conn_keep_alive = false;
   std::size_t line_start = 0;
   bool first = true;
   while (line_start < header_block.size()) {
@@ -542,24 +590,25 @@ void read_response(H2Stream& stream, std::string_view method, std::int64_t cap, 
             chunked = true;
           }
         } else if (ascii_iequal(name, "content-length")) {
-          const std::string trimmed = trim_ows(value);
-          try {
-            std::size_t used = 0;
-            const long long parsed = std::stoll(trimmed, &used, 10);
-            if (trimmed.empty() || used != trimmed.size() || parsed < 0) {
-              reply.error = "The upstream Content-Length was unreadable.";
-              return;
-            }
-            if (saw_length && content_length != parsed) {
-              reply.error = "The upstream Content-Length was unreadable.";
-              return;
-            }
-            content_length = parsed;
-            saw_length = true;
-          } catch (...) {
+          std::string_view cl_sv = value;
+          while (!cl_sv.empty() && (cl_sv.front() == ' ' || cl_sv.front() == '\t')) cl_sv.remove_prefix(1);
+          while (!cl_sv.empty() && (cl_sv.back() == ' ' || cl_sv.back() == '\t')) cl_sv.remove_suffix(1);
+          long long parsed = -1;
+          const char* const cl_end = cl_sv.data() + cl_sv.size();
+          const auto fc = std::from_chars(cl_sv.data(), cl_end, parsed, 10);
+          if (cl_sv.empty() || fc.ec != std::errc{} || fc.ptr != cl_end || parsed < 0) {
             reply.error = "The upstream Content-Length was unreadable.";
             return;
           }
+          if (saw_length && content_length != parsed) {
+            reply.error = "The upstream Content-Length was unreadable.";
+            return;
+          }
+          content_length = parsed;
+          saw_length = true;
+        } else if (ascii_iequal(name, "connection")) {
+          if (header_has_token_ci(value, "close")) conn_close = true;
+          if (header_has_token_ci(value, "keep-alive")) conn_keep_alive = true;
         }
         reply.headers.emplace_back(std::string(name), std::string(value));
       }
@@ -573,23 +622,27 @@ void read_response(H2Stream& stream, std::string_view method, std::int64_t cap, 
     reply.error = "The upstream status line was unreadable.";
     return;
   }
-  try {
-    std::size_t used = 0;
-    const int code = std::stoi(std::string(status_line.substr(code_start + 1)), &used, 10);
-    if (used != 3 || code < 100 || code > 599) {
+  {
+    const std::string_view code_sv = status_line.substr(code_start + 1);
+    int code = 0;
+    const auto fc = std::from_chars(code_sv.data(), code_sv.data() + code_sv.size(), code, 10);
+    if (fc.ec != std::errc{} || (fc.ptr - code_sv.data()) != 3 || code < 100 || code > 599) {
       reply.error = "The upstream status line was unreadable.";
       return;
     }
     reply.status = code;
-  } catch (...) {
-    reply.error = "The upstream status line was unreadable.";
-    return;
   }
+
+  const bool is_http11 = status_line.rfind("HTTP/1.1", 0) == 0;
+  const bool proto_keep_alive = is_http11 ? !conn_close : (!conn_close && conn_keep_alive);
 
   if (ascii_iequal(method, "HEAD") || (reply.status >= 100 && reply.status < 200) || reply.status == 204 ||
       reply.status == 304) {
     reply.bytes_read = 0;
     reply.body.clear();
+    if (meta != nullptr && reply.status >= 200 && proto_keep_alive && reader.avail() == 0) {
+      meta->can_keep_alive = true;
+    }
     return;
   }
 
@@ -597,13 +650,17 @@ void read_response(H2Stream& stream, std::string_view method, std::int64_t cap, 
     if (!read_chunked(reader, cap, reply)) {
       reply.status = 0;
       reply.body.clear();
+      return;
+    }
+    if (meta != nullptr && !reply.too_big && proto_keep_alive && reader.avail() == 0) {
+      meta->can_keep_alive = true;
     }
     return;
   }
 
   if (saw_length) {
     if (cap >= 0 && content_length > cap) {
-      const std::int64_t buffered = static_cast<std::int64_t>(reader.pending.size());
+      const std::int64_t buffered = static_cast<std::int64_t>(reader.avail());
       reply.too_big = true;
       reply.bytes_read = std::max<std::int64_t>(buffered, cap + 1);
       reply.body.clear();
@@ -621,11 +678,15 @@ void read_response(H2Stream& stream, std::string_view method, std::int64_t cap, 
     }
     reply.body = std::move(body);
     reply.bytes_read = static_cast<std::int64_t>(reply.body.size());
+    if (meta != nullptr && proto_keep_alive && reader.avail() == 0) {
+      meta->can_keep_alive = true;
+    }
     return;
   }
 
-  std::string body = std::move(reader.pending);
+  std::string body(reader.pending.data() + reader.pos, reader.avail());
   reader.pending.clear();
+  reader.pos = 0;
   if (cap >= 0 && static_cast<std::int64_t>(body.size()) > cap) {
     reply.too_big = true;
     reply.bytes_read = static_cast<std::int64_t>(body.size());
@@ -814,12 +875,14 @@ bool resolve_destinations(const ConnectTarget& target, const std::vector<guard::
 }
 
 bool dial_direct(const std::vector<guard::Address>& destinations, int port, int required_family,
-                 const char* source_ip, bool freebind, OwnedSocket& owned, bool& bind_failed) {
+                 const char* source_ip, bool freebind, OwnedSocket& owned, bool& bind_failed,
+                 std::string* connected_ip = nullptr) {
   bind_failed = false;
   for (const guard::Address& addr : destinations) {
     if (required_family != 0 && addr.family != required_family) continue;
     bool this_bind_failed = false;
     if (dial_numeric_bound(addr.family, addr.numeric.c_str(), port, source_ip, freebind, owned, this_bind_failed)) {
+      if (connected_ip != nullptr) *connected_ip = addr.numeric;
       return true;
     }
     if (this_bind_failed) {
@@ -994,10 +1057,39 @@ bool establish_socks5_tunnel(H2Stream& stream, const EgressCandidate& cand, cons
   return rep == 0x00;
 }
 
+class PrefixedH2Stream final : public H2Stream {
+ public:
+  PrefixedH2Stream(H2Stream& inner, std::string prefix)
+      : inner_(inner), prefix_(std::move(prefix)) {}
+
+  int read_some(char* dest, int cap) override {
+    if (off_ < prefix_.size()) {
+      const std::size_t avail = prefix_.size() - off_;
+      const std::size_t take = std::min<std::size_t>(avail, static_cast<std::size_t>(cap));
+      std::memcpy(dest, prefix_.data() + off_, take);
+      off_ += take;
+      if (off_ >= prefix_.size()) {
+        prefix_.clear();
+        off_ = 0;
+      }
+      return static_cast<int>(take);
+    }
+    return inner_.read_some(dest, cap);
+  }
+
+  bool write_all(std::string_view data) override { return inner_.write_all(data); }
+
+ private:
+  H2Stream& inner_;
+  std::string prefix_;
+  std::size_t off_ = 0;
+};
+
 bool establish_peer_connect_tunnel(H2Stream& stream, const ConnectTarget& target, const std::string& peer_auth,
-                                   int& peer_status, int& peer_retry_after) {
+                                   int& peer_status, int& peer_retry_after, std::string& leftover) {
   peer_status = 0;
   peer_retry_after = 0;
+  leftover.clear();
   const std::string host_fmt =
       target.host.find(':') != std::string::npos ? ("[" + target.host + "]") : target.host;
   const std::string authority = host_fmt + ":" + std::to_string(target.port);
@@ -1017,35 +1109,34 @@ bool establish_peer_connect_tunnel(H2Stream& stream, const ConnectTarget& target
 
   if (!stream.write_all(req)) return false;
 
-  // Read 1 byte at a time until "\r\n\r\n" so zero post-header TLS handshake bytes are consumed.
-  std::string raw;
-  raw.reserve(256);
-  while (raw.size() < 64 * 1024) {
-    char ch = 0;
-    const int n = stream.read_some(&ch, 1);
+  leftover.reserve(512);
+  std::size_t scan_from = 0;
+  std::size_t hdr_end = std::string::npos;
+  char buf[4096];
+  while (hdr_end == std::string::npos) {
+    const int n = stream.read_some(buf, static_cast<int>(sizeof buf));
     if (n <= 0) return false;
-    raw.push_back(ch);
-    if (raw.size() >= 4 && raw.compare(raw.size() - 4, 4, "\r\n\r\n") == 0) {
-      break;
+    leftover.append(buf, static_cast<std::size_t>(n));
+    hdr_end = leftover.find("\r\n\r\n", scan_from);
+    if (hdr_end == std::string::npos) {
+      if (leftover.size() > 64 * 1024) return false;
+      scan_from = leftover.size() >= 3 ? leftover.size() - 3 : 0;
     }
   }
-  if (raw.size() < 4 || raw.compare(raw.size() - 4, 4, "\r\n\r\n") != 0) {
-    return false;
-  }
+  if (hdr_end > 64 * 1024) return false;
 
-  const std::string_view header_block(raw.data(), raw.size() - 4);
+  const std::string_view header_block(leftover.data(), hdr_end);
   const auto first_end = header_block.find("\r\n");
   const std::string_view status_line =
       first_end == std::string_view::npos ? header_block : header_block.substr(0, first_end);
   const auto sp = status_line.find(' ');
   if (sp == std::string_view::npos) return false;
-  try {
-    std::size_t used = 0;
-    const int code = std::stoi(std::string(status_line.substr(sp + 1)), &used, 10);
-    if (used != 3 || code < 100 || code > 599) return false;
+  {
+    const std::string_view code_sv = status_line.substr(sp + 1);
+    int code = 0;
+    const auto fc = std::from_chars(code_sv.data(), code_sv.data() + code_sv.size(), code, 10);
+    if (fc.ec != std::errc{} || (fc.ptr - code_sv.data()) != 3 || code < 100 || code > 599) return false;
     peer_status = code;
-  } catch (...) {
-    return false;
   }
 
   if (first_end != std::string_view::npos) {
@@ -1062,6 +1153,7 @@ bool establish_peer_connect_tunnel(H2Stream& stream, const ConnectTarget& target
       pos = next + 2;
     }
   }
+  leftover.erase(0, hdr_end + 4);
   return peer_status >= 200 && peer_status < 300;
 }
 
@@ -1191,6 +1283,274 @@ TlsSessionCache& tls_session_cache() {
   return cache;
 }
 
+struct PoolKey {
+  std::string pinned_ip;
+  int port = 0;
+  bool is_tls = false;
+  std::string sni_host;
+  std::string egress_route;
+
+  bool operator==(const PoolKey& o) const noexcept {
+    return port == o.port && is_tls == o.is_tls && pinned_ip == o.pinned_ip && sni_host == o.sni_host &&
+           egress_route == o.egress_route;
+  }
+};
+
+struct PoolKeyHash {
+  std::size_t operator()(const PoolKey& k) const noexcept {
+    std::size_t h = std::hash<std::string>{}(k.pinned_ip);
+    auto mix = [&](std::size_t v) {
+      h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    };
+    mix(static_cast<std::size_t>(k.port));
+    mix(static_cast<std::size_t>(k.is_tls));
+    mix(std::hash<std::string>{}(k.sni_host));
+    mix(std::hash<std::string>{}(k.egress_route));
+    return h;
+  }
+};
+
+struct PooledConn {
+  Socket sock = k_bad;
+  std::unique_ptr<SSL, SslFree> peer_ssl;
+  std::unique_ptr<TlsStream> peer_tls_stream;
+  std::unique_ptr<SSL, SslFree> ssl;
+  std::chrono::steady_clock::time_point last_used;
+
+  PooledConn() = default;
+  PooledConn(const PooledConn&) = delete;
+  PooledConn& operator=(const PooledConn&) = delete;
+  PooledConn(PooledConn&& other) noexcept
+      : sock(other.sock),
+        peer_ssl(std::move(other.peer_ssl)),
+        peer_tls_stream(std::move(other.peer_tls_stream)),
+        ssl(std::move(other.ssl)),
+        last_used(other.last_used) {
+    other.sock = k_bad;
+  }
+  PooledConn& operator=(PooledConn&& other) noexcept {
+    if (this != &other) {
+      reset();
+      sock = other.sock;
+      peer_ssl = std::move(other.peer_ssl);
+      peer_tls_stream = std::move(other.peer_tls_stream);
+      ssl = std::move(other.ssl);
+      last_used = other.last_used;
+      other.sock = k_bad;
+    }
+    return *this;
+  }
+  ~PooledConn() { reset(); }
+
+  void reset() {
+    ssl.reset();
+    peer_tls_stream.reset();
+    peer_ssl.reset();
+    if (sock != k_bad) {
+      close_socket(sock);
+      sock = k_bad;
+    }
+  }
+};
+
+bool is_socket_idle_alive(Socket sock) {
+  if (sock == k_bad) return false;
+#ifdef _WIN32
+  WSAPOLLFD pfd{};
+  pfd.fd = sock;
+  pfd.events = POLLIN;
+  const int rc = WSAPoll(&pfd, 1, 0);
+  if (rc < 0) return false;
+  if (rc == 0) return true;
+  if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return false;
+  if ((pfd.revents & POLLIN) != 0) {
+    char b = 0;
+    const int peek = ::recv(sock, &b, 1, MSG_PEEK);
+    if (peek == 0) return false;
+    if (peek < 0 && WSAGetLastError() != WSAEWOULDBLOCK) return false;
+    if (peek > 0) return false;
+  }
+  return true;
+#else
+  pollfd pfd{};
+  pfd.fd = sock;
+  pfd.events = POLLIN;
+  int rc = 0;
+  do {
+    rc = ::poll(&pfd, 1, 0);
+  } while (rc < 0 && errno == EINTR);
+  if (rc < 0) return false;
+  if (rc == 0) return true;
+  if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return false;
+  if ((pfd.revents & POLLIN) != 0) {
+    char b = 0;
+    const ssize_t peek = ::recv(sock, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (peek == 0) return false;
+    if (peek < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return false;
+    if (peek > 0) return false;
+  }
+  return true;
+#endif
+}
+
+bool is_pooled_conn_alive(const PooledConn& conn) {
+  if (conn.ssl && SSL_pending(conn.ssl.get()) > 0) return false;
+  if (conn.peer_ssl && SSL_pending(conn.peer_ssl.get()) > 0) return false;
+  return is_socket_idle_alive(conn.sock);
+}
+
+class Http1Pool {
+ public:
+  static constexpr std::size_t kMaxTotal = 128;
+  static constexpr std::size_t kMaxPerKey = 8;
+  static constexpr auto kIdleTtl = std::chrono::seconds(30);
+
+  bool acquire(const PoolKey& key, PooledConn& out) {
+    const auto now = std::chrono::steady_clock::now();
+    for (;;) {
+      PooledConn candidate;
+      {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto it = buckets_.find(key);
+        if (it == buckets_.end() || it->second.empty()) return false;
+        auto& vec = it->second;
+        while (!vec.empty()) {
+          PooledConn back = std::move(vec.back());
+          vec.pop_back();
+          --total_;
+          if (now - back.last_used <= kIdleTtl) {
+            candidate = std::move(back);
+            break;
+          }
+        }
+        if (vec.empty()) buckets_.erase(it);
+      }
+      if (candidate.sock == k_bad) return false;
+      if (is_pooled_conn_alive(candidate)) {
+        out = std::move(candidate);
+        return true;
+      }
+    }
+  }
+
+  bool acquire_any(const std::vector<guard::Address>& destinations, int port, bool is_tls,
+                   const std::string& sni_host, const std::string& egress_route, int required_family,
+                   PoolKey& out_key, PooledConn& out_conn) {
+    for (const guard::Address& addr : destinations) {
+      if (required_family != 0 && addr.family != required_family) continue;
+      PoolKey k{addr.numeric, port, is_tls, sni_host, egress_route};
+      if (acquire(k, out_conn)) {
+        out_key = std::move(k);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void release(const PoolKey& key, PooledConn conn) {
+    if (conn.sock == k_bad) return;
+    conn.last_used = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(mu_);
+    prune_expired_locked(conn.last_used);
+    auto& vec = buckets_[key];
+    if (vec.size() >= kMaxPerKey) {
+      vec.erase(vec.begin());
+      --total_;
+    }
+    while (total_ >= kMaxTotal && !buckets_.empty()) {
+      evict_oldest_locked();
+    }
+    vec.push_back(std::move(conn));
+    ++total_;
+  }
+
+ private:
+  void prune_expired_locked(std::chrono::steady_clock::time_point now) {
+    for (auto it = buckets_.begin(); it != buckets_.end();) {
+      auto& vec = it->second;
+      std::size_t keep = 0;
+      for (std::size_t i = 0; i < vec.size(); ++i) {
+        if (now - vec[i].last_used <= kIdleTtl) {
+          if (keep != i) vec[keep] = std::move(vec[i]);
+          ++keep;
+        } else {
+          --total_;
+        }
+      }
+      vec.resize(keep);
+      if (vec.empty()) {
+        it = buckets_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  void evict_oldest_locked() {
+    auto oldest_it = buckets_.end();
+    std::size_t oldest_idx = 0;
+    auto oldest_ts = std::chrono::steady_clock::time_point::max();
+    for (auto it = buckets_.begin(); it != buckets_.end(); ++it) {
+      for (std::size_t i = 0; i < it->second.size(); ++i) {
+        if (it->second[i].last_used < oldest_ts) {
+          oldest_ts = it->second[i].last_used;
+          oldest_it = it;
+          oldest_idx = i;
+        }
+      }
+    }
+    if (oldest_it != buckets_.end()) {
+      oldest_it->second.erase(oldest_it->second.begin() + static_cast<std::ptrdiff_t>(oldest_idx));
+      --total_;
+      if (oldest_it->second.empty()) buckets_.erase(oldest_it);
+    }
+  }
+
+  std::mutex mu_;
+  std::unordered_map<PoolKey, std::vector<PooledConn>, PoolKeyHash> buckets_;
+  std::size_t total_ = 0;
+};
+
+Http1Pool& http1_pool() {
+  static Http1Pool pool;
+  return pool;
+}
+
+std::string egress_route_for(const EgressCandidate* cand) {
+  if (cand == nullptr) return "direct";
+  if (cand->kind == EgressKind::Peer) {
+    std::string out = "peer:";
+    switch (cand->peer_protocol) {
+      case EgressPeerProtocol::Http: out += "http:"; break;
+      case EgressPeerProtocol::Https: out += "https:"; break;
+      case EgressPeerProtocol::Socks5: out += "socks5:"; break;
+      case EgressPeerProtocol::Socks5h: out += "socks5h:"; break;
+    }
+    out += cand->peer_host;
+    out.push_back(':');
+    out += std::to_string(cand->peer_port);
+    out.push_back(':');
+    out += cand->peer_auth;
+    if (!cand->peer_username.empty() || !cand->peer_password.empty()) {
+      out.push_back(':');
+      out += cand->peer_username;
+      out.push_back(':');
+      out += cand->peer_password;
+    }
+    return out;
+  }
+  std::string out = "ip:";
+  out += cand->source_ip;
+  if (cand->freebind) out += ":fb";
+  return out;
+}
+
+std::string sni_key_for(const ConnectTarget& target, const UpstreamOptions& opts) {
+  if (!target.https) return {};
+  const bool browser = (opts.tls_profile != "default");
+  return std::string(browser ? "b:" : "d:") + target.host;
+}
+
 bool is_ip_literal(const std::string& host) {
   struct in_addr v4{};
   struct in6_addr v6{};
@@ -1198,7 +1558,7 @@ bool is_ip_literal(const std::string& host) {
 }
 
 std::string build_request_head(const proxy::UpstreamCall& call, const ConnectTarget& target, bool proxy_form,
-                               const std::string& peer_auth) {
+                               const std::string& peer_auth, bool keep_alive) {
   const std::string verb = call.method.empty() ? "GET" : call.method;
   std::string host_header = call.host_header;
   if (host_header.empty()) {
@@ -1223,9 +1583,10 @@ std::string build_request_head(const proxy::UpstreamCall& call, const ConnectTar
   wire += request_target;
   wire += " HTTP/1.1\r\nHost: ";
   wire += host_header;
-  wire += "\r\nConnection: close\r\nAccept-Encoding: gzip, deflate\r\n";
+  wire += keep_alive ? "\r\nConnection: keep-alive\r\nAccept-Encoding: gzip, deflate\r\n"
+                     : "\r\nConnection: close\r\nAccept-Encoding: gzip, deflate\r\n";
   if (proxy_form) {
-    wire += "Proxy-Connection: close\r\n";
+    wire += keep_alive ? "Proxy-Connection: keep-alive\r\n" : "Proxy-Connection: close\r\n";
     if (!peer_auth.empty()) {
       wire += "Proxy-Authorization: ";
       wire += peer_auth;
@@ -1303,19 +1664,53 @@ void apply_content_encoding(std::int64_t cap, proxy::UpstreamReply& reply) {
 
 void perform_http1_exchange(H2Stream& stream, const proxy::UpstreamCall& call, const ConnectTarget& target,
                             const std::string& method, std::int64_t cap, bool proxy_form,
-                            const std::string& peer_auth, proxy::UpstreamReply& reply) {
-  const std::string wire = build_request_head(call, target, proxy_form, peer_auth);
+                            const std::string& peer_auth, bool keep_alive, proxy::UpstreamReply& reply,
+                            Http1ResponseMeta* meta = nullptr) {
+  const std::string wire = build_request_head(call, target, proxy_form, peer_auth, keep_alive);
   if (!stream.write_all(wire) || (!call.body.empty() && !stream.write_all(call.body))) {
     reply.error = "The upstream request was not sent.";
     return;
   }
-  read_response(stream, method, cap, reply);
+  read_response(stream, method, cap, reply, meta);
   apply_content_encoding(cap, reply);
 }
 
-void perform_target_tls_exchange(H2Stream* underlying_stream, Socket raw_sock, const proxy::UpstreamCall& call,
-                                 const ConnectTarget& target, const std::string& method, std::int64_t cap,
-                                 const UpstreamOptions& opts, proxy::UpstreamReply& reply) {
+bool try_pooled_http1_exchange(PooledConn& conn, const PoolKey& key, const proxy::UpstreamCall& call,
+                               const ConnectTarget& target, const std::string& method, std::int64_t cap,
+                               bool proxy_form, const std::string& peer_auth, proxy::UpstreamReply& reply) {
+  Http1ResponseMeta meta;
+  if (conn.ssl) {
+    TlsStream tls_stream(conn.ssl.get());
+    perform_http1_exchange(tls_stream, call, target, method, cap, proxy_form, peer_auth, true, reply, &meta);
+  } else if (conn.peer_tls_stream) {
+    perform_http1_exchange(*conn.peer_tls_stream, call, target, method, cap, proxy_form, peer_auth, true, reply,
+                           &meta);
+  } else {
+    TcpStream tcp_stream(conn.sock);
+    perform_http1_exchange(tcp_stream, call, target, method, cap, proxy_form, peer_auth, true, reply, &meta);
+  }
+  if (reply.status > 0) {
+    if (meta.can_keep_alive && reply.status != 429 && reply.error.empty() && !reply.too_big &&
+        (!conn.ssl || SSL_pending(conn.ssl.get()) == 0) &&
+        (!conn.peer_ssl || SSL_pending(conn.peer_ssl.get()) == 0)) {
+      http1_pool().release(key, std::move(conn));
+    }
+    return true;
+  }
+  // Safe stale-socket retry when the pooled socket closed before sending any response bytes.
+  if (!meta.got_any_bytes && !reply.too_big) {
+    reply = proxy::UpstreamReply{};
+    return false;
+  }
+  return true;
+}
+
+void perform_target_tls_exchange(std::unique_ptr<TlsStream> peer_tls_stream,
+                                 std::unique_ptr<SSL, SslFree> peer_ssl, OwnedSocket& owned,
+                                 const std::string& leftover, const PoolKey* pool_key,
+                                 const proxy::UpstreamCall& call, const ConnectTarget& target,
+                                 const std::string& method, std::int64_t cap, const UpstreamOptions& opts,
+                                 proxy::UpstreamReply& reply) {
   const bool browser = (opts.tls_profile != "default");
   SSL_CTX* ctx = shared_ssl_ctx(browser, opts.http2_enabled);
   if (ctx == nullptr) {
@@ -1345,12 +1740,24 @@ void perform_target_tls_exchange(H2Stream* underlying_stream, Socket raw_sock, c
     tls_session_cache().apply(cache_key, ssl.get());
   }
 
+  std::unique_ptr<TcpStream> raw_tcp_wrapper;
+  std::unique_ptr<PrefixedH2Stream> prefixed_stream;
+  H2Stream* underlying_stream = peer_tls_stream.get();
+  if (!leftover.empty()) {
+    if (underlying_stream == nullptr) {
+      raw_tcp_wrapper = std::make_unique<TcpStream>(owned.socket);
+      underlying_stream = raw_tcp_wrapper.get();
+    }
+    prefixed_stream = std::make_unique<PrefixedH2Stream>(*underlying_stream, leftover);
+    underlying_stream = prefixed_stream.get();
+  }
+
   BIO* bio = nullptr;
   if (underlying_stream != nullptr) {
     bio = BIO_new(stream_bio_method());
     if (bio != nullptr) BIO_set_data(bio, underlying_stream);
   } else {
-    bio = BIO_new_socket(static_cast<int>(raw_sock), BIO_NOCLOSE);
+    bio = BIO_new_socket(static_cast<int>(owned.socket), BIO_NOCLOSE);
   }
   if (bio == nullptr) {
     reply.error = "TLS setup failed.";
@@ -1401,18 +1808,37 @@ void perform_target_tls_exchange(H2Stream* underlying_stream, Socket raw_sock, c
     return;
   }
 
-  perform_http1_exchange(tls_stream, call, target, method, cap, false, {}, reply);
+  const bool can_pool = (pool_key != nullptr && leftover.empty());
+  Http1ResponseMeta meta;
+  perform_http1_exchange(tls_stream, call, target, method, cap, false, {}, can_pool, reply, &meta);
+  if (can_pool && meta.can_keep_alive && reply.status > 0 && reply.status != 429 && reply.error.empty() &&
+      !reply.too_big && SSL_pending(ssl.get()) == 0 && (!peer_ssl || SSL_pending(peer_ssl.get()) == 0)) {
+    PooledConn pc;
+    pc.sock = owned.socket;
+    owned.socket = k_bad;
+    pc.peer_ssl = std::move(peer_ssl);
+    pc.peer_tls_stream = std::move(peer_tls_stream);
+    pc.ssl = std::move(ssl);
+    http1_pool().release(*pool_key, std::move(pc));
+  }
 }
 
-void perform_direct_exchange(OwnedSocket& owned, const proxy::UpstreamCall& call, const ConnectTarget& target,
-                             const std::string& method, std::int64_t cap, const UpstreamOptions& opts,
-                             proxy::UpstreamReply& reply) {
+void perform_direct_exchange(OwnedSocket& owned, const PoolKey& pool_key, const proxy::UpstreamCall& call,
+                             const ConnectTarget& target, const std::string& method, std::int64_t cap,
+                             const UpstreamOptions& opts, proxy::UpstreamReply& reply) {
   if (target.https) {
-    perform_target_tls_exchange(nullptr, owned.socket, call, target, method, cap, opts, reply);
+    perform_target_tls_exchange(nullptr, nullptr, owned, {}, &pool_key, call, target, method, cap, opts, reply);
     return;
   }
   TcpStream stream(owned.socket);
-  perform_http1_exchange(stream, call, target, method, cap, false, {}, reply);
+  Http1ResponseMeta meta;
+  perform_http1_exchange(stream, call, target, method, cap, false, {}, true, reply, &meta);
+  if (meta.can_keep_alive && reply.status > 0 && reply.status != 429 && reply.error.empty() && !reply.too_big) {
+    PooledConn pc;
+    pc.sock = owned.socket;
+    owned.socket = k_bad;
+    http1_pool().release(pool_key, std::move(pc));
+  }
 }
 
 }  // namespace
@@ -1451,16 +1877,33 @@ proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call, const Upstr
     egress->reload_peer_file(false);
   }
 
-  // No egress pool configured: dial directly from the host's default outbound route.
-  if (egress == nullptr || egress->empty()) {
+  const std::string sni_key = sni_key_for(target, options);
+
+  auto run_default_direct = [&]() -> proxy::UpstreamReply {
+    const std::string route = egress_route_for(nullptr);
+    PoolKey pooled_key;
+    PooledConn pooled_conn;
+    if (http1_pool().acquire_any(destinations, target.port, target.https, sni_key, route, 0, pooled_key,
+                                   pooled_conn)) {
+      if (try_pooled_http1_exchange(pooled_conn, pooled_key, call, target, method, cap, false, {}, reply)) {
+        return reply;
+      }
+    }
     OwnedSocket owned;
     bool unused_bind = false;
-    if (!dial_direct(destinations, target.port, 0, nullptr, false, owned, unused_bind)) {
+    std::string connected_ip;
+    if (!dial_direct(destinations, target.port, 0, nullptr, false, owned, unused_bind, &connected_ip)) {
       reply.error = "The upstream connection failed.";
       return reply;
     }
-    perform_direct_exchange(owned, call, target, method, cap, options, reply);
+    PoolKey fresh_key{std::move(connected_ip), target.port, target.https, sni_key, route};
+    perform_direct_exchange(owned, fresh_key, call, target, method, cap, options, reply);
     return reply;
+  };
+
+  // No egress pool configured: dial directly from the host's default outbound route.
+  if (egress == nullptr || egress->empty()) {
+    return run_default_direct();
   }
 
   const std::vector<EgressCandidate> candidates =
@@ -1468,14 +1911,7 @@ proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call, const Upstr
   if (candidates.empty()) {
     // No configured egress entry matches the destination's address family (e.g., IPv6-only target
     // with an IPv4-only local pool): fall back safely to the OS default route for the pinned target.
-    OwnedSocket owned;
-    bool unused_bind = false;
-    if (!dial_direct(destinations, target.port, 0, nullptr, false, owned, unused_bind)) {
-      reply.error = "The upstream connection failed.";
-      return reply;
-    }
-    perform_direct_exchange(owned, call, target, method, cap, options, reply);
-    return reply;
+    return run_default_direct();
   }
 
   constexpr std::size_t kMaxNetworkAttempts = 3;
@@ -1484,8 +1920,34 @@ proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call, const Upstr
   for (const EgressCandidate& cand : candidates) {
     if (network_attempts >= kMaxNetworkAttempts) break;
 
+    const std::string route = egress_route_for(&cand);
     OwnedSocket owned;
     if (cand.kind == EgressKind::Peer) {
+      const bool is_proxy_form =
+          !target.https && (cand.peer_protocol == EgressPeerProtocol::Http ||
+                            cand.peer_protocol == EgressPeerProtocol::Https);
+      const PoolKey peer_pool_key{
+          is_proxy_form ? cand.peer_host : (destinations.empty() ? target.host : destinations.front().numeric),
+          is_proxy_form ? cand.peer_port : target.port,
+          target.https,
+          sni_key,
+          route,
+      };
+      PooledConn pooled_conn;
+      if (http1_pool().acquire(peer_pool_key, pooled_conn)) {
+        if (try_pooled_http1_exchange(pooled_conn, peer_pool_key, call, target, method, cap, is_proxy_form,
+                                      is_proxy_form ? cand.peer_auth : std::string{}, reply)) {
+          if (reply.status == 429) {
+            egress->record_rate_limit(cand, call.session_key, parse_retry_after_headers(reply.headers), rate_host);
+          } else if (reply.status > 0) {
+            egress->record_success(cand);
+          } else if (!reply.error.empty()) {
+            egress->record_connect_error(cand, call.session_key);
+          }
+          return reply;
+        }
+      }
+
       ++network_attempts;
       if (!dial_peer_host(cand.peer_host, cand.peer_port, owned)) {
         egress->record_connect_error(cand, call.session_key);
@@ -1500,9 +1962,18 @@ proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call, const Upstr
           continue;
         }
         if (target.https) {
-          perform_target_tls_exchange(nullptr, owned.socket, call, target, method, cap, options, reply);
+          perform_target_tls_exchange(nullptr, nullptr, owned, {}, &peer_pool_key, call, target, method, cap,
+                                      options, reply);
         } else {
-          perform_http1_exchange(peer_stream, call, target, method, cap, false, {}, reply);
+          Http1ResponseMeta meta;
+          perform_http1_exchange(peer_stream, call, target, method, cap, false, {}, true, reply, &meta);
+          if (meta.can_keep_alive && reply.status > 0 && reply.status != 429 && reply.error.empty() &&
+              !reply.too_big) {
+            PooledConn pc;
+            pc.sock = owned.socket;
+            owned.socket = k_bad;
+            http1_pool().release(peer_pool_key, std::move(pc));
+          }
         }
       } else if (cand.peer_protocol == EgressPeerProtocol::Https) {
         SSL_CTX* peer_ctx = shared_ssl_ctx(false, false);
@@ -1538,11 +2009,13 @@ proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call, const Upstr
           egress->record_connect_error(cand, call.session_key);
           continue;
         }
-        TlsStream peer_tls_stream(peer_ssl.get());
+        auto peer_tls_stream = std::make_unique<TlsStream>(peer_ssl.get());
         if (target.https) {
           int peer_status = 0;
           int peer_retry = 0;
-          if (!establish_peer_connect_tunnel(peer_tls_stream, target, cand.peer_auth, peer_status, peer_retry)) {
+          std::string leftover;
+          if (!establish_peer_connect_tunnel(*peer_tls_stream, target, cand.peer_auth, peer_status, peer_retry,
+                                             leftover)) {
             if (peer_status == 429) {
               egress->record_rate_limit(cand, call.session_key, peer_retry, rate_host);
             } else {
@@ -1550,9 +2023,21 @@ proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call, const Upstr
             }
             continue;
           }
-          perform_target_tls_exchange(&peer_tls_stream, k_bad, call, target, method, cap, options, reply);
+          perform_target_tls_exchange(std::move(peer_tls_stream), std::move(peer_ssl), owned, leftover,
+                                      &peer_pool_key, call, target, method, cap, options, reply);
         } else {
-          perform_http1_exchange(peer_tls_stream, call, target, method, cap, true, cand.peer_auth, reply);
+          Http1ResponseMeta meta;
+          perform_http1_exchange(*peer_tls_stream, call, target, method, cap, true, cand.peer_auth, true, reply,
+                                 &meta);
+          if (meta.can_keep_alive && reply.status > 0 && reply.status != 429 && reply.error.empty() &&
+              !reply.too_big && SSL_pending(peer_ssl.get()) == 0) {
+            PooledConn pc;
+            pc.sock = owned.socket;
+            owned.socket = k_bad;
+            pc.peer_ssl = std::move(peer_ssl);
+            pc.peer_tls_stream = std::move(peer_tls_stream);
+            http1_pool().release(peer_pool_key, std::move(pc));
+          }
         }
       } else {
         // Plaintext HTTP egress peer.
@@ -1560,7 +2045,9 @@ proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call, const Upstr
         if (target.https) {
           int peer_status = 0;
           int peer_retry = 0;
-          if (!establish_peer_connect_tunnel(peer_stream, target, cand.peer_auth, peer_status, peer_retry)) {
+          std::string leftover;
+          if (!establish_peer_connect_tunnel(peer_stream, target, cand.peer_auth, peer_status, peer_retry,
+                                             leftover)) {
             if (peer_status == 429) {
               egress->record_rate_limit(cand, call.session_key, peer_retry, rate_host);
             } else {
@@ -1568,9 +2055,18 @@ proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call, const Upstr
             }
             continue;
           }
-          perform_target_tls_exchange(nullptr, owned.socket, call, target, method, cap, options, reply);
+          perform_target_tls_exchange(nullptr, nullptr, owned, leftover, &peer_pool_key, call, target, method, cap,
+                                      options, reply);
         } else {
-          perform_http1_exchange(peer_stream, call, target, method, cap, true, cand.peer_auth, reply);
+          Http1ResponseMeta meta;
+          perform_http1_exchange(peer_stream, call, target, method, cap, true, cand.peer_auth, true, reply, &meta);
+          if (meta.can_keep_alive && reply.status > 0 && reply.status != 429 && reply.error.empty() &&
+              !reply.too_big) {
+            PooledConn pc;
+            pc.sock = owned.socket;
+            owned.socket = k_bad;
+            http1_pool().release(peer_pool_key, std::move(pc));
+          }
         }
       }
 
@@ -1585,9 +2081,26 @@ proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call, const Upstr
     }
 
     // Local IPv4 / IPv6 / IPv6-subnet source binding matched to the pinned destination's address family.
+    {
+      PoolKey local_pool_key;
+      PooledConn pooled_conn;
+      if (http1_pool().acquire_any(destinations, target.port, target.https, sni_key, route, cand.family,
+                                     local_pool_key, pooled_conn)) {
+        if (try_pooled_http1_exchange(pooled_conn, local_pool_key, call, target, method, cap, false, {}, reply)) {
+          if (reply.status == 429) {
+            egress->record_rate_limit(cand, call.session_key, parse_retry_after_headers(reply.headers), rate_host);
+          } else if (reply.status > 0) {
+            egress->record_success(cand);
+          }
+          return reply;
+        }
+      }
+    }
+
     bool bind_failed = false;
+    std::string connected_ip;
     if (!dial_direct(destinations, target.port, cand.family, cand.source_ip.c_str(), cand.freebind, owned,
-                     bind_failed)) {
+                     bind_failed, &connected_ip)) {
       if (bind_failed) {
         // Local bind failure (e.g., EADDRNOTAVAIL) does not hit the network: cool down immediately
         // and fail over to the next egress candidate without consuming a connect-attempt slot.
@@ -1599,7 +2112,8 @@ proxy::UpstreamReply fetch_upstream(const proxy::UpstreamCall& call, const Upstr
       continue;
     }
 
-    perform_direct_exchange(owned, call, target, method, cap, options, reply);
+    PoolKey fresh_key{std::move(connected_ip), target.port, target.https, sni_key, route};
+    perform_direct_exchange(owned, fresh_key, call, target, method, cap, options, reply);
     if (reply.status == 429) {
       egress->record_rate_limit(cand, call.session_key, parse_retry_after_headers(reply.headers), rate_host);
     } else if (reply.status > 0) {
@@ -1657,7 +2171,8 @@ bool is_would_block_err() {
 
 class RawTcpTunnelStream final : public RawTunnelStream {
  public:
-  explicit RawTcpTunnelStream(Socket sock) : sock_(sock) {
+  explicit RawTcpTunnelStream(Socket sock, std::string prefix = {})
+      : sock_(sock), prefix_(std::move(prefix)) {
     if (sock_ != k_bad) {
       set_blocking(sock_, false);
       const int one = 1;
@@ -1668,9 +2183,20 @@ class RawTcpTunnelStream final : public RawTunnelStream {
   ~RawTcpTunnelStream() override { close(); }
 
   std::intptr_t native_fd() const override { return static_cast<std::intptr_t>(sock_); }
-  bool has_pending_read() const override { return false; }
+  bool has_pending_read() const override { return prefix_off_ < prefix_.size(); }
 
   int read_some(char* dest, int cap) override {
+    if (prefix_off_ < prefix_.size()) {
+      const std::size_t avail = prefix_.size() - prefix_off_;
+      const std::size_t take = std::min<std::size_t>(avail, static_cast<std::size_t>(cap));
+      std::memcpy(dest, prefix_.data() + prefix_off_, take);
+      prefix_off_ += take;
+      if (prefix_off_ >= prefix_.size()) {
+        prefix_.clear();
+        prefix_off_ = 0;
+      }
+      return static_cast<int>(take);
+    }
     if (sock_ == k_bad) return -1;
     const int n = ::recv(sock_, dest, cap, 0);
     if (n >= 0) return n;
@@ -1716,11 +2242,14 @@ class RawTcpTunnelStream final : public RawTunnelStream {
 
  private:
   Socket sock_ = k_bad;
+  std::string prefix_;
+  std::size_t prefix_off_ = 0;
 };
 
 class RawTlsPeerTunnelStream final : public RawTunnelStream {
  public:
-  RawTlsPeerTunnelStream(Socket sock, std::unique_ptr<SSL, SslFree> ssl) : sock_(sock), ssl_(std::move(ssl)) {
+  RawTlsPeerTunnelStream(Socket sock, std::unique_ptr<SSL, SslFree> ssl, std::string prefix = {})
+      : sock_(sock), ssl_(std::move(ssl)), prefix_(std::move(prefix)) {
     if (sock_ != k_bad) {
       set_blocking(sock_, false);
       const int one = 1;
@@ -1734,9 +2263,22 @@ class RawTlsPeerTunnelStream final : public RawTunnelStream {
   ~RawTlsPeerTunnelStream() override { close(); }
 
   std::intptr_t native_fd() const override { return static_cast<std::intptr_t>(sock_); }
-  bool has_pending_read() const override { return ssl_ && SSL_pending(ssl_.get()) > 0; }
+  bool has_pending_read() const override {
+    return prefix_off_ < prefix_.size() || (ssl_ && SSL_pending(ssl_.get()) > 0);
+  }
 
   int read_some(char* dest, int cap) override {
+    if (prefix_off_ < prefix_.size()) {
+      const std::size_t avail = prefix_.size() - prefix_off_;
+      const std::size_t take = std::min<std::size_t>(avail, static_cast<std::size_t>(cap));
+      std::memcpy(dest, prefix_.data() + prefix_off_, take);
+      prefix_off_ += take;
+      if (prefix_off_ >= prefix_.size()) {
+        prefix_.clear();
+        prefix_off_ = 0;
+      }
+      return static_cast<int>(take);
+    }
     if (!ssl_ || sock_ == k_bad) return -1;
     const int n = SSL_read(ssl_.get(), dest, cap);
     if (n > 0) return n;
@@ -1770,6 +2312,8 @@ class RawTlsPeerTunnelStream final : public RawTunnelStream {
  private:
   Socket sock_ = k_bad;
   std::unique_ptr<SSL, SslFree> ssl_;
+  std::string prefix_;
+  std::size_t prefix_off_ = 0;
 };
 
 }  // namespace
@@ -1892,7 +2436,9 @@ TunnelDialResult dial_tunnel_upstream(const TunnelDialRequest& req, EgressPool* 
         TlsStream peer_tls_stream(peer_ssl.get());
         int peer_status = 0;
         int peer_retry = 0;
-        if (!establish_peer_connect_tunnel(peer_tls_stream, peer_target, cand.peer_auth, peer_status, peer_retry)) {
+        std::string leftover;
+        if (!establish_peer_connect_tunnel(peer_tls_stream, peer_target, cand.peer_auth, peer_status, peer_retry,
+                                           leftover)) {
           if (peer_status == 429) {
             egress->record_rate_limit(cand, req.session_key, peer_retry, rate_host);
           } else {
@@ -1903,7 +2449,7 @@ TunnelDialResult dial_tunnel_upstream(const TunnelDialRequest& req, EgressPool* 
         egress->record_success(cand);
         const Socket sock = owned.socket;
         owned.socket = k_bad;
-        result.stream = std::make_unique<RawTlsPeerTunnelStream>(sock, std::move(peer_ssl));
+        result.stream = std::make_unique<RawTlsPeerTunnelStream>(sock, std::move(peer_ssl), std::move(leftover));
         return result;
       }
 
@@ -1911,7 +2457,9 @@ TunnelDialResult dial_tunnel_upstream(const TunnelDialRequest& req, EgressPool* 
       TcpStream peer_stream(owned.socket);
       int peer_status = 0;
       int peer_retry = 0;
-      if (!establish_peer_connect_tunnel(peer_stream, peer_target, cand.peer_auth, peer_status, peer_retry)) {
+      std::string leftover;
+      if (!establish_peer_connect_tunnel(peer_stream, peer_target, cand.peer_auth, peer_status, peer_retry,
+                                         leftover)) {
         if (peer_status == 429) {
           egress->record_rate_limit(cand, req.session_key, peer_retry, rate_host);
         } else {
@@ -1922,7 +2470,7 @@ TunnelDialResult dial_tunnel_upstream(const TunnelDialRequest& req, EgressPool* 
       egress->record_success(cand);
       const Socket sock = owned.socket;
       owned.socket = k_bad;
-      result.stream = std::make_unique<RawTcpTunnelStream>(sock);
+      result.stream = std::make_unique<RawTcpTunnelStream>(sock, std::move(leftover));
       return result;
     }
 

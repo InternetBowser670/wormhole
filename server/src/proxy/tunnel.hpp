@@ -55,6 +55,7 @@ class WsFrameDecoder {
  private:
   std::size_t max_frame_bytes_ = 1024 * 1024;
   std::string buf_;
+  std::size_t buf_off_ = 0;
   bool in_binary_message_ = false;
   bool failed_ = false;
 };

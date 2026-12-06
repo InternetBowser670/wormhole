@@ -1,8 +1,10 @@
 #include "http/inflate.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <string_view>
@@ -10,24 +12,57 @@
 namespace wormhole::http {
 namespace {
 
-constexpr std::array<std::uint32_t, 256> make_crc32_table() {
-  std::array<std::uint32_t, 256> table{};
+constexpr std::array<std::array<std::uint32_t, 256>, 8> make_crc32_tables() {
+  std::array<std::array<std::uint32_t, 256>, 8> tables{};
   for (std::uint32_t i = 0; i < 256; ++i) {
     std::uint32_t c = i;
     for (int k = 0; k < 8; ++k) {
       c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
     }
-    table[i] = c;
+    tables[0][i] = c;
   }
-  return table;
+  for (std::size_t t = 1; t < 8; ++t) {
+    for (std::size_t i = 0; i < 256; ++i) {
+      const std::uint32_t prev = tables[t - 1][i];
+      tables[t][i] = (prev >> 8) ^ tables[0][prev & 0xFFu];
+    }
+  }
+  return tables;
 }
 
-constexpr auto kCrc32Table = make_crc32_table();
+constexpr auto kCrc32Tables = make_crc32_tables();
+
+inline std::uint32_t load_u32_le_ptr(const unsigned char* p) {
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+  std::uint32_t v = 0;
+  std::memcpy(&v, p, 4);
+  return v;
+#else
+  return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+         (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+#endif
+}
 
 std::uint32_t compute_crc32(std::string_view data) {
   std::uint32_t c = 0xFFFFFFFFu;
-  for (unsigned char ch : data) {
-    c = kCrc32Table[(c ^ ch) & 0xFFu] ^ (c >> 8);
+  const auto* p = reinterpret_cast<const unsigned char*>(data.data());
+  std::size_t len = data.size();
+  while (len >= 8) {
+    const std::uint32_t one = load_u32_le_ptr(p) ^ c;
+    const std::uint32_t two = load_u32_le_ptr(p + 4);
+    c = kCrc32Tables[7][one & 0xFFu] ^
+        kCrc32Tables[6][(one >> 8) & 0xFFu] ^
+        kCrc32Tables[5][(one >> 16) & 0xFFu] ^
+        kCrc32Tables[4][(one >> 24) & 0xFFu] ^
+        kCrc32Tables[3][two & 0xFFu] ^
+        kCrc32Tables[2][(two >> 8) & 0xFFu] ^
+        kCrc32Tables[1][(two >> 16) & 0xFFu] ^
+        kCrc32Tables[0][(two >> 24) & 0xFFu];
+    p += 8;
+    len -= 8;
+  }
+  while (len-- > 0) {
+    c = kCrc32Tables[0][(c ^ *p++) & 0xFFu] ^ (c >> 8);
   }
   return c ^ 0xFFFFFFFFu;
 }
@@ -73,19 +108,34 @@ std::uint32_t read_u32_be(std::string_view data, std::size_t pos) {
 class BitReader {
  public:
   BitReader(std::string_view data, std::size_t start_pos)
-      : data_(data), pos_(start_pos) {}
+      : begin_(reinterpret_cast<const unsigned char*>(data.data())),
+        cur_(begin_ + start_pos),
+        end_(begin_ + data.size()) {}
 
-  bool read_bits(int n, std::uint32_t& out) {
+  inline void refill() {
+    if (bitcount_ <= 31 && cur_ + 4 <= end_) {
+      const std::uint32_t word = load_u32_le_ptr(cur_);
+      bitbuf_ |= static_cast<std::uint64_t>(word) << bitcount_;
+      cur_ += 4;
+      bitcount_ += 32;
+      return;
+    }
+    while (bitcount_ <= 56 && cur_ < end_) {
+      bitbuf_ |= static_cast<std::uint64_t>(*cur_++) << bitcount_;
+      bitcount_ += 8;
+    }
+  }
+
+  inline bool read_bits(int n, std::uint32_t& out) {
     if (n == 0) {
       out = 0;
       return true;
     }
-    while (bitcount_ < n) {
-      if (pos_ >= data_.size()) {
+    if (bitcount_ < n) {
+      refill();
+      if (bitcount_ < n) {
         return false;
       }
-      bitbuf_ |= static_cast<std::uint64_t>(static_cast<unsigned char>(data_[pos_++])) << bitcount_;
-      bitcount_ += 8;
     }
     out = static_cast<std::uint32_t>(bitbuf_ & ((1ULL << n) - 1ULL));
     bitbuf_ >>= n;
@@ -93,38 +143,57 @@ class BitReader {
     return true;
   }
 
+  inline std::uint64_t peek_bits_raw() {
+    if (bitcount_ < 16) {
+      refill();
+    }
+    return bitbuf_;
+  }
+
+  inline int bits_available() const { return bitcount_; }
+
+  inline void consume_bits(int n) {
+    bitbuf_ >>= n;
+    bitcount_ -= n;
+  }
+
   void align_byte() {
     const int discard = bitcount_ & 7;
     bitbuf_ >>= discard;
     bitcount_ -= discard;
     // Rewind any whole unread bytes that were prefetched into bitbuf_.
-    pos_ -= static_cast<std::size_t>(bitcount_ / 8);
+    cur_ -= static_cast<std::size_t>(bitcount_ / 8);
     bitbuf_ = 0;
     bitcount_ = 0;
   }
 
   bool read_bytes(std::size_t n, std::string_view& out) {
-    if (n > data_.size() - pos_) {
+    if (n > static_cast<std::size_t>(end_ - cur_)) {
       return false;
     }
-    out = data_.substr(pos_, n);
-    pos_ += n;
+    out = std::string_view(reinterpret_cast<const char*>(cur_), n);
+    cur_ += n;
     return true;
   }
 
-  std::size_t byte_pos() const { return pos_; }
+  std::size_t byte_pos() const { return static_cast<std::size_t>(cur_ - begin_); }
 
  private:
-  std::string_view data_;
-  std::size_t pos_ = 0;
+  const unsigned char* begin_ = nullptr;
+  const unsigned char* cur_ = nullptr;
+  const unsigned char* end_ = nullptr;
   std::uint64_t bitbuf_ = 0;
   int bitcount_ = 0;
 };
 
+template <int TableBits = 10>
 class HuffmanTree {
  public:
   static constexpr int kMaxBits = 15;
   static constexpr int kMaxSyms = 288;
+  static constexpr int kTableBits = TableBits;
+  static constexpr std::size_t kTableSize = std::size_t{1} << kTableBits;
+  static constexpr std::uint32_t kTableMask = static_cast<std::uint32_t>(kTableSize - 1);
 
   bool build(const std::uint8_t* lengths, int num_syms) {
     if (num_syms <= 0 || num_syms > kMaxSyms) {
@@ -157,10 +226,52 @@ class HuffmanTree {
         symbol_[offs[len]++] = static_cast<std::uint16_t>(sym);
       }
     }
+
+    // Build primary kTableBits LSB-first lookup table.
+    // Entry format: (len << 10) | sym for len in [1..kTableBits]; 0 for longer/unused codes.
+    lut_.fill(0);
+    int code = 0;
+    int idx = 0;
+    for (int len = 1; len <= kTableBits; ++len) {
+      const int cnt = count_[len];
+      const int step = 1 << len;
+      for (int i = 0; i < cnt; ++i) {
+        const std::uint16_t sym = symbol_[static_cast<std::size_t>(idx++)];
+        // Reverse `len` bits of `code` for LSB-first DEFLATE bitstream.
+        std::uint32_t rev = 0;
+        std::uint32_t c = static_cast<std::uint32_t>(code);
+        for (int b = 0; b < len; ++b) {
+          rev = (rev << 1) | (c & 1u);
+          c >>= 1;
+        }
+        const std::uint16_t entry = static_cast<std::uint16_t>((len << 10) | sym);
+        for (std::size_t slot = rev; slot < kTableSize; slot += static_cast<std::size_t>(step)) {
+          lut_[slot] = entry;
+        }
+        ++code;
+      }
+      code <<= 1;
+    }
     return true;
   }
 
-  bool decode(BitReader& br, std::uint16_t& out_sym) const {
+  inline bool decode(BitReader& br, std::uint16_t& out_sym) const {
+    const std::uint64_t raw = br.peek_bits_raw();
+    const std::uint16_t entry = lut_[static_cast<std::size_t>(raw) & kTableMask];
+    if (entry != 0) {
+      const int len = entry >> 10;
+      if (br.bits_available() < len) {
+        return false;
+      }
+      br.consume_bits(len);
+      out_sym = entry & 0x3FFu;
+      return true;
+    }
+    return decode_slow(br, out_sym);
+  }
+
+ private:
+  bool decode_slow(BitReader& br, std::uint16_t& out_sym) const {
     int code = 0;
     int first = 0;
     int index = 0;
@@ -183,14 +294,14 @@ class HuffmanTree {
     return false;
   }
 
- private:
   std::array<std::uint16_t, kMaxBits + 1> count_{};
   std::array<std::uint16_t, kMaxSyms> symbol_{};
+  std::array<std::uint16_t, kTableSize> lut_{};
 };
 
 struct FixedTrees {
-  HuffmanTree litlen;
-  HuffmanTree dist;
+  HuffmanTree<9> litlen;
+  HuffmanTree<9> dist;
 
   FixedTrees() {
     std::array<std::uint8_t, 288> lit_lens{};
@@ -211,7 +322,8 @@ const FixedTrees& fixed_trees() {
   return trees;
 }
 
-bool decode_dynamic_trees(BitReader& br, HuffmanTree& litlen_tree, HuffmanTree& dist_tree,
+template <typename LitTree, typename DistTree>
+bool decode_dynamic_trees(BitReader& br, LitTree& litlen_tree, DistTree& dist_tree,
                           std::string& error) {
   std::uint32_t hlit = 0;
   std::uint32_t hdist = 0;
@@ -240,7 +352,7 @@ bool decode_dynamic_trees(BitReader& br, HuffmanTree& litlen_tree, HuffmanTree& 
     clen_lens[kOrder[static_cast<std::size_t>(i)]] = static_cast<std::uint8_t>(val);
   }
 
-  HuffmanTree clen_tree;
+  HuffmanTree<7> clen_tree;
   if (!clen_tree.build(clen_lens.data(), 19)) {
     error = "over-subscribed code-length huffman tree";
     return false;
@@ -329,8 +441,9 @@ bool would_exceed_cap(std::size_t current_size, std::size_t add_size,
   return static_cast<std::uint64_t>(add_size) > cap - static_cast<std::uint64_t>(current_size);
 }
 
-bool decode_huffman_block(BitReader& br, const HuffmanTree& litlen_tree,
-                          const HuffmanTree& dist_tree, std::int64_t max_output_bytes,
+template <typename LitTree, typename DistTree>
+bool decode_huffman_block(BitReader& br, const LitTree& litlen_tree,
+                          const DistTree& dist_tree, std::int64_t max_output_bytes,
                           std::size_t base_output_size, std::string& out,
                           bool& too_big, std::string& error) {
   static constexpr std::array<std::uint16_t, 29> kLenBase = {
@@ -347,6 +460,20 @@ bool decode_huffman_block(BitReader& br, const HuffmanTree& litlen_tree,
       0, 0, 0, 0, 1, 1, 2, 2,  3,  3,  4,  4,  5,  5,  6,
       6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
 
+  std::size_t local_cap = std::numeric_limits<std::size_t>::max();
+  if (max_output_bytes >= 0) {
+    const std::uint64_t cap = static_cast<std::uint64_t>(max_output_bytes);
+    if (static_cast<std::uint64_t>(base_output_size) > cap) {
+      too_big = true;
+      error = "decompressed output exceeds maximum size";
+      return false;
+    }
+    const std::uint64_t rem = cap - static_cast<std::uint64_t>(base_output_size);
+    local_cap = rem > std::numeric_limits<std::size_t>::max()
+                    ? std::numeric_limits<std::size_t>::max()
+                    : static_cast<std::size_t>(rem);
+  }
+
   while (true) {
     std::uint16_t sym = 0;
     if (!litlen_tree.decode(br, sym)) {
@@ -354,7 +481,7 @@ bool decode_huffman_block(BitReader& br, const HuffmanTree& litlen_tree,
       return false;
     }
     if (sym < 256) {
-      if (would_exceed_cap(base_output_size + out.size(), 1, max_output_bytes)) {
+      if (out.size() >= local_cap) {
         too_big = true;
         error = "decompressed output exceeds maximum size";
         return false;
@@ -396,15 +523,26 @@ bool decode_huffman_block(BitReader& br, const HuffmanTree& litlen_tree,
       error = "invalid back-reference distance";
       return false;
     }
-    if (would_exceed_cap(base_output_size + out.size(), match_len, max_output_bytes)) {
+    if (match_len > local_cap - out.size()) {
       too_big = true;
       error = "decompressed output exceeds maximum size";
       return false;
     }
-    // Copy byte-by-byte to support overlapping RLE back-references (dist < match_len).
-    for (std::size_t k = 0; k < match_len; ++k) {
-      const char ch = out[out.size() - dist];
-      out.push_back(ch);
+    const std::size_t old_sz = out.size();
+    out.resize(old_sz + match_len);
+    char* dst = out.data() + old_sz;
+    if (dist == 1) {
+      std::memset(dst, static_cast<unsigned char>(dst[-1]), match_len);
+    } else if (dist >= match_len) {
+      std::memcpy(dst, dst - dist, match_len);
+    } else {
+      std::size_t copied = dist;
+      std::memcpy(dst, dst - dist, dist);
+      while (copied < match_len) {
+        const std::size_t step = std::min(copied, match_len - copied);
+        std::memcpy(dst + copied, dst, step);
+        copied += step;
+      }
     }
   }
 }
@@ -416,6 +554,25 @@ InflateResult inflate_raw_at(std::string_view input, std::size_t start_pos,
   if (start_pos > input.size()) {
     result.error = "deflate stream start out of range";
     return result;
+  }
+
+  {
+    const std::size_t remaining_in = input.size() - start_pos;
+    std::size_t reserve_hint = remaining_in <= (1u << 24) ? remaining_in * 3 : remaining_in;
+    if (reserve_hint < 256 && remaining_in > 0) reserve_hint = 256;
+    if (max_output_bytes >= 0) {
+      const std::uint64_t cap = static_cast<std::uint64_t>(max_output_bytes);
+      const std::uint64_t rem =
+          static_cast<std::uint64_t>(base_output_size) < cap
+              ? (cap - static_cast<std::uint64_t>(base_output_size))
+              : 0;
+      if (static_cast<std::uint64_t>(reserve_hint) > rem) {
+        reserve_hint = static_cast<std::size_t>(rem);
+      }
+    }
+    if (reserve_hint > 0) {
+      result.body.reserve(reserve_hint);
+    }
   }
 
   BitReader br(input, start_pos);
@@ -460,8 +617,8 @@ InflateResult inflate_raw_at(std::string_view input, std::size_t start_pos,
         return result;
       }
     } else if (btype == 2) {
-      HuffmanTree litlen_tree;
-      HuffmanTree dist_tree;
+      HuffmanTree<10> litlen_tree;
+      HuffmanTree<9> dist_tree;
       if (!decode_dynamic_trees(br, litlen_tree, dist_tree, result.error)) {
         result.body.clear();
         return result;

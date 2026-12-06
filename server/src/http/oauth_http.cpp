@@ -633,20 +633,30 @@ void init_ssl_once() {
   });
 }
 
+SSL_CTX* shared_oauth_ssl_ctx() {
+  init_ssl_once();
+  static std::unique_ptr<SSL_CTX, SslCtxFree> cached = [] {
+    std::unique_ptr<SSL_CTX, SslCtxFree> ctx(SSL_CTX_new(TLS_client_method()));
+    if (ctx) {
+      SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
+      load_trust(ctx.get());
+    }
+    return ctx;
+  }();
+  return cached.get();
+}
+
 HttpResult https_request(const Url& url, std::string_view method, std::string_view content_type, std::string_view body,
                          std::string_view authorization) {
   HttpResult result;
-  init_ssl_once();
-  OwnedSocket owned;
-  if (!dial(url, owned, result.error)) return result;
-  std::unique_ptr<SSL_CTX, SslCtxFree> ctx(SSL_CTX_new(TLS_client_method()));
-  if (!ctx) {
+  SSL_CTX* ctx = shared_oauth_ssl_ctx();
+  if (ctx == nullptr) {
     result.error = "TLS setup failed.";
     return result;
   }
-  SSL_CTX_set_verify(ctx.get(), SSL_VERIFY_PEER, nullptr);
-  load_trust(ctx.get());
-  std::unique_ptr<SSL, SslFree> ssl(SSL_new(ctx.get()));
+  OwnedSocket owned;
+  if (!dial(url, owned, result.error)) return result;
+  std::unique_ptr<SSL, SslFree> ssl(SSL_new(ctx));
   if (!ssl) {
     result.error = "TLS setup failed.";
     return result;

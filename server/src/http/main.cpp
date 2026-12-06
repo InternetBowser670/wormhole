@@ -215,6 +215,7 @@ std::string content_type_for(const std::filesystem::path& path) {
   if (ext == ".html" || ext == ".htm") return "text/html; charset=utf-8";
   if (ext == ".css") return "text/css; charset=utf-8";
   if (ext == ".js" || ext == ".mjs") return "text/javascript; charset=utf-8";
+  if (ext == ".wasm") return "application/wasm";
   if (ext == ".svg") return "image/svg+xml";
   if (ext == ".json" || ext == ".map") return "application/json";
   if (ext == ".png") return "image/png";
@@ -270,18 +271,59 @@ StaticCache::StaticCache(const std::filesystem::path& web_root) {
 std::optional<StaticHit> StaticCache::try_get_cached(std::string_view url_path) const {
   const auto now = std::chrono::steady_clock::now();
   std::shared_lock lock(mu_);
-  const auto it = entries_.find(std::string(url_path));
+  const auto it = entries_.find(url_path);
   if (it == entries_.end() || it->second.expires <= now) return std::nullopt;
   StaticHit hit;
   hit.status = 200;
   hit.content_type = it->second.content_type;
-  hit.body = it->second.body;
+  hit.shared_body = it->second.body;
   return hit;
 }
 
 StaticHit StaticCache::serve(std::string_view url_path, std::string_view query) {
   if (auto cached = try_get_cached(url_path)) {
     return *cached;
+  }
+
+  constexpr auto k_cache_ttl = std::chrono::seconds(30);
+  {
+    std::filesystem::path disk_path;
+    std::filesystem::file_time_type prev_mtime{};
+    std::uintmax_t prev_size = 0;
+    std::shared_ptr<const std::string> prev_body;
+    std::string prev_ct;
+    {
+      std::shared_lock lock(mu_);
+      const auto it = entries_.find(url_path);
+      if (it != entries_.end()) {
+        disk_path = it->second.disk_path;
+        prev_mtime = it->second.mtime;
+        prev_size = it->second.file_size;
+        prev_body = it->second.body;
+        prev_ct = it->second.content_type;
+      }
+    }
+    if (!disk_path.empty() && prev_body) {
+      std::error_code ec;
+      const auto cur_mtime = std::filesystem::last_write_time(disk_path, ec);
+      if (!ec) {
+        const auto cur_size = std::filesystem::file_size(disk_path, ec);
+        if (!ec && cur_mtime == prev_mtime && cur_size == prev_size) {
+          const auto now = std::chrono::steady_clock::now();
+          std::unique_lock lock(mu_);
+          const auto it = entries_.find(url_path);
+          if (it != entries_.end() && it->second.disk_path == disk_path && it->second.mtime == prev_mtime &&
+              it->second.file_size == prev_size) {
+            it->second.expires = now + k_cache_ttl;
+          }
+          StaticHit hit;
+          hit.status = 200;
+          hit.content_type = std::move(prev_ct);
+          hit.shared_body = std::move(prev_body);
+          return hit;
+        }
+      }
+    }
   }
 
   StaticHit hit;
@@ -359,19 +401,26 @@ StaticHit StaticCache::serve(std::string_view url_path, std::string_view query) 
   }
   hit.status = 200;
   hit.content_type = content_type_for(candidate);
-  hit.body = std::move(body);
+  auto shared = std::make_shared<const std::string>(std::move(body));
+  hit.shared_body = shared;
 
-  // Cache small static assets for 2 seconds to avoid repeated disk I/O under high load.
+  // Cache static assets using mtime + longer TTL to eliminate repeated disk I/O and copies.
   constexpr std::size_t k_max_cache_entries = 256;
   constexpr std::size_t k_max_cache_file_bytes = 2 * 1024 * 1024;
-  if (hit.body.size() <= k_max_cache_file_bytes) {
+  if (shared->size() <= k_max_cache_file_bytes) {
+    std::error_code st_err;
+    const auto mtime = std::filesystem::last_write_time(candidate, st_err);
+    const std::uintmax_t fsize = shared->size();
     std::unique_lock lock(mu_);
-    if (entries_.size() < k_max_cache_entries || entries_.find(std::string(url_path)) != entries_.end()) {
-      entries_[std::string(url_path)] = Entry{
+    if (entries_.size() < k_max_cache_entries || entries_.find(url_path) != entries_.end()) {
+      entries_.insert_or_assign(std::string(url_path), Entry{
           hit.content_type,
-          hit.body,
-          std::chrono::steady_clock::now() + std::chrono::seconds(2),
-      };
+          std::move(shared),
+          candidate,
+          st_err ? std::filesystem::file_time_type{} : mtime,
+          fsize,
+          std::chrono::steady_clock::now() + k_cache_ttl,
+      });
     }
   }
   return hit;
@@ -1139,6 +1188,26 @@ HttpResponse make_simple_response(int status, std::string content_type, proxy::H
   return res;
 }
 
+HttpResponse make_static_response(StaticHit file, proxy::Headers extra, bool head) {
+  HttpResponse res;
+  res.status = file.status;
+  res.content_type = std::move(file.content_type);
+  res.headers = std::move(extra);
+  res.body = std::move(file.body);
+  res.shared_body = std::move(file.shared_body);
+  res.head_only = head;
+  return res;
+}
+
+bool is_custom_domain_static_path(std::string_view path) {
+  return path == "/frame/frame.css" || path == "/frame/frame.js" || path == "/frame/sw.js" ||
+         path == "/url.js" || path == "/rewriter.js" || path == "/js-rewriter.js" ||
+         path == "/js-runtime.js" || path == "/runtime-bundle.js" || path == "/tunnel.js" ||
+         path == "/x509.js" || path == "/tls.js" || path == "/cookie-jar.js" || path == "/http-client.js" ||
+         path == "/rewriter-wasm.js" || path == "/rewriter-wasm.wasm" ||
+         path == "/net-wasm.js" || path == "/net-wasm.wasm";
+}
+
 std::string query_param(std::string_view query, std::string_view key) {
   std::size_t pos = 0;
   while (pos < query.size()) {
@@ -1221,12 +1290,34 @@ HttpResponse handle_tls_check(AuthContext& auth, const Incoming& incoming, std::
 std::optional<HttpResponse> try_fast_path(const Incoming& incoming, const ServerResources& res) {
   const bool head = incoming.method == "HEAD";
   if (!head && incoming.method != "GET") return std::nullopt;
+  const auto query_at = incoming.target.find('?');
+  std::string_view path =
+      query_at == std::string::npos ? std::string_view(incoming.target) : std::string_view(incoming.target).substr(0, query_at);
+
   if (!incoming.request_host.empty() && incoming.request_host != res.primary_host) {
+    if (res.auth == nullptr) return std::nullopt;
+    std::optional<store::EmbedderIdentity> owner;
+    if (!res.auth->try_lookup_custom_domain_cached(incoming.request_host, owner)) {
+      return std::nullopt;
+    }
+    if (!owner || !owner->custom_domain.active()) return std::nullopt;
+    const store::CustomDomain& cd = owner->custom_domain;
+    if (!cd.prefix.empty() && path_has_prefix_segment(path, cd.prefix)) {
+      path.remove_prefix(cd.prefix.size());
+      if (path.empty()) path = "/";
+    }
+    if (path == "/backend.js") {
+      return make_simple_response(200, "text/javascript; charset=utf-8", {},
+                                  "export const backendOrigin = " + js_quote(cd.public_base()) + ";\n", head);
+    }
+    if (is_custom_domain_static_path(path)) {
+      if (auto cached = res.static_cache.try_get_cached(path)) {
+        return make_static_response(std::move(*cached), {}, head);
+      }
+    }
     return std::nullopt;
   }
-  const auto query_at = incoming.target.find('?');
-  const std::string_view path =
-      query_at == std::string::npos ? std::string_view(incoming.target) : std::string_view(incoming.target).substr(0, query_at);
+
   if (path == "/status") {
     proxy::Headers extra;
     extra.reserve(2);
@@ -1249,7 +1340,7 @@ std::optional<HttpResponse> try_fast_path(const Incoming& incoming, const Server
     return std::nullopt;
   }
   if (auto cached = res.static_cache.try_get_cached(path)) {
-    return make_simple_response(cached->status, std::move(cached->content_type), {}, std::move(cached->body), head);
+    return make_static_response(std::move(*cached), {}, head);
   }
   return std::nullopt;
 }
@@ -1305,8 +1396,7 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
   // Check whether this request targets a registered embedder custom domain.
   std::optional<store::EmbedderIdentity> custom_owner;
   if (auth != nullptr && !incoming.request_host.empty() && incoming.request_host != res.primary_host) {
-    std::lock_guard<std::mutex> lock(auth->db_mutex);
-    custom_owner = auth->db->lookup_embedder_by_custom_domain_host(incoming.request_host);
+    custom_owner = auth->lookup_custom_domain(incoming.request_host);
   }
 
   if (custom_owner) {
@@ -1355,17 +1445,14 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
                                     html_page("Host does not match this browse session."), head);
       }
       StaticHit file = res.static_cache.serve("/frame/index.html", query);
-      return make_simple_response(file.status, std::move(file.content_type), {}, std::move(file.body), head);
+      return make_static_response(std::move(file), {}, head);
     }
-    if (path == "/frame/frame.css" || path == "/frame/frame.js" || path == "/frame/sw.js" ||
-        path == "/url.js" || path == "/rewriter.js" || path == "/js-rewriter.js" ||
-        path == "/js-runtime.js" || path == "/runtime-bundle.js" || path == "/tunnel.js" ||
-        path == "/x509.js" || path == "/tls.js" || path == "/cookie-jar.js" || path == "/http-client.js") {
+    if (is_custom_domain_static_path(path)) {
       if (!read_method) {
         return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
       }
       StaticHit file = res.static_cache.serve(path, query);
-      return make_simple_response(file.status, std::move(file.content_type), {}, std::move(file.body), head);
+      return make_static_response(std::move(file), {}, head);
     }
     if (path == "/backend.js") {
       if (!read_method) {
@@ -1555,7 +1642,7 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
   StaticHit file = res.static_cache.serve(path, query);
   proxy::Headers extra;
   if (!file.location.empty()) extra.emplace_back("Location", std::move(file.location));
-  return make_simple_response(file.status, std::move(file.content_type), std::move(extra), std::move(file.body), head);
+  return make_static_response(std::move(file), std::move(extra), head);
 }
 
 class WorkerPool {
@@ -1713,6 +1800,7 @@ struct Connection {
   std::string peer_ip;
   State state = State::Reading;
   std::string read_buf;
+  std::size_t read_off = 0;
   std::size_t header_scan_pos = 0;
   std::size_t header_end = std::string::npos;
   bool headers_parsed = false;
@@ -1720,6 +1808,7 @@ struct Connection {
   std::int64_t content_length = 0;
   std::string write_head;
   std::string write_body;
+  std::shared_ptr<const std::string> write_shared_body;
   std::size_t write_head_off = 0;
   std::size_t write_body_off = 0;
   bool keep_alive = false;
@@ -1846,7 +1935,8 @@ class Reactor {
         std::vector<Socket> idle;
         bool busy = active_tunnels_.load(std::memory_order_acquire) > 0;
         for (const auto& [fd, conn] : conns_) {
-          if (conn->state == Connection::State::Reading && conn->read_buf.empty() && conn->requests_handled > 0) {
+          if (conn->state == Connection::State::Reading && conn->read_off >= conn->read_buf.size() &&
+              conn->requests_handled > 0) {
             idle.push_back(fd);
           } else {
             busy = true;
@@ -1917,7 +2007,8 @@ class Reactor {
     Socket victim = k_bad;
     std::chrono::steady_clock::time_point oldest = std::chrono::steady_clock::time_point::max();
     for (const auto& [fd, conn] : conns_) {
-      if (conn->state == Connection::State::Reading && conn->read_buf.empty() && conn->requests_handled > 0) {
+      if (conn->state == Connection::State::Reading && conn->read_off >= conn->read_buf.size() &&
+          conn->requests_handled > 0) {
         if (conn->last_active < oldest) {
           oldest = conn->last_active;
           victim = fd;
@@ -1996,6 +2087,7 @@ class Reactor {
         conn.keep_alive && !res.close_connection && conn.requests_handled < k_max_keepalive_requests;
     conn.close_after_write = !keep;
 
+    const std::size_t body_len = res.shared_body ? res.shared_body->size() : res.body.size();
     conn.write_head.clear();
     conn.write_head.reserve(256 + res.headers.size() * 48);
     conn.write_head += "HTTP/1.1 ";
@@ -2007,7 +2099,7 @@ class Reactor {
       conn.write_head += "Content-Type: ";
       conn.write_head += res.content_type;
       conn.write_head += "\r\nContent-Length: ";
-      conn.write_head += std::to_string(res.body.size());
+      conn.write_head += std::to_string(body_len);
       conn.write_head += "\r\n";
     }
     if (keep) {
@@ -2024,8 +2116,15 @@ class Reactor {
     conn.write_head += "\r\n";
 
     if (!res.head_only && res.status != 204) {
-      conn.write_body = std::move(res.body);
+      if (res.shared_body) {
+        conn.write_shared_body = std::move(res.shared_body);
+        conn.write_body.clear();
+      } else {
+        conn.write_shared_body.reset();
+        conn.write_body = std::move(res.body);
+      }
     } else {
+      conn.write_shared_body.reset();
       conn.write_body.clear();
     }
     conn.write_head_off = 0;
@@ -2046,24 +2145,31 @@ class Reactor {
       auto it = conns_.find(fd);
       if (it == conns_.end()) return;
       Connection& conn = *it->second;
-      if (conn.state != Connection::State::Reading || conn.read_buf.empty()) return;
+      if (conn.state != Connection::State::Reading) return;
+      const std::size_t avail = conn.read_buf.size() - conn.read_off;
+      if (avail == 0) {
+        conn.read_buf.clear();
+        conn.read_off = 0;
+        return;
+      }
 
       if (!conn.headers_parsed) {
-        conn.header_end = conn.read_buf.find("\r\n\r\n", conn.header_scan_pos);
-        if (conn.header_end == std::string::npos) {
-          if (conn.read_buf.size() > 64 * 1024) {
+        const auto found_end = conn.read_buf.find("\r\n\r\n", conn.read_off + conn.header_scan_pos);
+        if (found_end == std::string::npos) {
+          if (avail > 64 * 1024) {
             send_error_and_close(conn, 400, html_page("The request headers are too large."));
             return;
           }
-          conn.header_scan_pos = conn.read_buf.size() >= 3 ? conn.read_buf.size() - 3 : 0;
+          conn.header_scan_pos = avail >= 3 ? avail - 3 : 0;
           return;
         }
+        conn.header_end = found_end - conn.read_off;
         if (conn.header_end > 64 * 1024) {
           send_error_and_close(conn, 400, html_page("The request headers are too large."));
           return;
         }
         std::string error_body;
-        const std::string_view header_block(conn.read_buf.data(), conn.header_end);
+        const std::string_view header_block(conn.read_buf.data() + conn.read_off, conn.header_end);
         if (!parse_request_headers(header_block, conn.incoming, conn.content_length, error_body)) {
           send_error_and_close(conn, 400, std::move(error_body));
           return;
@@ -2073,17 +2179,24 @@ class Reactor {
       }
 
       const std::size_t total_needed = conn.header_end + 4 + static_cast<std::size_t>(conn.content_length);
-      if (conn.read_buf.size() < total_needed) {
+      if (avail < total_needed) {
         return;
       }
 
       if (conn.content_length > 0) {
-        conn.incoming.body.assign(conn.read_buf.data() + conn.header_end + 4,
+        conn.incoming.body.assign(conn.read_buf.data() + conn.read_off + conn.header_end + 4,
                                   static_cast<std::size_t>(conn.content_length));
       } else {
         conn.incoming.body.clear();
       }
-      conn.read_buf.erase(0, total_needed);
+      conn.read_off += total_needed;
+      if (conn.read_off >= conn.read_buf.size()) {
+        conn.read_buf.clear();
+        conn.read_off = 0;
+      } else if (conn.read_off >= 32768) {
+        conn.read_buf.erase(0, conn.read_off);
+        conn.read_off = 0;
+      }
       conn.headers_parsed = false;
       conn.header_scan_pos = 0;
       conn.header_end = std::string::npos;
@@ -2135,8 +2248,10 @@ class Reactor {
       }
 
       if (is_tunnel_path(req.target, resources_.auth, req.request_host, resources_.primary_host)) {
-        std::string initial_bytes = std::move(conn.read_buf);
+        std::string initial_bytes =
+            conn.read_off < conn.read_buf.size() ? conn.read_buf.substr(conn.read_off) : std::string();
         conn.read_buf.clear();
+        conn.read_off = 0;
 #ifndef _WIN32
         epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
 #endif
@@ -2182,13 +2297,17 @@ class Reactor {
       Connection& cur = *it->second;
       const int got = ::recv(fd, buf, sizeof buf, 0);
       if (got > 0) {
+        if (cur.read_off >= cur.read_buf.size()) {
+          cur.read_buf.clear();
+          cur.read_off = 0;
+        }
         cur.read_buf.append(buf, static_cast<std::size_t>(got));
         cur.last_active = std::chrono::steady_clock::now();
         advance_read_buffer(fd);
         continue;
       }
       if (got == 0) {
-        if (cur.read_buf.empty() && !cur.headers_parsed) {
+        if (cur.read_off >= cur.read_buf.size() && !cur.headers_parsed) {
           close_connection(fd);
         } else {
           send_error_and_close(cur, 400,
@@ -2209,8 +2328,9 @@ class Reactor {
   void do_write(Connection& conn) {
     const Socket fd = conn.fd;
     for (;;) {
+      const std::string& active_body = conn.write_shared_body ? *conn.write_shared_body : conn.write_body;
       const std::size_t head_rem = conn.write_head.size() - conn.write_head_off;
-      const std::size_t body_rem = conn.write_body.size() - conn.write_body_off;
+      const std::size_t body_rem = active_body.size() - conn.write_body_off;
       if (head_rem == 0 && body_rem == 0) {
         if (conn.close_after_write) {
           close_connection(fd);
@@ -2218,11 +2338,14 @@ class Reactor {
         }
         conn.write_head.clear();
         conn.write_body.clear();
+        conn.write_shared_body.reset();
         conn.write_head_off = 0;
         conn.write_body_off = 0;
         conn.state = Connection::State::Reading;
         conn.last_active = std::chrono::steady_clock::now();
-        if (conn.read_buf.capacity() > 65536 && conn.read_buf.empty()) {
+        if (conn.read_buf.capacity() > 65536 && conn.read_off >= conn.read_buf.size()) {
+          conn.read_buf.clear();
+          conn.read_off = 0;
           conn.read_buf.shrink_to_fit();
         }
 #ifndef _WIN32
@@ -2241,7 +2364,7 @@ class Reactor {
         ++count;
       }
       if (body_rem > 0) {
-        bufs[count].buf = const_cast<char*>(conn.write_body.data() + conn.write_body_off);
+        bufs[count].buf = const_cast<char*>(active_body.data() + conn.write_body_off);
         bufs[count].len = static_cast<ULONG>(body_rem > 1048576 ? 1048576 : body_rem);
         ++count;
       }
@@ -2266,7 +2389,7 @@ class Reactor {
         ++count;
       }
       if (body_rem > 0) {
-        iov[count].iov_base = const_cast<char*>(conn.write_body.data() + conn.write_body_off);
+        iov[count].iov_base = const_cast<char*>(active_body.data() + conn.write_body_off);
         iov[count].iov_len = body_rem > 1048576 ? 1048576 : body_rem;
         ++count;
       }

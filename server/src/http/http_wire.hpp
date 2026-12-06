@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <shared_mutex>
 #include <string>
@@ -35,6 +37,7 @@ struct HttpResponse {
   std::string content_type = "text/html; charset=utf-8";
   proxy::Headers headers;
   std::string body;
+  std::shared_ptr<const std::string> shared_body;
   bool head_only = false;
   bool close_connection = false;
 };
@@ -44,6 +47,7 @@ struct StaticHit {
   std::string location;
   std::string content_type = "text/html; charset=utf-8";
   std::string body;
+  std::shared_ptr<const std::string> shared_body;
 };
 
 class StaticCache {
@@ -55,15 +59,25 @@ class StaticCache {
   std::optional<StaticHit> try_get_cached(std::string_view url_path) const;
 
  private:
+  struct TransparentStringHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view sv) const noexcept {
+      return std::hash<std::string_view>{}(sv);
+    }
+  };
+
   struct Entry {
     std::string content_type;
-    std::string body;
+    std::shared_ptr<const std::string> body;
+    std::filesystem::path disk_path;
+    std::filesystem::file_time_type mtime{};
+    std::uintmax_t file_size = 0;
     std::chrono::steady_clock::time_point expires;
   };
 
   std::filesystem::path root_canon_;
   mutable std::shared_mutex mu_;
-  std::unordered_map<std::string, Entry> entries_;
+  std::unordered_map<std::string, Entry, TransparentStringHash, std::equal_to<>> entries_;
 };
 
 std::string_view server_version() noexcept;

@@ -131,21 +131,13 @@ std::array<std::uint8_t, 20> sha1_bytes(std::string_view input) {
   std::uint32_t h3 = 0x10325476u;
   std::uint32_t h4 = 0xC3D2E1F0u;
 
-  std::vector<std::uint8_t> msg(input.begin(), input.end());
-  const std::uint64_t bit_len = static_cast<std::uint64_t>(msg.size()) * 8ull;
-  msg.push_back(0x80u);
-  while ((msg.size() % 64u) != 56u) msg.push_back(0x00u);
-  for (int i = 7; i >= 0; --i) {
-    msg.push_back(static_cast<std::uint8_t>((bit_len >> (i * 8)) & 0xffu));
-  }
-
-  for (std::size_t off = 0; off < msg.size(); off += 64u) {
-    std::uint32_t w[80] = {};
+  auto process_block = [&](const std::uint8_t* blk) {
+    std::uint32_t w[80];
     for (int i = 0; i < 16; ++i) {
-      w[i] = (static_cast<std::uint32_t>(msg[off + i * 4]) << 24) |
-             (static_cast<std::uint32_t>(msg[off + i * 4 + 1]) << 16) |
-             (static_cast<std::uint32_t>(msg[off + i * 4 + 2]) << 8) |
-             static_cast<std::uint32_t>(msg[off + i * 4 + 3]);
+      w[i] = (static_cast<std::uint32_t>(blk[i * 4]) << 24) |
+             (static_cast<std::uint32_t>(blk[i * 4 + 1]) << 16) |
+             (static_cast<std::uint32_t>(blk[i * 4 + 2]) << 8) |
+             static_cast<std::uint32_t>(blk[i * 4 + 3]);
     }
     for (int i = 16; i < 80; ++i) {
       w[i] = rol32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
@@ -184,6 +176,30 @@ std::array<std::uint8_t, 20> sha1_bytes(std::string_view input) {
     h2 += c;
     h3 += d;
     h4 += e;
+  };
+
+  const auto* p = reinterpret_cast<const std::uint8_t*>(input.data());
+  std::size_t off = 0;
+  while (off + 64u <= input.size()) {
+    process_block(p + off);
+    off += 64u;
+  }
+
+  std::uint8_t tail[128] = {};
+  const std::size_t rem = input.size() - off;
+  if (rem > 0) {
+    std::memcpy(tail, p + off, rem);
+  }
+  tail[rem] = 0x80u;
+  const std::size_t total_tail = (rem + 1u + 8u <= 64u) ? 64u : 128u;
+  const std::uint64_t bit_len = static_cast<std::uint64_t>(input.size()) * 8ull;
+  for (int i = 0; i < 8; ++i) {
+    tail[total_tail - 8u + static_cast<std::size_t>(i)] =
+        static_cast<std::uint8_t>((bit_len >> ((7 - i) * 8)) & 0xffu);
+  }
+  process_block(tail);
+  if (total_tail == 128u) {
+    process_block(tail + 64u);
   }
 
   std::array<std::uint8_t, 20> out{};
@@ -283,10 +299,20 @@ bool parse_tunnel_host_port(std::string_view spec, std::string& host_out, int& p
 }
 
 std::string compute_websocket_accept(std::string_view sec_websocket_key) {
-  std::string combined;
-  combined.reserve(sec_websocket_key.size() + 36);
-  combined.append(sec_websocket_key);
-  combined.append("258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+  static constexpr std::string_view kGuid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+  char stack_buf[128];
+  std::string heap_buf;
+  std::string_view combined;
+  if (sec_websocket_key.size() + kGuid.size() <= sizeof(stack_buf)) {
+    std::memcpy(stack_buf, sec_websocket_key.data(), sec_websocket_key.size());
+    std::memcpy(stack_buf + sec_websocket_key.size(), kGuid.data(), kGuid.size());
+    combined = std::string_view(stack_buf, sec_websocket_key.size() + kGuid.size());
+  } else {
+    heap_buf.reserve(sec_websocket_key.size() + kGuid.size());
+    heap_buf.append(sec_websocket_key);
+    heap_buf.append(kGuid);
+    combined = heap_buf;
+  }
   const auto digest = sha1_bytes(combined);
   return base64_encode(digest.data(), digest.size());
 }
@@ -324,9 +350,15 @@ bool validate_websocket_upgrade(const Headers& headers, std::string& accept_out,
 
 void WsFrameDecoder::feed(std::string_view chunk, std::vector<WsEvent>& out) {
   if (failed_) return;
-  if (!chunk.empty()) buf_.append(chunk);
+  if (!chunk.empty()) {
+    if (buf_off_ >= buf_.size()) {
+      buf_.clear();
+      buf_off_ = 0;
+    }
+    buf_.append(chunk);
+  }
 
-  std::size_t consumed = 0;
+  std::size_t consumed = buf_off_;
   while (buf_.size() - consumed >= 2) {
     const unsigned char b0 = static_cast<unsigned char>(buf_[consumed]);
     const unsigned char b1 = static_cast<unsigned char>(buf_[consumed + 1]);
@@ -384,10 +416,35 @@ void WsFrameDecoder::feed(std::string_view chunk, std::vector<WsEvent>& out) {
         static_cast<unsigned char>(buf_[consumed + header_len + 3]),
     };
 
-    std::string payload(static_cast<std::size_t>(payload_len), '\0');
     const std::size_t data_off = consumed + header_len + 4;
-    for (std::size_t i = 0; i < payload.size(); ++i) {
-      payload[i] = static_cast<char>(static_cast<unsigned char>(buf_[data_off + i]) ^ mask[i & 3u]);
+    const std::size_t plen = static_cast<std::size_t>(payload_len);
+    std::string payload;
+    if (plen > 0) {
+      payload.reserve(plen);
+      const char* src = buf_.data() + data_off;
+      const std::uint8_t mask8[8] = {mask[0], mask[1], mask[2], mask[3],
+                                     mask[0], mask[1], mask[2], mask[3]};
+      std::uint64_t mask64 = 0;
+      std::memcpy(&mask64, mask8, 8);
+      alignas(8) char tmp[4096];
+      std::size_t done = 0;
+      while (done < plen) {
+        const std::size_t chunk = std::min<std::size_t>(sizeof(tmp), plen - done);
+        std::size_t i = 0;
+        if (chunk >= 8) {
+          for (; i + 8 <= chunk; i += 8) {
+            std::uint64_t w = 0;
+            std::memcpy(&w, src + done + i, 8);
+            w ^= mask64;
+            std::memcpy(tmp + i, &w, 8);
+          }
+        }
+        for (; i < chunk; ++i) {
+          tmp[i] = static_cast<char>(static_cast<unsigned char>(src[done + i]) ^ mask[i & 3u]);
+        }
+        payload.append(tmp, chunk);
+        done += chunk;
+      }
     }
     consumed += total_needed;
 
@@ -448,8 +505,13 @@ void WsFrameDecoder::feed(std::string_view chunk, std::vector<WsEvent>& out) {
     if (failed_) break;
   }
 
-  if (consumed > 0) {
-    buf_.erase(0, consumed);
+  buf_off_ = consumed;
+  if (buf_off_ >= buf_.size()) {
+    buf_.clear();
+    buf_off_ = 0;
+  } else if (buf_off_ >= 32768) {
+    buf_.erase(0, buf_off_);
+    buf_off_ = 0;
   }
 }
 

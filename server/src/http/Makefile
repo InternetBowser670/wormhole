@@ -3,7 +3,7 @@ BUILD := build
 
 ifeq ($(OS),Windows_NT)
 EXE := .exe
-CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -I.. -I../guard -I../jar -I../rewriter $(if $(strip $(shell pg_config --includedir 2>/dev/null)),-I$(shell pg_config --includedir 2>/dev/null))
+CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O3 -flto -I.. -I../guard -I../jar -I../rewriter $(if $(strip $(shell pg_config --includedir 2>/dev/null)),-I$(shell pg_config --includedir 2>/dev/null))
 LDLIBS := -lpq -lsqlite3 -lws2_32 -lcrypt32 -ldnsapi -lssl -lcrypto -pthread
 PY := python
 AUTH_BIN := ../auth/auth_check.exe
@@ -14,7 +14,7 @@ H2_RUN := $(BUILD)\h2_inflate_test.exe
 TUN_RUN := $(BUILD)\tunnel_test.exe
 else
 EXE :=
-CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O2 -pipe -I.. -I../guard -I../jar -I../rewriter $(if $(strip $(shell pg_config --includedir 2>/dev/null)),-I$(shell pg_config --includedir 2>/dev/null))
+CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O3 -flto -pipe -I.. -I../guard -I../jar -I../rewriter $(if $(strip $(shell pg_config --includedir 2>/dev/null)),-I$(shell pg_config --includedir 2>/dev/null))
 LDLIBS := -lpq -lsqlite3 -pthread -lssl -lcrypto
 PY := python3
 AUTH_BIN := ../auth/auth_test
