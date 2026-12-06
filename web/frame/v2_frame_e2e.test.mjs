@@ -737,6 +737,11 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     assert.equal(rewriterStatic.status, 200);
     assert.match(await rewriterStatic.text(), /rewriteDocument/);
 
+    const caRootsStatic = await fetch(`${proxyBase}/ca-roots.pem`);
+    assert.equal(caRootsStatic.status, 200);
+    assert.match(caRootsStatic.headers.get("content-type") || "", /application\/x-pem-file/);
+    assert.match(await caRootsStatic.text(), /-----BEGIN CERTIFICATE-----/);
+
     const jsRewriterStatic = await fetch(`${proxyBase}/js-rewriter.js`);
     assert.equal(jsRewriterStatic.status, 200);
     assert.match(await jsRewriterStatic.text(), /rewriteJs/);
@@ -902,7 +907,7 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
         req.end();
       });
 
-    for (const staticPath of ["/js-rewriter.js", "/js-runtime.js", "/runtime-bundle.js"]) {
+    for (const staticPath of ["/js-rewriter.js", "/js-runtime.js", "/runtime-bundle.js", "/ca-roots.pem"]) {
       const hit = await fetchWithCustomHost(staticPath);
       assert.equal(hit.status, 200, `Expected 200 for custom-domain ${staticPath}`);
     }

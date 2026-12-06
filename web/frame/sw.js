@@ -16,6 +16,7 @@ import { buildClassicRuntimeBundle, RUNTIME_MODULE_ORDER } from "../runtime-bund
 import { WormholeByteLimitError, WormholeTlsError } from "../tls.js";
 import { WormholeTransport } from "../tunnel.js";
 import { parseV2ProxyUrl, V2_PROXY_PREFIX } from "../url.js";
+import { initDefaultTrustedCerts } from "../x509.js";
 
 const textEncoder = new TextEncoder();
 const RUNTIME_NAME = "__wh$";
@@ -666,6 +667,7 @@ const isServiceWorker =
   typeof self.clients !== "undefined";
 
 if (isServiceWorker) {
+  initDefaultTrustedCerts().catch(() => {});
   const scopeBase =
     self.registration && typeof self.registration.scope === "string"
       ? self.registration.scope.replace(/\/frame\/?$/, "").replace(/\/+$/, "")

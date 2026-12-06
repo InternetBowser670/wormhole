@@ -22,6 +22,8 @@ import { WormholeHttpClient, WormholeHttpError } from "./http-client.js";
 import { connectTls, WormholeByteLimitError, WormholeTlsError, x25519 } from "./tls.js";
 import { WormholeTransport } from "./tunnel.js";
 import {
+  getDefaultTrustedCerts,
+  initDefaultTrustedCerts,
   parsePemCertificates,
   parseX509Certificate,
   verifyCertificateChain,
@@ -641,6 +643,33 @@ test("web/x509.js parses certificates, validates ECDSA & RSA chains, hostnames, 
     await assert.rejects(
       verifyCertificateChain([tampered], { hostname: "fixture.local", trustedCerts: pki.caPem }),
       (err) => err instanceof X509Error && err.code === "CERT_SIGNATURE_INVALID",
+    );
+
+    // Default bundled root CA store loads automatically when trustedCerts is omitted/null
+    const defaultBundle = await initDefaultTrustedCerts();
+    assert.ok(defaultBundle && defaultBundle.anchors.length >= 100);
+    assert.equal(getDefaultTrustedCerts().length, defaultBundle.anchors.length);
+    await assert.rejects(
+      verifyCertificateChain([ecDer], { hostname: "fixture.local" }),
+      (err) =>
+        err instanceof X509Error &&
+        err.code === "CERT_UNTRUSTED" &&
+        /does not terminate at a trusted root CA/.test(err.message),
+    );
+    await assert.rejects(
+      verifyCertificateChain([ecDer], { hostname: "fixture.local", trustedCerts: null }),
+      (err) =>
+        err instanceof X509Error &&
+        err.code === "CERT_UNTRUSTED" &&
+        /does not terminate at a trusted root CA/.test(err.message),
+    );
+    // Explicit empty trustedCerts still fails with "No trusted CA certificates configured"
+    await assert.rejects(
+      verifyCertificateChain([ecDer], { hostname: "fixture.local", trustedCerts: [] }),
+      (err) =>
+        err instanceof X509Error &&
+        err.code === "CERT_UNTRUSTED" &&
+        /No trusted CA certificates configured/.test(err.message),
     );
   } finally {
     rmSync(tmpDir, { recursive: true, force: true });

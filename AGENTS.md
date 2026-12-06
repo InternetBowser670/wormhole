@@ -193,11 +193,11 @@ Implement raw TCP target checking in `server/src/guard/` (`guard::check_host_por
 
 Keep all v2 client modules in plain browser-compatible ESM under `web/` using standard Web APIs (`crypto.subtle`, `crypto.getRandomValues`, `DecompressionStream`, `TextEncoder`/`TextDecoder`, `URL`, `WebSocket`) with no Node-only runtime dependencies and no third-party proxy code:
 
-- `web/x509.js`: ASN.1/DER parser, PEM-to-DER decoder (`parsePemCertificates`), X.509v3 certificate parser (`parseX509Certificate`), RFC 6125/9525 SAN/CN hostname & IP matching (`verifyHostname`), validity-window and BasicConstraints/KeyUsage checks, and WebCrypto chain signature verification (`verifyCertificateChain` for ECDSA P-256/P-384/P-521, RSASSA-PKCS1-v1_5, RSASSA-PSS, and Ed25519).
+- `web/x509.js` & `web/ca-roots.pem`: ASN.1/DER parser, PEM-to-DER decoder (`parsePemCertificates`), X.509v3 certificate parser (`parseX509Certificate`), RFC 6125/9525 SAN/CN hostname & IP matching (`verifyHostname`), validity-window and BasicConstraints/KeyUsage checks, default Mozilla NSS root CA bundle (`web/ca-roots.pem`, loaded via `initDefaultTrustedCerts()` when `trustedCerts` is omitted), and WebCrypto chain signature verification (`verifyCertificateChain` for ECDSA P-256/P-384/P-521, RSASSA-PKCS1-v1_5, RSASSA-PSS, and Ed25519).
 - `web/tls.js`: `WormholeTlsStream` and `connectTls` implementing TLS 1.3 (RFC 8446, AES-128-GCM-SHA256 / AES-256-GCM-SHA384, X25519 / P-256 / P-384, HelloRetryRequest, KeyUpdate, downgrade sentinel check) and TLS 1.2 (RFC 5246, ECDHE-ECDSA / ECDHE-RSA + AES-128/256-GCM, Extended Master Secret, RFC 5746 renegotiation_info) on top of `WormholeTunnelStream`, sending SNI for DNS hosts, verifying `CertificateVerify`/`ServerKeyExchange` and the certificate chain, sending `close_notify` on close, and surfacing `WormholeByteLimitError` (`code: "BYTE_LIMIT"`, `closeCode: 1008`) on tunnel budget exhaustion.
 - `web/cookie-jar.js`: `WormholeCookieJar` implementing RFC 6265 `Set-Cookie` parsing and `Cookie` header selection (`Domain`, `Path`, `Expires`, `Max-Age`, `Secure`, `__Secure-`/`__Host-` prefixes, `HttpOnly`, `SameSite`, expired-cookie pruning on read, and optional `Storage` persistence) strictly inside the visitor's browser.
 - `web/http-client.js`: `WormholeHttpClient` built on `WormholeTransport`, `WormholeTlsStream`, and `WormholeCookieJar` supporting both `http://` (plain TCP over tunnel) and `https://` (TLS over tunnel), `Content-Length` / `Transfer-Encoding: chunked` / EOF framing, `gzip` and `deflate` decompression, `301`/`302`/`303`/`307`/`308` redirect handling (`follow`/`manual`/`error`), per-hop browser cookie jar updates, and clean stream teardown on `1008` byte-limit closes.
-- Allowlist `/x509.js`, `/tls.js`, `/cookie-jar.js`, and `/http-client.js` alongside `/tunnel.js` on verified custom domains in `server/src/http/main.cpp`, and expose `window.wormholeCookieJar` and `window.wormholeHttpClient` alongside `window.wormholeTransport` in `web/frame/frame.js`.
+- Allowlist `/x509.js`, `/ca-roots.pem`, `/tls.js`, `/cookie-jar.js`, and `/http-client.js` alongside `/tunnel.js` on verified custom domains in `server/src/http/main.cpp`, and expose `window.wormholeCookieJar` and `window.wormholeHttpClient` alongside `window.wormholeTransport` in `web/frame/frame.js`.
 
 ## v2 Browser-Side Rewriter and Service Worker Runtime
 
@@ -323,6 +323,14 @@ The anonymous `--demo` token remains strictly locked to the built-in `https://fi
 - The Free-Tier Browser Demo itself does not charge (`POST /v1/topup` is mounted starting in 1.6.0 for operator x402 top-ups; pass `--no-topup` to disable).
 
 Deployment for v1.0 is one Linux machine, one C++ process, one SQLite file, and systemd, as [PLAN.md](PLAN.md) records. The demo's server config is a fixture allowlist, one in-flight fetch, a 256 KiB body cap, and a 1 MiB balance, with no top-up. Do not add a second service for the demo. Multi-instance load balancing and shared storage are a v1.x milestone under [Later milestones](#later-milestones).
+
+### Production API VM (Google Cloud)
+
+- **Host:** GCE instance `wormhole-server` in project `wormhole-ib-prod`, zone `us-central1-a` (`e2-micro`, Ubuntu 24.04.5 LTS, ~953 MiB RAM + 1 GiB `/swapfile`, internal IP `10.128.0.2`, external IP `35.208.232.5`). Access via `gcloud compute ssh wormhole-server --zone=us-central1-a`.
+- **Checkout & binary:** `/opt/wormhole` running `/opt/wormhole/server/src/http/wormhole` under `User=wormhole` / `Group=wormhole`, listening on `127.0.0.1:8080` with `--demo`, `--public-origin https://wormhole-api.internetbowser.com`, `--db /var/lib/wormhole/wormhole.sqlite`, and `--web web`.
+- **Reverse proxy:** Caddy (`/etc/caddy/Caddyfile`) terminates TLS (`key_type p384`) for `wormhole-api.internetbowser.com` and reverse-proxies to `127.0.0.1:8080`.
+- **Systemd & env files:** `/etc/systemd/system/wormhole.service` loads `/etc/wormhole/oauth.env` (Google OAuth credentials, mode `0600`) and `/etc/wormhole/wormhole.env` (mode `0640`, `root:wormhole`, holding `WORMHOLE_X402_*` for Base Mainnet `eip155:8453`, USDC `0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913`, PayAI facilitator `https://facilitator.payai.network`, and `payTo` `0x075bf8b3cf0d62dd98e6a1754f3b7811f593beff`; keep secrets out of git).
+- **Auto-deploy:** `/usr/local/bin/wormhole-deploy` acquires `/var/lock/wormhole-deploy.lock`, resets `/opt/wormhole` to `origin/main`, and runs [scripts/deploy.sh](scripts/deploy.sh) `--apply` to incrementally rebuild when needed and restart `wormhole.service`.
 
 ## Later milestones
 

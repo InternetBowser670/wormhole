@@ -221,6 +221,7 @@ std::string content_type_for(const std::filesystem::path& path) {
   if (ext == ".png") return "image/png";
   if (ext == ".ico") return "image/x-icon";
   if (ext == ".txt") return "text/plain; charset=utf-8";
+  if (ext == ".pem" || ext == ".crt") return "application/x-pem-file";
   if (ext == ".woff2") return "font/woff2";
   return "application/octet-stream";
 }
@@ -1203,7 +1204,7 @@ bool is_custom_domain_static_path(std::string_view path) {
   return path == "/frame/frame.css" || path == "/frame/frame.js" || path == "/frame/sw.js" ||
          path == "/url.js" || path == "/rewriter.js" || path == "/js-rewriter.js" ||
          path == "/js-runtime.js" || path == "/runtime-bundle.js" || path == "/tunnel.js" ||
-         path == "/x509.js" || path == "/tls.js" || path == "/cookie-jar.js" || path == "/http-client.js" ||
+         path == "/x509.js" || path == "/ca-roots.pem" || path == "/tls.js" || path == "/cookie-jar.js" || path == "/http-client.js" ||
          path == "/rewriter-wasm.js" || path == "/rewriter-wasm.wasm" ||
          path == "/net-wasm.js" || path == "/net-wasm.wasm";
 }

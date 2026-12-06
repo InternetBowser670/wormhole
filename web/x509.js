@@ -892,6 +892,84 @@ function indexTrustAnchors(anchors) {
 
 const EMPTY_TRUST_BUNDLE = indexTrustAnchors([]);
 
+let defaultTrustBundle = null;
+let defaultTrustBundlePromise = null;
+
+function tryLoadDefaultTrustBundleSyncNode() {
+  try {
+    if (
+      typeof process === "undefined" ||
+      !process.versions ||
+      typeof process.versions.node !== "string" ||
+      typeof process.getBuiltinModule !== "function"
+    ) {
+      return null;
+    }
+    const fs = process.getBuiltinModule("fs");
+    if (!fs || typeof fs.readFileSync !== "function") return null;
+    const pem = fs.readFileSync(new URL("./ca-roots.pem", import.meta.url), "utf8");
+    const bundle = normalizeTrustedCerts(pem);
+    return bundle.anchors.length > 0 ? bundle : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getDefaultTrustedCerts() {
+  return defaultTrustBundle ? defaultTrustBundle.anchors : null;
+}
+
+export async function initDefaultTrustedCerts(source) {
+  if (source === undefined && defaultTrustBundle !== null) {
+    return defaultTrustBundle;
+  }
+  if (source === undefined && defaultTrustBundlePromise !== null) {
+    return defaultTrustBundlePromise;
+  }
+
+  const runner = (async () => {
+    try {
+      if (source === undefined) {
+        const nodeBundle = tryLoadDefaultTrustBundleSyncNode();
+        if (nodeBundle) {
+          defaultTrustBundle = nodeBundle;
+          return nodeBundle;
+        }
+      }
+      if (typeof source === "string" && source.includes("-----BEGIN CERTIFICATE-----")) {
+        const bundle = normalizeTrustedCerts(source);
+        return bundle.anchors.length > 0 ? bundle : null;
+      }
+      if (typeof fetch !== "function") {
+        return null;
+      }
+      const url = source || new URL("./ca-roots.pem", import.meta.url);
+      const resp = await fetch(url);
+      if (!resp || !resp.ok) return null;
+      const pem = await resp.text();
+      const bundle = normalizeTrustedCerts(pem);
+      if (bundle.anchors.length > 0) {
+        if (source === undefined) {
+          defaultTrustBundle = bundle;
+        }
+        return bundle;
+      }
+      return null;
+    } catch {
+      return null;
+    } finally {
+      if (source === undefined && defaultTrustBundle === null) {
+        defaultTrustBundlePromise = null;
+      }
+    }
+  })();
+
+  if (source === undefined) {
+    defaultTrustBundlePromise = runner;
+  }
+  return runner;
+}
+
 function normalizeTrustedCerts(trustedCerts) {
   if (!trustedCerts) return EMPTY_TRUST_BUNDLE;
 
@@ -1005,7 +1083,18 @@ export async function verifyCertificateChain(derCerts, options = {}) {
     return { ok: true, leaf, chain, trusted: false };
   }
 
-  const trustBundle = normalizeTrustedCerts(options.trustedCerts || options.trustAnchors || options.ca);
+  const explicitTrustInput =
+    options.trustedCerts !== undefined
+      ? options.trustedCerts
+      : options.trustAnchors !== undefined
+        ? options.trustAnchors
+        : options.ca !== undefined
+          ? options.ca
+          : null;
+  const hasExplicitTrust = explicitTrustInput !== null && explicitTrustInput !== undefined;
+  const trustBundle = hasExplicitTrust
+    ? normalizeTrustedCerts(explicitTrustInput)
+    : defaultTrustBundle || (await initDefaultTrustedCerts()) || EMPTY_TRUST_BUNDLE;
   if (trustBundle.anchors.length === 0) {
     throw new X509Error(
       "CERT_UNTRUSTED",
@@ -1017,6 +1106,7 @@ export async function verifyCertificateChain(derCerts, options = {}) {
   let current = leaf;
   const visited = new Set([leaf]);
   let intermediatesBelow = 0;
+  let lastChainError = null;
 
   for (let depth = 0; depth < 16; depth += 1) {
     // 1. Direct trust match (e.g. pinned leaf or pinned CA in chain).
@@ -1028,8 +1118,21 @@ export async function verifyCertificateChain(derCerts, options = {}) {
 
     // 2. Signed directly by a trust anchor.
     const matchingAnchors = trustBundle.bySubjectKey.get(nameKey(current.issuer.raw)) || [];
+    let sawBadSig = false;
     for (const anchor of matchingAnchors) {
-      checkValidity(anchor, nowMs);
+      let anchorErr = null;
+      try {
+        checkValidity(anchor, nowMs);
+        if (anchor.version >= 3 && anchor.extensions.basicConstraints) {
+          checkCaConstraints(anchor, intermediatesBelow);
+        }
+      } catch (err) {
+        anchorErr = err;
+      }
+      if (anchorErr) {
+        lastChainError = anchorErr;
+        continue;
+      }
       const validSig = await verifySignatureWithSpki(
         anchor.subjectPublicKeyInfo,
         current.signatureAlgorithm,
@@ -1037,11 +1140,9 @@ export async function verifyCertificateChain(derCerts, options = {}) {
         current.signatureValue,
       );
       if (validSig) {
-        if (anchor.version >= 3 && anchor.extensions.basicConstraints) {
-          checkCaConstraints(anchor, intermediatesBelow);
-        }
         return { ok: true, leaf, chain, trusted: true, anchor };
       }
+      sawBadSig = true;
     }
 
     // 3. Otherwise, find an intermediate issuer in the peer-supplied chain.
@@ -1050,8 +1151,17 @@ export async function verifyCertificateChain(derCerts, options = {}) {
     );
     let nextIssuer = null;
     for (const cand of issuerCandidates) {
-      checkValidity(cand, nowMs);
-      checkCaConstraints(cand, intermediatesBelow);
+      let candErr = null;
+      try {
+        checkValidity(cand, nowMs);
+        checkCaConstraints(cand, intermediatesBelow);
+      } catch (err) {
+        candErr = err;
+      }
+      if (candErr) {
+        lastChainError = candErr;
+        continue;
+      }
       const validSig = await verifySignatureWithSpki(
         cand.subjectPublicKeyInfo,
         current.signatureAlgorithm,
@@ -1062,12 +1172,16 @@ export async function verifyCertificateChain(derCerts, options = {}) {
         nextIssuer = cand;
         break;
       }
+      sawBadSig = true;
     }
 
     if (!nextIssuer) {
       // Check if an anchor or intermediate matched the issuer name but failed signature verification.
-      if (matchingAnchors.length > 0 || issuerCandidates.length > 0) {
+      if (sawBadSig) {
         throw new X509Error("CERT_SIGNATURE_INVALID", "Certificate signature verification failed.");
+      }
+      if (lastChainError) {
+        throw lastChainError;
       }
       throw new X509Error("CERT_UNTRUSTED", "Certificate chain does not terminate at a trusted root CA.");
     }

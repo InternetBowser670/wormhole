@@ -1387,9 +1387,15 @@ export class WormholeTlsStream {
       const derCerts = parseTls13CertificateList(nextMsg.body);
       let verifyResult;
       try {
+        const explicitTrustedCerts =
+          this._options.trustedCerts !== undefined
+            ? this._options.trustedCerts
+            : this._options.trustAnchors !== undefined
+              ? this._options.trustAnchors
+              : this._options.ca;
         verifyResult = await verifyCertificateChain(derCerts, {
           hostname: this.host,
-          trustedCerts: this._options.trustedCerts || this._options.trustAnchors || this._options.ca,
+          trustedCerts: explicitTrustedCerts,
           rejectUnauthorized: this._options.rejectUnauthorized !== false,
           checkHostname: this._options.checkHostname !== false,
           now: this._options.now,
@@ -1502,9 +1508,15 @@ export class WormholeTlsStream {
     const derCerts = parseTls12CertificateList(certMsg.body);
     let verifyResult;
     try {
+      const explicitTrustedCerts =
+        this._options.trustedCerts !== undefined
+          ? this._options.trustedCerts
+          : this._options.trustAnchors !== undefined
+            ? this._options.trustAnchors
+            : this._options.ca;
       verifyResult = await verifyCertificateChain(derCerts, {
         hostname: this.host,
-        trustedCerts: this._options.trustedCerts || this._options.trustAnchors || this._options.ca,
+        trustedCerts: explicitTrustedCerts,
         rejectUnauthorized: this._options.rejectUnauthorized !== false,
         checkHostname: this._options.checkHostname !== false,
         now: this._options.now,

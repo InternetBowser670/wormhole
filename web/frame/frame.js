@@ -4,6 +4,7 @@ import { WormholeHttpClient } from "../http-client.js";
 import { initNetWasm } from "../net-wasm.js";
 import { attachTunnelBridge, WormholeTransport } from "../tunnel.js";
 import { buildSessionProxyUrl, buildV2ProxyUrl, proxyCall } from "../url.js";
+import { initDefaultTrustedCerts } from "../x509.js";
 
 export function parseFrameParams(search) {
   const params = new URLSearchParams(search || "");
@@ -307,6 +308,9 @@ export function initFrame(options = {}) {
   let swReadyPromise = null;
   if (transportMode === "v2") {
     initNetWasm().catch(() => {});
+    if ((trustedCerts === null || trustedCerts === undefined) && rejectUnauthorized !== false) {
+      initDefaultTrustedCerts().catch(() => {});
+    }
     if (swContainer && typeof swContainer.register === "function") {
       swReadyPromise = ensureV2ServiceWorker({
         proxyBase,

@@ -780,7 +780,14 @@ export class WormholeHttpClient {
     }
     this.transport = options.transport;
     this.cookieJar = options.cookieJar || new WormholeCookieJar({ now: options.now });
-    this._trustedCerts = options.trustedCerts || options.trustAnchors || options.ca || null;
+    this._trustedCerts =
+      options.trustedCerts !== undefined
+        ? options.trustedCerts
+        : options.trustAnchors !== undefined
+          ? options.trustAnchors
+          : options.ca !== undefined
+            ? options.ca
+            : null;
     this._rejectUnauthorized = options.rejectUnauthorized !== false;
     this._tlsOptions = options.tlsOptions || {};
     this._maxRedirects = Number.isInteger(options.maxRedirects) ? options.maxRedirects : 10;
@@ -919,8 +926,13 @@ export class WormholeHttpClient {
     const port = parsedUrl.port ? Number(parsedUrl.port) : isHttps ? 443 : 80;
 
     const effTrustedCerts =
-      (tlsOptions && (tlsOptions.trustedCerts || tlsOptions.trustAnchors || tlsOptions.ca)) ||
-      this._trustedCerts;
+      tlsOptions && tlsOptions.trustedCerts !== undefined
+        ? tlsOptions.trustedCerts
+        : tlsOptions && tlsOptions.trustAnchors !== undefined
+          ? tlsOptions.trustAnchors
+          : tlsOptions && tlsOptions.ca !== undefined
+            ? tlsOptions.ca
+            : this._trustedCerts;
     const effRejectUnauthorized =
       tlsOptions && tlsOptions.rejectUnauthorized !== undefined
         ? tlsOptions.rejectUnauthorized
@@ -1120,7 +1132,7 @@ export class WormholeHttpClient {
     const useCookies = options.useCookies !== false;
     const tlsOptions = {
       ...(options.tlsOptions || {}),
-      ...(options.trustedCerts ? { trustedCerts: options.trustedCerts } : {}),
+      ...(options.trustedCerts !== undefined ? { trustedCerts: options.trustedCerts } : {}),
       ...(options.rejectUnauthorized !== undefined
         ? { rejectUnauthorized: options.rejectUnauthorized }
         : {}),
