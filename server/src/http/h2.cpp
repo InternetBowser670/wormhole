@@ -137,8 +137,16 @@ constexpr std::array<std::uint8_t, 257> kHuffmanLengths = {
 
 struct HpackHuffmanTable {
   static constexpr int kMaxBits = 30;
+  static constexpr int kLutBits = 10;
+  static constexpr std::size_t kLutSize = std::size_t{1} << kLutBits;
+
   std::array<std::uint16_t, kMaxBits + 1> count{};
+  std::array<std::uint32_t, kMaxBits + 1> first_code{};
+  std::array<std::uint16_t, kMaxBits + 1> first_index{};
   std::array<std::uint16_t, 257> symbol{};
+  std::array<std::uint32_t, 257> code_by_sym{};
+  // Entry: (len << 9) | sym for len <= kLutBits; 0 for len > kLutBits.
+  std::array<std::uint16_t, kLutSize> lut{};
 
   HpackHuffmanTable() {
     for (int sym = 0; sym < 257; ++sym) {
@@ -148,9 +156,32 @@ struct HpackHuffmanTable {
     for (int len = 1; len < kMaxBits; ++len) {
       offs[len + 1] = static_cast<std::uint16_t>(offs[len] + count[len]);
     }
+    first_index = offs;
     for (int sym = 0; sym < 257; ++sym) {
       const std::uint8_t len = kHuffmanLengths[static_cast<std::size_t>(sym)];
       symbol[offs[len]++] = static_cast<std::uint16_t>(sym);
+    }
+
+    std::uint32_t code = 0;
+    int idx = 0;
+    for (int len = 1; len <= kMaxBits; ++len) {
+      first_code[len] = code;
+      const int cnt = count[len];
+      for (int i = 0; i < cnt; ++i) {
+        const std::uint16_t sym = symbol[static_cast<std::size_t>(idx++)];
+        code_by_sym[sym] = code;
+        if (len <= kLutBits) {
+          const std::size_t shift = static_cast<std::size_t>(kLutBits - len);
+          const std::size_t start = static_cast<std::size_t>(code) << shift;
+          const std::size_t span = std::size_t{1} << shift;
+          const std::uint16_t entry = static_cast<std::uint16_t>((len << 9) | sym);
+          for (std::size_t j = 0; j < span; ++j) {
+            lut[start + j] = entry;
+          }
+        }
+        ++code;
+      }
+      code <<= 1;
     }
   }
 };
@@ -215,6 +246,37 @@ void encode_hpack_int(std::string& out, std::uint8_t prefix_mask, int prefix_bit
 }
 
 void encode_hpack_string(std::string& out, std::string_view s) {
+  const HpackHuffmanTable& table = hpack_huffman_table();
+  std::size_t huff_bits = 0;
+  for (unsigned char ch : s) {
+    huff_bits += kHuffmanLengths[ch];
+  }
+  const std::size_t huff_bytes = (huff_bits + 7) >> 3;
+  if (huff_bytes < s.size()) {
+    encode_hpack_int(out, 0x80u, 7, huff_bytes);
+    const std::size_t old_sz = out.size();
+    out.resize(old_sz + huff_bytes);
+    char* dst = out.data() + old_sz;
+    std::uint64_t acc = 0;
+    int bits = 0;
+    std::size_t written = 0;
+    for (unsigned char ch : s) {
+      const int len = kHuffmanLengths[ch];
+      const std::uint64_t code = table.code_by_sym[ch];
+      acc = (acc << len) | code;
+      bits += len;
+      while (bits >= 8) {
+        bits -= 8;
+        dst[written++] = static_cast<char>((acc >> bits) & 0xFFu);
+      }
+    }
+    if (bits > 0) {
+      const int pad = 8 - bits;
+      const std::uint64_t last = (acc << pad) | ((1ULL << pad) - 1ULL);
+      dst[written++] = static_cast<char>(last & 0xFFu);
+    }
+    return;
+  }
   encode_hpack_int(out, 0x00, 7, s.size());
   out.append(s);
 }
@@ -265,18 +327,110 @@ bool is_skipped_request_header(std::string_view lower_name) {
          lower_name == "transfer-encoding" || lower_name == "upgrade" || lower_name == "host";
 }
 
-std::size_t find_static_exact(std::string_view name, std::string_view value) {
-  for (std::size_t i = 1; i < kStaticTable.size(); ++i) {
-    if (kStaticTable[i].name == name && kStaticTable[i].value == value) {
-      return i;
-    }
+std::size_t find_static_name(std::string_view name) {
+  // Fast dispatch by header name length and first character instead of 61-entry linear scan.
+  switch (name.size()) {
+    case 3:
+      if (name == "age") return 21;
+      if (name == "via") return 60;
+      return 0;
+    case 4:
+      if (name == "date") return 33;
+      if (name == "etag") return 34;
+      if (name == "from") return 37;
+      if (name == "host") return 38;
+      if (name == "link") return 45;
+      if (name == "vary") return 59;
+      return 0;
+    case 5:
+      if (name == ":path") return 4;
+      if (name == "allow") return 22;
+      if (name == "range") return 50;
+      return 0;
+    case 6:
+      if (name == "accept") return 19;
+      if (name == "cookie") return 32;
+      if (name == "expect") return 35;
+      if (name == "server") return 54;
+      return 0;
+    case 7:
+      if (name == ":method") return 2;
+      if (name == ":scheme") return 6;
+      if (name == ":status") return 8;
+      if (name == "expires") return 36;
+      if (name == "referer") return 51;
+      if (name == "refresh") return 52;
+      return 0;
+    case 8:
+      if (name == "if-match") return 39;
+      if (name == "if-range") return 42;
+      if (name == "location") return 46;
+      return 0;
+    case 10:
+      if (name == ":authority") return 1;
+      if (name == "set-cookie") return 55;
+      if (name == "user-agent") return 58;
+      return 0;
+    case 11:
+      if (name == "retry-after") return 53;
+      return 0;
+    case 12:
+      if (name == "content-type") return 31;
+      if (name == "max-forwards") return 47;
+      return 0;
+    case 13:
+      if (name == "accept-ranges") return 18;
+      if (name == "authorization") return 23;
+      if (name == "cache-control") return 24;
+      if (name == "content-range") return 30;
+      if (name == "if-none-match") return 41;
+      if (name == "last-modified") return 44;
+      return 0;
+    case 14:
+      if (name == "accept-charset") return 15;
+      if (name == "content-length") return 28;
+      return 0;
+    case 15:
+      if (name == "accept-encoding") return 16;
+      if (name == "accept-language") return 17;
+      return 0;
+    case 16:
+      if (name == "content-encoding") return 26;
+      if (name == "content-language") return 27;
+      if (name == "content-location") return 29;
+      if (name == "www-authenticate") return 61;
+      return 0;
+    case 17:
+      if (name == "if-modified-since") return 40;
+      if (name == "transfer-encoding") return 57;
+      return 0;
+    case 18:
+      if (name == "proxy-authenticate") return 48;
+      return 0;
+    case 19:
+      if (name == "content-disposition") return 25;
+      if (name == "if-unmodified-since") return 43;
+      if (name == "proxy-authorization") return 49;
+      return 0;
+    case 25:
+      if (name == "strict-transport-security") return 56;
+      return 0;
+    case 27:
+      if (name == "access-control-allow-origin") return 20;
+      return 0;
+    default:
+      return 0;
   }
-  return 0;
 }
 
-std::size_t find_static_name(std::string_view name) {
-  for (std::size_t i = 1; i < kStaticTable.size(); ++i) {
-    if (kStaticTable[i].name == name) {
+std::size_t find_static_exact_with_name(std::string_view name, std::string_view value,
+                                        std::size_t& out_name_idx) {
+  out_name_idx = find_static_name(name);
+  if (out_name_idx == 0) {
+    return 0;
+  }
+  for (std::size_t i = out_name_idx; i < kStaticTable.size() && kStaticTable[i].name == name; ++i) {
+    if (kStaticTable[i].value == value) {
       return i;
     }
   }
@@ -324,22 +478,58 @@ std::uint32_t read_u32_be(const char* p) {
          static_cast<std::uint32_t>(static_cast<unsigned char>(p[3]));
 }
 
-bool read_exact(H2Stream& stream, char* dest, std::size_t n, std::string& error) {
-  std::size_t got = 0;
-  while (got < n) {
-    const int chunk = stream.read_some(dest + got, static_cast<int>(n - got));
-    if (chunk < 0) {
-      error = "HTTP/2 stream read error";
-      return false;
+class BufferedH2Reader {
+ public:
+  static constexpr std::size_t kBufSize = 16384;
+
+  explicit BufferedH2Reader(H2Stream& stream) : stream_(stream) {}
+
+  bool read_exact(char* dest, std::size_t n, std::string& error) {
+    while (n > 0) {
+      if (pos_ < end_) {
+        const std::size_t take = std::min(n, end_ - pos_);
+        std::memcpy(dest, buf_.data() + pos_, take);
+        pos_ += take;
+        dest += take;
+        n -= take;
+        continue;
+      }
+      if (n >= kBufSize) {
+        const int cap = static_cast<int>(std::min<std::size_t>(n, 1u << 20));
+        const int chunk = stream_.read_some(dest, cap);
+        if (chunk < 0) {
+          error = "HTTP/2 stream read error";
+          return false;
+        }
+        if (chunk == 0) {
+          error = "unexpected EOF on HTTP/2 stream";
+          return false;
+        }
+        dest += chunk;
+        n -= static_cast<std::size_t>(chunk);
+        continue;
+      }
+      const int chunk = stream_.read_some(buf_.data(), static_cast<int>(kBufSize));
+      if (chunk < 0) {
+        error = "HTTP/2 stream read error";
+        return false;
+      }
+      if (chunk == 0) {
+        error = "unexpected EOF on HTTP/2 stream";
+        return false;
+      }
+      pos_ = 0;
+      end_ = static_cast<std::size_t>(chunk);
     }
-    if (chunk == 0) {
-      error = "unexpected EOF on HTTP/2 stream";
-      return false;
-    }
-    got += static_cast<std::size_t>(chunk);
+    return true;
   }
-  return true;
-}
+
+ private:
+  H2Stream& stream_;
+  std::array<char, kBufSize> buf_{};
+  std::size_t pos_ = 0;
+  std::size_t end_ = 0;
+};
 
 struct FrameHeader {
   std::uint32_t length = 0;
@@ -348,9 +538,9 @@ struct FrameHeader {
   std::uint32_t stream_id = 0;
 };
 
-bool read_frame_header(H2Stream& stream, FrameHeader& out, std::string& error) {
+bool read_frame_header(BufferedH2Reader& reader, FrameHeader& out, std::string& error) {
   char hdr[9];
-  if (!read_exact(stream, hdr, sizeof(hdr), error)) {
+  if (!reader.read_exact(hdr, sizeof(hdr), error)) {
     return false;
   }
   out.length = (static_cast<std::uint32_t>(static_cast<unsigned char>(hdr[0])) << 16) |
@@ -366,18 +556,34 @@ bool read_frame_header(H2Stream& stream, FrameHeader& out, std::string& error) {
   return true;
 }
 
+inline void write_frame_header_bytes(char* dst, std::uint32_t len, std::uint8_t type,
+                                     std::uint8_t flags, std::uint32_t stream_id) {
+  dst[0] = static_cast<char>((len >> 16) & 0xFFu);
+  dst[1] = static_cast<char>((len >> 8) & 0xFFu);
+  dst[2] = static_cast<char>(len & 0xFFu);
+  dst[3] = static_cast<char>(type);
+  dst[4] = static_cast<char>(flags);
+  const std::uint32_t sid = stream_id & 0x7FFFFFFFu;
+  dst[5] = static_cast<char>((sid >> 24) & 0xFFu);
+  dst[6] = static_cast<char>((sid >> 16) & 0xFFu);
+  dst[7] = static_cast<char>((sid >> 8) & 0xFFu);
+  dst[8] = static_cast<char>(sid & 0xFFu);
+}
+
 bool send_window_updates(H2Stream& stream, std::uint32_t increment, std::string& error) {
   if (increment == 0) {
     return true;
   }
-  std::string payload;
-  payload.reserve(4);
-  append_u32_be(payload, increment & 0x7FFFFFFFu);
-  std::string frames;
-  frames.reserve(26);
-  append_frame(frames, kFrameWindowUpdate, 0x00, 0, payload);
-  append_frame(frames, kFrameWindowUpdate, 0x00, 1, payload);
-  if (!stream.write_all(frames)) {
+  const std::uint32_t inc = increment & 0x7FFFFFFFu;
+  char frames[26];
+  write_frame_header_bytes(frames, 4, kFrameWindowUpdate, 0x00, 0);
+  frames[9] = static_cast<char>((inc >> 24) & 0xFFu);
+  frames[10] = static_cast<char>((inc >> 16) & 0xFFu);
+  frames[11] = static_cast<char>((inc >> 8) & 0xFFu);
+  frames[12] = static_cast<char>(inc & 0xFFu);
+  write_frame_header_bytes(frames + 13, 4, kFrameWindowUpdate, 0x00, 1);
+  std::memcpy(frames + 22, frames + 9, 4);
+  if (!stream.write_all(std::string_view(frames, sizeof(frames)))) {
     error = "failed to write HTTP/2 WINDOW_UPDATE";
     return false;
   }
@@ -487,49 +693,98 @@ void HpackDecoder::insert_dynamic(std::string name, std::string value) {
 bool HpackDecoder::decode_huffman(std::string_view encoded, std::string& out,
                                   std::string& out_error) {
   out.clear();
+  if (encoded.empty()) {
+    return true;
+  }
+  out.reserve(encoded.size() * 2);
   const HpackHuffmanTable& table = hpack_huffman_table();
-  std::uint32_t code = 0;
-  int first = 0;
-  int index = 0;
-  int len = 0;
+  const auto* cur = reinterpret_cast<const unsigned char*>(encoded.data());
+  const auto* const end = cur + encoded.size();
+  std::uint64_t bitbuf = 0;
+  int bitcount = 0;
 
-  for (unsigned char byte : encoded) {
-    for (int shift = 7; shift >= 0; --shift) {
-      ++len;
-      if (len > HpackHuffmanTable::kMaxBits) {
-        out_error = "invalid HPACK huffman code";
-        return false;
-      }
-      const std::uint32_t bit = (byte >> shift) & 1u;
-      code = (code << 1) | bit;
-      const int count = table.count[len];
-      if (static_cast<std::int64_t>(code) - count < first) {
-        const std::uint16_t sym =
-            table.symbol[static_cast<std::size_t>(index + (static_cast<int>(code) - first))];
+  auto refill = [&]() {
+    if (bitcount <= 32 && cur + 4 <= end) {
+      const std::uint32_t word = (static_cast<std::uint32_t>(cur[0]) << 24) |
+                                 (static_cast<std::uint32_t>(cur[1]) << 16) |
+                                 (static_cast<std::uint32_t>(cur[2]) << 8) |
+                                 static_cast<std::uint32_t>(cur[3]);
+      cur += 4;
+      bitbuf |= static_cast<std::uint64_t>(word) << (32 - bitcount);
+      bitcount += 32;
+      return;
+    }
+    while (bitcount <= 56 && cur < end) {
+      bitbuf |= static_cast<std::uint64_t>(*cur++) << (56 - bitcount);
+      bitcount += 8;
+    }
+  };
+
+  while (true) {
+    if (bitcount < 32 && cur < end) {
+      refill();
+    }
+    if (bitcount == 0) {
+      return true;
+    }
+    const std::size_t top = static_cast<std::size_t>(bitbuf >> (64 - HpackHuffmanTable::kLutBits));
+    const std::uint16_t entry = table.lut[top];
+    if (entry != 0) {
+      const int len = entry >> 9;
+      if (len <= bitcount) {
+        const std::uint16_t sym = entry & 0x1FFu;
         if (sym == 256) {
           out_error = "EOS symbol encountered in HPACK huffman string";
           return false;
         }
         out.push_back(static_cast<char>(sym));
-        code = 0;
-        first = 0;
-        index = 0;
-        len = 0;
-      } else {
-        index += count;
-        first += count;
-        first <<= 1;
+        bitbuf <<= len;
+        bitcount -= len;
+        continue;
       }
+      break;
+    }
+
+    if (bitcount <= HpackHuffmanTable::kLutBits) {
+      break;
+    }
+
+    bool matched = false;
+    const int max_len = std::min(HpackHuffmanTable::kMaxBits, bitcount);
+    for (int len = HpackHuffmanTable::kLutBits + 1; len <= max_len; ++len) {
+      const std::uint32_t code = static_cast<std::uint32_t>(bitbuf >> (64 - len));
+      const std::uint32_t first = table.first_code[len];
+      const std::uint32_t cnt = table.count[len];
+      if (code >= first && code - first < cnt) {
+        const std::uint16_t sym =
+            table.symbol[static_cast<std::size_t>(table.first_index[len] + (code - first))];
+        if (sym == 256) {
+          out_error = "EOS symbol encountered in HPACK huffman string";
+          return false;
+        }
+        out.push_back(static_cast<char>(sym));
+        bitbuf <<= len;
+        bitcount -= len;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      if (bitcount > HpackHuffmanTable::kMaxBits) {
+        out_error = "invalid HPACK huffman code";
+        return false;
+      }
+      break;
     }
   }
 
-  if (len > 7) {
+  if (bitcount > 7) {
     out_error = "overlong HPACK huffman padding";
     return false;
   }
-  if (len > 0) {
-    const std::uint32_t expected_ones = (1u << len) - 1u;
-    if (code != expected_ones) {
+  if (bitcount > 0) {
+    const std::uint64_t expected_ones = ((1ULL << bitcount) - 1ULL) << (64 - bitcount);
+    if (bitbuf != expected_ones) {
       out_error = "non-EOS HPACK huffman padding";
       return false;
     }
@@ -627,12 +882,12 @@ std::string hpack_encode_headers(const proxy::Headers& headers) {
   std::string out;
   out.reserve(headers.size() * 24);
   for (const auto& [name, value] : headers) {
-    const std::size_t exact = find_static_exact(name, value);
+    std::size_t name_idx = 0;
+    const std::size_t exact = find_static_exact_with_name(name, value, name_idx);
     if (exact != 0) {
       encode_hpack_int(out, 0x80u, 7, exact);
       continue;
     }
-    const std::size_t name_idx = find_static_name(name);
     if (name_idx != 0) {
       encode_hpack_int(out, 0x00u, 4, name_idx);
       encode_hpack_string(out, value);
@@ -748,6 +1003,7 @@ proxy::UpstreamReply fetch_h2(H2Stream& stream, const H2Request& req) {
   }
 
   // 4. Frame read loop until stream 1 terminates or errors.
+  BufferedH2Reader reader(stream);
   HpackDecoder hpack(kInitialHeaderTableSize, 4096);
   std::uint32_t remote_max_frame_size = kDefaultMaxFrameSize;
   std::int64_t remote_conn_window = 65535;
@@ -762,7 +1018,7 @@ proxy::UpstreamReply fetch_h2(H2Stream& stream, const H2Request& req) {
 
   while (!stream_ended) {
     FrameHeader fh;
-    if (!read_frame_header(stream, fh, reply.error)) {
+    if (!read_frame_header(reader, fh, reply.error)) {
       reply.body.clear();
       return reply;
     }
@@ -778,7 +1034,7 @@ proxy::UpstreamReply fetch_h2(H2Stream& stream, const H2Request& req) {
     }
 
     frame_payload.resize(fh.length);
-    if (fh.length > 0 && !read_exact(stream, frame_payload.data(), fh.length, reply.error)) {
+    if (fh.length > 0 && !reader.read_exact(frame_payload.data(), fh.length, reply.error)) {
       reply.body.clear();
       return reply;
     }
@@ -821,9 +1077,9 @@ proxy::UpstreamReply fetch_h2(H2Stream& stream, const H2Request& req) {
           remote_max_frame_size = val;
         }
       }
-      std::string ack;
-      append_frame(ack, kFrameSettings, kFlagAck, 0, "");
-      if (!stream.write_all(ack)) {
+      char ack[9];
+      write_frame_header_bytes(ack, 0, kFrameSettings, kFlagAck, 0);
+      if (!stream.write_all(std::string_view(ack, sizeof(ack)))) {
         reply.error = "failed to write HTTP/2 SETTINGS ACK";
         reply.body.clear();
         return reply;
@@ -838,9 +1094,10 @@ proxy::UpstreamReply fetch_h2(H2Stream& stream, const H2Request& req) {
         return reply;
       }
       if ((fh.flags & kFlagAck) == 0) {
-        std::string ack;
-        append_frame(ack, kFramePing, kFlagAck, 0, frame_payload);
-        if (!stream.write_all(ack)) {
+        char ack[17];
+        write_frame_header_bytes(ack, 8, kFramePing, kFlagAck, 0);
+        std::memcpy(ack + 9, frame_payload.data(), 8);
+        if (!stream.write_all(std::string_view(ack, sizeof(ack)))) {
           reply.error = "failed to write HTTP/2 PING ACK";
           reply.body.clear();
           return reply;
@@ -937,7 +1194,7 @@ proxy::UpstreamReply fetch_h2(H2Stream& stream, const H2Request& req) {
 
       while (!end_headers) {
         FrameHeader cont_fh;
-        if (!read_frame_header(stream, cont_fh, reply.error)) {
+        if (!read_frame_header(reader, cont_fh, reply.error)) {
           reply.body.clear();
           return reply;
         }
@@ -954,7 +1211,7 @@ proxy::UpstreamReply fetch_h2(H2Stream& stream, const H2Request& req) {
         const std::size_t prev_sz = header_block.size();
         header_block.resize(prev_sz + cont_fh.length);
         if (cont_fh.length > 0 &&
-            !read_exact(stream, header_block.data() + prev_sz, cont_fh.length, reply.error)) {
+            !reader.read_exact(header_block.data() + prev_sz, cont_fh.length, reply.error)) {
           reply.body.clear();
           return reply;
         }

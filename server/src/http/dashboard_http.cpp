@@ -453,7 +453,13 @@ HttpResponse logged_out_response(StaticCache& static_cache, std::string_view pat
     return make_response(302, "text/html; charset=utf-8", std::move(extra), body, head);
   }
   StaticHit file = static_cache.serve("/dashboard/index.html", "");
-  return make_response(file.status, std::move(file.content_type), {}, std::move(file.body), head);
+  HttpResponse res;
+  res.status = file.status;
+  res.content_type = std::move(file.content_type);
+  res.shared_body = std::move(file.shared_body);
+  res.body = std::move(file.body);
+  res.head_only = head;
+  return res;
 }
 
 std::optional<store::DashboardSession> dashboard_session_locked(store::Db& db, const proxy::Headers& headers) {
@@ -1250,6 +1256,7 @@ HttpResponse handle_embedder_domain(AuthContext& auth, const Incoming& incoming,
       if (written != store::CustomDomainWriteResult::ok) {
         return make_dashboard_error(auth, incoming, 404, "That embedder is not on file.", head);
       }
+      auth.invalidate_custom_domain_cache();
     } else {
       return make_dashboard_error(auth, incoming, 400, "Unknown custom domain action.", head);
     }
@@ -1345,6 +1352,7 @@ HttpResponse handle_embedder_domain_verify(AuthContext& auth, const Incoming& in
     if (marked != store::CustomDomainWriteResult::ok) {
       return make_dashboard_error(auth, incoming, 409, "Custom domain changed while verifying. Please retry.", head);
     }
+    auth.invalidate_custom_domain_cache();
     if (json) {
       const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(subject);
       if (fresh) {

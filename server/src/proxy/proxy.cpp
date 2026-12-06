@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <chrono>
 #include <optional>
 #include <utility>
@@ -174,11 +175,13 @@ bool split_url(std::string_view url, UrlParts& out) {
   const auto colon = hostport.rfind(':');
   if (colon != std::string_view::npos && hostport.find(':') == colon) {
     out.host = std::string(hostport.substr(0, colon));
-    try {
-      out.port = std::stoi(std::string(hostport.substr(colon + 1)));
-    } catch (...) {
+    const std::string_view port_sv = hostport.substr(colon + 1);
+    int p = 0;
+    const auto fc = std::from_chars(port_sv.data(), port_sv.data() + port_sv.size(), p, 10);
+    if (port_sv.empty() || fc.ec != std::errc{} || fc.ptr != port_sv.data() + port_sv.size()) {
       return false;
     }
+    out.port = p;
   } else {
     out.host = std::string(hostport);
     out.port = out.scheme == "https" ? 443 : 80;
@@ -206,18 +209,13 @@ std::string charset_of(std::string_view content_type) {
   return value;
 }
 
-std::string host_of(std::string_view url) {
-  UrlParts parts;
-  if (!split_url(url, parts)) return {};
-  return parts.host;
-}
-
 std::string proxy_url(std::string_view public_base, std::string_view token, std::string_view absolute,
                       bool encode_target = false) {
   return rewriter::format_proxy_url(public_base, "/p", token, absolute, encode_target);
 }
 
-std::string resolve_location(std::string_view base, std::string_view location) {
+std::string resolve_location_with_parts(std::string_view base, const UrlParts* pre_parsed,
+                                        std::string_view location) {
   while (!location.empty() && std::isspace(static_cast<unsigned char>(location.front()))) location.remove_prefix(1);
   while (!location.empty() && std::isspace(static_cast<unsigned char>(location.back()))) location.remove_suffix(1);
   const auto scheme_end = location.find("://");
@@ -225,26 +223,30 @@ std::string resolve_location(std::string_view base, std::string_view location) {
   if (scheme_end != std::string_view::npos && (delim == std::string_view::npos || scheme_end < delim)) {
     return std::string(location);
   }
-  UrlParts parts;
-  if (!split_url(base, parts)) return std::string(location);
+  UrlParts local_parts;
+  const UrlParts* parts = pre_parsed;
+  if (parts == nullptr) {
+    if (!split_url(base, local_parts)) return std::string(location);
+    parts = &local_parts;
+  }
   if (location.rfind("//", 0) == 0) {
-    return parts.scheme + ":" + std::string(location);
+    return parts->scheme + ":" + std::string(location);
   }
-  const bool default_port = (parts.scheme == "http" && parts.port == 80) ||
-                            (parts.scheme == "https" && parts.port == 443);
-  const std::string port_suffix = default_port ? std::string() : ":" + std::to_string(parts.port);
+  const bool default_port = (parts->scheme == "http" && parts->port == 80) ||
+                            (parts->scheme == "https" && parts->port == 443);
+  const std::string port_suffix = default_port ? std::string() : ":" + std::to_string(parts->port);
   if (!location.empty() && location.front() == '/') {
-    return parts.scheme + "://" + parts.host + port_suffix + std::string(location);
+    return parts->scheme + "://" + parts->host + port_suffix + std::string(location);
   }
-  const auto qpos = parts.path.find('?');
+  const auto qpos = parts->path.find('?');
   const std::string_view path_only =
-      qpos == std::string::npos ? std::string_view(parts.path) : std::string_view(parts.path).substr(0, qpos);
+      qpos == std::string_view::npos ? std::string_view(parts->path) : std::string_view(parts->path).substr(0, qpos);
   if (!location.empty() && location.front() == '?') {
-    return parts.scheme + "://" + parts.host + port_suffix + std::string(path_only) + std::string(location);
+    return parts->scheme + "://" + parts->host + port_suffix + std::string(path_only) + std::string(location);
   }
   const auto slash = path_only.rfind('/');
   const std::string dir = slash == std::string_view::npos ? "/" : std::string(path_only.substr(0, slash + 1));
-  return parts.scheme + "://" + parts.host + port_suffix + dir + std::string(location);
+  return parts->scheme + "://" + parts->host + port_suffix + dir + std::string(location);
 }
 
 int hex_nibble(char ch) {
@@ -685,7 +687,45 @@ Service::Service(store::Db& db, Settings settings, guard::Resolver resolver)
     : db_(db),
       settings_(std::move(settings)),
       inflight_(settings_.inflight_cap),
-      resolver_(std::move(resolver)) {}
+      resolver_(std::move(resolver)),
+      cached_resolver_([this](std::string_view host) { return resolve_cached(host); }) {}
+
+std::vector<guard::Address> Service::resolve_cached(std::string_view host) {
+  if (!resolver_) return {};
+  char lower_buf[256];
+  std::string lower_heap;
+  std::string_view key_sv;
+  if (host.size() <= sizeof(lower_buf)) {
+    for (std::size_t i = 0; i < host.size(); ++i) {
+      const unsigned char c = static_cast<unsigned char>(host[i]);
+      lower_buf[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c);
+    }
+    key_sv = std::string_view(lower_buf, host.size());
+  } else {
+    lower_heap = lower_copy(host);
+    key_sv = lower_heap;
+  }
+
+  const auto now = std::chrono::steady_clock::now();
+  {
+    std::shared_lock lock(dns_mu_);
+    const auto it = dns_cache_.find(key_sv);
+    if (it != dns_cache_.end() && it->second.expires > now) {
+      return it->second.addresses;
+    }
+  }
+
+  std::vector<guard::Address> addrs = resolver_(host);
+  const auto ttl = addrs.empty() ? std::chrono::seconds(2) : std::chrono::seconds(10);
+  {
+    std::unique_lock lock(dns_mu_);
+    if (dns_cache_.size() >= 2048) {
+      dns_cache_.clear();
+    }
+    dns_cache_.insert_or_assign(std::string(key_sv), DnsCacheEntry{addrs, now + ttl});
+  }
+  return addrs;
+}
 
 int Service::free_demo_requests_last_minute(std::string_view embedder_id) {
   std::lock_guard lock(free_mu_);
@@ -805,7 +845,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
 
   if (free_demo && !operator_upstream && !builtin) {
     if (auto unwrapped = extract_search_redirect_target(bare_target)) {
-      if (guard::check_url(without_fragment_view(*unwrapped), resolver_) != guard::Verdict::allow) {
+      if (guard::check_url(without_fragment_view(*unwrapped), cached_resolver_) != guard::Verdict::allow) {
         return page(403, "address refused");
       }
       if (!is_admin) {
@@ -830,7 +870,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
 
   std::vector<guard::Address> pinned_addresses;
   if (!operator_upstream && !builtin) {
-    const guard::CheckResult checked = guard::check_url_with_addresses(bare_target, resolver_);
+    const guard::CheckResult checked = guard::check_url_with_addresses(bare_target, cached_resolver_);
     if (checked.verdict != guard::Verdict::allow) {
       return page(403, "address refused");
     }
@@ -919,6 +959,8 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   }
 
   UpstreamReply upstream;
+  UrlParts target_parts;
+  bool have_target_parts = false;
   const std::string_view document_url = bare_target;
   if (builtin) {
     upstream.status = 200;
@@ -931,8 +973,8 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
     }
     upstream.bytes_read = static_cast<std::int64_t>(upstream.body.size());
   } else {
-    UrlParts target_parts;
     if (!split_url(target, target_parts)) return page(400, "The target URL is not usable.");
+    have_target_parts = true;
     UpstreamCall call;
     call.method = method;
     const bool default_port = (target_parts.scheme == "http" && target_parts.port == 80) ||
@@ -954,45 +996,96 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
       call.connect_url = target_parts.scheme + "://" + target_parts.host + ":" + std::to_string(target_parts.port);
       call.resolved_addresses = std::move(pinned_addresses);
     }
-    constexpr std::string_view kForwardHeaders[] = {
-        "accept",
-        "accept-language",
-        "content-type",
-        "user-agent",
-        "upgrade-insecure-requests",
-        "cache-control",
-        "pragma",
-        "dnt",
-        "sec-ch-ua",
-        "sec-ch-ua-mobile",
-        "sec-ch-ua-platform",
-        "sec-ch-ua-arch",
-        "sec-ch-ua-bitness",
-        "sec-ch-ua-full-version-list",
-        "sec-ch-ua-model",
-        "sec-ch-ua-platform-version",
-        "sec-fetch-dest",
-        "sec-fetch-mode",
-        "sec-fetch-site",
-        "sec-fetch-user",
-    };
-    for (const std::string_view hdr_name : kForwardHeaders) {
-      const std::string_view val = header_value_view(request.headers, hdr_name);
-      if (!val.empty()) {
-        call.headers.emplace_back(std::string(hdr_name), std::string(val));
-      }
-    }
-    const std::string_view raw_referer = header_value_view(request.headers, "referer");
-    if (!raw_referer.empty()) {
-      const std::string proxy_marker = "/p/" + std::string(token) + "/";
-      const auto pos = raw_referer.find(proxy_marker);
-      if (pos != std::string_view::npos) {
-        const std::string_view encoded_ref = raw_referer.substr(pos + proxy_marker.size());
-        if (auto decoded_ref = rewriter::decode_proxy_target(encoded_ref)) {
-          const std::string_view clean_ref = without_fragment_view(*decoded_ref);
-          if (http_scheme(clean_ref)) {
-            call.headers.emplace_back("referer", std::string(clean_ref));
+
+    // Single-pass scan over incoming headers instead of 21 linear scans.
+    std::uint32_t seen_mask = 0;
+    bool seen_referer = false;
+    call.headers.reserve(8);
+    for (const auto& hdr : request.headers) {
+      if (hdr.second.empty()) continue;
+      const std::string_view name = hdr.first;
+      int slot = -1;
+      std::string_view canonical_name;
+      switch (name.size()) {
+        case 3:
+          if (ascii_iequal(name, "dnt")) { slot = 7; canonical_name = "dnt"; }
+          break;
+        case 6:
+          if (ascii_iequal(name, "accept")) { slot = 0; canonical_name = "accept"; }
+          else if (ascii_iequal(name, "pragma")) { slot = 6; canonical_name = "pragma"; }
+          break;
+        case 7:
+          if (ascii_iequal(name, "referer")) {
+            if (!seen_referer) {
+              seen_referer = true;
+              const std::string_view raw_ref = hdr.second;
+              const auto p_pos = raw_ref.find("/p/");
+              if (p_pos != std::string_view::npos) {
+                const std::size_t tok_start = p_pos + 3;
+                if (raw_ref.size() > tok_start + token.size() &&
+                    raw_ref.compare(tok_start, token.size(), token) == 0 &&
+                    raw_ref[tok_start + token.size()] == '/') {
+                  const std::string_view encoded_ref = raw_ref.substr(tok_start + token.size() + 1);
+                  if (auto decoded_ref = rewriter::decode_proxy_target(encoded_ref)) {
+                    const std::string_view clean_ref = without_fragment_view(*decoded_ref);
+                    if (http_scheme(clean_ref)) {
+                      call.headers.emplace_back("referer", std::string(clean_ref));
+                    }
+                  }
+                }
+              }
+            }
+            continue;
           }
+          break;
+        case 9:
+          if (ascii_iequal(name, "sec-ch-ua")) { slot = 8; canonical_name = "sec-ch-ua"; }
+          break;
+        case 10:
+          if (ascii_iequal(name, "user-agent")) { slot = 3; canonical_name = "user-agent"; }
+          break;
+        case 12:
+          if (ascii_iequal(name, "content-type")) { slot = 2; canonical_name = "content-type"; }
+          break;
+        case 13:
+          if (ascii_iequal(name, "cache-control")) { slot = 5; canonical_name = "cache-control"; }
+          break;
+        case 14:
+          if (ascii_iequal(name, "sec-fetch-dest")) { slot = 16; canonical_name = "sec-fetch-dest"; }
+          else if (ascii_iequal(name, "sec-fetch-mode")) { slot = 17; canonical_name = "sec-fetch-mode"; }
+          else if (ascii_iequal(name, "sec-fetch-site")) { slot = 18; canonical_name = "sec-fetch-site"; }
+          else if (ascii_iequal(name, "sec-fetch-user")) { slot = 19; canonical_name = "sec-fetch-user"; }
+          break;
+        case 15:
+          if (ascii_iequal(name, "accept-language")) { slot = 1; canonical_name = "accept-language"; }
+          else if (ascii_iequal(name, "sec-ch-ua-model")) { slot = 14; canonical_name = "sec-ch-ua-model"; }
+          break;
+        case 16:
+          if (ascii_iequal(name, "sec-ch-ua-mobile")) { slot = 9; canonical_name = "sec-ch-ua-mobile"; }
+          break;
+        case 17:
+          if (ascii_iequal(name, "sec-ch-ua-bitness")) { slot = 12; canonical_name = "sec-ch-ua-bitness"; }
+          break;
+        case 18:
+          if (ascii_iequal(name, "sec-ch-ua-platform")) { slot = 10; canonical_name = "sec-ch-ua-platform"; }
+          break;
+        case 25:
+          if (ascii_iequal(name, "upgrade-insecure-requests")) { slot = 4; canonical_name = "upgrade-insecure-requests"; }
+          break;
+        case 26:
+          if (ascii_iequal(name, "sec-ch-ua-platform-version")) { slot = 15; canonical_name = "sec-ch-ua-platform-version"; }
+          break;
+        case 27:
+          if (ascii_iequal(name, "sec-ch-ua-full-version-list")) { slot = 13; canonical_name = "sec-ch-ua-full-version-list"; }
+          break;
+        default:
+          break;
+      }
+      if (slot >= 0) {
+        const std::uint32_t bit = std::uint32_t{1} << slot;
+        if ((seen_mask & bit) == 0) {
+          seen_mask |= bit;
+          call.headers.emplace_back(std::string(canonical_name), hdr.second);
         }
       }
     }
@@ -1019,10 +1112,9 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   if (!builtin) {
     std::vector<jar::CookieMutation> mutations;
     const auto jar_now = std::chrono::system_clock::now();
-    std::string target_host;
+    const std::string& target_host = target_parts.host;
     for (const auto& header : upstream.headers) {
       if (ascii_iequal(header.first, "set-cookie")) {
-        if (target_host.empty()) target_host = host_of(target);
         if (auto parsed = jar::parse_set_cookie_header(jar_key, target_host, header.second, jar_now)) {
           mutations.push_back(std::move(*parsed));
         }
@@ -1039,9 +1131,10 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   if (response.status >= 300 && response.status < 400) {
     const std::string_view location = header_value_view(upstream.headers, "location");
     if (!location.empty()) {
-      const std::string absolute = resolve_location(document_url, location);
+      const std::string absolute =
+          resolve_location_with_parts(document_url, have_target_parts ? &target_parts : nullptr, location);
       if (!http_scheme(absolute) ||
-          guard::check_url(without_fragment_view(absolute), resolver_) != guard::Verdict::allow) {
+          guard::check_url(without_fragment_view(absolute), cached_resolver_) != guard::Verdict::allow) {
         record_usage(static_cast<std::int64_t>(request.body.size()), upstream.bytes_read);
         return page(403, "address refused");
       }
@@ -1234,7 +1327,8 @@ TunnelGrant Service::authorize_tunnel(const Request& request) {
     grant.connect_port = up_port;
     grant.operator_upstream = true;
   } else {
-    const guard::HostPortCheckResult checked = guard::check_host_port_with_addresses(raw_host_port, resolver_);
+    const guard::HostPortCheckResult checked =
+        guard::check_host_port_with_addresses(raw_host_port, cached_resolver_);
     if (checked.verdict != guard::Verdict::allow) {
       return deny_tunnel(403, "ADDRESS_REFUSED", "address refused");
     }

@@ -10,6 +10,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -176,10 +177,27 @@ class Service {
   int free_demo_requests_last_minute(std::string_view embedder_id);
 
  private:
+  struct TransparentStringHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view sv) const noexcept {
+      return std::hash<std::string_view>{}(sv);
+    }
+  };
+
+  struct DnsCacheEntry {
+    std::vector<guard::Address> addresses;
+    std::chrono::steady_clock::time_point expires;
+  };
+
+  std::vector<guard::Address> resolve_cached(std::string_view host);
+
   store::Db& db_;
   Settings settings_;
   meter::PerSessionInflight inflight_;
   guard::Resolver resolver_;
+  guard::Resolver cached_resolver_;
+  mutable std::shared_mutex dns_mu_;
+  std::unordered_map<std::string, DnsCacheEntry, TransparentStringHash, std::equal_to<>> dns_cache_;
   std::mutex db_mu_;
   std::mutex free_mu_;
   std::unordered_map<std::string, std::deque<std::chrono::steady_clock::time_point>> free_rpm_;

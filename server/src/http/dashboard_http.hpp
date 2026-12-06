@@ -8,16 +8,35 @@
 #include "store/db.hpp"
 #include "x402/x402.hpp"
 
+#include <chrono>
+#include <functional>
 #include <mutex>
+#include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace wormhole::http {
 
 struct AuthContext {
+  struct TransparentStringHash {
+    using is_transparent = void;
+    std::size_t operator()(std::string_view sv) const noexcept {
+      return std::hash<std::string_view>{}(sv);
+    }
+  };
+  struct CustomDomainCacheEntry {
+    std::optional<store::EmbedderIdentity> owner;
+    std::chrono::steady_clock::time_point expires;
+  };
+
   store::Db* db = nullptr;
   proxy::Service* service = nullptr;
   std::mutex db_mutex;
+  mutable std::shared_mutex custom_domain_cache_mu;
+  std::unordered_map<std::string, CustomDomainCacheEntry, TransparentStringHash, std::equal_to<>>
+      custom_domain_cache;
   auth::Config config;
   std::string public_origin;
   std::string dashboard_origin;
@@ -29,6 +48,43 @@ struct AuthContext {
   guard::Resolver resolver;
   std::string tls_check_token;
   x402::BillingConfig billing;
+
+  bool try_lookup_custom_domain_cached(std::string_view host,
+                                       std::optional<store::EmbedderIdentity>& out) const {
+    const auto now = std::chrono::steady_clock::now();
+    std::shared_lock lock(custom_domain_cache_mu);
+    const auto it = custom_domain_cache.find(host);
+    if (it == custom_domain_cache.end() || it->second.expires <= now) {
+      return false;
+    }
+    out = it->second.owner;
+    return true;
+  }
+
+  std::optional<store::EmbedderIdentity> lookup_custom_domain(std::string_view host) {
+    std::optional<store::EmbedderIdentity> cached;
+    if (try_lookup_custom_domain_cached(host, cached)) {
+      return cached;
+    }
+    std::optional<store::EmbedderIdentity> owner;
+    if (db != nullptr) {
+      std::lock_guard<std::mutex> lock(db_mutex);
+      owner = db->lookup_embedder_by_custom_domain_host(host);
+    }
+    const auto now = std::chrono::steady_clock::now();
+    std::unique_lock lock(custom_domain_cache_mu);
+    if (custom_domain_cache.size() >= 1024) {
+      custom_domain_cache.clear();
+    }
+    custom_domain_cache.insert_or_assign(
+        std::string(host), CustomDomainCacheEntry{owner, now + std::chrono::seconds(5)});
+    return owner;
+  }
+
+  void invalidate_custom_domain_cache() {
+    std::unique_lock lock(custom_domain_cache_mu);
+    custom_domain_cache.clear();
+  }
 };
 
 bool dashboard_path(std::string_view path);
