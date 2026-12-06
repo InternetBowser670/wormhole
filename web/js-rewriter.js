@@ -1,6 +1,12 @@
 // Zero-dependency browser-compatible ECMAScript tokenizer, parser, and rewriter for Wormhole v2.
 
 import { formatProxyUrl, resolveReference } from "./rewriter.js";
+import {
+  markBuiltinImportMapRewriter,
+  markBuiltinJsRewriter,
+  wasmRewriteImportMap,
+  wasmRewriteJs,
+} from "./rewriter-wasm.js";
 import { V2_PROXY_PREFIX } from "./url.js";
 
 export const DEFAULT_RUNTIME_NAME = "__wh$";
@@ -132,6 +138,22 @@ function rewriteStaticSpecifierLiteral(rawQuote, decodedValue, ctx) {
 
 export function rewriteImportMap(jsonText, options = {}) {
   if (typeof jsonText !== "string") return jsonText;
+  const baseUrl = String(options.baseUrl ?? options.documentUrl ?? "");
+  const proxyBase = String(options.proxyBase ?? "");
+  const proxyPrefix = String(options.proxyPrefix ?? V2_PROXY_PREFIX);
+  const token = String(options.token ?? "");
+  const encodeTarget = Boolean(options.encodeTarget);
+
+  const wasmOut = wasmRewriteImportMap(
+    jsonText,
+    baseUrl,
+    proxyBase,
+    proxyPrefix,
+    token,
+    encodeTarget,
+  );
+  if (wasmOut !== null) return wasmOut;
+
   let parsed;
   try {
     parsed = JSON.parse(jsonText);
@@ -142,11 +164,11 @@ export function rewriteImportMap(jsonText, options = {}) {
     return jsonText;
   }
 
-  const baseUrl = options.baseUrl ?? options.documentUrl ?? "";
-  const proxyBase = options.proxyBase ?? "";
-  const proxyPrefix = options.proxyPrefix ?? V2_PROXY_PREFIX;
-  const token = options.token ?? "";
-  const encodeTarget = Boolean(options.encodeTarget);
+  const parsedBaseUrl = options.baseUrl ?? options.documentUrl ?? "";
+  const parsedProxyBase = options.proxyBase ?? "";
+  const parsedProxyPrefix = options.proxyPrefix ?? V2_PROXY_PREFIX;
+  const parsedToken = options.token ?? "";
+  const parsedEncodeTarget = Boolean(options.encodeTarget);
 
   let changed = false;
 
@@ -155,9 +177,9 @@ export function rewriteImportMap(jsonText, options = {}) {
     for (const key of Object.keys(mapObj)) {
       const val = mapObj[key];
       if (typeof val !== "string" || !isUrlLikeSpecifier(val)) continue;
-      const abs = resolveReference(val, baseUrl);
+      const abs = resolveReference(val, parsedBaseUrl);
       if (!abs) continue;
-      const proxied = formatProxyUrl(proxyBase, proxyPrefix, token, abs, encodeTarget);
+      const proxied = formatProxyUrl(parsedProxyBase, parsedProxyPrefix, parsedToken, abs, parsedEncodeTarget);
       if (proxied !== val) {
         mapObj[key] = proxied;
         changed = true;
@@ -644,14 +666,27 @@ export function rewriteJs(code, options = {}) {
   const rt = typeof options.runtimeName === "string" && options.runtimeName.trim()
     ? options.runtimeName.trim()
     : DEFAULT_RUNTIME_NAME;
-  const baseUrl = options.baseUrl ?? options.documentUrl ?? "";
-  const baseUrlJson = JSON.stringify(String(baseUrl));
-  const proxyBase = options.proxyBase ?? "";
-  const proxyPrefix = options.proxyPrefix ?? V2_PROXY_PREFIX;
-  const token = options.token ?? "";
+  const baseUrl = String(options.baseUrl ?? options.documentUrl ?? "");
+  const proxyBase = String(options.proxyBase ?? "");
+  const proxyPrefix = String(options.proxyPrefix ?? V2_PROXY_PREFIX);
+  const token = String(options.token ?? "");
   const encodeTarget = Boolean(options.encodeTarget);
   const isModule = Boolean(options.isModule);
   const inlineEvent = Boolean(options.inlineEvent);
+
+  const wasmOut = wasmRewriteJs(src, {
+    runtimeName: rt,
+    baseUrl,
+    proxyBase,
+    proxyPrefix,
+    token,
+    encodeTarget,
+    isModule,
+    inlineEvent,
+  });
+  if (wasmOut !== null) return wasmOut;
+
+  const baseUrlJson = JSON.stringify(baseUrl);
 
   const staticCtx = { baseUrl, proxyBase, proxyPrefix, token, encodeTarget };
 
@@ -2559,3 +2594,6 @@ export function rewriteJs(code, options = {}) {
   if (rootEdits.length === 0) return src;
   return renderRange(src, 0, src.length, rootEdits, isShadowed);
 }
+
+markBuiltinJsRewriter(rewriteJs);
+markBuiltinImportMapRewriter(rewriteImportMap);

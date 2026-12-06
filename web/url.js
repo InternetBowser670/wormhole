@@ -1,3 +1,5 @@
+import { wasmDecodeTargetUrl, wasmEncodeTargetUrl } from "./rewriter-wasm.js";
+
 const FIXTURE_TARGET = "https://fixture.local/page";
 const SCHEME_PREFIX = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
 const HOST_PORT_PREFIX = /^(?:(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+|localhost):\d{1,5}(?:[/?#]|$)/i;
@@ -25,7 +27,11 @@ export function proxyCall(backendOrigin, token) {
 }
 
 export function encodeTargetUrl(targetUrl) {
-  const bytes = new TextEncoder().encode(String(targetUrl || ""));
+  const str = String(targetUrl || "");
+  if (!str) return "";
+  const wasmOut = wasmEncodeTargetUrl(str);
+  if (wasmOut !== null) return wasmOut;
+  const bytes = new TextEncoder().encode(str);
   let binary = "";
   for (let i = 0; i < bytes.length; i += 1) {
     binary += String.fromCharCode(bytes[i]);
@@ -34,7 +40,10 @@ export function encodeTargetUrl(targetUrl) {
 }
 
 export function decodeTargetUrl(encoded) {
-  if (typeof encoded !== "string" || !encoded || !/^[A-Za-z0-9_-]+$/.test(encoded)) {
+  if (typeof encoded !== "string" || !encoded) return null;
+  const wasmOut = wasmDecodeTargetUrl(encoded);
+  if (wasmOut !== undefined) return wasmOut;
+  if (!/^[A-Za-z0-9_-]+$/.test(encoded)) {
     return null;
   }
   if (encoded.length % 4 === 1) {
