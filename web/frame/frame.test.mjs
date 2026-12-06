@@ -155,12 +155,18 @@ test("parseFrameParams distinguishes demo mode from live session mode", () => {
     isLiveSession: false,
     initialUrl: "",
     encodeTarget: false,
+    autoNav: false,
+    bridge: false,
+    bridgeOrigin: "",
   });
   assert.deepEqual(parseFrameParams("?token=demo"), {
     token: "demo",
     isLiveSession: false,
     initialUrl: "",
     encodeTarget: false,
+    autoNav: false,
+    bridge: false,
+    bridgeOrigin: "",
   });
   assert.deepEqual(
     parseFrameParams("?token=live_tok_123&url=https%3A%2F%2Fexample.com%2Fstart"),
@@ -169,15 +175,21 @@ test("parseFrameParams distinguishes demo mode from live session mode", () => {
       isLiveSession: true,
       initialUrl: "https://example.com/start",
       encodeTarget: false,
+      autoNav: false,
+      bridge: false,
+      bridgeOrigin: "",
     },
   );
   assert.deepEqual(
-    parseFrameParams("?token=live_tok_123&enc=1"),
+    parseFrameParams("?token=live_tok_123&enc=1&autonav=1&bridge=1&bridge_origin=https%3A%2F%2Fsite.example"),
     {
       token: "live_tok_123",
       isLiveSession: true,
       initialUrl: "",
       encodeTarget: true,
+      autoNav: true,
+      bridge: true,
+      bridgeOrigin: "https://site.example",
     },
   );
 });

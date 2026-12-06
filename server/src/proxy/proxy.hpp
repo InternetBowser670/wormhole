@@ -143,6 +143,7 @@ struct TunnelGrant {
   std::string user_id;
   std::string session_key;
   bool is_admin = false;
+  bool is_free_demo = false;
   bool embedder_unlimited = false;
   bool using_trial = false;
   std::chrono::system_clock::time_point trial_expires_at{};
@@ -172,6 +173,11 @@ class Service {
   bool record_tunnel_bytes(std::string_view user_id, std::string_view embedder_id,
                            std::int64_t upstream_bytes, std::int64_t downstream_bytes,
                            bool is_admin, std::int64_t& remaining_after);
+
+  bool record_free_demo_tunnel_bytes(std::string_view embedder_id,
+                                     std::int64_t upstream_bytes, std::int64_t downstream_bytes,
+                                     std::int64_t request_delta, bool is_admin,
+                                     std::int64_t& remaining_after);
 
   const FreeDemoLimits& free_demo_limits() const { return settings_.free_demo; }
   int free_demo_requests_last_minute(std::string_view embedder_id);

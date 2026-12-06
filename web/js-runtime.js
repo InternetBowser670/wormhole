@@ -471,6 +471,8 @@ export class WormholeLocation {
     this._encodeTarget = Boolean(options.encodeTarget);
     this._realLoc = options.realLoc || REAL_LOC_FALLBACK;
     this._onNavigate = typeof options.onNavigate === "function" ? options.onNavigate : null;
+    this._onBeforeNavigate =
+      typeof options.onBeforeNavigate === "function" ? options.onBeforeNavigate : null;
     this._onStateUpdate = typeof options.onStateUpdate === "function" ? options.onStateUpdate : null;
     this._getAncestorOrigins =
       typeof options.getAncestorOrigins === "function" ? options.getAncestorOrigins : null;
@@ -518,6 +520,13 @@ export class WormholeLocation {
   }
 
   _navigateToUrl(nextUrl, mode) {
+    if (this._onBeforeNavigate) {
+      try {
+        this._onBeforeNavigate(nextUrl.href, mode);
+      } catch {
+        // Ignore callback error.
+      }
+    }
     this._url = nextUrl;
     if (this._onStateUpdate) this._onStateUpdate(nextUrl.href);
     const proxyUrl = formatProxyUrl(
@@ -764,6 +773,11 @@ export function createWormholeRuntime(rawConfig = {}) {
     encodeTarget: cfg.encodeTarget,
     realLoc: cfg.realLoc,
     onNavigate: cfg.onNavigate,
+    onBeforeNavigate: (nextHref, mode) => {
+      if (typeof cfg.onBeforeNavigate === "function") {
+        cfg.onBeforeNavigate(nextHref, mode);
+      }
+    },
     getAncestorOrigins,
     onStateUpdate(nextHref) {
       currentTargetUrl = nextHref;
@@ -1583,6 +1597,60 @@ export function installWormholeRuntime(global, config = {}) {
   defineNonEnumerable(g, "__wormholeRuntime", runtime);
   defineNonEnumerable(g, INSTALLED_MARK, true);
 
+  let realParentWin = null;
+  try {
+    realParentWin = g.parent;
+  } catch {
+    realParentWin = null;
+  }
+  let rawParentPostMessage = null;
+  if (realParentWin && realParentWin !== g) {
+    try {
+      if (typeof realParentWin.postMessage === "function") {
+        rawParentPostMessage = realParentWin.postMessage;
+      }
+    } catch {
+      rawParentPostMessage = null;
+    }
+  }
+  const isTopProxiedFrame = runtime.checkTop() === g;
+  const bridgeEnabled = Boolean(
+    config.bridge && isTopProxiedFrame && realParentWin && realParentWin !== g && rawParentPostMessage,
+  );
+  const bridgeDocId = bridgeEnabled
+    ? `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    : "";
+  function postDemoBridge(payload) {
+    if (!bridgeEnabled) return;
+    try {
+      rawParentPostMessage.call(realParentWin, payload, config.bridgeOrigin || "*");
+    } catch {
+      // Ignore parent postMessage failures.
+    }
+  }
+  function notifyDemoBridgeNavigated(mode, overrideUrl) {
+    if (!bridgeEnabled) return;
+    const title = g.document && typeof g.document.title === "string" ? g.document.title : "";
+    postDemoBridge({
+      type: "wormhole:navigated",
+      url: overrideUrl || runtime.location.href,
+      title,
+      docId: bridgeDocId,
+      mode: mode || "load",
+    });
+  }
+  if (bridgeEnabled && typeof config.onBeforeNavigate !== "function") {
+    runtime.config.onBeforeNavigate = (nextHref) => {
+      const title = g.document && typeof g.document.title === "string" ? g.document.title : "";
+      postDemoBridge({
+        type: "wormhole:loading",
+        url: nextHref,
+        title,
+        docId: bridgeDocId,
+      });
+    };
+  }
+
   // --- 0. Global origin & frameElement virtualization ---
   const origOriginProp = getPropDescriptor(g, "origin");
   const originTargets = [];
@@ -2039,6 +2107,27 @@ export function installWormholeRuntime(global, config = {}) {
   if (typeof g.open === "function") {
     const origOpen = g.open;
     g.open = function open(url, target, features) {
+      if (bridgeEnabled && url !== undefined && url !== null) {
+        const raw = String(url).trim();
+        if (raw && !/^about:blank$/i.test(raw) && !isLeftAloneScheme(raw) && !isJavaScriptUrl(raw)) {
+          try {
+            const unwrapped = runtime.unwrapUrl(raw);
+            const resolved = new URL(unwrapped, runtime.targetUrl);
+            if (resolved.protocol === "http:" || resolved.protocol === "https:") {
+              postDemoBridge({
+                type: "wormhole:open-tab",
+                url: resolved.href,
+                title: "",
+                activate: true,
+                fallbackCurrentTab: true,
+              });
+              return null;
+            }
+          } catch {
+            // Fall through to normal window.open on invalid URL.
+          }
+        }
+      }
       let rewrittenUrl = url;
       if (url !== undefined && url !== null) {
         const str = String(url);
@@ -2096,6 +2185,9 @@ export function installWormholeRuntime(global, config = {}) {
                     runtime.encodeTarget,
                   );
                   runtime._updateTargetUrl(resolvedTarget.href);
+                  if (bridgeEnabled) {
+                    notifyDemoBridgeNavigated(methodName === "pushState" ? "push" : "replace", resolvedTarget.href);
+                  }
                   return origFn.call(this, state, unused, proxied);
                 }
               }
@@ -2113,7 +2205,7 @@ export function installWormholeRuntime(global, config = {}) {
   }
 
   if (typeof g.addEventListener === "function") {
-    const syncFromRealLoc = () => {
+    const syncFromRealLoc = (ev) => {
       try {
         const href = runtime.realLoc && runtime.realLoc.href;
         if (typeof href === "string" && href) {
@@ -2125,12 +2217,155 @@ export function installWormholeRuntime(global, config = {}) {
       } catch {
         // Ignore.
       }
+      if (bridgeEnabled && ev && ev.type) {
+        notifyDemoBridgeNavigated(ev.type === "hashchange" ? "hash" : "popstate");
+      }
     };
     try {
       g.addEventListener("popstate", syncFromRealLoc);
       g.addEventListener("hashchange", syncFromRealLoc);
     } catch {
       // Ignore if addEventListener rejects in restricted contexts.
+    }
+
+    if (bridgeEnabled) {
+      const unwrapBridgeHref = (rawHref) => {
+        if (typeof rawHref !== "string") return null;
+        const trimmed = rawHref.trim();
+        if (!trimmed || trimmed.startsWith("#") || isLeftAloneScheme(trimmed) || isJavaScriptUrl(trimmed)) {
+          return null;
+        }
+        try {
+          const unwrapped = runtime.unwrapUrl(trimmed);
+          const parsed = new URL(unwrapped, runtime.baseUrl);
+          if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+            return parsed.href;
+          }
+        } catch {
+          return null;
+        }
+        return null;
+      };
+      const closestLink = (node) => {
+        const el = node && node.nodeType === 1 ? node : node && node.parentElement;
+        return el && typeof el.closest === "function" ? el.closest("a[href],area[href]") : null;
+      };
+      const linkTitle = (el) => {
+        const t = String((el.getAttribute && el.getAttribute("title")) || el.textContent || "")
+          .replace(/\s+/g, " ")
+          .trim();
+        return t.length > 80 ? t.slice(0, 80) : t;
+      };
+      const effectiveLinkTarget = (el) => {
+        let t = String((el.getAttribute && el.getAttribute("target")) || "").trim().toLowerCase();
+        if (!t && doc && typeof doc.querySelector === "function") {
+          const baseEl = doc.querySelector("base[target]");
+          if (baseEl && baseEl.getAttribute) {
+            t = String(baseEl.getAttribute("target") || "").trim().toLowerCase();
+          }
+        }
+        return t;
+      };
+      try {
+        g.addEventListener(
+          "auxclick",
+          (e) => {
+            if (!e || e.button !== 1) return;
+            const link = closestLink(e.target);
+            if (!link) return;
+            const targetUrl = unwrapBridgeHref(link.getAttribute("href"));
+            if (!targetUrl) return;
+            if (typeof e.preventDefault === "function") e.preventDefault();
+            if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+            postDemoBridge({
+              type: "wormhole:open-tab",
+              url: targetUrl,
+              title: linkTitle(link),
+              activate: false,
+              fallbackCurrentTab: false,
+            });
+          },
+          true,
+        );
+        g.addEventListener(
+          "click",
+          (e) => {
+            if (!e || e.defaultPrevented || e.button !== 0) return;
+            const link = closestLink(e.target);
+            if (!link) return;
+            const targetUrl = unwrapBridgeHref(link.getAttribute("href"));
+            if (!targetUrl) return;
+            const modBg = Boolean(e.ctrlKey || e.metaKey);
+            const modFg = Boolean(e.shiftKey);
+            const tgt = effectiveLinkTarget(link);
+            const wantsNewTab = modBg || modFg || (tgt !== "" && tgt !== "_self" && tgt !== "_top" && tgt !== "_parent");
+            if (wantsNewTab) {
+              if (typeof e.preventDefault === "function") e.preventDefault();
+              if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
+              postDemoBridge({
+                type: "wormhole:open-tab",
+                url: targetUrl,
+                title: linkTitle(link),
+                activate: !modBg,
+                fallbackCurrentTab: !modBg && !modFg,
+              });
+              return;
+            }
+            if (targetUrl.split("#")[0] !== runtime.targetUrl.split("#")[0]) {
+              postDemoBridge({
+                type: "wormhole:loading",
+                url: targetUrl,
+                title: linkTitle(link),
+                docId: bridgeDocId,
+              });
+            }
+          },
+          false,
+        );
+        g.addEventListener(
+          "submit",
+          (e) => {
+            if (!e || e.defaultPrevented) return;
+            const form = e.target;
+            if (!form || !form.tagName || String(form.tagName).toLowerCase() !== "form") return;
+            const sub = e.submitter || null;
+            const rawTarget =
+              (sub && sub.getAttribute && sub.getAttribute("formtarget")) ||
+              (form.getAttribute && form.getAttribute("target")) ||
+              "";
+            if (rawTarget && rawTarget.trim().toLowerCase() !== "_self") {
+              if (sub && sub.hasAttribute && sub.hasAttribute("formtarget")) {
+                sub.setAttribute("formtarget", "_self");
+              } else if (form.setAttribute) {
+                form.setAttribute("target", "_self");
+              }
+            }
+            const rawAction =
+              (sub && sub.getAttribute && sub.getAttribute("formaction")) ||
+              (form.getAttribute && form.getAttribute("action")) ||
+              runtime.targetUrl;
+            const nextUrl = unwrapBridgeHref(rawAction) || runtime.targetUrl;
+            postDemoBridge({
+              type: "wormhole:loading",
+              url: nextUrl,
+              title: "",
+              docId: bridgeDocId,
+            });
+          },
+          false,
+        );
+        if (doc && doc.readyState !== "loading") {
+          notifyDemoBridgeNavigated("load");
+        } else if (doc && typeof doc.addEventListener === "function") {
+          doc.addEventListener("DOMContentLoaded", () => notifyDemoBridgeNavigated("load"), { once: true });
+        }
+        g.addEventListener("load", () => notifyDemoBridgeNavigated("update"));
+        g.addEventListener("pageshow", (e) =>
+          notifyDemoBridgeNavigated(e && e.persisted ? "popstate" : "update"),
+        );
+      } catch {
+        // Ignore bridge listener errors.
+      }
     }
   }
 

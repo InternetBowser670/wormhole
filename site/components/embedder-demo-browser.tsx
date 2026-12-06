@@ -1331,8 +1331,8 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                               <h2>Search or browse through Wormhole</h2>
                               <p className="aside">
                                 {isAdminUnlimited
-                                  ? "Every search and page opens inside Wormhole’s server-side HTML/CSS rewriter (scripts stay unchanged in v1) with no admin usage limits."
-                                  : "Every search and page opens inside Wormhole’s server-side HTML/CSS rewriter (scripts stay unchanged in v1) under free-tier caps."}
+                                  ? "Every search and page opens through Wormhole’s v2 encrypted tunnel and browser-side HTML/CSS/JS rewriter with no admin usage limits."
+                                  : "Every search and page opens through Wormhole’s v2 encrypted tunnel and browser-side HTML/CSS/JS rewriter under free-tier caps."}
                               </p>
 
                               <form

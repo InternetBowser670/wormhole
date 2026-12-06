@@ -1243,27 +1243,45 @@ TunnelGrant Service::authorize_tunnel(const Request& request) {
   std::string session_key;
   store::CustomDomain custom_domain;
   store::Db::Budgets budgets{0, 0, false};
+  bool free_demo = false;
   bool unrestricted = false;
   bool is_admin = false;
+  const FreeDemoLimits& limits = settings_.free_demo;
+  const std::chrono::seconds window(limits.window_seconds);
+  store::FreeDemoQuota demo_quota;
   const auto now = std::chrono::system_clock::now();
   {
     std::lock_guard lock(db_mu_);
     const auto found = db_.lookup_session_with_budgets(token, now);
-    if (!found) {
-      return deny_tunnel(401, "SESSION_INVALID", "session");
+    if (found) {
+      is_admin = found->embedder_admin;
+      budgets = found->budgets;
+      embedder = found->session.embedder_id;
+      user = found->session.user_id;
+      unrestricted = found->session.unrestricted;
+      session_key = found->session.token_hash;
+      custom_domain = found->custom_domain;
+    } else {
+      const auto demo_found = db_.lookup_free_demo_session(token, now);
+      if (!demo_found) {
+        return deny_tunnel(401, "SESSION_INVALID", "session");
+      }
+      free_demo = true;
+      unrestricted = true;
+      embedder = demo_found->embedder_id;
+      user = "free-demo:" + embedder;
+      session_key = user;
+      const auto emb = db_.get_embedder(embedder);
+      is_admin = emb.has_value() && emb->admin;
+      if (!is_admin) {
+        demo_quota = db_.get_free_demo_quota(embedder, now, window);
+      }
     }
-    is_admin = found->embedder_admin;
-    budgets = found->budgets;
-    embedder = found->session.embedder_id;
-    user = found->session.user_id;
-    unrestricted = found->session.unrestricted;
-    session_key = found->session.token_hash;
-    custom_domain = found->custom_domain;
   }
 
   const std::string& effective_origin =
       request.public_origin.empty() ? settings_.public_origin : request.public_origin;
-  const bool use_custom_domain = custom_domain.active();
+  const bool use_custom_domain = !free_demo && custom_domain.active();
   const std::string expected_host =
       use_custom_domain
           ? canonical_host(custom_domain.host, custom_domain.scheme)
@@ -1280,27 +1298,36 @@ TunnelGrant Service::authorize_tunnel(const Request& request) {
   bool active_trial = false;
   std::chrono::system_clock::time_point trial_expires_at{};
   if (!is_admin) {
-    if (budgets.user_remaining <= 0) {
-      return deny_tunnel(403, "BYTE_LIMIT", "byte limit");
-    }
-    if (!budgets.embedder_unlimited && budgets.embedder_remaining <= 0) {
-      const auto phase = meter::evaluate_trial(budgets, settings_.trial_duration_seconds, now);
-      if (phase == meter::TrialPhase::active) {
-        active_trial = true;
-        trial_expires_at = std::chrono::system_clock::time_point(
-            std::chrono::duration_cast<std::chrono::system_clock::duration>(
-                std::chrono::nanoseconds(budgets.trial_started_ns) +
-                std::chrono::seconds(settings_.trial_duration_seconds)));
-      } else if (phase == meter::TrialPhase::expired) {
-        std::lock_guard lock(db_mu_);
-        db_.expire_embedder_trial_if_needed(embedder, settings_.trial_duration_seconds, now);
-        return deny_tunnel(403, "TRIAL_EXPIRED", "Trial time limit expired. Top up to continue.");
-      } else if (phase == meter::TrialPhase::exhausted && budgets.trial_started_ns > 0) {
-        std::lock_guard lock(db_mu_);
-        db_.expire_embedder_trial_if_needed(embedder, settings_.trial_duration_seconds, now);
-        return deny_tunnel(403, "BYTE_LIMIT", "Trial byte limit reached. Top up to continue.");
-      } else {
+    if (free_demo) {
+      if (demo_quota.bytes_used >= limits.daily_bytes) {
+        return deny_tunnel(403, "BYTE_LIMIT", "Free-tier daily byte limit reached.");
+      }
+      if (demo_quota.requests_used >= limits.daily_requests) {
+        return deny_tunnel(403, "BYTE_LIMIT", "Free-tier daily request limit reached.");
+      }
+    } else {
+      if (budgets.user_remaining <= 0) {
         return deny_tunnel(403, "BYTE_LIMIT", "byte limit");
+      }
+      if (!budgets.embedder_unlimited && budgets.embedder_remaining <= 0) {
+        const auto phase = meter::evaluate_trial(budgets, settings_.trial_duration_seconds, now);
+        if (phase == meter::TrialPhase::active) {
+          active_trial = true;
+          trial_expires_at = std::chrono::system_clock::time_point(
+              std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                  std::chrono::nanoseconds(budgets.trial_started_ns) +
+                  std::chrono::seconds(settings_.trial_duration_seconds)));
+        } else if (phase == meter::TrialPhase::expired) {
+          std::lock_guard lock(db_mu_);
+          db_.expire_embedder_trial_if_needed(embedder, settings_.trial_duration_seconds, now);
+          return deny_tunnel(403, "TRIAL_EXPIRED", "Trial time limit expired. Top up to continue.");
+        } else if (phase == meter::TrialPhase::exhausted && budgets.trial_started_ns > 0) {
+          std::lock_guard lock(db_mu_);
+          db_.expire_embedder_trial_if_needed(embedder, settings_.trial_duration_seconds, now);
+          return deny_tunnel(403, "BYTE_LIMIT", "Trial byte limit reached. Top up to continue.");
+        } else {
+          return deny_tunnel(403, "BYTE_LIMIT", "byte limit");
+        }
       }
     }
   }
@@ -1344,9 +1371,11 @@ TunnelGrant Service::authorize_tunnel(const Request& request) {
 
   if (!is_admin) {
     const int session_inflight_cap =
-        (settings_.demo_mode && !unrestricted && !settings_.inflight_set)
-            ? settings_.demo_inflight_cap
-            : settings_.inflight_cap;
+        free_demo
+            ? std::max(limits.inflight_cap, 6)
+            : (settings_.demo_mode && !unrestricted && !settings_.inflight_set)
+                  ? settings_.demo_inflight_cap
+                  : settings_.inflight_cap;
     if (!inflight_.try_acquire(session_key, session_inflight_cap)) {
       return deny_tunnel(503, "BUSY", "busy");
     }
@@ -1360,11 +1389,14 @@ TunnelGrant Service::authorize_tunnel(const Request& request) {
   grant.user_id = std::move(user);
   grant.session_key = std::move(session_key);
   grant.is_admin = is_admin;
+  grant.is_free_demo = free_demo;
   grant.embedder_unlimited = budgets.embedder_unlimited;
   grant.using_trial = active_trial;
   grant.trial_expires_at = trial_expires_at;
   if (is_admin) {
     grant.remaining_budget = -1;
+  } else if (free_demo) {
+    grant.remaining_budget = std::max<std::int64_t>(0, limits.daily_bytes - demo_quota.bytes_used);
   } else if (budgets.embedder_unlimited) {
     grant.remaining_budget = budgets.user_remaining;
   } else if (active_trial) {
@@ -1410,6 +1442,30 @@ bool Service::record_tunnel_bytes(std::string_view user_id, std::string_view emb
   }
   remaining_after = 0;
   return false;
+}
+
+bool Service::record_free_demo_tunnel_bytes(std::string_view embedder_id,
+                                            std::int64_t upstream_bytes,
+                                            std::int64_t downstream_bytes,
+                                            std::int64_t request_delta,
+                                            bool is_admin,
+                                            std::int64_t& remaining_after) {
+  std::lock_guard lock(db_mu_);
+  const FreeDemoLimits& limits = settings_.free_demo;
+  const std::chrono::seconds window(limits.window_seconds);
+  const auto now = std::chrono::system_clock::now();
+  store::Db::FreeDemoQuota quota;
+  if (upstream_bytes > 0 || downstream_bytes > 0 || request_delta > 0) {
+    quota = db_.record_free_demo_usage(embedder_id, upstream_bytes, downstream_bytes, now, window, request_delta);
+  } else {
+    quota = db_.get_free_demo_quota(embedder_id, now, window);
+  }
+  if (is_admin) {
+    remaining_after = -1;
+    return true;
+  }
+  remaining_after = std::max<std::int64_t>(0, limits.daily_bytes - quota.bytes_used);
+  return remaining_after > 0;
 }
 
 }  // namespace wormhole::proxy

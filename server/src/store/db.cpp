@@ -1780,9 +1780,10 @@ Db::FreeDemoQuota Db::record_free_demo_usage(std::string_view embedder_id,
                                              std::int64_t request_body,
                                              std::int64_t response_body,
                                              std::chrono::system_clock::time_point now,
-                                             std::chrono::seconds window_duration) {
-  if (request_body < 0 || response_body < 0) {
-    throw std::invalid_argument("byte sizes must be non-negative");
+                                             std::chrono::seconds window_duration,
+                                             std::int64_t request_delta) {
+  if (request_body < 0 || response_body < 0 || request_delta < 0) {
+    throw std::invalid_argument("byte sizes and request delta must be non-negative");
   }
   constexpr auto k_max = std::numeric_limits<std::int64_t>::max();
   if (request_body > k_max - response_body) {
@@ -1794,7 +1795,7 @@ Db::FreeDemoQuota Db::record_free_demo_usage(std::string_view embedder_id,
   CachedTransaction tx(db_, stmt_begin_, stmt_commit_, stmt_rollback_);
   std::int64_t new_window_start_ns = now_ns;
   std::int64_t new_bytes_used = total;
-  std::int64_t new_requests_used = 1;
+  std::int64_t new_requests_used = request_delta;
 
   {
     CachedStmt stmt(db_, stmt_record_free_demo_sel_,
@@ -1810,7 +1811,7 @@ Db::FreeDemoQuota Db::record_free_demo_usage(std::string_view embedder_id,
       if (window_duration.count() > 0 && now < stored_start + window_duration) {
         new_window_start_ns = stored_start_ns;
         new_bytes_used = add_consumed(stored_bytes, total);
-        new_requests_used = add_consumed(stored_requests, 1);
+        new_requests_used = add_consumed(stored_requests, request_delta);
       }
     } else if (rc != SQLITE_DONE) {
       throw std::runtime_error(std::string("record_free_demo_usage: ") + errmsg(db_));

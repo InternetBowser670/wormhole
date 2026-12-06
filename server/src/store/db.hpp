@@ -212,13 +212,14 @@ class Db {
                                     std::chrono::system_clock::time_point now,
                                     std::chrono::seconds window_duration) const;
 
-  // Atomically increments bytes_used by (request_body + response_body) and requests_used by 1.
+  // Atomically increments bytes_used by (request_body + response_body) and requests_used by request_delta.
   // If no row exists or now >= stored window_start + window_duration, resets window_start = now first.
   FreeDemoQuota record_free_demo_usage(std::string_view embedder_id,
                                        std::int64_t request_body,
                                        std::int64_t response_body,
                                        std::chrono::system_clock::time_point now,
-                                       std::chrono::seconds window_duration);
+                                       std::chrono::seconds window_duration,
+                                       std::int64_t request_delta = 1);
 
   // Stores SHA-256 hash of raw_token in free_demo_sessions. Also prunes expired sessions for embedder_id (where expiry_ns <= now_ns).
   void insert_free_demo_session(std::string_view raw_token,

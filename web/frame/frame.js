@@ -11,11 +11,19 @@ export function parseFrameParams(search) {
   const isLiveSession = rawToken !== "" && rawToken !== "demo";
   const rawEnc = (params.get("enc") || "").trim().toLowerCase();
   const encodeTarget = rawEnc === "1" || rawEnc === "true";
+  const rawAutoNav = (params.get("autonav") || "").trim().toLowerCase();
+  const autoNav = rawAutoNav === "1" || rawAutoNav === "true";
+  const rawBridge = (params.get("bridge") || "").trim().toLowerCase();
+  const bridge = rawBridge === "1" || rawBridge === "true";
+  const bridgeOrigin = (params.get("bridge_origin") || "").trim();
   return {
     token: isLiveSession ? rawToken : "demo",
     isLiveSession,
     initialUrl: params.get("url") || "",
     encodeTarget,
+    autoNav,
+    bridge,
+    bridgeOrigin,
   };
 }
 
@@ -138,6 +146,8 @@ export async function ensureV2ServiceWorker({
   token,
   encodeTarget = false,
   enableJsRewriting = undefined,
+  bridge = undefined,
+  bridgeOrigin = undefined,
   trustedCerts = null,
   rejectUnauthorized = true,
   serviceWorkerContainer = typeof navigator !== "undefined" ? navigator.serviceWorker : null,
@@ -177,6 +187,12 @@ export async function ensureV2ServiceWorker({
       if (enableJsRewriting !== undefined) {
         initPayload.enableJsRewriting = Boolean(enableJsRewriting);
       }
+      if (bridge !== undefined) {
+        initPayload.bridge = Boolean(bridge);
+      }
+      if (typeof bridgeOrigin === "string" && bridgeOrigin) {
+        initPayload.bridgeOrigin = bridgeOrigin;
+      }
       await sendSwInit(targetWorker, initPayload);
     }
     return { registration: activeReg, worker: targetWorker };
@@ -193,6 +209,12 @@ export async function ensureV2ServiceWorker({
   if (enableJsRewriting !== undefined) {
     initPayload.enableJsRewriting = Boolean(enableJsRewriting);
   }
+  if (bridge !== undefined) {
+    initPayload.bridge = Boolean(bridge);
+  }
+  if (typeof bridgeOrigin === "string" && bridgeOrigin) {
+    initPayload.bridgeOrigin = bridgeOrigin;
+  }
   await sendSwInit(targetWorker, initPayload);
   return { registration, worker: targetWorker };
 }
@@ -204,7 +226,15 @@ export function initFrame(options = {}) {
   const nav = options.nav || (typeof navigator !== "undefined" ? navigator : null);
   if (!doc || !loc) return null;
 
-  const { token, isLiveSession, initialUrl, encodeTarget } = parseFrameParams(loc.search);
+  const {
+    token,
+    isLiveSession,
+    initialUrl,
+    encodeTarget,
+    autoNav,
+    bridge,
+    bridgeOrigin,
+  } = parseFrameParams(loc.search);
   const demoSection = doc.querySelector("#demo-mode");
   const sessionSection = doc.querySelector("#session-mode");
   const result = doc.querySelector("#result");
@@ -283,6 +313,8 @@ export function initFrame(options = {}) {
         token,
         encodeTarget,
         enableJsRewriting,
+        bridge,
+        bridgeOrigin,
         trustedCerts,
         rejectUnauthorized,
         serviceWorkerContainer: swContainer,
@@ -331,6 +363,70 @@ export function initFrame(options = {}) {
       result.textContent = formatSessionError(precheck.reason);
     } else {
       result.textContent = "";
+    }
+  }
+
+  let autoNavPromise = null;
+  if (autoNav && initialUrl) {
+    const autoCall = buildFrameNavigationUrl({
+      proxyBase,
+      token,
+      targetUrl: initialUrl,
+      transportMode,
+      encodeTarget,
+    });
+    if (!autoCall.ok) {
+      if (result) result.textContent = formatSessionError(autoCall.reason);
+    } else {
+      if (result) result.textContent = "Connecting…";
+      autoNavPromise = (async () => {
+        let navUrl = autoCall.url;
+        if (transportMode === "v2") {
+          try {
+            await swReadyPromise;
+          } catch (err) {
+            if (!explicitV2) {
+              const v1Fallback = buildFrameNavigationUrl({
+                proxyBase,
+                token,
+                targetUrl: initialUrl,
+                transportMode: "v1",
+                encodeTarget,
+              });
+              if (v1Fallback.ok) {
+                navUrl = v1Fallback.url;
+              } else {
+                if (result) {
+                  result.textContent =
+                    err && err.message ? err.message : "Service Worker is required for v2 tunnel browsing.";
+                }
+                return;
+              }
+            } else {
+              if (result) {
+                result.textContent =
+                  err && err.message ? err.message : "Service Worker is required for v2 tunnel browsing.";
+              }
+              return;
+            }
+          }
+        }
+        if (bridge && win && win.parent && win.parent !== win) {
+          try {
+            win.parent.postMessage(
+              { type: "wormhole:loading", url: autoCall.target, title: "", docId: null },
+              bridgeOrigin || "*",
+            );
+          } catch {
+            // Ignore cross-origin parent notification error.
+          }
+        }
+        if (typeof loc.replace === "function") {
+          loc.replace(navUrl);
+        } else {
+          loc.assign(navUrl);
+        }
+      })();
     }
   }
 
@@ -384,10 +480,13 @@ export function initFrame(options = {}) {
     proxyBase,
     transportMode,
     encodeTarget,
+    autoNav,
+    bridge,
     transport,
     cookieJar,
     httpClient,
     swReadyPromise,
+    autoNavPromise,
   };
 }
 

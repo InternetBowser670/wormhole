@@ -1596,15 +1596,20 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
     const std::string tok = query_param(query, "token");
     if (!tok.empty() && tok != "demo" && auth != nullptr) {
       std::optional<store::Db::SessionWithBudgets> found;
+      std::optional<store::Db::FreeDemoSession> demo_found;
       {
         std::lock_guard<std::mutex> lock(auth->db_mutex);
-        found = auth->db->lookup_session_with_budgets(tok, std::chrono::system_clock::now());
+        const auto now = std::chrono::system_clock::now();
+        found = auth->db->lookup_session_with_budgets(tok, now);
+        if (!found) {
+          demo_found = auth->db->lookup_free_demo_session(tok, now);
+        }
       }
       if (found && found->custom_domain.active()) {
         return make_simple_response(403, "text/html; charset=utf-8", {},
                                     html_page("Host does not match this browse session."), head);
       }
-      if (!incoming.request_host.empty() && !effective_primary_host.empty() &&
+      if ((found || demo_found) && !incoming.request_host.empty() && !effective_primary_host.empty() &&
           incoming.request_host != effective_primary_host) {
         return make_simple_response(403, "text/html; charset=utf-8", {},
                                     html_page("Host does not match this browse session."), head);

@@ -192,6 +192,20 @@ export function resolveOmniboxInput(
 
 export function buildProxiedTabUrl(proxyBase: string, targetUrl: string): string {
   const normalizedBase = proxyBase.endsWith("/") ? proxyBase : `${proxyBase}/`;
+  const match = /^(https?:\/\/[^/?#]+)(?:\/p\/([^/]+)\/?)$/i.exec(normalizedBase);
+  if (match) {
+    const origin = match[1];
+    const token = match[2];
+    let isFixture = false;
+    try {
+      isFixture = new URL(targetUrl).hostname.toLowerCase() === "fixture.local";
+    } catch {
+      isFixture = false;
+    }
+    if (!isFixture) {
+      return `${origin}/frame/?token=${encodeURIComponent(token)}&url=${encodeURIComponent(targetUrl)}&autonav=1&bridge=1`;
+    }
+  }
   return `${normalizedBase}${targetUrl}`;
 }
 

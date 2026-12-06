@@ -254,6 +254,20 @@ export function createV2Runtime(defaultConfig = {}) {
         : existing
           ? existing.enableJsRewriting
           : defaultConfig.enableJsRewriting !== false;
+    const bridge =
+      config.bridge !== undefined
+        ? Boolean(config.bridge)
+        : existing
+          ? Boolean(existing.bridge)
+          : Boolean(defaultConfig.bridge);
+    const bridgeOrigin =
+      typeof config.bridgeOrigin === "string"
+        ? config.bridgeOrigin
+        : existing && typeof existing.bridgeOrigin === "string"
+          ? existing.bridgeOrigin
+          : typeof defaultConfig.bridgeOrigin === "string"
+            ? defaultConfig.bridgeOrigin
+            : "";
     const customRewriteScript =
       typeof config.rewriteScript === "function"
         ? config.rewriteScript
@@ -328,6 +342,8 @@ export function createV2Runtime(defaultConfig = {}) {
       trustedCerts,
       rejectUnauthorized,
       enableJsRewriting,
+      bridge,
+      bridgeOrigin,
       customRewriteScript,
       customRewriteImportMap,
       rewriteScript,
@@ -546,6 +562,12 @@ export function createV2Runtime(defaultConfig = {}) {
         documentUrl: parsed.targetWithoutFragment,
         cookies,
       };
+      if (session.bridge) {
+        configPayload.bridge = true;
+        if (session.bridgeOrigin) {
+          configPayload.bridgeOrigin = session.bridgeOrigin;
+        }
+      }
       bootstrapHtml = buildHtmlBootstrap(parsed.proxyBase, configPayload);
     }
 
@@ -589,6 +611,8 @@ export function createV2Runtime(defaultConfig = {}) {
         token: data.token,
         encodeTarget: data.encodeTarget,
         enableJsRewriting: data.enableJsRewriting,
+        bridge: data.bridge,
+        bridgeOrigin: data.bridgeOrigin,
         trustedCerts: data.trustedCerts,
         rejectUnauthorized: data.rejectUnauthorized,
       });

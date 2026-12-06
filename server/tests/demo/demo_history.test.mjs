@@ -4,6 +4,7 @@ import {
   applyBridgeLoading,
   applyBridgeNavigated,
   applyIframeLoad,
+  buildProxiedTabUrl,
   createHomeTab,
   createProxiedTab,
   currentTabEntry,
@@ -531,4 +532,15 @@ test("Default DuckDuckGo search uses duckduckgo.com and navigated URL detection 
     url: "https://html.duckduckgo.com/html/?q=Wormhole+proxy",
     label: "Wormhole proxy — DuckDuckGo",
   });
+});
+
+test("buildProxiedTabUrl routes public sites through v2 /frame/ with bridge and keeps fixture.local on v1 /p/", () => {
+  assert.equal(
+    buildProxiedTabUrl(PROXY_BASE, "https://www.google.com/search?q=wormhole"),
+    "https://wormhole-api.example/frame/?token=tok123&url=https%3A%2F%2Fwww.google.com%2Fsearch%3Fq%3Dwormhole&autonav=1&bridge=1",
+  );
+  assert.equal(
+    buildProxiedTabUrl(PROXY_BASE, "https://fixture.local/page"),
+    "https://wormhole-api.example/p/tok123/https://fixture.local/page",
+  );
 });

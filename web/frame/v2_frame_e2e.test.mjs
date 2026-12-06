@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import net from "node:net";
@@ -907,6 +908,63 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     }
     const blockedDash = await fetchWithCustomHost("/dashboard/");
     assert.equal(blockedDash.status, 403);
+
+    // 13. Free-demo session token works with /frame/?autonav=1&bridge=1 and /t/<token>/... v2 tunnel
+    const freeToken = "free_demo_v2_tok";
+    const freeHash = createHash("sha256").update(freeToken).digest("hex");
+    const nowNs = BigInt(Date.now()) * 1000000n;
+    const expiryNs = nowNs + 600n * 1000000000n;
+    const dbDemo = new DatabaseSync(dbPath);
+    try {
+      dbDemo
+        .prepare("INSERT INTO free_demo_sessions (token_hash, embedder_id, expiry_ns) VALUES (?, 'emb_tiny', ?)")
+        .run(freeHash, expiryNs);
+    } finally {
+      dbDemo.close();
+    }
+
+    const frameDemoResp = await fetch(`${proxyBase}/frame/?token=${freeToken}&url=${encodeURIComponent("https://fixture.local/js-page")}&autonav=1&bridge=1`);
+    assert.equal(frameDemoResp.status, 200);
+
+    const freeSwRuntime = createV2Runtime({ proxyBase });
+    const freeSwBridge = createMockServiceWorkerBridge(freeSwRuntime);
+    const domAuto = createFakeDom(`?token=${freeToken}&url=${encodeURIComponent("https://fixture.local/js-page")}&autonav=1&bridge=1`);
+    domAuto.loc.origin = proxyBase;
+    const parentMsgs = [];
+    domAuto.win.parent = { postMessage: (msg) => parentMsgs.push(msg) };
+    domAuto.loc.replace = (u) => domAuto.assignedUrls.push(u);
+    const autoState = initFrame({
+      doc: domAuto.doc,
+      loc: domAuto.loc,
+      win: domAuto.win,
+      nav: { serviceWorker: freeSwBridge.container },
+      trustedCerts: pki.caPem,
+    });
+    assert.equal(autoState.transportMode, "v2");
+    assert.equal(autoState.autoNav, true);
+    assert.equal(autoState.bridge, true);
+    await autoState.autoNavPromise;
+    assert.deepEqual(domAuto.assignedUrls, [`${proxyBase}/frame/v2/${freeToken}/https://fixture.local/js-page`]);
+    const loadingMsg = parentMsgs.find((m) => m.type === "wormhole:loading");
+    assert.ok(loadingMsg, "expected wormhole:loading message to parent");
+    assert.equal(loadingMsg.url, "https://fixture.local/js-page");
+
+    const freePageResp = await freeSwRuntime.handleRequest(new Request(domAuto.assignedUrls[0]));
+    assert.equal(freePageResp.status, 200);
+    const freePageHtml = await freePageResp.text();
+    assert.ok(freePageHtml.includes('"bridge":true'));
+
+    // Close free-demo tunnel and verify free_demo_quotas recorded bytes and 1 request
+    freeSwRuntime.closeAll(1000, "done");
+    await new Promise((r) => setTimeout(r, 80));
+    const dbQuotaCheck = new DatabaseSync(dbPath, { readOnly: true });
+    try {
+      const q = dbQuotaCheck.prepare("SELECT bytes_used, requests_used FROM free_demo_quotas WHERE embedder_id = 'emb_tiny'").get();
+      assert.ok(q && q.bytes_used > 0, "expected free_demo_quotas bytes_used > 0");
+      assert.ok(q.requests_used >= 1, "expected free_demo_quotas requests_used >= 1");
+    } finally {
+      dbQuotaCheck.close();
+    }
   } finally {
     await Promise.all([stopProc(server.proc), tlsFixture.close()]);
     rmSync(tmpDir, { recursive: true, force: true });

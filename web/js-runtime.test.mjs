@@ -1257,3 +1257,55 @@ test("window.origin, window.frameElement, ancestorOrigins, and about:blank child
   assert.equal(blankIframe.contentDocument.URL, "https://www.google.com/sorry/index");
   assert.equal(blankIframe.contentDocument.referrer, "https://www.google.com/sorry/index");
 });
+
+test("demo bridge mode emits wormhole:navigated, wormhole:loading, and wormhole:open-tab while keeping window.parent trapped", () => {
+  const outerPosted = [];
+  const outerShell = {
+    location: { href: "https://wormhole.example/demo" },
+    postMessage(msg, targetOrigin) {
+      outerPosted.push({ msg, targetOrigin });
+    },
+  };
+  const { win } = createMockDomEnvironment({
+    parent: outerShell,
+    top: outerShell,
+  });
+  win.document.title = "Google";
+  win.document.readyState = "complete";
+
+  const rt = installWormholeRuntime(win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://www.google.com/search?q=wormhole",
+    bridge: true,
+    bridgeOrigin: "https://wormhole.example",
+  });
+
+  // Target scripts still see window.parent trapped to self
+  assert.equal(rt.checkParent(outerShell), win);
+
+  // Initial load notification emitted to outer shell
+  assert.equal(outerPosted.length, 1);
+  assert.equal(outerPosted[0].targetOrigin, "https://wormhole.example");
+  assert.equal(outerPosted[0].msg.type, "wormhole:navigated");
+  assert.equal(outerPosted[0].msg.url, "https://www.google.com/search?q=wormhole");
+  assert.equal(outerPosted[0].msg.title, "Google");
+  assert.equal(outerPosted[0].msg.mode, "load");
+
+  // history.pushState emits wormhole:navigated with mode=push
+  win.history.pushState(null, "", "/search?q=wormhole+v2");
+  assert.equal(outerPosted.at(-1).msg.type, "wormhole:navigated");
+  assert.equal(outerPosted.at(-1).msg.url, "https://www.google.com/search?q=wormhole+v2");
+  assert.equal(outerPosted.at(-1).msg.mode, "push");
+
+  // window.open emits wormhole:open-tab
+  const popup = win.open("https://example.com/result", "_blank");
+  assert.equal(popup, null);
+  assert.equal(outerPosted.at(-1).msg.type, "wormhole:open-tab");
+  assert.equal(outerPosted.at(-1).msg.url, "https://example.com/result");
+
+  // location navigation emits wormhole:loading
+  rt.setLocHref(win.location, "https://example.com/next");
+  assert.equal(outerPosted.at(-1).msg.type, "wormhole:loading");
+  assert.equal(outerPosted.at(-1).msg.url, "https://example.com/next");
+});

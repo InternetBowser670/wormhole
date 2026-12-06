@@ -292,13 +292,18 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
   auto last_flush = std::chrono::steady_clock::now();
   auto last_activity = last_flush;
 
+  bool first_flush = true;
   auto flush_meter = [&](bool force) -> bool {
     if (!force && pending_up == 0 && pending_down == 0) {
       return grant.is_admin || remaining_budget > 0;
     }
     std::int64_t remaining_after = remaining_budget;
-    const bool ok = service.record_tunnel_bytes(grant.user_id, grant.embedder_id, pending_up, pending_down,
-                                                grant.is_admin, remaining_after);
+    const bool ok = grant.is_free_demo
+        ? service.record_free_demo_tunnel_bytes(grant.embedder_id, pending_up, pending_down,
+                                                first_flush ? 1 : 0, grant.is_admin, remaining_after)
+        : service.record_tunnel_bytes(grant.user_id, grant.embedder_id, pending_up, pending_down,
+                                      grant.is_admin, remaining_after);
+    first_flush = false;
     pending_up = 0;
     pending_down = 0;
     last_flush = std::chrono::steady_clock::now();
