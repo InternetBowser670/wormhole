@@ -1,6 +1,6 @@
 # Wormhole CLI (`@internetbowser/wormhole-cli`)
 
-Official command-line tool for interacting with the [Wormhole](https://wormhole.internetbowser.com) hosted C++20 web proxy API (`POST /v1/users`, `POST /v1/sessions`, `GET /status`, and `/p/<token>/<target-url>` helpers).
+Official command-line tool for interacting with the [Wormhole](https://wormhole.internetbowser.com) hosted C++20 web proxy API (`POST /v1/users`, `POST /v1/sessions`, `POST /v1/topup`, `GET /status`, and `/t/<token>/...` / `/p/<token>/<target-url>` helpers).
 
 ## Usage from a Repository Checkout
 

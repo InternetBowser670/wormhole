@@ -5,7 +5,7 @@ import { VERSION } from "@/lib/release";
 export const metadata: Metadata = {
   title: "Changelog",
   description:
-    "Wormhole releases, starting at 0.1.0. Rewriter, meter, jar, guard, demos, and the listening proxy. No payment.",
+    "Wormhole release history from 0.1.0 to 2.0.0: v2 encrypted byte tunnel, browser-side TLS/JS/WASM rewriting, proxied WebSockets, custom domains, and x402 billing.",
 };
 
 export default function ChangelogPage() {
@@ -17,8 +17,9 @@ export default function ChangelogPage() {
           <h1>Changelog</h1>
           <p className="lede">
             Versioning starts at 0.1.0. The current version is{" "}
-            <span className="nums">{VERSION}</span>. This page is the release
-            history. Payment is not in this release.
+            <span className="nums">{VERSION}</span>, shipping the v2 encrypted
+            browser engine, proxied WebSockets, and x402 operator billing
+            alongside the v1 fallback.
           </p>
         </header>
         <hr className="section-rule" />

@@ -17,8 +17,8 @@ const limits = [
   },
   {
     value: "roadmap",
-    title: "WebSockets & in-proxy OAuth are still planned",
-    body: "v2 rewrites HTML, CSS, and JavaScript (ES modules, fetch, XHR, location, Workers, cookies, and scoped Storage) over an encrypted browser-to-target TLS tunnel. Proxied target WebSockets and in-proxy Google/OAuth popups are the remaining v2 milestones.",
+    title: "In-proxy OAuth popups are still planned",
+    body: "v2 runs browser-side TLS, HTML/CSS/JS/WASM rewriting (ES modules, fetch, XHR, location, Workers, cookies, and scoped Storage), and proxied ws:// / wss:// WebSockets over the /t/<token>/... tunnel. In-proxy Google/OAuth popups and X-Frame-Options fallbacks are the remaining v2 milestone.",
   },
   {
     value: "meter",

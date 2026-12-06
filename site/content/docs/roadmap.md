@@ -1,20 +1,20 @@
 ---
 title: Limitations & Roadmap
-description: Honest breakdown of what Wormhole v1 ({{VERSION}}) does not do yet, what ships in v1.x, and what is reserved for v2.
+description: Breakdown of what Wormhole v2 ({{VERSION}}) ships today, how it differs from the v1 fallback, and what remains planned.
 eyebrow: Reference & Operations
 ---
 
-:::info v1 & v2 Scope & Roadmap
-Wormhole `{{VERSION}}` ships both the free **v1 C++ HTML/CSS proxy** (`/p/<token>/...`) and the **v2 encrypted byte tunnel & browser-side engine** (`?transport=v2` over `/t/<token>/...`) with browser-side TLS 1.2/1.3, HTTP/1.1, cookie jar, HTML/CSS/URL rewriter, JavaScript rewriter, and runtime API virtualization.
+:::info v2 & v1 Scope & Roadmap
+Wormhole `{{VERSION}}` ships the **v2 encrypted byte tunnel & browser-side engine** (`?transport=v2` over `/t/<token>/...`) — including browser-side TLS 1.2/1.3, HTTP/1.1, cookie jar, C++20/WASM HTML/CSS/URL/JS rewriter, runtime API virtualization, and proxied `ws://`/`wss://` WebSockets — alongside the free **v1 C++ HTML/CSS fallback** (`/p/<token>/...`).
 :::
 
 ## Current v1 (`/p/*`) vs v2 (`?transport=v2`) boundaries
 
 Plan around these boundaries when integrating today:
 
-1. **v1 (`/p/*`) leaves JavaScript untouched:** On v1, the C++ server rewrites HTML, CSS, and `Location` redirects; `<script>` contents and inline event handlers stay unchanged. Static HTML/CSS pages and server-rendered flows work on v1, while heavy client-side SPAs require **v2 (`?transport=v2`)**.
-2. **v2 (`?transport=v2`) rewrites JavaScript & virtualizes browser APIs:** In `{{VERSION}}`, v2 runs `web/js-rewriter.js`, `web/js-runtime.js`, and `web/frame/sw.js` inside the visitor's browser over the encrypted `/t/<token>/...` tunnel—rewriting ES modules, `import()`, `import.meta`, `location`, `top`/`parent`, `eval`, `importmap`, inline handlers, `fetch`, `XHR`, `History`, `Worker`, `document.cookie`, DOM HTML/URL setters, and scoped `Storage` for browser feature-parity.
-3. **No WebSockets or in-proxy Google OAuth yet:** Target-site `WebSocket` connections and in-proxy Google sign-in popups (including fallbacks for pages sending `X-Frame-Options` or restrictive `frame-ancestors`) are the remaining v2 milestones after JS rewriting. (Embedder dashboard Google OAuth works today.)
+1. **v1 (`/p/*`) leaves JavaScript untouched:** On v1, the C++ server rewrites HTML, CSS, and `Location` redirects; `<script>` contents, inline event handlers, and WebSockets stay unchanged. Static HTML/CSS pages and server-rendered flows work on v1, while client-side SPAs and WebSockets run on **v2 (`?transport=v2`, default)**.
+2. **v2 (`?transport=v2`) rewrites JavaScript, virtualizes browser APIs, and proxies WebSockets:** In `{{VERSION}}`, v2 runs `web/js-rewriter.js`, `web/js-runtime.js`, `web/ws-client.js`, and `web/frame/sw.js` inside the visitor's browser over the encrypted `/t/<token>/...` tunnel—rewriting ES modules, `import()`, `import.meta`, `location`, `top`/`parent`, `eval`, `importmap`, inline handlers, `fetch`, `XHR`, `WebSocket`, `History`, `Worker`, `document.cookie`, DOM HTML/URL setters, and scoped `Storage` for browser feature-parity.
+3. **In-proxy Google/OAuth popups are still planned:** In-proxy OAuth sign-in popups and fallbacks for pages sending `X-Frame-Options` or restrictive `frame-ancestors` are the remaining v2 milestone. (Embedder dashboard Google OAuth works today.)
 4. **Encryption boundary:** In v1, the C++ server fetches targets and reads/rewrites HTML and CSS. In v2, the browser terminates target TLS over `/t/<token>/...`, so Wormhole only forwards ciphertext and bills bytes without reading headers, cookies, or bodies.
 
 ## Shipped v1.x & v2 milestones
@@ -34,13 +34,14 @@ These milestones build on the same `<WormholeFrame sessionUrl={session.iframeUrl
 ### 3. Egress IP rotation (shipped in 1.5.0)
 - ✅ Configurable IPv4 pools, routed IPv6 subnets (e.g. `/64`), and HTTP/`CONNECT`/`SOCKS5` egress peers (`--egress-ip`, `--egress-peer`, `--egress-peer-file`, `--config`) with `sticky`, `per-request`, and `per-host` rotation, host-scoped `429` cooldowns, and browser-aligned TLS/HTTP/2 transport.
 
-### 4. v2 Encrypted tunnel, browser engine, and operator billing (shipped in 1.6.0–1.11.0)
+### 4. v2 Encrypted tunnel, browser engine, WebSockets, and operator billing (shipped in 1.6.0–2.0.0)
 - ✅ **Operator billing (`POST /v1/topup` via x402 v2 & Operator Trial, 1.6.0 & 1.10.0):** Real EIP-712 + secp256k1 verification, persistent `x402_nonces`, atomic verify -> credit -> settle with rollback (mounted by default on loopback or with `--x402-facilitator-url` / `--topup`), and once-per-account 10-minute / 40 MB Operator Trial enforcement.
 - ✅ **v2 Encrypted byte tunnel (`GET /t/<token>/<host:port>`, 1.7.0):** Pre-connect auth, budget, SSRF IP pinning, and egress dialing relaying raw binary WebSocket ciphertext frames without terminating target TLS.
 - ✅ **Browser-side TLS 1.2/1.3, HTTP/1.1 client, and RFC 6265 cookie jar (1.8.0):** End-to-end WebCrypto TLS (`web/tls.js`, `web/x509.js`), HTTP/1.1 (`web/http-client.js`), and browser-only target cookie storage (`web/cookie-jar.js`).
 - ✅ **Browser-side HTML/CSS/URL rewriter & Service Worker runtime (1.9.0):** `web/rewriter.js`, `web/url.js`, and `web/frame/sw.js` powering `?transport=v2` navigations under `/frame/v2/<token>/...`.
-- ✅ **Browser-side JavaScript rewriting & runtime virtualization (1.11.0):** `web/js-rewriter.js`, `web/js-runtime.js`, and `web/runtime-bundle.js` rewriting ES modules, `location`, `top`/`parent`, `eval`, `importmap`, inline handlers, and virtualizing `document.cookie`, `fetch`, `XHR`, `History`, `Worker`, `postMessage`, DOM setters, and scoped `Storage`.
-- ⏳ **Remaining v2 milestones:** Proxied WebSockets and in-proxy OAuth/Google sign-in popups while keeping `<WormholeFrame sessionUrl={...} />` unchanged.
+- ✅ **Browser-side JavaScript rewriting, WASM acceleration, & runtime virtualization (1.11.0–1.12.0):** `web/js-rewriter.js`, `web/js-runtime.js`, `web/runtime-bundle.js`, `web/rewriter-wasm.wasm`, and `web/net-wasm.wasm` rewriting ES modules, `location`, `top`/`parent`, `eval`, `importmap`, inline handlers, and virtualizing `document.cookie`, `fetch`, `XHR`, `History`, `Worker`, `postMessage`, DOM setters, and scoped `Storage`.
+- ✅ **Proxied `ws://` and `wss://` WebSockets (2.0.0):** `web/ws-client.js` and runtime `WebSocket` virtualization over `/t/<token>/...` and `WormholeTlsStream` with RFC 6455 framing, `HttpOnly` Service Worker cookie sync, and `1008` byte-limit teardown.
+- ⏳ **Remaining v2 milestone:** In-proxy OAuth/Google sign-in popups and `X-Frame-Options` / `frame-ancestors` fallbacks while keeping `<WormholeFrame sessionUrl={...} />` unchanged.
 
 ## v2 Operator pricing
 

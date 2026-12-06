@@ -1,21 +1,21 @@
-# Wormhole Embedder Guide (v1)
+# Wormhole Embedder Guide (v2)
 
 > [!IMPORTANT]
-> **v1 scope notice:** Wormhole v1 is free (`POST /v1/topup` is **not** mounted in v1) and ships the HTML/CSS proxy, `/v1/*` API, cookie jar, SSRF guard, and SQLite byte meter.
+> **v2 & v1 scope (`2.0.0`):** Wormhole ships the **v2 encrypted byte tunnel & browser engine** (`?transport=v2` default on `/frame/?token=<token>`) alongside the free **v1 server-side HTML/CSS proxy** (`/p/<token>/...` fallback).
 >
-> **Included in v1 (`1.4.0`):** Google OAuth embedder sign-in, hashed embedder API secrets (`whk_...`), `POST /v1/users`, `POST /v1/sessions`, proxying arbitrary public `http` and `https` targets (OpenSSL TLS with SNI/hostname verification and `Transfer-Encoding: chunked` decoding), HTML/CSS/URL/redirect rewriting, shared per-user server-side cookies (SQLite WAL or PostgreSQL), SSRF protection with pinned IP dialing, atomic byte metering, per-session concurrency caps, load-balancing graceful drain & `--trust-proxy`, **zero-code custom-domain serving** (path-rewrite prefixes with base64url-encoded target segments and verified CNAME subdomains with `/internal/tls-check`), the live iframe browse shell (`web/frame/`), and the TypeScript `<WormholeFrame>` component.
+> **Shipped (`2.0.0`):** Google OAuth embedder sign-in, hashed embedder API secrets (`whk_...`), `POST /v1/users`, `POST /v1/sessions` (returning `iframeUrl` and `tunnelUrl`), `POST /v1/topup` (x402 v2 billing, default-on for loopback or when `--x402-facilitator-url`/`--topup` is set) + once-per-account Operator Trial (`POST /dashboard/trial`), v2 encrypted byte tunnel (`/t/<token>/<host:port>` and `/t/<token>/e/<base64url>`), browser-side TLS 1.2/1.3 & HTTP/1.1 & RFC 6265 cookie jar, browser-side C++20/WASM HTML/CSS/URL/JS rewriting & runtime API virtualization (including proxied `ws://` and `wss://` WebSockets), egress IP rotation & HTTP/2 upstream transport, load-balancing graceful drain & `--trust-proxy` (SQLite WAL / PostgreSQL), **zero-code custom-domain serving** (path-rewrite prefixes and verified CNAME subdomains with `/internal/tls-check`), the live iframe browse shell (`web/frame/`), and the TypeScript `<WormholeFrame>` component.
 >
-> **Coming next (v1.x & v2):** Egress IP rotation, JavaScript rewriting (SPAs/dynamic URLs), WebSockets, in-proxy OAuth/Google sign-in, the v2 encrypted byte tunnel, and operator billing (`POST /v1/topup`).
+> **Remaining v2 milestone:** In-proxy OAuth / Google sign-in popups and `X-Frame-Options` / `frame-ancestors` fallbacks.
 
 ---
 
-## How v1 works (architecture & trust model)
+## How Wormhole v2 and v1 work (architecture & trust model)
 
 Wormhole is designed so your backend controls access and budgets while your frontend only renders an iframe:
 
 1. **Secret isolation:** Your backend holds the embedder API secret (`whk_...`). Your browser bundle never sees the secret; it only receives a short-lived `session.iframeUrl` minted by your server and passes it to `<WormholeFrame>`.
 2. **Origin isolation:** By default, the iframe document and all proxied resources are served from Wormhole's origin (`<public_origin>`). Proxied pages do not run on your site's origin and cannot access your site's cookies, `localStorage`, or authenticated APIs.
-3. **Encryption transparency:** Visitor traffic to your site and to Wormhole uses standard HTTPS. In **v1**, Wormhole's C++ server fetches the target over `http`/`https` and rewrites HTML and CSS before sending the response to the iframe—which means the v1 server reads proxied pages. v1 is free and does not claim end-to-end opacity. The **v2** encrypted byte tunnel (where the visitor's browser performs TLS directly to the target and Wormhole only forwards ciphertext) is a later milestone.
+3. **Encryption boundaries (v2 vs. v1):** Visitor traffic to your site and to Wormhole uses standard HTTPS. By default (**v2**), the visitor's browser opens an encrypted byte tunnel (`/t/<token>/...`), performs TLS 1.2/1.3 directly to the target site, runs the HTML/CSS/JS/WASM rewriter and `WebSocket` client locally, and keeps target cookies in the visitor's browser—so Wormhole forwards ciphertext and meters bytes without reading headers, cookies, or bodies. In **v1** (`?transport=v1` or when Service Workers are unavailable), Wormhole's C++ server fetches the target over `http`/`https`, stores cookies in the server-side jar, and rewrites HTML and CSS on the server.
 4. **No visitor accounts:** Visitors do not create Wormhole accounts, do not have Wormhole passwords, and are never billed.
 
 ---
@@ -126,7 +126,7 @@ export function BrowseView({ iframeUrl }: { iframeUrl: string }) {
 - TypeScript source: [`web/embed/WormholeFrame.tsx`](../web/embed/WormholeFrame.tsx) (package metadata in [`web/embed/package.json`](../web/embed/package.json)).
 - Browser ESM + type declarations: [`web/react/WormholeFrame.js`](../web/react/WormholeFrame.js) and [`web/react/WormholeFrame.d.ts`](../web/react/WormholeFrame.d.ts).
 - `<WormholeFrame>` renders an `<iframe>` whose `src` is `sessionUrl` and nothing else. It does not create users, mint sessions, or send secrets.
-- When the iframe loads `<public_origin>/frame/?token=<token>` with a minted token, `web/frame/` presents a live URL-bar browse shell that navigates to `/p/<token>/<target-url>`. (When `token` is `demo` or absent, `web/frame/` stays in the built-in `https://fixture.local/*` fixture demo.)
+- When the iframe loads `<public_origin>/frame/?token=<token>` with a minted token, `web/frame/` presents a live URL-bar browse shell that defaults to **v2** (`/frame/v2/<token>/...` over `/t/<token>/...` with browser-side TLS, HTML/CSS/JS rewriting, and WebSockets), falling back to **v1** (`/p/<token>/<target-url>`) when `?transport=v1` is passed or Service Workers are unavailable. (When `token` is `demo` or absent, `web/frame/` stays in the built-in `https://fixture.local/*` fixture demo.)
 
 ---
 
@@ -186,9 +186,9 @@ Mints a 256-bit cryptographic browse token bound to the authenticated embedder a
   }
   ```
 
-### `POST /v1/topup` (not mounted in v1)
+### `POST /v1/topup` (x402 v2 billing)
 
-v1 does **not** bill. `POST /v1/topup` is intentionally unmounted and returns `404`. Operator billing (x402 v2 and card invoicing) arrives with v2.
+`POST /v1/topup` implements x402 v2 USDC top-ups (`$12 / 200 GB` Operator plan and `$0.03 / GB` overage, alongside the once-per-account 10-minute / 40 MB Operator Trial via `POST /dashboard/trial`). Mounted by default on loopback origins with the in-process dev facilitator, and on non-loopback origins when `--x402-facilitator-url` or `--topup` is configured (pass `--no-topup` to disable anywhere, returning `404`). Unpaid requests return `402` with `PAYMENT-REQUIRED`; paid retries present `PAYMENT-SIGNATURE` and return `200` with `PAYMENT-RESPONSE` after verify and settle succeed.
 
 ### Status codes
 
@@ -254,36 +254,31 @@ Embedders can serve the iframe shell and proxied resources on their own domain w
 **Isolation guarantees:**
 - Once verified, `POST /v1/sessions` automatically emits `iframeUrl` under your custom proxy base (with `&enc=1` when target encoding is on). Keep calling `/v1/*` on Wormhole's primary API origin.
 - Every `/p/<token>/*` and `/frame/?token=<token>` request enforces `Host` / trusted `X-Forwarded-Host` against the session embedder's expected host (`403` on mismatch).
-- Custom domains serve only `/frame/*`, `/url.js`, `/backend.js`, and `/p/*`; `/dashboard*`, `/admin*`, `/auth/*`, `/v1/*`, and `/internal/*` stay strictly on Wormhole's primary origin (`403` on custom domains).
+- Custom domains serve only `/frame/*`, `/url.js`, `/backend.js`, `/p/*`, `/t/*`, and the v2 browser engine modules (`/rewriter.js`, `/js-rewriter.js`, `/js-runtime.js`, `/runtime-bundle.js`, `/tunnel.js`, `/ws-client.js`, `/x509.js`, `/ca-roots.pem`, `/tls.js`, `/cookie-jar.js`, `/http-client.js`, `/rewriter-wasm.*`, `/net-wasm.*`); `/dashboard*`, `/admin*`, `/auth/*`, `/v1/*`, and `/internal/*` stay strictly on Wormhole's primary origin (`403` on custom domains).
 
 ---
 
-## Current v1 limitations
+## Current boundaries
 
-Be aware of these v1 boundaries before deploying to visitors:
+Be aware of these boundaries before deploying to visitors:
 
-- **JavaScript is not rewritten:** `<script>` contents and inline event handlers are left unchanged. Sites that construct URLs dynamically in JavaScript (`fetch`, `XMLHttpRequest`, `window.location`, client-side SPA routers) will attempt direct requests and leave the proxy.
-- **No WebSockets or long-lived streams:** v1 proxies individual HTTP/1.1 request/response exchanges only.
-- **No in-proxy OAuth / Google sign-in and iframe framing restrictions:** In-proxy sign-in popups and OAuth flows are not yet supported. Target sites that send `X-Frame-Options` or restrictive CSP `frame-ancestors` may refuse to render inside an iframe.
-- **Single-IP egress:** Outbound upstream fetches currently use the host's default outbound IP until egress IP rotation ships.
+- **v1 (`/p/*`) leaves JavaScript untouched:** In v1 fallback mode, `<script>` contents, inline event handlers, and WebSockets are not proxied—use default v2 mode (`?transport=v2`) for SPAs, dynamic scripts, and proxied `ws://`/`wss://` WebSockets.
+- **In-proxy OAuth / Google sign-in and iframe framing restrictions:** In-proxy OAuth popups and fallbacks for target sites that send `X-Frame-Options` or restrictive CSP `frame-ancestors` are the remaining planned v2 work.
 
 ---
 
-## What is coming next (roadmap)
+## Release summary
 
-### Completed v1.x milestones
+### Shipped (`2.0.0`)
 
-1. **v1 load balancing and shared state (shipped in 1.1.0–1.3.0):** `/status` graceful drain (`503` on `SIGTERM`/`SIGINT`), hosted PostgreSQL ledger (`--db postgres://...` / `WORMHOLE_DB_URL`), SQLite WAL with busy timeout, shared `cookies` table across instances, and `--trust-proxy` forwarded-header handling.
-2. **Custom-domain serving (shipped in 1.4.0):** zero-code path-rewrite bases with neutral prefixes and base64url-encoded target segments, verified CNAME subdomains, strict host enforcement, primary-origin dashboard isolation, and Caddy `/internal/tls-check`.
+1. **v1 load balancing and shared state (1.1.0–1.3.0):** `/status` graceful drain (`503` on `SIGTERM`/`SIGINT`), hosted PostgreSQL ledger (`--db postgres://...` / `WORMHOLE_DB_URL`), SQLite WAL with busy timeout, shared `cookies` table across instances, and `--trust-proxy` forwarded-header handling.
+2. **Custom-domain serving (1.4.0):** zero-code path-rewrite bases with neutral prefixes and base64url-encoded target segments, verified CNAME subdomains, strict host enforcement, primary-origin dashboard isolation, and Caddy `/internal/tls-check`.
+3. **Egress IP rotation (1.5.0):** configurable IPv4/IPv6/subnet and HTTP/`CONNECT`/`SOCKS5` outbound pools with `sticky`/`per-request`/`per-host` rotation and HTTP/2 + browser TLS.
+4. **x402 v2 billing & Operator Trial (1.6.0 & 1.10.0):** `POST /v1/topup` (x402 v2 ERC-3009 USDC) and once-per-account 10-minute / 40 MB trial (`POST /dashboard/trial`).
+5. **v2 Encrypted tunnel & browser engine (1.7.0–2.0.0):** raw TCP byte tunnel (`/t/<token>/...`), browser-side TLS 1.2/1.3 & HTTP/1.1 & cookie jar, C++20/WASM HTML/CSS/URL/JS rewriter & Service Worker runtime, and proxied `ws://`/`wss://` WebSockets (`web/ws-client.js`).
 
-### Upcoming pre-v2 milestone
+### Remaining v2 milestone
 
-3. **Egress IP rotation:** Configurable IPv4/IPv6 outbound source-address pools with per-session or per-request rotation in the C++ dialer.
+- **In-proxy OAuth / Google sign-in:** Popup/redirect handling and framing fallbacks for `X-Frame-Options` / `frame-ancestors`.
 
-### v2 (paid product)
-
-- **Encrypted byte tunnel:** The operator's page performs TLS directly to the target through a Wormhole TCP tunnel; Wormhole forwards ciphertext and meters bytes without reading page headers, cookies, or bodies.
-- **Full in-proxy browser capabilities:** JavaScript rewriting, WebSockets, and in-proxy OAuth / Google sign-in.
-- **Operator billing:** `POST /v1/topup` (x402 v2) and card invoicing—**$12/month Operator plan** (200 GB included, $0.03/GB overage) with a one-time **10-minute / 40 MB trial** for new operator accounts.
-
-**Stable embed contract:** `<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />` stays the same across custom domains, load balancing, and the v2 upgrade.
+**Stable embed contract:** `<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />` stays the same across custom domains, load balancing, v1, and v2.

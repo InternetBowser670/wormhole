@@ -31,7 +31,7 @@ Follow the exact Wormhole API contract strictly:
 - API secret env var: WORMHOLE_API_SECRET (format whk_...). SERVER-ONLY — never expose in client bundles, NEXT_PUBLIC_* / VITE_*, static HTML, or git.
 - Create end user: POST <origin>/v1/users with Authorization: Bearer <secret> and JSON {"remainingBytes": 10485760} -> HTTP 201 {"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}.
 - Mint browse session: POST <origin>/v1/sessions with Authorization: Bearer <secret> and JSON {"userId":"usr_...","ttlSeconds":3600} -> HTTP 201 {"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<origin>/frame/?token=<token>","tunnelUrl":"wss://<host>/t/<token>"}.
-- By default, iframeUrl runs Wormhole v2 (encrypted byte tunnel /t/<token>/... with browser-side TLS, HTML/CSS/JS rewriting, and Service Worker; pass ?transport=v1 for server-side HTML/CSS fallback). Proxied WebSockets and in-proxy OAuth are still planned.
+- By default, iframeUrl runs Wormhole v2 (encrypted byte tunnel /t/<token>/... with browser-side TLS, HTML/CSS/JS rewriting, proxied WebSockets, and Service Worker; pass ?transport=v1 for server-side HTML/CSS fallback). In-proxy OAuth popups are still planned.
 - Operator billing (free 10 min / 40 MB Operator Trial, then $12 / 200 GB and $0.03 / GB overage via x402 POST /v1/topup) is managed by the site operator in /dashboard—never put payment signing or secrets in end-user bundles.
 
 Tasks:

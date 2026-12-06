@@ -3,7 +3,7 @@
 // via WormholeHttpClient (browser-side TLS 1.2/1.3 + HTTP/1.1 + WormholeCookieJar) over
 // WormholeTransport (/t/<token>/...), then rewrites HTML/CSS/URLs in the browser.
 
-import { WormholeCookieJar } from "../cookie-jar.js";
+import { parseSetCookieHeader, WormholeCookieJar } from "../cookie-jar.js";
 import { WormholeHttpClient, WormholeHttpError } from "../http-client.js";
 import { rewriteImportMap, rewriteJs } from "../js-rewriter.js";
 import { formatProxyUrl, rewriteDocument } from "../rewriter.js";
@@ -24,25 +24,28 @@ const RUNTIME_NAME = "__wh$";
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const NULL_BODY_STATUSES = new Set([100, 101, 102, 103, 204, 205, 304]);
 
-const FORWARDED_REQUEST_HEADERS = [
-  "accept",
-  "accept-language",
-  "content-type",
-  "cache-control",
-  "pragma",
-  "range",
-  "if-modified-since",
-  "if-none-match",
-  "dnt",
-  "user-agent",
-  "sec-ch-ua",
-  "sec-ch-ua-mobile",
-  "sec-ch-ua-platform",
-  "upgrade-insecure-requests",
-  "sec-fetch-dest",
+const SKIPPED_REQUEST_HEADERS = new Set([
+  "host",
+  "connection",
+  "keep-alive",
+  "transfer-encoding",
+  "te",
+  "trailer",
+  "upgrade",
+  "proxy-connection",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "content-length",
+  "accept-encoding",
+  "cookie",
+  "cookie2",
+  "origin",
+  "referer",
+  "sec-fetch-site",
   "sec-fetch-mode",
+  "sec-fetch-dest",
   "sec-fetch-user",
-];
+]);
 
 const STRIPPED_RESPONSE_HEADERS = new Set([
   "connection",
@@ -93,6 +96,121 @@ function makeErrorResponse(status, message) {
 
 function sessionKey(proxyBase, token) {
   return `${String(proxyBase || "").replace(/\/+$/, "")}\0${String(token || "").trim()}`;
+}
+
+function buildAcceptLanguageFromNavigator() {
+  if (typeof navigator === "undefined") return undefined;
+  const langs = Array.isArray(navigator.languages)
+    ? navigator.languages.map((s) => String(s || "").trim()).filter(Boolean)
+    : [];
+  if (langs.length === 0 && typeof navigator.language === "string" && navigator.language.trim()) {
+    langs.push(navigator.language.trim());
+  }
+  if (langs.length === 0) return undefined;
+  const parts = [];
+  for (let i = 0; i < langs.length && i < 6; i += 1) {
+    if (i === 0) {
+      parts.push(langs[i]);
+    } else {
+      const q = Math.max(0.1, Number((1 - i * 0.1).toFixed(1)));
+      parts.push(`${langs[i]};q=${q}`);
+    }
+  }
+  return parts.join(",");
+}
+
+function registrableSiteKey(rawHostname) {
+  const host = String(rawHostname || "").trim().toLowerCase().replace(/\.$/, "");
+  if (!host) return "";
+  if (host.includes(":") || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) {
+    return host;
+  }
+  const labels = host.split(".").filter(Boolean);
+  if (labels.length <= 2) return host;
+  const tld = labels[labels.length - 1];
+  const sld = labels[labels.length - 2];
+  if (
+    tld.length === 2 &&
+    labels.length >= 3 &&
+    (sld === "co" || sld === "com" || sld === "org" || sld === "net" || sld === "gov" || sld === "edu" || sld === "ac")
+  ) {
+    return labels.slice(-3).join(".");
+  }
+  return labels.slice(-2).join(".");
+}
+
+function computeSecFetchSite(refTargetUrl, targetUrl) {
+  try {
+    const refUrl = new URL(refTargetUrl);
+    const dstUrl = new URL(targetUrl);
+    if (refUrl.origin === dstUrl.origin) return "same-origin";
+    if (registrableSiteKey(refUrl.hostname) === registrableSiteKey(dstUrl.hostname)) {
+      return "same-site";
+    }
+    return "cross-site";
+  } catch {
+    return "";
+  }
+}
+
+function createIndexedDbSessionStore() {
+  if (typeof indexedDB === "undefined" || !indexedDB || typeof indexedDB.open !== "function") {
+    return null;
+  }
+  let dbPromise = null;
+  const openDb = () => {
+    if (dbPromise) return dbPromise;
+    dbPromise = new Promise((resolve, reject) => {
+      try {
+        const req = indexedDB.open("wormhole_v2_sw", 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains("sessions")) {
+            db.createObjectStore("sessions", { keyPath: "key" });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error("IndexedDB open failed"));
+      } catch (err) {
+        reject(err);
+      }
+    }).catch(() => {
+      dbPromise = null;
+      return null;
+    });
+    return dbPromise;
+  };
+  return {
+    async get(key) {
+      const db = await openDb();
+      if (!db) return null;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction("sessions", "readonly");
+          const req = tx.objectStore("sessions").get(key);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
+        }
+      });
+    },
+    async put(record) {
+      const db = await openDb();
+      if (!db) return;
+      return new Promise((resolve) => {
+        try {
+          const tx = db.transaction("sessions", "readwrite");
+          tx.objectStore("sessions").put(record);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+          tx.onabort = () => resolve();
+        } catch {
+          resolve();
+        }
+      });
+    },
+  };
 }
 
 function safeRewriteJs(code, ctx) {
@@ -165,8 +283,153 @@ function isJsMediaType(mediaType) {
 
 export function createV2Runtime(defaultConfig = {}) {
   const sessions = new Map();
+  const restorePromises = new Map();
+  const sessionStore =
+    defaultConfig.sessionStore !== undefined
+      ? defaultConfig.sessionStore
+      : defaultConfig.persistState === false
+        ? null
+        : createIndexedDbSessionStore();
   let cachedRuntimeBundle = null;
   let runtimeBundlePromise = null;
+
+  function persistSession(entry) {
+    if (!sessionStore || !entry || typeof sessionStore.put !== "function") return;
+    const key = sessionKey(entry.proxyBase, entry.token);
+    const safeTrustedCerts =
+      typeof entry.trustedCerts === "string" ||
+      Array.isArray(entry.trustedCerts) ||
+      entry.trustedCerts === null
+        ? entry.trustedCerts
+        : null;
+    const record = {
+      key,
+      proxyBase: entry.proxyBase,
+      token: entry.token,
+      encodeTarget: Boolean(entry.encodeTarget),
+      enableJsRewriting: entry.enableJsRewriting !== false,
+      bridge: Boolean(entry.bridge),
+      bridgeOrigin: entry.bridgeOrigin || "",
+      rejectUnauthorized: entry.rejectUnauthorized !== false,
+      trustedCerts: safeTrustedCerts,
+      cookies:
+        entry.cookieJar && typeof entry.cookieJar.toJSON === "function"
+          ? entry.cookieJar.toJSON()
+          : [],
+      updatedAt: Date.now(),
+    };
+    try {
+      Promise.resolve(sessionStore.put(record)).catch(() => {});
+    } catch {
+      // Ignore persistence errors.
+    }
+  }
+
+  async function restoreSession(proxyBase, token, encodeTargetHint = false) {
+    const cleanBase = String(proxyBase || defaultConfig.proxyBase || "").trim().replace(/\/+$/, "");
+    const cleanTok = String(token || "").trim();
+    if (!cleanBase || !cleanTok) return null;
+    const key = sessionKey(cleanBase, cleanTok);
+    const existing = sessions.get(key);
+    if (existing) return existing;
+    if (!sessionStore || typeof sessionStore.get !== "function") {
+      return getOrCreateSession(cleanBase, cleanTok, encodeTargetHint);
+    }
+    let pending = restorePromises.get(key);
+    if (!pending) {
+      pending = (async () => {
+        let saved = null;
+        try {
+          saved = await sessionStore.get(key);
+        } catch {
+          saved = null;
+        }
+        const live = sessions.get(key);
+        if (live) {
+          if (saved && Array.isArray(saved.cookies) && saved.cookies.length > 0 && live.cookieJar) {
+            for (const c of saved.cookies) {
+              if (!c || !c.name) continue;
+              const existingCookies = live.cookieJar.getCookies(
+                `${c.secure ? "https" : "http"}://${c.domain}${c.path || "/"}`,
+              );
+              if (!existingCookies.some((ec) => ec.name === c.name && ec.domain === c.domain && ec.path === c.path)) {
+                const line = `${c.name}=${c.value}; Path=${c.path || "/"}${c.hostOnly ? "" : `; Domain=${c.domain}`}${c.secure ? "; Secure" : ""}${c.httpOnly ? "; HttpOnly" : ""}`;
+                live.cookieJar.setCookie(`${c.secure ? "https" : "http"}://${c.domain}${c.path || "/"}`, line);
+              }
+            }
+          }
+          return live;
+        }
+        if (saved && typeof saved === "object") {
+          const jar = new WormholeCookieJar({ now: defaultConfig.now });
+          if (Array.isArray(saved.cookies) && typeof jar.fromJSON === "function") {
+            jar.fromJSON(saved.cookies);
+          }
+          return configureSession(
+            {
+              proxyBase: cleanBase,
+              token: cleanTok,
+              encodeTarget: saved.encodeTarget !== undefined ? Boolean(saved.encodeTarget) : encodeTargetHint,
+              enableJsRewriting: saved.enableJsRewriting,
+              bridge: saved.bridge,
+              bridgeOrigin: saved.bridgeOrigin,
+              trustedCerts: saved.trustedCerts !== undefined ? saved.trustedCerts : undefined,
+              rejectUnauthorized: saved.rejectUnauthorized,
+              cookieJar: jar,
+            },
+            { skipPersist: true },
+          );
+        }
+        return getOrCreateSession(cleanBase, cleanTok, encodeTargetHint);
+      })().finally(() => {
+        restorePromises.delete(key);
+      });
+      restorePromises.set(key, pending);
+    }
+    return pending;
+  }
+
+  function broadcastCookieSync(proxyBase, token, targetUrl, rawSetCookies) {
+    if (!Array.isArray(rawSetCookies) || rawSetCookies.length === 0) return;
+    const visibleCookies = [];
+    for (const line of rawSetCookies) {
+      try {
+        const parsedCookie = parseSetCookieHeader(line, targetUrl);
+        if (parsedCookie && !parsedCookie.httpOnly) {
+          visibleCookies.push(line);
+        }
+      } catch {
+        // Ignore malformed Set-Cookie line.
+      }
+    }
+    if (visibleCookies.length === 0) return;
+    const payload = {
+      type: "wormhole:v2-cookie-sync",
+      proxyBase,
+      token,
+      url: targetUrl,
+      cookies: visibleCookies,
+    };
+    if (typeof defaultConfig.onCookieSync === "function") {
+      try {
+        defaultConfig.onCookieSync(payload);
+      } catch {
+        // Ignore callback failures.
+      }
+    }
+    if (typeof self !== "undefined" && self.clients && typeof self.clients.matchAll === "function") {
+      self.clients
+        .matchAll({ type: "window", includeUncontrolled: true })
+        .then((clients) => {
+          for (const client of clients) {
+            if (client && typeof client.postMessage === "function") {
+              client.postMessage(payload);
+            }
+          }
+        })
+        .catch(() => {});
+    }
+  }
 
   async function loadRuntimeBundle(baseForFetch) {
     if (cachedRuntimeBundle !== null) {
@@ -222,7 +485,7 @@ export function createV2Runtime(defaultConfig = {}) {
     }
   }
 
-  function configureSession(config = {}) {
+  function configureSession(config = {}, internalOpts = {}) {
     const proxyBase = String(config.proxyBase || defaultConfig.proxyBase || "").trim().replace(/\/+$/, "");
     const token = String(config.token || "").trim();
     if (!proxyBase || !token) return null;
@@ -327,6 +590,15 @@ export function createV2Runtime(defaultConfig = {}) {
             ? navigator.userAgent.trim()
             : undefined;
 
+    const browserAcceptLanguage =
+      typeof config.acceptLanguage === "string"
+        ? config.acceptLanguage
+        : typeof defaultConfig.acceptLanguage === "string"
+          ? defaultConfig.acceptLanguage
+          : existing && typeof existing.acceptLanguage === "string"
+            ? existing.acceptLanguage
+            : buildAcceptLanguageFromNavigator();
+
     const httpClient = new WormholeHttpClient({
       transport,
       cookieJar,
@@ -363,11 +635,16 @@ export function createV2Runtime(defaultConfig = {}) {
       cookieJar,
       transport,
       httpClient,
+      userAgent: browserUserAgent,
+      acceptLanguage: browserAcceptLanguage,
       maxConcurrentFetches,
       inFlightFetches: existing ? existing.inFlightFetches || 0 : 0,
       fetchWaiters: existing && Array.isArray(existing.fetchWaiters) ? existing.fetchWaiters : [],
     };
     sessions.set(key, entry);
+    if (!internalOpts.skipPersist) {
+      persistSession(entry);
+    }
     return entry;
   }
 
@@ -444,7 +721,7 @@ export function createV2Runtime(defaultConfig = {}) {
       return null;
     }
 
-    const session = getOrCreateSession(parsed.proxyBase, parsed.token, parsed.encodeTarget);
+    const session = await restoreSession(parsed.proxyBase, parsed.token, parsed.encodeTarget);
     if (!session) {
       return makeErrorResponse(401, "Missing v2 browse session.");
     }
@@ -456,16 +733,20 @@ export function createV2Runtime(defaultConfig = {}) {
       (typeof request.referrer === "string" ? request.referrer : "");
     const refParsed = rawReferer ? parseV2ProxyUrl(rawReferer, parsed.proxyBase) : { ok: false };
 
+    let hasAcceptLanguage = false;
     if (request.headers) {
-      for (const name of FORWARDED_REQUEST_HEADERS) {
-        const val = request.headers.get(name);
-        if (val) reqHeaders.push([name, val]);
+      for (const [name, val] of request.headers.entries()) {
+        const lower = String(name).toLowerCase();
+        if (SKIPPED_REQUEST_HEADERS.has(lower) || !val) continue;
+        if (lower === "accept-language") hasAcceptLanguage = true;
+        reqHeaders.push([name, val]);
       }
+
       const rawOrigin = request.headers.get("origin");
-      if (rawOrigin) {
-        if (rawOrigin === "null") {
-          reqHeaders.push(["Origin", "null"]);
-        } else if (refParsed.ok) {
+      if (rawOrigin === "null") {
+        reqHeaders.push(["Origin", "null"]);
+      } else if (rawOrigin) {
+        if (refParsed.ok) {
           try {
             reqHeaders.push(["Origin", new URL(refParsed.targetWithoutFragment).origin]);
           } catch {
@@ -481,16 +762,63 @@ export function createV2Runtime(defaultConfig = {}) {
             // Ignore invalid proxyBase/target URL.
           }
         }
-      }
-      if (request.headers.get("sec-fetch-site") && refParsed.ok) {
-        try {
-          const refOrigin = new URL(refParsed.targetWithoutFragment).origin;
-          const targetOrigin = new URL(parsed.targetWithoutFragment).origin;
-          reqHeaders.push(["sec-fetch-site", refOrigin === targetOrigin ? "same-origin" : "cross-site"]);
-        } catch {
-          // Ignore invalid URL.
+      } else if (method !== "GET" && method !== "HEAD") {
+        if (refParsed.ok) {
+          try {
+            reqHeaders.push(["Origin", new URL(refParsed.targetWithoutFragment).origin]);
+          } catch {
+            // Ignore invalid referrer URL.
+          }
+        } else if (request.mode === "same-origin") {
+          try {
+            reqHeaders.push(["Origin", new URL(parsed.targetWithoutFragment).origin]);
+          } catch {
+            // Ignore invalid target URL.
+          }
         }
       }
+
+      const rawSecFetchSite = request.headers.get("sec-fetch-site");
+      if (refParsed.ok) {
+        const sfs = computeSecFetchSite(refParsed.targetWithoutFragment, parsed.targetWithoutFragment);
+        if (sfs) reqHeaders.push(["sec-fetch-site", sfs]);
+      } else if (rawSecFetchSite === "none" || request.mode === "navigate") {
+        reqHeaders.push(["sec-fetch-site", "none"]);
+      }
+
+      const rawSecFetchMode = request.headers.get("sec-fetch-mode");
+      if (rawSecFetchMode) {
+        reqHeaders.push(["sec-fetch-mode", rawSecFetchMode]);
+      } else if (
+        request.mode === "navigate" ||
+        request.mode === "cors" ||
+        request.mode === "no-cors" ||
+        request.mode === "same-origin" ||
+        request.mode === "websocket"
+      ) {
+        reqHeaders.push(["sec-fetch-mode", request.mode]);
+      }
+
+      const rawSecFetchDest = request.headers.get("sec-fetch-dest");
+      if (rawSecFetchDest) {
+        reqHeaders.push(["sec-fetch-dest", rawSecFetchDest]);
+      } else if (typeof request.destination === "string" && (request.destination || request.mode)) {
+        reqHeaders.push(["sec-fetch-dest", request.destination || "empty"]);
+      }
+
+      const rawSecFetchUser = request.headers.get("sec-fetch-user");
+      if (rawSecFetchUser) {
+        reqHeaders.push(["sec-fetch-user", rawSecFetchUser]);
+      }
+    } else if (method !== "GET" && method !== "HEAD" && refParsed.ok) {
+      try {
+        reqHeaders.push(["Origin", new URL(refParsed.targetWithoutFragment).origin]);
+      } catch {
+        // Ignore invalid referrer URL.
+      }
+    }
+    if (!hasAcceptLanguage && session.acceptLanguage) {
+      reqHeaders.push(["Accept-Language", session.acceptLanguage]);
     }
     if (refParsed.ok) {
       reqHeaders.push(["Referer", refParsed.targetWithoutFragment]);
@@ -527,6 +855,15 @@ export function createV2Runtime(defaultConfig = {}) {
         return makeErrorResponse(502, `Upstream HTTP error: ${err.message}`);
       }
       return makeErrorResponse(502, err && err.message ? err.message : "Upstream tunnel request failed.");
+    }
+
+    const setCookies =
+      upstream.headers && typeof upstream.headers.getSetCookie === "function"
+        ? upstream.headers.getSetCookie()
+        : [];
+    if (setCookies.length > 0) {
+      persistSession(session);
+      broadcastCookieSync(parsed.proxyBase, parsed.token, parsed.targetWithoutFragment, setCookies);
     }
 
     const encodeTarget = session.encodeTarget || parsed.encodeTarget;
@@ -668,7 +1005,41 @@ export function createV2Runtime(defaultConfig = {}) {
         return { type: "wormhole:v2-cookie-ack", ok: false };
       }
       const ok = session.cookieJar.setCookie(data.url, data.cookie);
+      if (ok) {
+        persistSession(session);
+      }
       return { type: "wormhole:v2-cookie-ack", ok: Boolean(ok) };
+    }
+    if (data.type === "wormhole:v2-ws-handshake-init") {
+      const proxyBase = data.proxyBase || defaultConfig.proxyBase || "";
+      if (!proxyBase || !data.token || !data.url) {
+        return { type: "wormhole:v2-ws-handshake-ready", ok: false };
+      }
+      const session = getOrCreateSession(proxyBase, data.token, Boolean(data.encodeTarget));
+      if (!session) {
+        return { type: "wormhole:v2-ws-handshake-ready", ok: false };
+      }
+      let cookies = "";
+      try {
+        cookies = session.cookieJar.getCookieHeader(data.url, { includeHttpOnly: true });
+      } catch {
+        cookies = "";
+      }
+      const safeTrustedCerts =
+        typeof session.trustedCerts === "string" ||
+        Array.isArray(session.trustedCerts) ||
+        session.trustedCerts === null
+          ? session.trustedCerts
+          : null;
+      return {
+        type: "wormhole:v2-ws-handshake-ready",
+        ok: true,
+        cookies,
+        encodeTarget: session.encodeTarget,
+        trustedCerts: safeTrustedCerts,
+        rejectUnauthorized: session.rejectUnauthorized,
+        userAgent: session.userAgent,
+      };
     }
     if (data.type === "wormhole:v2-close") {
       closeAll(1000, "client-close");
@@ -687,6 +1058,7 @@ export function createV2Runtime(defaultConfig = {}) {
     sessions,
     configureSession,
     getOrCreateSession,
+    restoreSession,
     handleRequest,
     handleMessage,
     closeAll,
@@ -717,14 +1089,39 @@ if (isServiceWorker) {
   self.addEventListener("message", (event) => {
     const data = event && event.data;
     if (!data || typeof data !== "object") return;
-    const reply = runtime.handleMessage(data);
-    if (data.type === "wormhole:v2-init" && reply) {
-      if (event.ports && event.ports[0]) {
-        event.ports[0].postMessage(reply);
-      } else if (event.source && typeof event.source.postMessage === "function") {
-        event.source.postMessage(reply);
+    const replyOrHandle = () => {
+      const reply = runtime.handleMessage(data);
+      if (
+        reply &&
+        (data.type === "wormhole:v2-init" ||
+          data.type === "wormhole:v2-ws-handshake-init" ||
+          (event.ports && event.ports[0]))
+      ) {
+        if (event.ports && event.ports[0]) {
+          event.ports[0].postMessage(reply);
+        } else if (event.source && typeof event.source.postMessage === "function") {
+          event.source.postMessage(reply);
+        }
       }
+    };
+    if (
+      (data.type === "wormhole:v2-cookie-set" || data.type === "wormhole:v2-ws-handshake-init") &&
+      data.token &&
+      !runtime.sessions.has(
+        `${String(data.proxyBase || scopeBase).replace(/\/+$/, "")}|${String(data.token)}`,
+      ) &&
+      typeof runtime.restoreSession === "function"
+    ) {
+      const p = runtime
+        .restoreSession(data.proxyBase || scopeBase, data.token, Boolean(data.encodeTarget))
+        .catch(() => null)
+        .then(() => replyOrHandle());
+      if (typeof event.waitUntil === "function") {
+        event.waitUntil(p);
+      }
+      return;
     }
+    replyOrHandle();
   });
 
   self.addEventListener("fetch", (event) => {

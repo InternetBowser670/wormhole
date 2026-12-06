@@ -11,6 +11,7 @@ import test from "node:test";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { buildFrameNavigationUrl, ensureV2ServiceWorker, initFrame } from "./frame.js";
+import { installWormholeRuntime } from "../js-runtime.js";
 import { createV2Runtime } from "./sw.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -196,8 +197,14 @@ function createTlsHtmlFixture(pki) {
         url: req.url,
         host: req.headers.host || "",
         origin: req.headers.origin || "",
+        acceptLanguage: req.headers["accept-language"] || "",
         userAgent: req.headers["user-agent"] || "",
         secFetchSite: req.headers["sec-fetch-site"] || "",
+        secFetchMode: req.headers["sec-fetch-mode"] || "",
+        secFetchDest: req.headers["sec-fetch-dest"] || "",
+        contentLength: req.headers["content-length"] || "",
+        xSameDomain: req.headers["x-same-domain"] || "",
+        xGoogApiKey: req.headers["x-goog-api-key"] || "",
         cookie: req.headers.cookie || "",
         referer: req.headers.referer || "",
         body,
@@ -318,6 +325,32 @@ function createTlsHtmlFixture(pki) {
         return;
       }
 
+      if (req.url === "/recaptcha-like") {
+        const payload = JSON.stringify({
+          ok: true,
+          method: req.method,
+          origin: req.headers.origin || "",
+          acceptLanguage: req.headers["accept-language"] || "",
+          secFetchSite: req.headers["sec-fetch-site"] || "",
+          secFetchMode: req.headers["sec-fetch-mode"] || "",
+          secFetchDest: req.headers["sec-fetch-dest"] || "",
+          contentLength: req.headers["content-length"] || "",
+          xSameDomain: req.headers["x-same-domain"] || "",
+          xGoogApiKey: req.headers["x-goog-api-key"] || "",
+          cookie: req.headers.cookie || "",
+        });
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": Buffer.byteLength(payload),
+          "Set-Cookie": [
+            "_GRECAPTCHA=http_only_tok_1; Path=/; HttpOnly; Secure",
+            "rc_vis=client_vis_2; Path=/; Secure",
+          ],
+        });
+        res.end(payload);
+        return;
+      }
+
       if (req.url === "/empty") {
         res.writeHead(204, { "X-Empty": "1" });
         res.end();
@@ -339,6 +372,73 @@ function createTlsHtmlFixture(pki) {
     });
   });
 
+  httpServer.on("upgrade", (req, socket) => {
+    const key = req.headers["sec-websocket-key"];
+    const accept = createHash("sha1")
+      .update(String(key) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+      .digest("base64");
+    seenRequests.push({
+      method: "UPGRADE",
+      url: req.url,
+      host: req.headers.host || "",
+      origin: req.headers.origin || "",
+      userAgent: req.headers["user-agent"] || "",
+      cookie: req.headers.cookie || "",
+      protocol: req.headers["sec-websocket-protocol"] || "",
+      alpn: socket.alpnProtocol || "",
+    });
+    const headers = [
+      "HTTP/1.1 101 Switching Protocols",
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      `Sec-WebSocket-Accept: ${accept}`,
+      "Set-Cookie: ws_sid=ws_secret_99; Path=/; HttpOnly; Secure",
+    ];
+    if (req.headers["sec-websocket-protocol"]) {
+      headers.push(`Sec-WebSocket-Protocol: ${String(req.headers["sec-websocket-protocol"]).split(",")[0].trim()}`);
+    }
+    headers.push("", "");
+    socket.write(headers.join("\r\n"));
+
+    let buf = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 2) {
+        const op = buf[0] & 0x0f;
+        const masked = (buf[1] & 0x80) !== 0;
+        let len = buf[1] & 0x7f;
+        let off = 2;
+        if (len === 126) {
+          if (buf.length < 4) return;
+          len = buf.readUInt16BE(2);
+          off = 4;
+        }
+        const maskLen = masked ? 4 : 0;
+        if (buf.length < off + maskLen + len) return;
+        let payload = buf.subarray(off + maskLen, off + maskLen + len);
+        if (masked) {
+          const mask = buf.subarray(off, off + 4);
+          const unmasked = Buffer.alloc(len);
+          for (let i = 0; i < len; i += 1) unmasked[i] = payload[i] ^ mask[i & 3];
+          payload = unmasked;
+        }
+        buf = buf.subarray(off + maskLen + len);
+        if (op === 0x8) {
+          const replyHdr = Buffer.from([0x88, payload.length]);
+          socket.write(Buffer.concat([replyHdr, payload]));
+          socket.end();
+          return;
+        }
+        if (op === 0x1) {
+          const out = Buffer.from("ws-echo:" + payload.toString("utf8"), "utf8");
+          const hdr = Buffer.from([0x81, out.length]);
+          socket.write(Buffer.concat([hdr, out]));
+        }
+      }
+    });
+    socket.on("error", () => {});
+  });
+
   const server = net.createServer((sock) => {
     sock.once("readable", () => {
       const first = sock.read(1);
@@ -351,6 +451,7 @@ function createTlsHtmlFixture(pki) {
         const tlsSock = new tls.TLSSocket(sock, {
           isServer: true,
           secureContext,
+          ALPNProtocols: ["http/1.1"],
         });
         tlsSock.on("error", () => {});
         httpServer.emit("connection", tlsSock);
@@ -428,14 +529,9 @@ function createMockServiceWorkerBridge(runtime) {
   const registrations = [];
   const worker = {
     postMessage(msg, ports = []) {
-      if (msg && msg.type === "wormhole:v2-init") {
-        const configured = runtime.configureSession(msg);
-        if (ports && ports[0]) {
-          ports[0].postMessage({
-            type: "wormhole:v2-ready",
-            ok: Boolean(configured),
-          });
-        }
+      const reply = runtime.handleMessage(msg);
+      if (reply && ports && ports[0]) {
+        ports[0].postMessage(reply);
       }
     },
   };
@@ -983,6 +1079,121 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     } finally {
       dbQuotaCheck.close();
     }
+
+    // 14. Proxied WebSocket via installWormholeRuntime + /ws-client.js + SW handshake cookie sync
+    const wsStatic = await fetch(`${proxyBase}/ws-client.js`);
+    assert.equal(wsStatic.status, 200);
+    assert.match(await wsStatic.text(), /WormholeWebSocket/);
+
+    const wsPageWin = {
+      location: { href: `${proxyBase}/frame/v2/v2frame/https://fixture.local/page`, origin: proxyBase },
+      navigator: { serviceWorker: swBridge.container, userAgent: "WormholeFrameE2E/1.0" },
+      WebSocket: globalThis.WebSocket,
+      MessageChannel: globalThis.MessageChannel,
+      Event: globalThis.Event,
+      MessageEvent: globalThis.MessageEvent,
+      CloseEvent: globalThis.CloseEvent,
+      DOMException: globalThis.DOMException,
+      document: { URL: `${proxyBase}/frame/v2/v2frame/https://fixture.local/page`, cookie: "" },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+    wsPageWin.self = wsPageWin;
+    wsPageWin.window = wsPageWin;
+    installWormholeRuntime(wsPageWin, {
+      proxyBase,
+      token: "v2frame",
+      documentUrl: "https://fixture.local/page",
+    });
+
+    const proxiedWs = new wsPageWin.WebSocket("/ws-chat", ["chat"]);
+    const wsMsg = await new Promise((resolve, reject) => {
+      proxiedWs.addEventListener("open", () => proxiedWs.send("hi-from-page"));
+      proxiedWs.addEventListener("message", (ev) => resolve({ data: ev.data, origin: ev.origin }));
+      proxiedWs.addEventListener("error", () => reject(new Error("proxied ws error")));
+    });
+    assert.deepEqual(wsMsg, { data: "ws-echo:hi-from-page", origin: "wss://fixture.local" });
+    const wsUpgradeSeen = tlsFixture.seenRequests.filter((r) => r.method === "UPGRADE").at(-1);
+    assert.match(wsUpgradeSeen.cookie, /v2_sid=secret_cookie_42/);
+    assert.equal(wsUpgradeSeen.origin, "https://fixture.local");
+    assert.equal(wsUpgradeSeen.protocol, "chat");
+    proxiedWs.close(1000, "bye");
+    await new Promise((resolve) => proxiedWs.addEventListener("close", resolve, { once: true }));
+
+    // 101 Set-Cookie persisted into SW WormholeCookieJar (visible to next HTTP request)
+    const afterWsProfile = await runtime.handleRequest(
+      new Request(`${proxyBase}/frame/v2/v2frame/https://fixture.local/account/profile`),
+    );
+    const afterWsJson = await afterWsProfile.json();
+    assert.match(afterWsJson.cookie, /ws_sid=ws_secret_99/);
+
+    // 15. CAPTCHA / anti-bot fidelity: custom headers, synthesized Origin/Sec-Fetch/Accept-Language,
+    // empty-body Content-Length: 0, non-HttpOnly Set-Cookie sync, and session/cookie restore across SW restart
+    const persistedStore = new Map();
+    const sharedStore = {
+      async get(k) {
+        return persistedStore.has(k) ? persistedStore.get(k) : null;
+      },
+      async put(record) {
+        persistedStore.set(record.key, record);
+      },
+      async del(k) {
+        persistedStore.delete(k);
+      },
+    };
+    const cookieSyncEvents = [];
+    const capSw = createV2Runtime({
+      proxyBase,
+      sessionStore: sharedStore,
+      onCookieSync: (ev) => cookieSyncEvents.push(ev),
+    });
+    capSw.configureSession({
+      proxyBase,
+      token: "v2frame",
+      trustedCerts: pki.caPem,
+    });
+
+    // Simulate Chromium SW Request where forbidden Origin, Accept-Language, and Sec-Fetch-* were stripped,
+    // while custom X-Same-Domain and X-Goog-Api-Key headers are present on an empty-body POST.
+    const recaptchaResp = await capSw.handleRequest({
+      url: `${proxyBase}/frame/v2/v2frame/https://fixture.local/recaptcha-like`,
+      method: "POST",
+      headers: new Headers({
+        "X-Same-Domain": "1",
+        "X-Goog-Api-Key": "test-key-xyz",
+      }),
+      referrer: `${proxyBase}/frame/v2/v2frame/https://fixture.local/page`,
+      destination: "empty",
+      mode: "cors",
+      body: null,
+    });
+    assert.equal(recaptchaResp.status, 200);
+    const rcJson = await recaptchaResp.json();
+    assert.equal(rcJson.origin, "https://fixture.local");
+    assert.ok(rcJson.acceptLanguage.length > 0, "expected synthesized Accept-Language");
+    assert.equal(rcJson.secFetchSite, "same-origin");
+    assert.equal(rcJson.secFetchMode, "cors");
+    assert.equal(rcJson.secFetchDest, "empty");
+    assert.equal(rcJson.contentLength, "0");
+    assert.equal(rcJson.xSameDomain, "1");
+    assert.equal(rcJson.xGoogApiKey, "test-key-xyz");
+
+    // Non-HttpOnly Set-Cookie triggers wormhole:v2-cookie-sync without leaking HttpOnly _GRECAPTCHA
+    assert.equal(cookieSyncEvents.length, 1);
+    assert.deepEqual(cookieSyncEvents[0].cookies, ["rc_vis=client_vis_2; Path=/; Secure"]);
+
+    // Recreate a fresh SW runtime after simulated termination using only the persisted sessionStore
+    const restartedSw = createV2Runtime({
+      proxyBase,
+      sessionStore: sharedStore,
+    });
+    const afterRestartResp = await restartedSw.handleRequest(
+      new Request(`${proxyBase}/frame/v2/v2frame/https://fixture.local/account/profile`),
+    );
+    assert.equal(afterRestartResp.status, 200);
+    const afterRestartJson = await afterRestartResp.json();
+    assert.match(afterRestartJson.cookie, /_GRECAPTCHA=http_only_tok_1/);
+    assert.match(afterRestartJson.cookie, /rc_vis=client_vis_2/);
   } finally {
     await Promise.all([stopProc(server.proc), tlsFixture.close()]);
     rmSync(tmpDir, { recursive: true, force: true });

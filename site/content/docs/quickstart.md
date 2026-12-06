@@ -158,6 +158,6 @@ Before sending live traffic to your integration, double-check every box:
 - [ ] Your backend persists each visitor's `usr_...` ID so cookies and per-user byte limits survive across sessions.
 - [ ] Your backend caches or mints sessions with `Cache-Control: no-store` and refreshes before `expiresAt` (default 1 hour).
 - [ ] Your frontend handles session minting errors cleanly (`401` invalid/rotated secret, `404` unknown user) and sets an explicit width/height on the iframe container.
-- [ ] You understand v1's HTML/CSS-only rewrite boundary: JavaScript-heavy SPAs that build URLs dynamically in JS will leave the proxy until v2 script rewriting ships.
+- [ ] You understand the v2 vs. v1 boundary: default v2 sessions (`?transport=v2`) handle JavaScript SPAs and proxied `ws://`/`wss://` WebSockets inside the browser, while v1 fallback (`?transport=v1`) rewrites HTML and CSS only.
 
 Ready for full framework templates? Head to [Code Examples](/docs/examples) or copy a drop-in prompt from [AI Agent Prompts](/docs/agent-prompts).

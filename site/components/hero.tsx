@@ -8,8 +8,8 @@ export function Hero() {
         <h1 id="hero-title">Wormhole: a hosted web proxy in an iframe.</h1>
         <p className="lede">
           A window through to another website. Wormhole runs a v2 encrypted byte
-          tunnel with browser-side TLS, HTML/CSS/JS rewriting, and an isolated
-          iframe—plus a server-side v1 fallback.
+          tunnel with browser-side TLS, HTML/CSS/JS rewriting, proxied
+          WebSockets, and an isolated iframe—plus a server-side v1 fallback.
         </p>
         <p className="aside">
           Start with a free Operator Trial (10 min or 40 MB), then{" "}

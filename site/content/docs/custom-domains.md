@@ -24,7 +24,7 @@ Mode 2 (browse.embedder.com): Isolated origin, works on pure static hosts via CN
 | **Origin isolation from your main site** | **Shared origin** — proxied pages share `embedder.com`'s origin unless isolated via iframe sandboxing. | **Isolated origin** — proxied pages stay off `embedder.com`'s origin (keep your own site cookies host-only). |
 | **Encoded target-URL segments** | Enabled by default (`/p/<token>/e/<base64url>`). | Optional toggle in the dashboard. |
 | **Works on pure static hosts (e.g. GitHub Pages)** | No — requires declarative reverse-proxy rewrites (Vercel, Netlify, Cloudflare, Nginx, Caddy). | **Yes** — requires only a DNS `CNAME` record. |
-| **Host proxy limits & future v2 tunnel** | Subject to host rewrite timeouts, payload caps, egress billing, and no WebSockets/v2 tunnel. | Avoids host rewrite limits; supports WebSockets and the v2 encrypted tunnel natively. |
+| **Host proxy limits & v2 tunnel** | Subject to host rewrite timeouts, payload caps, egress billing, and no WebSockets/v2 tunnel. | Avoids host rewrite limits; supports WebSockets and the v2 encrypted tunnel natively. |
 
 :::info Scope boundary
 Custom-domain routing hides Wormhole's hostname and server IP from network, DNS, and IP-level filters. It does **not** hide rendered page content or DOM from in-browser endpoint extensions running inside the visitor's browser.
@@ -111,7 +111,7 @@ embedder.com {
 
 ## Mode 2: Dedicated subdomain (`https://browse.embedder.com`)
 
-A dedicated subdomain preserves origin isolation, works with pure static hosts (including GitHub Pages), and remains compatible with WebSockets and the v2 encrypted tunnel.
+A dedicated subdomain preserves origin isolation, works with pure static hosts (including GitHub Pages), and works natively with WebSockets and the v2 encrypted tunnel.
 
 ### 1. Save and verify your subdomain
 
@@ -192,6 +192,6 @@ https://<public-base>/p/<token>/e/<base64url-target-url>[#fragment]
 Wormhole enforces strict multi-tenant host isolation at the HTTP and proxy layers:
 
 - **Session-to-host binding:** Every `/p/<token>/*` and `/frame/?token=<token>` request validates the incoming `Host` (or trusted `X-Forwarded-Host`) against the session embedder's expected host (its verified `custom_domain_host` when active, otherwise Wormhole's primary origin host). Mismatched hosts are rejected with HTTP `403` before any upstream fetch or billing occurs.
-- **Primary-origin restriction:** Custom domains serve **only** the iframe shell (`/frame/*`, `/url.js`, `/backend.js`) and proxy routes (`/p/*`), with or without the embedder's verified path prefix. Requests to `/dashboard*`, `/admin*`, `/auth/*`, `/v1/*`, `/internal/*`, `/status`, or `/` on a custom domain return HTTP `403`.
+- **Primary-origin restriction:** Custom domains serve **only** the iframe shell (`/frame/*`, `/url.js`, `/backend.js`, and the v2 client modules `/tunnel.js`, `/tls.js`, `/x509.js`, `/cookie-jar.js`, `/http-client.js`, `/ws-client.js`, `/rewriter.js`, `/js-rewriter.js`, `/js-runtime.js`, `/runtime-bundle.js`), v1 proxy routes (`/p/*`), and v2 WebSocket byte-tunnel routes (`/t/*`), with or without the embedder's verified path prefix. Requests to `/dashboard*`, `/admin*`, `/auth/*`, `/v1/*`, `/internal/*`, `/status`, or `/` on a custom domain return HTTP `403`.
 - **Credential stripping:** Incoming `Cookie` and `Authorization` headers are always stripped before dialing any upstream target, even under same-domain path rewrites. Only the end user's per-target cookies from Wormhole's server-side cookie jar are sent upstream.
 - **Single-tenant ownership:** Once a domain is verified by one embedder, another embedder attempting to claim the same hostname receives HTTP `409 Conflict`.

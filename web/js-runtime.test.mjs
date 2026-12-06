@@ -1309,3 +1309,256 @@ test("demo bridge mode emits wormhole:navigated, wormhole:loading, and wormhole:
   assert.equal(outerPosted.at(-1).msg.type, "wormhole:loading");
   assert.equal(outerPosted.at(-1).msg.url, "https://example.com/next");
 });
+
+test("installWormholeRuntime hooks WebSocket across Window, Worker, and SW handshake sync", async () => {
+  const { win, swMessages } = createMockDomEnvironment();
+  win.document.cookie = "page_c=1; Path=/";
+
+  const seenConnects = [];
+  class FakeInnerWs {
+    constructor(url, protocols, opts) {
+      this.url = url;
+      this.protocols = protocols;
+      this.opts = opts;
+      this.binaryType = "blob";
+      this.bufferedAmount = 0;
+      this.protocol = protocols[0] || "";
+      this.extensions = "";
+      this.sent = [];
+      this._listeners = new Map();
+      seenConnects.push(this);
+      queueMicrotask(() => {
+        if (typeof opts.onSetCookies === "function") {
+          opts.onSetCookies(url, [
+            "ws_vis=ok; Path=/",
+            "ws_http=hidden; Path=/; HttpOnly; Secure",
+          ]);
+        }
+        this._emit("open", { type: "open" });
+        this._emit("message", { type: "message", data: "hello-from-ws", origin: new URL(url).origin });
+      });
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    }
+    _emit(type, ev) {
+      for (const fn of this._listeners.get(type) || []) fn(ev);
+    }
+    send(data) {
+      this.sent.push(data);
+    }
+    close(code = 1000, reason = "") {
+      this._emit("close", { type: "close", code, reason, wasClean: true });
+    }
+  }
+
+  class MockOrigWs {}
+  win.WebSocket = MockOrigWs;
+  win.MessageChannel = globalThis.MessageChannel;
+
+  // Mock SW controller replying to wormhole:v2-ws-handshake-init with HttpOnly cookie + custom CA.
+  const swHandshakeRequests = [];
+  win.navigator.serviceWorker.controller = {
+    postMessage(msg, ports = []) {
+      swMessages.push(msg);
+      if (msg && msg.type === "wormhole:v2-ws-handshake-init" && ports[0]) {
+        swHandshakeRequests.push(msg);
+        ports[0].postMessage({
+          type: "wormhole:v2-ws-handshake-ready",
+          ok: true,
+          cookies: "page_c=1; sw_http=secret_42",
+          trustedCerts: "MOCK-PEM",
+          rejectUnauthorized: true,
+          userAgent: "MockUA/1.0",
+          encodeTarget: true,
+        });
+      }
+    },
+  };
+
+  installWormholeRuntime(win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: DOC_URL,
+    WebSocketClient: FakeInnerWs,
+    rewriteJs: mockRewriteJs,
+  });
+
+  // Synchronous WHATWG URL & protocol validation
+  assert.throws(() => new win.WebSocket("wss://app.example.com/ws#frag"), /fragment/i);
+  assert.throws(() => new win.WebSocket("ftp://app.example.com/ws"), /Unsupported/i);
+  assert.throws(() => new win.WebSocket("/ws", ["chat", "chat"]), /duplicated/i);
+  assert.throws(() => new win.WebSocket("/ws", ["bad proto"]), /invalid/i);
+
+  const ws = new win.WebSocket("/socket?room=9", ["chat", "v2"]);
+  assert.equal(ws.url, "wss://app.example.com:8443/socket?room=9");
+  assert.equal(ws.readyState, win.WebSocket.CONNECTING);
+  assert.throws(() => ws.send("early"), /CONNECTING/);
+  assert.throws(() => ws.close(1005), /close code/i);
+
+  const received = [];
+  await new Promise((resolve) => {
+    ws.addEventListener("message", (ev) => {
+      received.push({ data: ev.data, origin: ev.origin });
+      resolve();
+    });
+  });
+
+  assert.equal(ws.readyState, win.WebSocket.OPEN);
+  assert.equal(ws.protocol, "chat");
+  assert.deepEqual(received, [{ data: "hello-from-ws", origin: "wss://app.example.com:8443" }]);
+  assert.equal(swHandshakeRequests[0].url, "wss://app.example.com:8443/socket?room=9");
+  assert.equal(seenConnects[0].opts.origin, "https://app.example.com:8443");
+  assert.equal(seenConnects[0].opts.cookieHeader, "page_c=1; sw_http=secret_42");
+  assert.equal(seenConnects[0].opts.trustedCerts, "MOCK-PEM");
+  assert.equal(seenConnects[0].opts.encodeTarget, true);
+  assert.equal(seenConnects[0].opts.WebSocketImpl, MockOrigWs);
+
+  // Set-Cookie from 101 syncs non-HttpOnly to document.cookie and all cookies to SW.
+  assert.match(win.document.cookie, /ws_vis=ok/);
+  assert.equal(win.document.cookie.includes("ws_http"), false);
+  assert.ok(swMessages.some((m) => m.type === "wormhole:v2-cookie-set" && m.cookie.includes("ws_http=hidden")));
+
+  ws.send("ping-upstream");
+  assert.deepEqual(seenConnects[0].sent, ["ping-upstream"]);
+
+  const closeEv = await new Promise((resolve) => {
+    ws.onclose = (ev) => resolve(ev);
+    ws.close(1000, "done");
+  });
+  assert.equal(ws.readyState, win.WebSocket.CLOSED);
+  assert.equal(closeEv.code, 1000);
+  assert.equal(closeEv.wasClean, true);
+
+  // Worker global (no DOM, no ServiceWorker) still hooks WebSocket and maps http:// -> ws://
+  const workerGlobal = {
+    location: { href: proxyUrl("http://worker.example:8080/app/w.js") },
+    WebSocket: MockOrigWs,
+  };
+  workerGlobal.self = workerGlobal;
+  installWormholeRuntime(workerGlobal, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "http://worker.example:8080/app/w.js",
+    WebSocketClient: FakeInnerWs,
+  });
+  const wSock = new workerGlobal.WebSocket("/live");
+  assert.equal(wSock.url, "ws://worker.example:8080/live");
+  wSock.close(1000);
+});
+
+test("cross-origin iframe virtualization: frameElement isolation, contentDocument.location, wrapLoc method binding, postMessage '/', and SW cookie sync", () => {
+  const outerHost = {
+    location: { href: "https://outer.host.test/" },
+    postMessage() {},
+  };
+  outerHost.self = outerHost;
+  outerHost.window = outerHost;
+  outerHost.top = outerHost;
+  outerHost.parent = outerHost;
+
+  // Publisher parent window at https://publisher.example
+  const pubEnv = createMockDomEnvironment({
+    parent: outerHost,
+    top: outerHost,
+    realLocHref: proxyUrl("https://publisher.example/article"),
+  });
+  pubEnv.win.Object = Object;
+  pubEnv.win.pingSelf = {
+    pingSelf() {
+      return this === pubEnv.win;
+    },
+  }.pingSelf;
+  installWormholeRuntime(pubEnv.win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://publisher.example/article",
+    rewriteJs: mockRewriteJs,
+  });
+
+  // Cross-origin nested iframe at https://www.google.com/recaptcha/api2/anchor
+  const recaptchaIframeEl = { id: "rc-anchor" };
+  const anchorEnv = createMockDomEnvironment({
+    parent: pubEnv.win,
+    top: outerHost,
+    realLocHref: proxyUrl("https://www.google.com/recaptcha/api2/anchor?k=sitekey"),
+  });
+  Object.defineProperty(anchorEnv.win, "frameElement", {
+    get: () => recaptchaIframeEl,
+    configurable: true,
+  });
+  anchorEnv.win.document.defaultView = anchorEnv.win;
+
+  const anchorSwListeners = new Map();
+  anchorEnv.win.navigator.serviceWorker.addEventListener = (ev, fn) => {
+    anchorSwListeners.set(ev, fn);
+  };
+
+  const anchorRt = installWormholeRuntime(anchorEnv.win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://www.google.com/recaptcha/api2/anchor?k=sitekey",
+    rewriteJs: mockRewriteJs,
+  });
+
+  // 1. Cross-origin iframe window.frameElement MUST return null
+  assert.equal(anchorEnv.win.frameElement, null);
+
+  // 2. contentDocument.location resolves to child's virtual location
+  assert.equal(pubEnv.win.__wh$.getLoc(anchorEnv.win.document).href, "https://www.google.com/recaptcha/api2/anchor?k=sitekey");
+
+  // 3. wrapLoc binds Window methods without breaking constructors or throwing Illegal invocation
+  const wrappedParent = anchorRt.wrapLoc(pubEnv.win);
+  assert.equal(typeof wrappedParent.Object.keys, "function");
+  assert.equal(wrappedParent.pingSelf(), true);
+
+  // 4. postMessage("/", ...) checks SENDER origin; cross-origin "/" drops while matching origin forwards
+  anchorEnv.win.postMessage.call(pubEnv.win, "hello-slash", "/");
+  assert.equal(anchorEnv.postMessageCalls.length, 0);
+  anchorEnv.win.postMessage.call(anchorEnv.win, "self-slash", "/");
+  assert.equal(anchorEnv.postMessageCalls.length, 1);
+  assert.equal(anchorEnv.postMessageCalls[0].targetOrigin, PROXY_BASE);
+
+  // "null" targetOrigin is NOT resolved against runtime.targetUrl
+  anchorEnv.win.postMessage.call(pubEnv.win, "opaque-null", "null");
+  assert.equal(anchorEnv.postMessageCalls.length, 2);
+  assert.equal(anchorEnv.postMessageCalls[1].targetOrigin, "null");
+
+  // MessageEvent.origin fallback resolves target origin via parseV2ProxyUrl if __wormholeRuntime is absent
+  const unbootstrappedSrc = {
+    location: { href: proxyUrl("https://www.gstatic.com/recaptcha/bframe") },
+  };
+  const evFallback = new pubEnv.win.MessageEvent("message", {
+    data: "ping",
+    origin: PROXY_BASE,
+    source: unbootstrappedSrc,
+  });
+  assert.equal(evFallback.origin, "https://www.gstatic.com");
+
+  // 5. SW cookie sync updates document.cookie for non-HttpOnly cookies and ignores mismatched token/HttpOnly
+  const onSwMsg = anchorSwListeners.get("message");
+  assert.equal(typeof onSwMsg, "function");
+  onSwMsg({
+    data: {
+      type: "wormhole:v2-cookie-sync",
+      proxyBase: PROXY_BASE,
+      token: TOKEN,
+      url: "https://www.google.com/recaptcha/api2/reload",
+      cookies: ["rc_vis=visible_ok; Path=/", "rc_http=secret_no; Path=/; HttpOnly"],
+    },
+  });
+  assert.match(anchorEnv.win.document.cookie, /rc_vis=visible_ok/);
+  assert.equal(anchorEnv.win.document.cookie.includes("rc_http"), false);
+
+  onSwMsg({
+    data: {
+      type: "wormhole:v2-cookie-sync",
+      proxyBase: PROXY_BASE,
+      token: "wrong_token",
+      url: "https://www.google.com/recaptcha/api2/reload",
+      cookies: ["rc_bad=should_ignore; Path=/"],
+    },
+  });
+  assert.equal(anchorEnv.win.document.cookie.includes("rc_bad"), false);
+});

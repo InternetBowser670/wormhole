@@ -1,6 +1,6 @@
 ---
 title: Metering, Cookies & Security
-description: How Wormhole v1 bills bytes, bounds concurrency, isolates cookies, rewrites HTML/CSS, and blocks SSRF attacks.
+description: How Wormhole ({{VERSION}}) bills bytes, bounds concurrency, isolates cookies, rewrites HTML/CSS/JS, proxies WebSockets, and blocks SSRF attacks.
 eyebrow: Reference & Operations
 ---
 
@@ -75,7 +75,7 @@ When the iframe shell runs in v2 mode (`?transport=v2`), requests route through 
 
 - **HTML/CSS/URL rewriter (`web/rewriter.js`):** mirrors the v1 rules targeting `/frame/v2/<token>/...` (or `/frame/v2/<token>/e/<base64url>`), filters `<script>` rewriting to JS/module types (skipping `application/json`), rewrites `<script type="importmap">`, strips SRI `integrity` attributes on `<script>`/`<link>`, neutralizes `<meta http-equiv="Content-Security-Policy*">`, rewrites `on*` inline event handlers and `javascript:` URLs, and injects the synchronous runtime bootstrap.
 - **ECMAScript rewriter (`web/js-rewriter.js`):** tokenizes and rewrites static ES module `import`/`export ... from` specifiers, dynamic `import(...)`, `import.meta.url` / `import.meta.resolve`, direct `eval(...)`, scope-safe `location` reads/assignments/destructuring, and `top`/`parent` frame-boundary accesses while preserving strings, regex literals, template literals, object keys, declarations, and shadowed parameters.
-- **Browser runtime virtualization (`web/js-runtime.js`, `web/runtime-bundle.js`):** served synchronously by the Service Worker at `/frame/v2-runtime.js`, virtualizing `WormholeLocation`, synchronous `document.cookie` (seeded with non-`HttpOnly` cookies and synced back to `WormholeCookieJar`), `document.URL`/`referrer`/`domain`, `fetch`, `XMLHttpRequest`, `sendBeacon`, `EventSource`, `Worker`/`SharedWorker`/`importScripts`, guarded `navigator.serviceWorker.register`, `window.open`, `history.pushState`/`replaceState`, `postMessage`, `Function`/`eval`/string timers, DOM URL/HTML setters (`setAttribute`, `innerHTML`, `DOMParser`, `document.write`), and target-origin-scoped `localStorage`/`sessionStorage`.
+- **Browser runtime virtualization (`web/js-runtime.js`, `web/runtime-bundle.js`, `web/ws-client.js`):** served synchronously by the Service Worker at `/frame/v2-runtime.js`, virtualizing `WormholeLocation`, synchronous `document.cookie` (seeded with non-`HttpOnly` cookies and synced back to `WormholeCookieJar`), `document.URL`/`referrer`/`domain`, `fetch`, `XMLHttpRequest`, `sendBeacon`, `EventSource`, proxied `ws://`/`wss://` `WebSocket` connections (via `WormholeWebSocket` + `WormholeTlsStream` + `/t/<token>/...`), `Worker`/`SharedWorker`/`importScripts`, guarded `navigator.serviceWorker.register`, `window.open`, `history.pushState`/`replaceState`, `postMessage`, `Function`/`eval`/string timers, DOM URL/HTML setters (`setAttribute`, `innerHTML`, `DOMParser`, `document.write`), and target-origin-scoped `localStorage`/`sessionStorage`.
 
 ## SSRF address guard
 

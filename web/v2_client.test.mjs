@@ -1061,3 +1061,35 @@ test("End-to-end TLS 1.3, TLS 1.2, plain HTTP, chunked, gzip/deflate, redirects,
     rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("WormholeHttpClient sends Content-Length: 0 on empty-body POST, PUT, and PATCH", async () => {
+  for (const method of ["POST", "PUT", "PATCH"]) {
+    let sentRaw = "";
+    let readDone = false;
+    const responseBytes = Buffer.from("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    const client = new WormholeHttpClient({
+      transport: {
+        async openStream() {
+          return {
+            async send(chunk) {
+              sentRaw += Buffer.from(chunk).toString("latin1");
+            },
+            async read() {
+              if (readDone) return null;
+              readDone = true;
+              return new Uint8Array(responseBytes);
+            },
+            async close() {},
+          };
+        },
+      },
+    });
+    const resp = await client.fetch("http://www.google.com/recaptcha/api2/reload?k=abc", {
+      method,
+      headers: { "X-Same-Domain": "1" },
+    });
+    assert.equal(resp.status, 200);
+    assert.match(sentRaw, /\r\nContent-Length: 0\r\n/i, `${method} must include Content-Length: 0`);
+    assert.match(sentRaw, /\r\nX-Same-Domain: 1\r\n/i);
+  }
+});

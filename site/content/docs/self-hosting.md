@@ -1,10 +1,10 @@
 ---
 title: Self-Hosting & Deployment
-description: Build and operate your own single-box Wormhole v1 C++ server with SQLite, systemd, and Caddy on a $4–6/mo Linux VPS.
+description: Build and operate your own single-box Wormhole ({{VERSION}}) C++ server with SQLite, systemd, and Caddy on a $4–6/mo Linux VPS.
 eyebrow: Reference & Operations
 ---
 
-Wormhole v1.0 is designed to run on a single $4–6/month Linux machine (1 shared vCPU, 1 GB RAM, ~20 GB disk): **one C++20 binary, one SQLite file, systemd, and Caddy**. No Node.js, Redis, Docker, or separate database service is needed on the proxy server.
+Wormhole ({{VERSION}}) is designed to run on a single $4–6/month Linux machine (1 shared vCPU, 1 GB RAM, ~20 GB disk): **one C++20 binary, one SQLite file, systemd, and Caddy**. No Node.js, Redis, Docker, or separate database service is needed on the proxy server.
 
 ## 1. Install build tools & compile on Linux
 

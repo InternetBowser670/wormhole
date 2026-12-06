@@ -1,13 +1,13 @@
 ---
-title: Wormhole API Documentation & v1 Overview
-description: "Official Wormhole API documentation for v1 ({{VERSION}}): architecture, backend session endpoints, React embed SDK, CLI, and v2 roadmap."
+title: Wormhole API Documentation & v2 Overview
+description: "Official Wormhole API documentation for v2 ({{VERSION}}): encrypted byte tunnel, browser-side TLS/JS/WASM rewriting, proxied WebSockets, backend session endpoints, React embed SDK, and CLI."
 eyebrow: Getting Started
 ---
 
-:::info Wormhole ({{VERSION}}) scope
-You are reading documentation for **Wormhole `{{VERSION}}`**. v1 (`/p/<token>/...`) is free and includes the core embedder APIs (`POST /v1/users`, `POST /v1/sessions`), hashed API secret rotation, custom domains, egress rotation, admin balance editing, per-session concurrency metering, the live iframe shell, and TypeScript `<WormholeFrame>`. **v2 (`?transport=v2`)** adds the encrypted byte tunnel (`/t/<token>/...`), browser-side TLS/HTTP/cookie jar, HTML/CSS/URL rewriter, JavaScript rewriter & runtime instrumentation, Operator Trial, and x402 v2 billing (`POST /v1/topup`).
+:::info Wormhole v2 ({{VERSION}}) scope
+You are reading documentation for **Wormhole `{{VERSION}}`**. By default, `/frame/?token=<token>` runs the **v2 encrypted byte tunnel & browser engine** (`/t/<token>/...`) with browser-side TLS 1.2/1.3, HTML/CSS/URL/JS/WASM rewriting, runtime API virtualization, proxied `ws://`/`wss://` WebSockets, browser-side cookie jar, Operator Trial, and x402 v2 billing (`POST /v1/topup`). When Service Workers are unavailable (or `?transport=v1` is passed), it falls back cleanly to the free **v1** server-side HTML/CSS proxy (`/p/<token>/...`).
 
-**Remaining for v2:** Proxied WebSockets and in-proxy OAuth/Google sign-in. Read [Limitations & Roadmap](/docs/roadmap) before shipping to production users.
+**Remaining for full browser parity:** In-proxy OAuth/Google sign-in popups and `X-Frame-Options` fallbacks. Read [Limitations & Roadmap](/docs/roadmap) for details.
 :::
 
 Wormhole is a hosted **C++20 web proxy** built for site operators running browser-in-a-page experiences (similar in shape to CroxyProxy or PeteZah). You authenticate your backend with a hashed API secret, mint short-lived browse sessions for your visitors, and render one iframe component on your page:
@@ -36,7 +36,7 @@ Otherwise follow the exact Wormhole contract below:
 - API secret env var: `WORMHOLE_API_SECRET` (format `whk_...`). SERVER-ONLY — never expose in client bundles, `NEXT_PUBLIC_*` / `VITE_*`, static HTML, or git.
 - Create end user: `POST <origin>/v1/users` with `Authorization: Bearer <secret>` and JSON `{"remainingBytes": 10485760}` -> HTTP 201 `{"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}`.
 - Mint browse session: `POST <origin>/v1/sessions` with `Authorization: Bearer <secret>` and JSON `{"userId":"usr_...","ttlSeconds":3600}` (`ttlSeconds` 60..86400) -> HTTP 201 `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<origin>/frame/?token=<token>","tunnelUrl":"wss://<host>/t/<token>"}`.
-- `iframeUrl` defaults to Wormhole v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, and Service Worker; append `&transport=v1` for server-side HTML/CSS fallback). Proxied WebSockets and in-proxy OAuth are still planned. Operator billing (free trial + x402 `POST /v1/topup`) stays in `/dashboard` or server ops—never in visitor bundles.
+- `iframeUrl` defaults to Wormhole v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, proxied `ws://`/`wss://` WebSockets, and Service Worker; append `&transport=v1` for server-side HTML/CSS fallback). In-proxy OAuth popups are still planned. Operator billing (free trial + x402 `POST /v1/topup`) stays in `/dashboard` or server ops—never in visitor bundles.
 
 Tasks:
 1. Inspect this repo's stack (Next.js, Express, FastAPI/Flask/Django, Go, or static site needing a serverless Worker/Function) and follow its existing conventions.
@@ -47,11 +47,11 @@ Tasks:
 
 Prefer to wire it up step by step yourself? Follow the [Manual Setup Guide](/docs/quickstart) or copy directly from [Code Examples](/docs/examples).
 
-## How v1 works
+## How Wormhole works
 
-Every moving piece of the proxy hot path runs inside a single C++20 binary (`server/src/http/wormhole`) backed by one SQLite file:
+Every moving piece of the proxy hot path runs inside a single C++20 binary (`server/src/http/wormhole`) paired with the browser-side v2 engine (`web/frame/sw.js`, `web/tls.js`, `web/ws-client.js`, WASM rewriters) and one SQLite/PostgreSQL store:
 
-:::diagram kind="architecture-v1" title="Wormhole v1 request & trust-boundary flow"
+:::diagram kind="architecture-v1" title="Wormhole request & trust-boundary flow"
 ```text
 Visitor Browser                  Your Backend Server                 Wormhole C++ Server              Target Website
 ───────────────                  ───────────────────                 ───────────────────              ──────────────
@@ -74,7 +74,7 @@ Visitor Browser                  Your Backend Server                 Wormhole C+
 
 - **Your secret never touches the browser.** Only your server holds `whk_...`. The browser receives a short-lived `iframeUrl` bound to one `(embedder, end-user)` pair.
 - **Origin isolation by default.** The iframe loads from Wormhole's origin (`https://wormhole-api.internetbowser.com`), so proxied pages cannot read your site's cookies or `localStorage`.
-- **Transparent encryption boundaries.** By default, v2 opens an encrypted byte tunnel (`/t/<token>/...`) where the visitor's browser terminates target TLS and runs the HTML/CSS/JS/WASM rewriter locally—Wormhole carries ciphertext and meters bytes without reading headers, cookies, or bodies. The optional v1 fallback (`/p/<token>/...`) fetches and rewrites HTML/CSS on the C++ server.
+- **Transparent encryption boundaries.** By default, v2 opens an encrypted byte tunnel (`/t/<token>/...`) where the visitor's browser terminates target TLS, proxies `ws://`/`wss://` WebSockets, and runs the HTML/CSS/JS/WASM rewriter locally—Wormhole carries ciphertext and meters bytes without reading headers, cookies, or bodies. The optional v1 fallback (`/p/<token>/...`) fetches and rewrites HTML/CSS on the C++ server.
 - **Stable embed contract.** `<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />` will not change when custom domains, script rewriting, WebSockets, or the v2 encrypted tunnel land.
 
 ## What works today in `{{VERSION}}`
@@ -92,8 +92,9 @@ Visitor Browser                  Your Backend Server                 Wormhole C+
 | Free-Tier Browser Demo (`/demo`) with DuckDuckGo, Google Search, and 3 tabs | **Live** |
 | Egress IP rotation & browser-aligned TLS/HTTP2 transport | **Live (1.5.0)** |
 | Operator x402 v2 billing (`POST /v1/topup`) & Operator Trial (`POST /dashboard/trial`) | **Live (1.6.0 / 1.10.0)** |
-| v2 encrypted byte tunnel (`/t/<token>/...`), browser TLS/HTTP/cookie jar, HTML/CSS/JS rewriter & runtime (`?transport=v2`) | **Live (1.7.0–1.11.0)** |
-| Proxied WebSockets & in-proxy OAuth | **Planned — v2** |
+| v2 encrypted byte tunnel (`/t/<token>/...`), browser TLS/HTTP/cookie jar, HTML/CSS/JS/WASM rewriter & runtime (`?transport=v2`) | **Live** |
+| Proxied `ws://` and `wss://` WebSockets over `/t/<token>/...` (`web/ws-client.js`) | **Live** |
+| In-proxy OAuth / Google sign-in popups | **Planned — v2** |
 
 ## Where to go next
 

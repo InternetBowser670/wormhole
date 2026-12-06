@@ -33,7 +33,7 @@ export function WormholeFrame({ sessionUrl, title }: WormholeFrameProps): ReactE
 - It **never** accepts or stores an embedder API secret (`whk_...`).
 - It **never** calls `POST /v1/users` or `POST /v1/sessions`.
 - It **never** fetches upstream targets or attaches payment headers.
-- Its `sessionUrl` prop stays identical when Wormhole adds custom-domain serving, script rewriting, WebSockets, and the v2 encrypted tunnel.
+- Its `sessionUrl` prop works identically across custom-domain serving, v2 encrypted tunnel + TLS/HTTP/JS rewriting, proxied WebSockets, and v1 server-side HTML/CSS fallback.
 
 ## Repository files
 
@@ -74,7 +74,7 @@ Because `<WormholeFrame>` renders an unstyled `<iframe>`, give its wrapper an ex
 2. **Live browse session mode** (`?token=<minted-token>`):
    - Renders an address-bar form (`#browse-form`, `#target-url`) matching light/dark color schemes.
    - Resolves the proxy origin from `location.origin` (with `backendOrigin` fallback) so custom-domain serving will work without changing the shell.
-   - Normalizes bare domains (e.g. `example.com` → `https://example.com/`), rejects non-`http`/`https` schemes (`javascript:`, `data:`, `file:`, `blob:`, `mailto:`), and navigates directly to `/p/<token>/<target-url>`.
+   - Normalizes bare domains (e.g. `example.com` → `https://example.com/`), rejects non-`http`/`https` schemes (`javascript:`, `data:`, `file:`, `blob:`, `mailto:`), and routes through the v2 Service Worker + encrypted byte tunnel `/t/<token>/...` by default (or `/p/<token>/<target-url>` when `transport=v1`).
 
 ### Pre-filling a starting URL (`?url=`)
 

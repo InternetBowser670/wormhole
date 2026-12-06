@@ -35,6 +35,43 @@ const REAL_LOC_FALLBACK = Object.freeze({
 
 let lazyLoadedJsRewriter = null;
 let attemptedLazyLoad = false;
+const wsClientModuleCache = new Map();
+
+function isNodeEnv() {
+  return (
+    typeof process !== "undefined" &&
+    Boolean(process.versions) &&
+    typeof process.versions.node === "string"
+  );
+}
+
+function loadWsClientModule(proxyBase) {
+  if (
+    typeof __wh_bundle_modules__ !== "undefined" &&
+    __wh_bundle_modules__ &&
+    __wh_bundle_modules__["ws-client.js"]
+  ) {
+    return Promise.resolve(__wh_bundle_modules__["ws-client.js"]);
+  }
+  const clean = cleanBase(proxyBase);
+  const spec = clean ? `${clean}/ws-client.js` : "./ws-client.js";
+  if (!wsClientModuleCache.has(spec)) {
+    wsClientModuleCache.set(
+      spec,
+      Promise.resolve(import(spec)).catch((err) => {
+        if (clean && isNodeEnv()) {
+          return import("./ws-client.js").catch(() => {
+            wsClientModuleCache.delete(spec);
+            throw err;
+          });
+        }
+        wsClientModuleCache.delete(spec);
+        throw err;
+      }),
+    );
+  }
+  return wsClientModuleCache.get(spec);
+}
 
 function getJsRewriterModule() {
   if (
@@ -1048,6 +1085,14 @@ export function createWormholeRuntime(rawConfig = {}) {
       if (obj.__wormholeRuntime && obj.__wormholeRuntime.location) {
         return obj.__wormholeRuntime;
       }
+      if (
+        obj.defaultView &&
+        obj.defaultView !== obj &&
+        obj.defaultView.__wormholeRuntime &&
+        obj.defaultView.__wormholeRuntime.location
+      ) {
+        return obj.defaultView.__wormholeRuntime;
+      }
     } catch {
       return null;
     }
@@ -1183,8 +1228,18 @@ export function createWormholeRuntime(rawConfig = {}) {
           return checkParent(target.parent);
         }
         const value = Reflect.get(target, prop, target);
-        if (typeof value === "function" && target === globalObj.document) {
-          return value.bind(target);
+        if (typeof value === "function") {
+          if (target === globalObj.document) {
+            return value.bind(target);
+          }
+          if (
+            isWindowLike(target) &&
+            prop !== "eval" &&
+            !Object.prototype.hasOwnProperty.call(value, "prototype") &&
+            Object.keys(value).length === 0
+          ) {
+            return value.bind(target);
+          }
         }
         return value;
       },
@@ -1322,6 +1377,37 @@ export function createWormholeRuntime(rawConfig = {}) {
     cfg.serviceWorkerContainer ||
     (globalObj && globalObj.navigator ? globalObj.navigator.serviceWorker : null);
 
+  if (swContainer && typeof swContainer.addEventListener === "function") {
+    try {
+      swContainer.addEventListener("message", (event) => {
+        const data = event && event.data;
+        if (!data || typeof data !== "object" || data.type !== "wormhole:v2-cookie-sync") {
+          return;
+        }
+        if (data.token && cfg.token && String(data.token) !== String(cfg.token)) {
+          return;
+        }
+        if (
+          data.proxyBase &&
+          cfg.proxyBase &&
+          String(data.proxyBase).replace(/\/+$/, "") !== String(cfg.proxyBase).replace(/\/+$/, "")
+        ) {
+          return;
+        }
+        if (typeof data.url !== "string" || !Array.isArray(data.cookies)) {
+          return;
+        }
+        for (const cookieLine of data.cookies) {
+          if (typeof cookieLine === "string" && cookieLine) {
+            cookieStore.set(cookieLine, data.url, { allowHttpOnly: false });
+          }
+        }
+      });
+    } catch {
+      // Ignore if serviceWorkerContainer does not accept listeners.
+    }
+  }
+
   function notifyCookieSet(cookieHeader) {
     const payload = {
       type: "wormhole:v2-cookie-set",
@@ -1415,6 +1501,8 @@ export function createWormholeRuntime(rawConfig = {}) {
       return virtualLocation._setTargetUrl(nextUrl);
     },
     _rewriteAttrUrlOrJs: rewriteAttrUrlOrJs,
+    _getRuntimeForWindow: getRuntimeForWindow,
+    _isProxiedWormholeWindow: isProxiedWormholeWindow,
   };
 
   return runtime;
@@ -1597,6 +1685,20 @@ export function installWormholeRuntime(global, config = {}) {
   defineNonEnumerable(g, "__wormholeRuntime", runtime);
   defineNonEnumerable(g, INSTALLED_MARK, true);
 
+  const OrigWebSocket = typeof g.WebSocket === "function" ? g.WebSocket : null;
+  const OrigMessageChannel =
+    typeof g.MessageChannel === "function"
+      ? g.MessageChannel
+      : typeof MessageChannel === "function"
+        ? MessageChannel
+        : null;
+  const origSwPostMessage =
+    g.ServiceWorker &&
+    g.ServiceWorker.prototype &&
+    typeof g.ServiceWorker.prototype.postMessage === "function"
+      ? g.ServiceWorker.prototype.postMessage
+      : null;
+
   let realParentWin = null;
   try {
     realParentWin = g.parent;
@@ -1694,6 +1796,28 @@ export function installWormholeRuntime(global, config = {}) {
       get() {
         try {
           if (runtime.checkTop() === g) {
+            return null;
+          }
+          const parentWin = g.parent;
+          if (!parentWin || parentWin === g || !runtime._isProxiedWormholeWindow(parentWin)) {
+            return null;
+          }
+          const parentRt = runtime._getRuntimeForWindow(parentWin);
+          let parentTargetOrigin = parentRt && parentRt.location ? parentRt.location.origin : null;
+          if (!parentTargetOrigin) {
+            try {
+              const rawParentHref = parentWin.location && parentWin.location.href;
+              const parsed = rawParentHref
+                ? parseV2ProxyUrl(rawParentHref, runtime.proxyBase)
+                : null;
+              if (parsed && parsed.ok && parsed.target) {
+                parentTargetOrigin = new URL(parsed.target).origin;
+              }
+            } catch {
+              parentTargetOrigin = null;
+            }
+          }
+          if (!parentTargetOrigin || parentTargetOrigin !== runtime.location.origin) {
             return null;
           }
         } catch {
@@ -2078,6 +2202,604 @@ export function installWormholeRuntime(global, config = {}) {
     defineNonEnumerable(g, "EventSource", WrappedEventSource);
   }
 
+  // --- 5b. WebSocket ---
+  const hasWebSocketTransport = Boolean(
+    OrigWebSocket ||
+      typeof config.webSocketConnect === "function" ||
+      typeof config.WebSocketClient === "function" ||
+      (config.transport && typeof config.transport.openStream === "function"),
+  );
+  if (hasWebSocketTransport) {
+    const WS_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+    const OrigEventCtor = typeof g.Event === "function" ? g.Event : typeof Event === "function" ? Event : null;
+    const OrigMessageEventCtor =
+      typeof g.MessageEvent === "function"
+        ? g.MessageEvent
+        : typeof MessageEvent === "function"
+          ? MessageEvent
+          : null;
+    const OrigCloseEventCtor =
+      typeof g.CloseEvent === "function"
+        ? g.CloseEvent
+        : typeof CloseEvent === "function"
+          ? CloseEvent
+          : null;
+    const OrigDomException =
+      typeof g.DOMException === "function"
+        ? g.DOMException
+        : typeof DOMException === "function"
+          ? DOMException
+          : null;
+
+    function makeWsDomError(name, message, FallbackCtor) {
+      if (OrigDomException) {
+        return new OrigDomException(message, name);
+      }
+      if (FallbackCtor) {
+        const err = new FallbackCtor(message);
+        err.name = name;
+        return err;
+      }
+      const err = new Error(message);
+      err.name = name;
+      return err;
+    }
+
+    function makeWsEvent(type, props = {}) {
+      if (type === "message" && OrigMessageEventCtor) {
+        try {
+          return new OrigMessageEventCtor("message", {
+            data: props.data,
+            origin: props.origin || "",
+            lastEventId: "",
+          });
+        } catch {
+          // Fall through.
+        }
+      }
+      if (type === "close" && OrigCloseEventCtor) {
+        try {
+          return new OrigCloseEventCtor("close", {
+            wasClean: Boolean(props.wasClean),
+            code: typeof props.code === "number" ? props.code : 1005,
+            reason: typeof props.reason === "string" ? props.reason : "",
+          });
+        } catch {
+          // Fall through.
+        }
+      }
+      if (OrigEventCtor) {
+        try {
+          const ev = new OrigEventCtor(type);
+          for (const [k, v] of Object.entries(props)) {
+            try {
+              Object.defineProperty(ev, k, { value: v, enumerable: true, configurable: true });
+            } catch {
+              // Ignore readonly properties.
+            }
+          }
+          return ev;
+        } catch {
+          // Fall through.
+        }
+      }
+      return { type, ...props };
+    }
+
+    function parseTargetWsUrl(rawUrl) {
+      const raw = rawUrl instanceof URL ? rawUrl.href : String(rawUrl ?? "");
+      if (raw.includes("#")) {
+        throw makeWsDomError("SyntaxError", `The WebSocket URL '${raw}' contains a fragment identifier.`, SyntaxError);
+      }
+      let candidate = raw;
+      const unwrapped = runtime.unwrapUrl(raw);
+      if (unwrapped !== raw) {
+        candidate = unwrapped;
+      }
+      let parsed;
+      try {
+        parsed = new URL(candidate, runtime.baseUrl);
+      } catch {
+        throw makeWsDomError("SyntaxError", `The URL '${raw}' is invalid.`, SyntaxError);
+      }
+      if (parsed.hash) {
+        throw makeWsDomError("SyntaxError", `The WebSocket URL '${raw}' contains a fragment identifier.`, SyntaxError);
+      }
+      const proto = parsed.protocol.toLowerCase();
+      if (proto === "http:") parsed.protocol = "ws:";
+      else if (proto === "https:") parsed.protocol = "wss:";
+      else if (proto !== "ws:" && proto !== "wss:") {
+        throw makeWsDomError("SyntaxError", `Unsupported WebSocket URL scheme '${parsed.protocol}'.`, SyntaxError);
+      }
+      if (!parsed.hostname) {
+        throw makeWsDomError("SyntaxError", `The WebSocket URL '${raw}' is missing a host.`, SyntaxError);
+      }
+      return parsed;
+    }
+
+    function validateWsProtocols(protocols) {
+      if (protocols === undefined || protocols === null) return [];
+      let list;
+      if (typeof protocols === "string") {
+        list = [protocols];
+      } else if (typeof protocols[Symbol.iterator] === "function") {
+        list = Array.from(protocols, (p) => String(p));
+      } else {
+        throw new TypeError("WebSocket protocols must be a string or an iterable of strings.");
+      }
+      const seen = new Set();
+      for (const p of list) {
+        if (!p || !WS_TOKEN_RE.test(p)) {
+          throw makeWsDomError("SyntaxError", `The subprotocol '${p}' is invalid.`, SyntaxError);
+        }
+        if (seen.has(p)) {
+          throw makeWsDomError("SyntaxError", `The subprotocol '${p}' was duplicated.`, SyntaxError);
+        }
+        seen.add(p);
+      }
+      return list;
+    }
+
+    function getSwController() {
+      const container =
+        config.serviceWorkerContainer ||
+        (g.navigator && typeof g.navigator === "object" ? g.navigator.serviceWorker : null);
+      return container && container.controller ? container.controller : null;
+    }
+
+    function querySwWsHandshake(targetWsUrl) {
+      const ctrl = getSwController();
+      if (!ctrl) return Promise.resolve(null);
+      const postFn = origSwPostMessage || (typeof ctrl.postMessage === "function" ? ctrl.postMessage : null);
+      if (!postFn || !OrigMessageChannel) return Promise.resolve(null);
+      return new Promise((resolve) => {
+        let settled = false;
+        const ch = new OrigMessageChannel();
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          ch.port1.onmessage = null;
+          resolve(null);
+        }, 500);
+        if (timer && typeof timer.unref === "function") timer.unref();
+        ch.port1.onmessage = (event) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          ch.port1.onmessage = null;
+          resolve(event && event.data && event.data.ok ? event.data : null);
+        };
+        try {
+          postFn.call(
+            ctrl,
+            {
+              type: "wormhole:v2-ws-handshake-init",
+              proxyBase: runtime.proxyBase,
+              token: runtime.token,
+              encodeTarget: runtime.encodeTarget,
+              url: targetWsUrl,
+            },
+            [ch.port2],
+          );
+        } catch {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve(null);
+          }
+        }
+      });
+    }
+
+    function syncSetCookiesFromWs(wsUrl, setCookies) {
+      if (!Array.isArray(setCookies) || setCookies.length === 0) return;
+      for (const line of setCookies) {
+        runtime._cookieStore.set(line, wsUrl, { allowHttpOnly: false });
+        const payload = {
+          type: "wormhole:v2-cookie-set",
+          proxyBase: runtime.proxyBase,
+          token: runtime.token,
+          encodeTarget: runtime.encodeTarget,
+          url: wsUrl,
+          cookie: String(line),
+        };
+        if (typeof config.onCookieSet === "function") {
+          try {
+            config.onCookieSet(payload);
+          } catch {
+            // Ignore callback failure.
+          }
+        }
+        const ctrl = getSwController();
+        const postFn =
+          ctrl && (origSwPostMessage || (typeof ctrl.postMessage === "function" ? ctrl.postMessage : null));
+        if (ctrl && postFn) {
+          try {
+            postFn.call(ctrl, payload);
+          } catch {
+            // Ignore postMessage failure.
+          }
+        }
+      }
+    }
+
+    const WrappedWebSocket = function WebSocket(url, protocols) {
+      if (!(this instanceof WrappedWebSocket)) {
+        throw new TypeError("Failed to construct 'WebSocket': Please use the 'new' operator.");
+      }
+      const parsedUrl = parseTargetWsUrl(url);
+      const validatedProtocols = validateWsProtocols(protocols);
+
+      this._parsedUrl = parsedUrl;
+      this._offeredProtocols = validatedProtocols;
+      this._readyState = 0;
+      this._protocol = "";
+      this._extensions = "";
+      this._binaryType = "blob";
+      this._listeners = new Map();
+      this._onopen = null;
+      this._onmessage = null;
+      this._onerror = null;
+      this._onclose = null;
+      this._inner = null;
+      this._aborted = false;
+      this._closedEmitted = false;
+      this._errorEmitted = false;
+
+      const emitEvent = (ev) => {
+        const key = ev.type;
+        const propFn = this[`_on${key}`];
+        if (typeof propFn === "function") {
+          try {
+            propFn.call(this, ev);
+          } catch {
+            // Isolate listener error.
+          }
+        }
+        const list = this._listeners.get(key);
+        if (list && list.length > 0) {
+          for (const entry of list.slice()) {
+            if (entry.once) this.removeEventListener(key, entry.listener);
+            try {
+              entry.listener.call(this, ev);
+            } catch {
+              // Isolate listener error.
+            }
+          }
+        }
+      };
+
+      const finishClose = (code, reason, wasClean) => {
+        if (this._closedEmitted) return;
+        this._closedEmitted = true;
+        this._readyState = 3;
+        emitEvent(
+          makeWsEvent("close", {
+            wasClean: Boolean(wasClean),
+            code: typeof code === "number" ? code : 1006,
+            reason: typeof reason === "string" ? reason : "",
+          }),
+        );
+      };
+
+      const emitError = (err) => {
+        if (this._errorEmitted) return;
+        this._errorEmitted = true;
+        emitEvent(makeWsEvent("error", { error: err, message: err && err.message ? err.message : "" }));
+      };
+
+      this._emitError = emitError;
+      this._finishClose = finishClose;
+      this._dispatchInternal = emitEvent;
+
+      (async () => {
+        try {
+          if (typeof config.webSocketConnect === "function") {
+            const inner = await config.webSocketConnect({
+              url: parsedUrl.href,
+              protocols: validatedProtocols,
+              runtime,
+              OrigWebSocket,
+              cookieHeader: runtime._cookieStore.getHeader(parsedUrl.href),
+              origin: runtime.location.origin,
+              onSetCookies: syncSetCookiesFromWs,
+            });
+            if (!inner) {
+              throw new Error("webSocketConnect did not return a socket.");
+            }
+            this._attachInner(inner);
+            return;
+          }
+
+          let WsClientClass = config.WebSocketClient || null;
+          if (!WsClientClass) {
+            const mod = await loadWsClientModule(runtime.proxyBase);
+            WsClientClass = mod && mod.WormholeWebSocket;
+          }
+          if (typeof WsClientClass !== "function") {
+            throw new Error("WormholeWebSocket client is unavailable.");
+          }
+          if (this._aborted) {
+            finishClose(1006, "", false);
+            return;
+          }
+
+          const swInit = await querySwWsHandshake(parsedUrl.href);
+          if (this._aborted) {
+            finishClose(1006, "", false);
+            return;
+          }
+
+          const cookieHeader =
+            swInit && typeof swInit.cookies === "string"
+              ? swInit.cookies
+              : runtime._cookieStore.getHeader(parsedUrl.href);
+          const trustedCerts =
+            config.trustedCerts !== undefined
+              ? config.trustedCerts
+              : swInit && swInit.trustedCerts !== undefined
+                ? swInit.trustedCerts
+                : undefined;
+          const rejectUnauthorized =
+            config.rejectUnauthorized !== undefined
+              ? config.rejectUnauthorized
+              : swInit && swInit.rejectUnauthorized !== undefined
+                ? swInit.rejectUnauthorized
+                : undefined;
+          const userAgent =
+            config.userAgent !== undefined
+              ? config.userAgent
+              : swInit && swInit.userAgent !== undefined
+                ? swInit.userAgent
+                : g.navigator && typeof g.navigator.userAgent === "string"
+                  ? g.navigator.userAgent
+                  : undefined;
+
+          const inner = new WsClientClass(parsedUrl.href, validatedProtocols, {
+            proxyBase: runtime.proxyBase,
+            token: runtime.token,
+            encodeTarget:
+              swInit && swInit.encodeTarget !== undefined
+                ? Boolean(swInit.encodeTarget)
+                : runtime.encodeTarget,
+            WebSocketImpl: OrigWebSocket,
+            transport: config.transport,
+            cookieJar: config.cookieJar,
+            origin: runtime.location.origin,
+            cookieHeader,
+            trustedCerts,
+            rejectUnauthorized,
+            userAgent,
+            now: config.now,
+            onSetCookies: syncSetCookiesFromWs,
+          });
+          this._attachInner(inner);
+        } catch (err) {
+          if (!this._aborted) {
+            emitError(err);
+          }
+          finishClose(1006, "", false);
+        }
+      })();
+    };
+
+    WrappedWebSocket.prototype._attachInner = function _attachInner(inner) {
+      this._inner = inner;
+      try {
+        inner.binaryType = this._binaryType;
+      } catch {
+        // Ignore if inner binaryType setter throws.
+      }
+      if (this._aborted) {
+        try {
+          if (typeof inner.close === "function") inner.close();
+        } catch {
+          // Ignore.
+        }
+        this._finishClose(1006, "", false);
+        return;
+      }
+      const bindEv = (evName, handler) => {
+        if (typeof inner.addEventListener === "function") {
+          inner.addEventListener(evName, handler);
+        } else {
+          inner[`on${evName}`] = handler;
+        }
+      };
+      bindEv("open", () => {
+        if (this._aborted || this._closedEmitted) return;
+        this._readyState = 1;
+        this._protocol = typeof inner.protocol === "string" ? inner.protocol : "";
+        this._extensions = typeof inner.extensions === "string" ? inner.extensions : "";
+        this._dispatchInternal(makeWsEvent("open"));
+      });
+      bindEv("message", (ev) => {
+        if (this._closedEmitted) return;
+        this._dispatchInternal(
+          makeWsEvent("message", {
+            data: ev ? ev.data : undefined,
+            origin: (ev && ev.origin) || this._parsedUrl.origin,
+          }),
+        );
+      });
+      bindEv("error", (ev) => {
+        if (this._closedEmitted) return;
+        this._emitError((ev && ev.error) || ev);
+      });
+      bindEv("close", (ev) => {
+        this._finishClose(
+          ev && typeof ev.code === "number" ? ev.code : 1006,
+          ev && typeof ev.reason === "string" ? ev.reason : "",
+          Boolean(ev && ev.wasClean),
+        );
+      });
+    };
+
+    WrappedWebSocket.prototype.addEventListener = function addEventListener(type, listener, options) {
+      if (typeof listener !== "function") return;
+      const key = String(type);
+      let list = this._listeners.get(key);
+      if (!list) {
+        list = [];
+        this._listeners.set(key, list);
+      }
+      const once = Boolean(options && typeof options === "object" && options.once);
+      if (list.some((item) => item.listener === listener)) return;
+      list.push({ listener, once });
+    };
+
+    WrappedWebSocket.prototype.removeEventListener = function removeEventListener(type, listener) {
+      const key = String(type);
+      const list = this._listeners.get(key);
+      if (!list) return;
+      const next = list.filter((item) => item.listener !== listener);
+      if (next.length === 0) this._listeners.delete(key);
+      else this._listeners.set(key, next);
+    };
+
+    WrappedWebSocket.prototype.dispatchEvent = function dispatchEvent(event) {
+      if (!event || typeof event.type !== "string") return true;
+      this._dispatchInternal(event);
+      return true;
+    };
+
+    WrappedWebSocket.prototype.send = function send(data) {
+      if (this._readyState === 0) {
+        throw makeWsDomError("InvalidStateError", "Still in CONNECTING state.");
+      }
+      if (this._readyState !== 1 || !this._inner) return;
+      this._inner.send(data);
+    };
+
+    WrappedWebSocket.prototype.close = function close(code, reason) {
+      if (code !== undefined) {
+        const numCode = Number(code);
+        if (!Number.isInteger(numCode) || (numCode !== 1000 && (numCode < 3000 || numCode > 4999))) {
+          throw makeWsDomError(
+            "InvalidAccessError",
+            `The close code must be either 1000, or between 3000 and 4999 (got ${code}).`,
+          );
+        }
+      } else if (reason !== undefined && reason !== "") {
+        throw makeWsDomError("InvalidAccessError", "Close reason requires a close code.");
+      }
+      if (reason !== undefined && new TextEncoder().encode(String(reason)).byteLength > 123) {
+        throw makeWsDomError("SyntaxError", "The WebSocket close reason exceeds 123 UTF-8 bytes.", SyntaxError);
+      }
+      if (this._readyState === 2 || this._readyState === 3) return;
+      if (this._readyState === 0 && !this._inner) {
+        this._aborted = true;
+        this._readyState = 2;
+        return;
+      }
+      this._readyState = 2;
+      if (this._inner && typeof this._inner.close === "function") {
+        this._inner.close(code, reason);
+      }
+    };
+
+    Object.defineProperties(WrappedWebSocket.prototype, {
+      url: {
+        get() {
+          return this._parsedUrl.href;
+        },
+        configurable: true,
+      },
+      readyState: {
+        get() {
+          return this._readyState;
+        },
+        configurable: true,
+      },
+      bufferedAmount: {
+        get() {
+          return this._inner && typeof this._inner.bufferedAmount === "number"
+            ? this._inner.bufferedAmount
+            : 0;
+        },
+        configurable: true,
+      },
+      extensions: {
+        get() {
+          return this._extensions;
+        },
+        configurable: true,
+      },
+      protocol: {
+        get() {
+          return this._protocol;
+        },
+        configurable: true,
+      },
+      binaryType: {
+        get() {
+          return this._binaryType;
+        },
+        set(val) {
+          if (val === "blob" || val === "arraybuffer") {
+            this._binaryType = val;
+            if (this._inner) {
+              try {
+                this._inner.binaryType = val;
+              } catch {
+                // Ignore.
+              }
+            }
+          }
+        },
+        configurable: true,
+      },
+      onopen: {
+        get() {
+          return this._onopen;
+        },
+        set(fn) {
+          this._onopen = typeof fn === "function" ? fn : null;
+        },
+        configurable: true,
+      },
+      onmessage: {
+        get() {
+          return this._onmessage;
+        },
+        set(fn) {
+          this._onmessage = typeof fn === "function" ? fn : null;
+        },
+        configurable: true,
+      },
+      onerror: {
+        get() {
+          return this._onerror;
+        },
+        set(fn) {
+          this._onerror = typeof fn === "function" ? fn : null;
+        },
+        configurable: true,
+      },
+      onclose: {
+        get() {
+          return this._onclose;
+        },
+        set(fn) {
+          this._onclose = typeof fn === "function" ? fn : null;
+        },
+        configurable: true,
+      },
+    });
+
+    for (const [k, v] of [
+      ["CONNECTING", 0],
+      ["OPEN", 1],
+      ["CLOSING", 2],
+      ["CLOSED", 3],
+    ]) {
+      WrappedWebSocket[k] = v;
+      WrappedWebSocket.prototype[k] = v;
+    }
+
+    defineNonEnumerable(g, "WebSocket", WrappedWebSocket);
+  }
+
   // --- 6. Worker, SharedWorker, importScripts ---
   for (const ctorName of ["Worker", "SharedWorker"]) {
     if (typeof g[ctorName] === "function") {
@@ -2401,72 +3123,75 @@ export function installWormholeRuntime(global, config = {}) {
         : null;
   if (winPostTarget && typeof winPostTarget.postMessage === "function") {
     const origPostMessage = winPostTarget.postMessage;
+    const resolveTargetOriginForPostMessage = (spec, receiverWin) => {
+      if (spec === "*") return { action: "pass", targetOrigin: "*" };
+      let receiverTargetOrigin = null;
+      try {
+        const recvRt = receiverWin === g ? runtime : runtime._getRuntimeForWindow(receiverWin);
+        if (recvRt && recvRt.location) {
+          receiverTargetOrigin = recvRt.location.origin;
+        } else if (receiverWin && receiverWin.location && receiverWin.location.href) {
+          const parsed = parseV2ProxyUrl(receiverWin.location.href, runtime.proxyBase);
+          if (parsed && parsed.ok && parsed.target) {
+            receiverTargetOrigin = new URL(parsed.target).origin;
+          }
+        }
+      } catch {
+        receiverTargetOrigin = null;
+      }
+      const proxyOrigin = getProxyOriginSafe();
+      if (spec === "/") {
+        if (receiverTargetOrigin && receiverTargetOrigin !== runtime.location.origin) {
+          return { action: "drop" };
+        }
+        return { action: "pass", targetOrigin: proxyOrigin || "/" };
+      }
+      let wantOrigin = null;
+      try {
+        wantOrigin = new URL(spec).origin;
+      } catch {
+        return { action: "pass", targetOrigin: spec };
+      }
+      if (!wantOrigin || wantOrigin === "null") {
+        return { action: "pass", targetOrigin: spec };
+      }
+      if (receiverTargetOrigin) {
+        if (wantOrigin !== receiverTargetOrigin) {
+          return { action: "drop" };
+        }
+        return { action: "pass", targetOrigin: proxyOrigin || spec };
+      }
+      return { action: "pass", targetOrigin: spec };
+    };
     try {
       Object.defineProperty(winPostTarget, "postMessage", {
         value(message, targetOriginOrOptions, transfer) {
           if (isInternalWormholeMessage(message)) {
             return origPostMessage.apply(this, arguments);
           }
-          const proxyOrigin = getProxyOriginSafe();
           let nextTargetOrigin = targetOriginOrOptions;
-          if (
-            typeof targetOriginOrOptions === "string" &&
-            targetOriginOrOptions !== "*" &&
-            targetOriginOrOptions !== "/" &&
-            proxyOrigin
-          ) {
-            let wantOrigin = null;
-            try {
-              wantOrigin = new URL(targetOriginOrOptions, runtime.targetUrl).origin;
-            } catch {
-              wantOrigin = null;
+          if (typeof targetOriginOrOptions === "string") {
+            const resolved = resolveTargetOriginForPostMessage(targetOriginOrOptions, this);
+            if (resolved.action === "drop") {
+              return;
             }
-            let receiverTargetOrigin = null;
-            try {
-              if (this && this.__wormholeRuntime && this.__wormholeRuntime.location) {
-                receiverTargetOrigin = this.__wormholeRuntime.location.origin;
-              } else if (this === g) {
-                receiverTargetOrigin = runtime.location.origin;
-              }
-            } catch {
-              receiverTargetOrigin = null;
-            }
-            if (receiverTargetOrigin) {
-              if (wantOrigin && wantOrigin !== receiverTargetOrigin) {
-                return;
-              }
-              nextTargetOrigin = proxyOrigin;
-            }
+            nextTargetOrigin = resolved.targetOrigin;
           } else if (
             targetOriginOrOptions &&
             typeof targetOriginOrOptions === "object" &&
-            typeof targetOriginOrOptions.targetOrigin === "string" &&
-            targetOriginOrOptions.targetOrigin !== "*" &&
-            targetOriginOrOptions.targetOrigin !== "/" &&
-            proxyOrigin
+            typeof targetOriginOrOptions.targetOrigin === "string"
           ) {
-            let receiverTargetOrigin = null;
-            try {
-              if (this && this.__wormholeRuntime && this.__wormholeRuntime.location) {
-                receiverTargetOrigin = this.__wormholeRuntime.location.origin;
-              } else if (this === g) {
-                receiverTargetOrigin = runtime.location.origin;
-              }
-            } catch {
-              receiverTargetOrigin = null;
+            const resolved = resolveTargetOriginForPostMessage(
+              targetOriginOrOptions.targetOrigin,
+              this,
+            );
+            if (resolved.action === "drop") {
+              return;
             }
-            if (receiverTargetOrigin) {
-              let wantOrigin = null;
-              try {
-                wantOrigin = new URL(targetOriginOrOptions.targetOrigin, runtime.targetUrl).origin;
-              } catch {
-                wantOrigin = null;
-              }
-              if (wantOrigin && wantOrigin !== receiverTargetOrigin) {
-                return;
-              }
-              nextTargetOrigin = { ...targetOriginOrOptions, targetOrigin: proxyOrigin };
-            }
+            nextTargetOrigin = {
+              ...targetOriginOrOptions,
+              targetOrigin: resolved.targetOrigin,
+            };
           }
           if (arguments.length >= 3) {
             return origPostMessage.call(this, message, nextTargetOrigin, transfer);
@@ -2504,8 +3229,15 @@ export function installWormholeRuntime(global, config = {}) {
           }
           if (src) {
             try {
-              if (src.__wormholeRuntime && src.__wormholeRuntime.location) {
-                return src.__wormholeRuntime.location.origin;
+              const srcRt = runtime._getRuntimeForWindow(src);
+              if (srcRt && srcRt.location) {
+                return srcRt.location.origin;
+              }
+              if (src.location && typeof src.location.href === "string") {
+                const parsed = parseV2ProxyUrl(src.location.href, runtime.proxyBase);
+                if (parsed && parsed.ok && parsed.target) {
+                  return new URL(parsed.target).origin;
+                }
               }
             } catch {
               return rawOrigin;

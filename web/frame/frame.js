@@ -4,6 +4,7 @@ import { WormholeHttpClient } from "../http-client.js";
 import { initNetWasm } from "../net-wasm.js";
 import { attachTunnelBridge, WormholeTransport } from "../tunnel.js";
 import { buildSessionProxyUrl, buildV2ProxyUrl, proxyCall } from "../url.js";
+import { connectWebSocket, WormholeWebSocket } from "../ws-client.js";
 import { initDefaultTrustedCerts } from "../x509.js";
 
 export function parseFrameParams(search) {
@@ -341,6 +342,15 @@ export function initFrame(options = {}) {
     win.wormholeTransport = transport;
     win.wormholeCookieJar = cookieJar;
     win.wormholeHttpClient = httpClient;
+    win.WormholeWebSocket = WormholeWebSocket;
+    win.wormholeConnectWebSocket = (targetUrl, protocols, wsOpts = {}) =>
+      connectWebSocket(targetUrl, protocols, {
+        transport,
+        cookieJar,
+        trustedCerts,
+        rejectUnauthorized,
+        ...wsOpts,
+      });
     win.wormholeV2 = {
       mode: transportMode,
       ensureServiceWorker: () => swReadyPromise,

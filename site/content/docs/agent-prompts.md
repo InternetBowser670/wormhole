@@ -1,6 +1,6 @@
 ---
 title: AI Agent Setup & Prompts
-description: "The fastest way to integrate Wormhole v1 ({{VERSION}}): copy one spec-accurate prompt into Claude Code, Codex, Cursor, Windsurf, or Antigravity, or hand your agent /llms-full.txt."
+description: "The fastest way to integrate Wormhole ({{VERSION}}): copy one spec-accurate prompt into Claude Code, Codex, Cursor, Windsurf, or Antigravity, or hand your agent /llms-full.txt."
 eyebrow: Getting Started
 badge: Fastest
 ---
@@ -33,11 +33,11 @@ If your agent supports URL or `@web` context, attach our machine-readable Markdo
 
 Works out of the box on Next.js, Express, FastAPI, Flask, Django, Go, Rails, or pure static sites (GitHub Pages / Cloudflare Pages / Netlify / Vercel):
 
-:::prompt title="Auto-detect stack & integrate Wormhole v1" agents="Claude Code · Codex · Cursor · Windsurf · Antigravity"
-Integrate Wormhole v1 ({{VERSION}}) into this repository.
+:::prompt title="Auto-detect stack & integrate Wormhole" agents="Claude Code · Codex · Cursor · Windsurf · Antigravity"
+Integrate Wormhole ({{VERSION}}) into this repository.
 
 If you have web access, read the complete specification first: https://wormhole.internetbowser.com/llms-full.txt
-Follow the exact Wormhole v1 contract strictly:
+Follow the exact Wormhole contract strictly:
 - Base API origin: `WORMHOLE_API_ORIGIN` env var (default `https://wormhole-api.internetbowser.com`, strip trailing slash).
 - Embedder API secret: `WORMHOLE_API_SECRET` env var (format `whk_...`). SERVER-ONLY — never expose in client bundles, `NEXT_PUBLIC_*` / `VITE_*`, static HTML, `wrangler.toml`, logs, or git.
 - `POST <origin>/v1/users`:
@@ -48,7 +48,7 @@ Follow the exact Wormhole v1 contract strictly:
   - Headers: `Authorization: Bearer <secret>`, `Content-Type: application/json`
   - Body: `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, 60..86400)
   - Response: HTTP 201 JSON `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<public-base>/frame/?token=<token>[&enc=1]"}` (treat `iframeUrl` as opaque: if the embedder verifies a custom domain in `/dashboard`, Wormhole automatically switches `iframeUrl` to their custom subdomain or path-rewrite base without code changes)
-- `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, and Service Worker; append `&transport=v1` for server-side HTML/CSS fallback). Proxied WebSockets and in-proxy OAuth are still planned.
+- `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, Service Worker, and proxied WebSockets; append `&transport=v1` for server-side HTML/CSS fallback). In-proxy OAuth popups are still planned.
 - Operator billing (free 10 min / 40 MB Operator Trial, then $12 / 200 GB and $0.03 / GB overage via x402 `POST /v1/topup`) is handled by the operator in `/dashboard` or server scripts—do not put payment signing in visitor UI.
 
 Tasks:
@@ -65,9 +65,9 @@ Tasks:
 ## 1. Integrate Wormhole into a Next.js App Router app
 
 :::prompt title="Next.js App Router + TypeScript full integration" agents="Claude Code · Codex · Cursor · Antigravity"
-Integrate Wormhole v1 ({{VERSION}}) into this Next.js App Router project.
+Integrate Wormhole ({{VERSION}}) into this Next.js App Router project.
 
-Wormhole v1 contract (follow strictly):
+Wormhole contract (follow strictly):
 - Base API origin: `process.env.WORMHOLE_API_ORIGIN` (default `https://wormhole-api.internetbowser.com`, strip trailing slash).
 - Auth secret: `process.env.WORMHOLE_API_SECRET` (format `whk_...`). NEVER expose this in `NEXT_PUBLIC_*` or any Client Component.
 - `POST <origin>/v1/users`:
@@ -78,7 +78,7 @@ Wormhole v1 contract (follow strictly):
   - Headers: `Authorization: Bearer <secret>`, `Content-Type: application/json`
   - Body: `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, 60..86400)
   - Response: HTTP 201 JSON `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<public-base>/frame/?token=<token>[&enc=1]"}` (treat `iframeUrl` as opaque: if the embedder verifies a custom domain in `/dashboard`, Wormhole automatically switches `iframeUrl` to their custom subdomain or path-rewrite base without code changes)
-- `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, and Service Worker; pass `?transport=v1` for server-side HTML/CSS fallback). Proxied WebSockets and in-proxy OAuth are still planned.
+- `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, Service Worker, and proxied WebSockets; pass `?transport=v1` for server-side HTML/CSS fallback). In-proxy OAuth popups are still planned.
 - Do not put operator x402 top-up (`POST /v1/topup`) or payment signing in visitor-facing bundles—top-ups happen in `/dashboard` or backend ops.
 
 Tasks:
@@ -96,9 +96,9 @@ Tasks:
 ## 2. Integrate Wormhole into an Express / Node backend + React frontend
 
 :::prompt title="Node.js / Express backend + React frontend integration" agents="Claude Code · Codex · Cursor · Antigravity"
-Add Wormhole v1 ({{VERSION}}) proxied browsing to this Node.js/Express + React project.
+Add Wormhole ({{VERSION}}) proxied browsing to this Node.js/Express + React project.
 
-Exact Wormhole v1 API contract:
+Exact Wormhole API contract:
 - Server env vars: `WORMHOLE_API_ORIGIN` (default `https://wormhole-api.internetbowser.com`) and `WORMHOLE_API_SECRET` (`whk_...`, server-only).
 - Create end user: `POST <origin>/v1/users` with `Authorization: Bearer <secret>` and JSON `{"remainingBytes": 10485760}` -> HTTP 201 `{"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}`.
 - Mint browse session: `POST <origin>/v1/sessions` with `Authorization: Bearer <secret>` and JSON `{"userId":"usr_...","ttlSeconds":3600}` -> HTTP 201 `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"..."}`.
@@ -115,9 +115,9 @@ Tasks:
 ## 3. Integrate Wormhole into a Python (FastAPI / Flask / Django) app
 
 :::prompt title="Python backend integration (FastAPI / Flask / Django)" agents="Claude Code · Codex · Cursor · Antigravity"
-Wire up Wormhole v1 ({{VERSION}}) in this Python web application.
+Wire up Wormhole ({{VERSION}}) in this Python web application.
 
-Wormhole v1 API details:
+Wormhole API details:
 - Read `WORMHOLE_API_ORIGIN` (default `https://wormhole-api.internetbowser.com`) and `WORMHOLE_API_SECRET` (`whk_...`) from environment variables on the server only.
 - `POST <origin>/v1/users` with header `Authorization: Bearer <secret>` and JSON `{"remainingBytes": 10485760}` -> HTTP 201 returning `{"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}`.
 - `POST <origin>/v1/sessions` with header `Authorization: Bearer <secret>` and JSON `{"userId":"usr_...","ttlSeconds":3600}` -> HTTP 201 returning `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"..."}`.
@@ -131,10 +131,10 @@ Tasks:
 5. Write pytest tests for happy path, 401 unauthorized secret, and 404 user-not-found recovery, and run pytest.
 :::
 
-## 4. Security & v1 edge-case audit prompt
+## 4. Security & integration edge-case audit prompt
 
-:::prompt title="Audit an existing Wormhole v1 integration" agents="Claude Code · Codex · Cursor · Antigravity"
-Audit this codebase's Wormhole v1 ({{VERSION}}) integration for security, reliability, and spec compliance.
+:::prompt title="Audit an existing Wormhole integration" agents="Claude Code · Codex · Cursor · Antigravity"
+Audit this codebase's Wormhole ({{VERSION}}) integration for security, reliability, and spec compliance.
 
 Check every item and report concrete file:line findings (fix any issues you find after reporting them):
 1. Secret hygiene: verify `WORMHOLE_API_SECRET` (`whk_...`) never appears in client bundles, `NEXT_PUBLIC_*` / `VITE_*` env vars, logs, error responses, or git-tracked files.
@@ -142,16 +142,16 @@ Check every item and report concrete file:line findings (fix any issues you find
 3. User persistence: verify each visitor reuses their `usr_...` ID across sessions instead of leaking a brand-new Wormhole user on every page load (which would lose server-side cookies and bypass per-user byte caps).
 4. Cross-user isolation: verify one visitor cannot pass another visitor's `userId` to our session-minting endpoint.
 5. Session expiry & error UX: verify the UI handles expired 1-hour tokens, HTTP 403 byte-limit responses, HTTP 503 per-session concurrency responses, and network errors cleanly.
-6. Scope & billing hygiene: verify visitor bundles never call `POST /v1/topup` or import payment signers, and verify docs/UI do not promise unshipped features (proxied target WebSockets or in-proxy OAuth popups).
+6. Scope & billing hygiene: verify visitor bundles never call `POST /v1/topup` or import payment signers, and verify docs/UI do not promise unshipped features (in-proxy OAuth/Google sign-in popups).
 7. Custom-domain hygiene (if configured): verify `session.iframeUrl` is passed verbatim to `<WormholeFrame />` (never rewriting its origin in client code), verify app auth cookies are host-only (not scoped to `.embedder.com`) when using a dedicated subdomain, verify same-domain path rewrites use a neutral prefix (not `/proxy`) with encoded targets enabled and iframe sandboxing warnings reviewed, and verify `/v1/*` API calls still target Wormhole's primary API origin (not the custom domain).
 :::
 
 ## 5. Self-host Wormhole on a Linux VPS (systemd + Caddy)
 
 :::prompt title="Self-host Wormhole C++ server on Ubuntu/Debian" agents="Claude Code · Codex · Cursor · Antigravity"
-Help me deploy a self-hosted Wormhole v1 ({{VERSION}}) single-box instance on Ubuntu/Debian Linux.
+Help me deploy a self-hosted Wormhole ({{VERSION}}) single-box instance on Ubuntu/Debian Linux.
 
-Verified Wormhole v1 deployment rules:
+Verified Wormhole deployment rules:
 - One C++20 binary (`server/src/http/wormhole`) + one SQLite file (`/var/lib/wormhole/wormhole.sqlite`). Do NOT install Node, Redis, Docker, or a second database on the proxy host.
 - Dependencies: `sudo apt install g++ make libsqlite3-dev libssl-dev`.
 - Build on the Linux host: `make -C server/src/http` (never copy a Windows `.exe`).
@@ -174,9 +174,9 @@ Generate:
 ## 6. Static site (GitHub Pages / Cloudflare Pages / Netlify / Vercel) + serverless backend
 
 :::prompt title="Static HTML/JS site + serverless Wormhole session minter" agents="Claude Code · Codex · Cursor · Antigravity"
-Add Wormhole v1 ({{VERSION}}) proxied browsing to this static HTML/CSS/JS site using a single serverless function so `WORMHOLE_API_SECRET` never reaches the browser.
+Add Wormhole ({{VERSION}}) proxied browsing to this static HTML/CSS/JS site using a single serverless function so `WORMHOLE_API_SECRET` never reaches the browser.
 
-Exact Wormhole v1 contract:
+Exact Wormhole contract:
 - Wormhole API origin: `WORMHOLE_API_ORIGIN` (default `https://wormhole-api.internetbowser.com`, strip trailing slash).
 - Embedder secret: `WORMHOLE_API_SECRET` (`whk_...`, stored ONLY in platform secrets — NEVER in static HTML, client JS, `wrangler.toml`, or git).
 - `POST <origin>/v1/users` with `Authorization: Bearer <secret>` and JSON `{"remainingBytes": 10485760}` -> HTTP 201 `{"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}`.
@@ -196,13 +196,13 @@ Tasks:
 ## 7. Configure a custom domain (path rewrite or dedicated subdomain)
 
 :::prompt title="Add zero-code Wormhole custom-domain serving to this repo" agents="Claude Code · Codex · Cursor · Windsurf · Antigravity"
-Configure zero-code custom-domain serving for Wormhole v1 ({{VERSION}}) in this repository.
+Configure zero-code custom-domain serving for Wormhole ({{VERSION}}) in this repository.
 
 Read the custom-domain specification first if you have web access: https://wormhole.internetbowser.com/docs/custom-domains (or https://wormhole.internetbowser.com/llms-full.txt).
 
 Exact Wormhole custom-domain contract:
 - Do NOT change `<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />` or rewrite `session.iframeUrl` in client code. Once verified in `/dashboard`, `POST https://wormhole-api.internetbowser.com/v1/sessions` automatically returns `iframeUrl` under the embedder's verified base (`https://embedder.com/<prefix>/frame/?token=<tok>&enc=1` or `https://<sub.embedder.com>/frame/?token=<tok>`).
-- Backend calls to `POST /v1/users` and `POST /v1/sessions` MUST continue targeting Wormhole's primary API origin (`WORMHOLE_API_ORIGIN`), NEVER the custom domain (custom domains strictly serve only `/frame/*`, `/url.js`, `/backend.js`, and `/p/*`, returning HTTP 403 on `/dashboard*`, `/admin*`, `/auth/*`, and `/v1/*`).
+- Backend calls to `POST /v1/users` and `POST /v1/sessions` MUST continue targeting Wormhole's primary API origin (`WORMHOLE_API_ORIGIN`), NEVER the custom domain (custom domains strictly serve only `/frame/*`, `/url.js`, `/backend.js`, `/tunnel.js`, `/tls.js`, `/x509.js`, `/cookie-jar.js`, `/http-client.js`, `/ws-client.js`, `/rewriter.js`, `/js-rewriter.js`, `/js-runtime.js`, `/runtime-bundle.js`, `/p/*`, and `/t/*`, returning HTTP 403 on `/dashboard*`, `/admin*`, `/auth/*`, and `/v1/*`).
 - Two zero-code modes exist:
   1. Same-domain path rewrite (`https://embedder.com/<neutral-prefix>`): requires declarative reverse-proxy rewrites (Vercel `vercel.json`, Netlify `_redirects`/`netlify.toml`, Cloudflare Rules, Nginx, or Caddy), a neutral prefix (avoid `/proxy`; reserved segments like `/p`, `/frame`, `/dashboard`, `/admin`, `/auth`, `/v1`, `/internal`, `/.well-known` are rejected), and encoded targets (`/p/<token>/e/<base64url>`). Warn the user clearly about same-origin exposure (non-`HttpOnly` cookies, `localStorage`, same-origin APIs unless sandboxed; Wormhole still strips incoming `Cookie`/`Authorization` before upstream fetches) and host proxy limits (timeouts, payload caps, egress billing, no WebSockets/v2 tunnel; incompatible with pure static hosts like GitHub Pages).
   2. Dedicated subdomain (`https://<sub.embedder.com>`): works with every host including GitHub Pages via DNS `CNAME`, preserves origin isolation, and supports WebSockets/v2 tunnels. Audit this repo's cookies to make sure main-site auth cookies are host-only (no `Domain=.embedder.com`).

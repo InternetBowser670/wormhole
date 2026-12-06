@@ -10,9 +10,10 @@ export function buildOpenApiSpec() {
     info: {
       title: "Wormhole HTTP API",
       version: VERSION,
-      summary: "Hosted C++20 web proxy API for creating end users, minting browse sessions, proxying rewritten HTML/CSS pages, and probing service health.",
+      summary:
+        "Hosted C++20 web proxy API for creating end users, minting browse sessions, running the v2 encrypted byte tunnel (/t/<token>/...), proxying v1 HTML/CSS fallback pages (/p/<token>/...), settling x402 v2 top-ups, and probing service health.",
       description:
-        "Wormhole is a hosted web proxy for site operators. Embedders create end users (POST /v1/users), mint short-lived browse sessions (POST /v1/sessions), top up byte balance via x402 v2 (POST /v1/topup), and embed <WormholeFrame sessionUrl={session.iframeUrl} title=\"Browse\" />.",
+        "Wormhole is a hosted web proxy for site operators with a v2 browser engine (encrypted byte tunnel, browser-side TLS 1.2/1.3, HTML/CSS/JS/WASM rewriting, and proxied WebSockets) and a server-side v1 fallback. Embedders create end users (POST /v1/users), mint short-lived browse sessions (POST /v1/sessions), top up byte balance via x402 v2 (POST /v1/topup), and embed <WormholeFrame sessionUrl={session.iframeUrl} title=\"Browse\" />.",
       license: {
         name: "PolyForm Strict License 1.0.0",
         url: "https://github.com/InternetBowser670/wormhole/blob/HEAD/LICENSE",
@@ -36,7 +37,7 @@ export function buildOpenApiSpec() {
       { name: "Users", description: "Manage metered end users owned by an embedder." },
       { name: "Sessions", description: "Mint short-lived browse tokens for iframe embedding." },
       { name: "Billing", description: "x402 v2 exact-scheme bandwidth top-ups for embedders." },
-      { name: "Proxy", description: "Metered HTML/CSS rewriting proxy data plane." },
+      { name: "Proxy", description: "Metered v2 encrypted byte tunnel (/t/*) and v1 HTML/CSS fallback (/p/*) data plane." },
       { name: "Status", description: "Service health, drain readiness, and version probes." },
       { name: "Discovery", description: "Machine-readable API discovery endpoints." },
     ],
@@ -326,6 +327,74 @@ export function buildOpenApiSpec() {
           },
         },
       },
+      "/t/{token}/{hostPort}": {
+        get: {
+          tags: ["Proxy"],
+          operationId: "tunnelConnect",
+          summary: "Open a v2 encrypted byte tunnel (RFC 6455 binary WebSocket)",
+          description:
+            "Upgrades to RFC 6455 binary WebSocket (Sec-WebSocket-Protocol: wormhole-tunnel-v2) after verifying the browse token, session host, user/embedder budgets, SSRF IP-pinned host:port, and per-session concurrency cap. Relays raw TCP/TLS ciphertext bidirectionally without terminating target TLS (used by the v2 Service Worker, HTTP/1.1 client, and proxied ws:// / wss:// WebSocket client). Closes with WebSocket Close 1008 when budgets reach 0.",
+          parameters: [
+            {
+              name: "token",
+              in: "path",
+              required: true,
+              description: "Browse session token returned by POST /v1/sessions.",
+              schema: { type: "string" },
+            },
+            {
+              name: "hostPort",
+              in: "path",
+              required: true,
+              description: "Target host:port (or [ipv6]:port) to dial through the SSRF address guard.",
+              schema: { type: "string" },
+            },
+          ],
+          responses: {
+            "101": { description: "Switching Protocols to wormhole-tunnel-v2 binary byte relay." },
+            "400": { description: "Malformed tunnel target." },
+            "401": { description: "Missing, unknown, or expired browse token." },
+            "403": { description: "Byte budget exhausted, SSRF address guard refusal, or host mismatch." },
+            "426": { description: "Missing RFC 6455 WebSocket upgrade headers." },
+            "502": { description: "Upstream TCP connection failed." },
+            "503": { description: "Per-session in-flight tunnel concurrency cap reached." },
+          },
+        },
+      },
+      "/t/{token}/e/{encodedTarget}": {
+        get: {
+          tags: ["Proxy"],
+          operationId: "tunnelConnectEncoded",
+          summary: "Open a v2 encrypted byte tunnel using a base64url-encoded host:port",
+          description:
+            "Same v2 encrypted byte tunnel as /t/{token}/{hostPort}, accepting an unpadded RFC 4648 §5 base64url-encoded host:port target.",
+          parameters: [
+            {
+              name: "token",
+              in: "path",
+              required: true,
+              description: "Browse session token returned by POST /v1/sessions.",
+              schema: { type: "string" },
+            },
+            {
+              name: "encodedTarget",
+              in: "path",
+              required: true,
+              description: "Unpadded RFC 4648 §5 base64url encoding of host:port.",
+              schema: { type: "string" },
+            },
+          ],
+          responses: {
+            "101": { description: "Switching Protocols to wormhole-tunnel-v2 binary byte relay." },
+            "400": { description: "Malformed base64url tunnel target." },
+            "401": { description: "Missing, unknown, or expired browse token." },
+            "403": { description: "Byte budget exhausted, SSRF address guard refusal, or host mismatch." },
+            "426": { description: "Missing RFC 6455 WebSocket upgrade headers." },
+            "502": { description: "Upstream TCP connection failed." },
+            "503": { description: "Per-session in-flight tunnel concurrency cap reached." },
+          },
+        },
+      },
       "/internal/tls-check": {
         get: {
           tags: ["Status"],
@@ -565,7 +634,12 @@ export function buildOpenApiSpec() {
               type: "string",
               format: "uri",
               description:
-                "Opaque URL to pass verbatim as sessionUrl into <WormholeFrame />. Defaults to <public_origin>/frame/?token=<token>, and automatically uses the embedder's verified custom proxy base (<scheme>://<host>[<prefix>]/frame/?token=<token>[&enc=1]) when active.",
+                "Opaque URL to pass verbatim as sessionUrl into <WormholeFrame />. Defaults to <public_origin>/frame/?token=<token> (v2 browser engine with v1 fallback), and automatically uses the embedder's verified custom proxy base (<scheme>://<host>[<prefix>]/frame/?token=<token>[&enc=1]) when active.",
+            },
+            tunnelUrl: {
+              type: "string",
+              format: "uri",
+              description: "Base WebSocket tunnel URL (<ws_origin>/t/<token>) for v2 encrypted byte streams.",
             },
           },
         },

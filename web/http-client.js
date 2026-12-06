@@ -127,13 +127,13 @@ function normalizeHeaderEntries(headers) {
   return [];
 }
 
-function assertNoCrLf(label, value) {
+export function assertNoCrLf(label, value) {
   if (/[\r\n\0]/.test(value)) {
     throw new WormholeHttpError("INVALID_HEADER", `Invalid control character in ${label}.`);
   }
 }
 
-function formatHostHeader(parsedUrl) {
+export function formatHostHeader(parsedUrl) {
   const host = parsedUrl.hostname;
   const bare = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
   const isHttps = parsedUrl.protocol === "https:";
@@ -170,10 +170,10 @@ function findSequence(haystack, needle, start = 0) {
   return -1;
 }
 
-const CRLF = new Uint8Array([13, 10]);
-const CRLFCRLF = new Uint8Array([13, 10, 13, 10]);
+export const CRLF = new Uint8Array([13, 10]);
+export const CRLFCRLF = new Uint8Array([13, 10, 13, 10]);
 
-async function checkTunnelByteLimit(rawStream) {
+export async function checkTunnelByteLimit(rawStream) {
   if (!rawStream) return;
   if (rawStream._closedInfo && (rawStream._closedInfo.byteLimitExceeded || rawStream._closedInfo.code === 1008)) {
     throw new WormholeByteLimitError(
@@ -192,7 +192,7 @@ async function checkTunnelByteLimit(rawStream) {
   }
 }
 
-class BufferedStreamReader {
+export class BufferedStreamReader {
   constructor(ioStream, rawTunnelStream) {
     this._io = ioStream;
     this._raw = rawTunnelStream;
@@ -373,6 +373,11 @@ class BufferedStreamReader {
     return this._consumeBytes(length, true);
   }
 
+  drainRemaining() {
+    if (this._available <= 0) return EMPTY_BYTES;
+    return this._consumeBytes(this._available, true);
+  }
+
   async _fill() {
     if (this._eof) return false;
     const chunk = await this._io.read();
@@ -463,7 +468,7 @@ class BufferedStreamReader {
   }
 }
 
-function parseResponseHead(headBytes) {
+export function parseResponseHead(headBytes) {
   const text = textDecoderLatin1.decode(headBytes);
   const lines = text.split("\r\n");
   if (lines.length === 0 || !lines[0]) {
@@ -704,6 +709,8 @@ function buildRequestBytes({ method, parsedUrl, headersList, bodyBytes, cookieHe
 
   if (bodyBytes !== null) {
     finalHeaders.push(["Content-Length", String(bodyBytes.byteLength)]);
+  } else if (upperMethod === "POST" || upperMethod === "PUT" || upperMethod === "PATCH") {
+    finalHeaders.push(["Content-Length", "0"]);
   }
   finalHeaders.push(["Connection", keepAlive ? "keep-alive" : "close"]);
 
@@ -751,7 +758,7 @@ function responseAllowsKeepAlive(parsedHead) {
   return true;
 }
 
-async function closeStreamPair(tlsStream, rawStream) {
+export async function closeStreamPair(tlsStream, rawStream) {
   if (tlsStream) {
     await tlsStream.close(1000, "http-done").catch(() => {});
   }

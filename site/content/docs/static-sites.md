@@ -4,7 +4,7 @@ description: Step-by-step backend setup for static site owners (GitHub Pages, Cl
 eyebrow: Integration & Code
 ---
 
-If your site is pure static HTML, CSS, and JavaScript (hosted on **GitHub Pages, Cloudflare Pages, Netlify, Vercel, Neocities, or S3**), you do **not** need a full VPS or backend framework to integrate Wormhole v1.
+If your site is pure static HTML, CSS, and JavaScript (hosted on **GitHub Pages, Cloudflare Pages, Netlify, Vercel, Neocities, or S3**), you do **not** need a full VPS or backend framework to integrate Wormhole.
 
 You only need **one tiny serverless function** (about 50 lines of JavaScript) to keep your `WORMHOLE_API_SECRET` off the browser and mint `iframeUrl` sessions for visitors.
 

@@ -318,8 +318,8 @@ function enhanceRenderedDocHtml(html: string): string {
   );
 
   out = out.replace(
-    /<td><strong>Live<\/strong><\/td>/g,
-    '<td><span class="doc-status-pill is-ok">Live</span></td>',
+    /<td><strong>Live([^<]*)<\/strong><\/td>/g,
+    (_m, suffix: string) => `<td><span class="doc-status-pill is-ok">Live${suffix}</span></td>`,
   );
   out = out.replace(
     /<td><strong>Unmounted \(<code>404<\/code>\) — v2<\/strong><\/td>/g,
@@ -779,21 +779,21 @@ export async function buildLlmsTxt(): Promise<string> {
   const lines: string[] = [
     `# Wormhole Documentation (v${VERSION})`,
     "",
-    "> Wormhole is a hosted C++20 web proxy for site operators with a v2 encrypted byte tunnel, browser-side TLS/HTML/CSS/JS rewriting, custom domains, Operator Trial (10 min / 40 MB), and x402 billing ($12 / 200 GB, $0.03 / GB overage). Embedders create end users (`POST /v1/users`), mint short-lived browse sessions (`POST /v1/sessions`), and render `<WormholeFrame sessionUrl={session.iframeUrl} title=\"Browse\" />`.",
+    "> Wormhole is a hosted C++20 web proxy for site operators with a v2 encrypted byte tunnel, browser-side TLS/HTML/CSS/JS/WASM rewriting, proxied WebSockets, custom domains, Operator Trial (10 min / 40 MB), and x402 billing ($12 / 200 GB, $0.03 / GB overage). Embedders create end users (`POST /v1/users`), mint short-lived browse sessions (`POST /v1/sessions`), and render `<WormholeFrame sessionUrl={session.iframeUrl} title=\"Browse\" />`.",
     "",
     "## When to Use Wormhole",
     "",
     "Reach for Wormhole when a user or codebase needs one of these specific jobs:",
     "",
     "- **Embed third-party websites inside an iframe safely**: Render public `http` or `https` pages inside a site or app via `<WormholeFrame>` on Wormhole's isolated origin (or a verified custom domain) so proxied pages cannot read your site's cookies or `localStorage`.",
-    "- **Use v2 browser-side TLS & JS rewriting without building a proxy engine**: Default `/frame/?token=<token>` sessions run an encrypted byte tunnel (`/t/<token>/...`) with browser-side TLS 1.2/1.3, HTML/CSS/JS/WASM rewriting, and browser-side cookies, falling back cleanly to server-side v1 (`/p/*`) when needed.",
+    "- **Use v2 browser-side TLS, JS rewriting & proxied WebSockets without building a proxy engine**: Default `/frame/?token=<token>` sessions run an encrypted byte tunnel (`/t/<token>/...`) with browser-side TLS 1.2/1.3, HTML/CSS/JS/WASM rewriting, proxied `ws://`/`wss://` WebSockets (`web/ws-client.js`), and browser-side cookies, falling back cleanly to server-side v1 (`/p/*`) when needed.",
     "- **Delegate SSRF defense and atomic byte metering**: Wormhole validates target hosts and redirects against private/loopback/link-local IP ranges (with pinned DNS IP dialing) and meters request + response bytes atomically against user and embedder budgets.",
     "- **Provision browse sessions from any backend or script**: Authenticate server-side with `WORMHOLE_API_SECRET` (`whk_...`) against `https://wormhole-api.internetbowser.com`, call `POST /v1/users` then `POST /v1/sessions`, and pass only `iframeUrl` to the frontend—or use the `wormhole` CLI (`wormhole status`, `wormhole users create`, `wormhole sessions create`).",
     "- **Self-host a single-binary C++20 web proxy**: Deploy `server/src/http/wormhole` with SQLite WAL or PostgreSQL and `wormhole-lb`.",
     "",
     "When **not** to use Wormhole today:",
     "",
-    "- Do not rely on proxied target `WebSocket` connections or in-proxy Google/OAuth popups yet (those are the remaining v2 milestones).",
+    "- Do not rely on in-proxy Google/OAuth popups or bypassing `X-Frame-Options` / `frame-ancestors` restrictions yet (that is the remaining planned v2 milestone).",
     "- Do not use Wormhole for headless browser scraping or automated DOM extraction (it is a human-facing iframe proxy).",
     "- Do not place operator x402 billing (`POST /v1/topup`) or `WORMHOLE_API_SECRET` in visitor-facing bundles (operators top up in `/dashboard` or server scripts; end users never pay).",
     "",
@@ -807,8 +807,8 @@ export async function buildLlmsTxt(): Promise<string> {
     "",
     "## Developer Tools & Pages",
     "",
-    "- [Wormhole API Documentation](https://wormhole.internetbowser.com/docs): Main developer documentation and v1 scope.",
-    "- [Wormhole HTTP API Reference](https://wormhole.internetbowser.com/docs/api): Exact `/v1/users`, `/v1/sessions`, `/p/{token}/{targetUrl}`, and `/status` contracts.",
+    "- [Wormhole API Documentation](https://wormhole.internetbowser.com/docs): Main developer documentation and v2/v1 scope.",
+    "- [Wormhole HTTP API Reference](https://wormhole.internetbowser.com/docs/api): Exact `/v1/users`, `/v1/sessions`, `/v1/topup`, `/t/{token}/{hostPort}`, `/p/{token}/{targetUrl}`, and `/status` contracts.",
     "- [Wormhole CLI](https://wormhole.internetbowser.com/cli): Official CLI (`@internetbowser/wormhole-cli`) for status, users, sessions, proxy URLs, and cluster VMs.",
     "- [Wormhole SDK & React Embed](https://wormhole.internetbowser.com/sdk): `<WormholeFrame>` React/TypeScript component and vanilla DOM embed guide.",
     "- [Agent Instructions](https://wormhole.internetbowser.com/agent-instructions.md): Dedicated when-to-use and integration rules for coding agents.",
@@ -854,13 +854,13 @@ export async function buildLlmsFullTxt(): Promise<string> {
     "OpenAPI: https://wormhole.internetbowser.com/openapi.json",
     "API Catalog: https://wormhole.internetbowser.com/.well-known/api-catalog",
     "GitHub: https://github.com/InternetBowser670/wormhole",
-    "Status: v1 release. v1 is free and does not mount POST /v1/topup.",
+    "Status: v2 release (with v1 /p/* fallback). Operator Trial (10 min / 40 MB) + x402 v2 billing ($12 / 200 GB, $0.03 / GB overage via POST /v1/topup).",
     "",
     "## When to Use Wormhole",
     "",
-    "- Use Wormhole when embedding third-party http/https pages inside an isolated iframe (`<WormholeFrame sessionUrl={session.iframeUrl} title=\"Browse\" />`) with server-side HTML/CSS rewriting, SSRF protection (pinned DNS IPs), per-user cookie jars, and atomic byte metering.",
+    "- Use Wormhole when embedding third-party http/https pages inside an isolated iframe (`<WormholeFrame sessionUrl={session.iframeUrl} title=\"Browse\" />`) with the v2 encrypted byte tunnel (`/t/<token>/...`), browser-side TLS 1.2/1.3, HTML/CSS/JS/WASM rewriting, proxied `ws://`/`wss://` WebSockets, SSRF protection (pinned DNS IPs), per-user cookie jars, and atomic byte metering (plus v1 `/p/*` fallback).",
     "- Call `POST /v1/users` then `POST /v1/sessions` from your backend using `Authorization: Bearer <WORMHOLE_API_SECRET>`, or script with `wormhole` CLI (`cli/bin/wormhole.mjs`).",
-    "- Do not use Wormhole v1 for JS-heavy SPAs that build navigation URLs in JavaScript, WebSockets, headless DOM scraping, or paid billing (`POST /v1/topup` returns 404 in v1).",
+    "- Do not use Wormhole for in-proxy OAuth/Google sign-in popups yet, headless DOM scraping, or putting `WORMHOLE_API_SECRET` / x402 `POST /v1/topup` signing in visitor-facing bundles.",
     "",
   ];
 

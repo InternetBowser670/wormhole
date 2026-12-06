@@ -14,6 +14,25 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.0.0",
+    date: "2026-12-06",
+    displayDate: "6 December 2026",
+    summary:
+      "Wormhole v2.0.0 ships the complete v2 browser engine — encrypted byte tunnel (/t/<token>/...), browser-side TLS 1.2/1.3 and cookie jar, C++20/WASM HTML/CSS/URL/JS rewriting, runtime API virtualization, proxied ws:// and wss:// WebSockets, Operator Trial, and x402 v2 billing — alongside the v1 (/p/*) fallback.",
+    notes: [
+      {
+        id: "v2-0-0-ws-client",
+        title: "Proxied ws:// and wss:// WebSockets over the v2 tunnel (web/ws-client.js)",
+        body: "Added web/ws-client.js (WormholeWebSocket, connectWebSocket, WebSocketFrameDecoder, encodeWebSocketFrame) implementing WHATWG WebSocket URL/protocol validation, HTTP/1.1 Upgrade: websocket handshake over WormholeTransport and WormholeTlsStream (SNI + ALPN http/1.1 + X.509 verification), client-masked / server-unmasked text and binary framing, fragmented message reassembly, Ping/Pong, Close handshake, and 1008 byte-limit handling.",
+      },
+      {
+        id: "v2-0-0-runtime-sw-and-custom-domain",
+        title: "Runtime WebSocket virtualization, Service Worker cookie sync, and v2 versioning",
+        body: "Virtualizes global.WebSocket in web/js-runtime.js for Window and Worker contexts with dynamic loading of /ws-client.js, Service Worker wormhole:v2-ws-handshake-init lookup for HttpOnly cookies and TLS config in web/frame/sw.js, 101 Set-Cookie synchronization via wormhole:v2-cookie-set, WormholeWebSocket exposure in web/frame/frame.js, /ws-client.js custom-domain allowlisting in server/src/http/main.cpp, and unified v2.0.0 reporting across /status, OpenAPI, llms.txt, CLI, and docs.",
+      },
+    ],
+  },
+  {
     version: "1.12.1",
     date: "2026-12-06",
     displayDate: "6 December 2026",

@@ -1,6 +1,6 @@
 ---
 title: Wormhole HTTP API Reference
-description: Exact Wormhole API endpoints, authentication headers, request/response schemas, and HTTP status codes for Wormhole v1 ({{VERSION}}).
+description: Exact Wormhole API endpoints, authentication headers, request/response schemas, and HTTP status codes for Wormhole ({{VERSION}}).
 eyebrow: Reference & Operations
 ---
 
@@ -135,7 +135,7 @@ In encoded mode (`/p/<token>/e/<base64url>[#fragment]`), the target URL without 
 
 ## `GET /t/<token>/<host:port>` (and `/t/<token>/e/<base64url>`) — v2 encrypted tunnel
 
-WebSocket (`Sec-WebSocket-Protocol: wormhole-tunnel-v2`) byte tunnel used by the `?transport=v2` browser engine (`web/frame/sw.js`, `web/tls.js`, `web/http-client.js`, `web/rewriter.js`, `web/js-rewriter.js`, `web/js-runtime.js`). Validates the token (`401`), session host (`403`), byte budgets (`403`), SSRF IP-pinned `host:port` (`403`), and in-flight cap (`503`) before opening an outbound TCP socket and relaying raw ciphertext frames without terminating target TLS. When budgets reach `0`, the server closes the stream with WebSocket Close `1008` (`byte limit`).
+WebSocket (`Sec-WebSocket-Protocol: wormhole-tunnel-v2`) byte tunnel used by the `?transport=v2` browser engine (`web/frame/sw.js`, `web/tls.js`, `web/http-client.js`, `web/ws-client.js`, `web/rewriter.js`, `web/js-rewriter.js`, `web/js-runtime.js`). Validates the token (`401`), session host (`403`), byte budgets (`403`), SSRF IP-pinned `host:port` (`403`), and in-flight cap (`503`) before opening an outbound TCP socket and relaying raw ciphertext frames without terminating target TLS. When budgets reach `0`, the server closes the stream with WebSocket Close `1008` (`byte limit`).
 
 ## `GET | HEAD /internal/tls-check?domain=<host>`
 

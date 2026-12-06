@@ -16,7 +16,7 @@ const steps = [
   {
     value: "rewrite",
     label: "Rewrite",
-    body: "A browser Service Worker and C++20/WASM engine rewrite HTML, CSS, URLs, and JavaScript (modules, fetch, XHR, location, Workers, DOM setters, and isolated cookies/Storage) inside the frame, with a server-side v1 (/p/*) fallback when Service Workers are unavailable.",
+    body: "A browser Service Worker and C++20/WASM engine rewrite HTML, CSS, URLs, and JavaScript (modules, fetch, XHR, WebSockets, location, Workers, DOM setters, and isolated cookies/Storage) inside the frame, with a server-side v1 (/p/*) fallback when Service Workers are unavailable.",
   },
 ] as const;
 

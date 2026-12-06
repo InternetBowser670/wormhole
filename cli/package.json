@@ -1,6 +1,6 @@
 {
   "name": "@internetbowser/wormhole-cli",
-  "version": "1.3.2",
+  "version": "2.0.0",
   "description": "Official CLI for the Wormhole hosted web proxy API (status probes, end-user creation, browse session minting, proxy URL helpers, and cluster provisioning).",
   "type": "module",
   "bin": {
