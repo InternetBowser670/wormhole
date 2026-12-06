@@ -194,6 +194,17 @@ button:hover {
   display: none;
 }
 
+:root[data-autonav="1"] #demo-mode,
+:root[data-autonav="1"] #session-mode {
+  display: none;
+}
+
+:root[data-autonav="1"] #result {
+  margin-block-start: 0;
+  color: var(--muted);
+  text-align: center;
+}
+
 @media (forced-colors: active) {
   main,
   .eyebrow,

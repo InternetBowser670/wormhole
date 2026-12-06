@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import vm from "node:vm";
 import { DEFAULT_RUNTIME_NAME, rewriteImportMap, rewriteJs } from "./js-rewriter.js";
+import { rewriteDocument } from "./rewriter.js";
+import { isRewriterWasmReady } from "./rewriter-wasm.js";
 
 const BASE_OPTS = {
   documentUrl: "https://example.com/dir/page.html",
@@ -445,4 +447,53 @@ test("rewritten code executes accurately in node:vm against a mock __wh$ runtime
     ["setLoc", "https://third.example/"],
     ["rewriteEval", 'secret + ":" + location.pathname', "https://example.com/dir/page.html", false],
   ]);
+});
+
+test("rewriteJs and WASM rewriteDocument handle deeply chained ternaries, assignments, and parens without overflowing stack", () => {
+  assert.equal(isRewriterWasmReady(), true);
+  const ternaryChain = "var x = " + "a ? 1 : ".repeat(600) + "location.href;";
+  const assignChain = "a = ".repeat(600) + "location.href;";
+  const deepParens = "(".repeat(2000) + "location.href" + ")".repeat(2000) + ";";
+
+  const jsTernary = rewriteJs(ternaryChain, BASE_OPTS);
+  assert.ok(jsTernary.includes("__wh$.checkLoc(location).href"));
+  const jsAssign = rewriteJs(assignChain, BASE_OPTS);
+  assert.ok(jsAssign.includes("__wh$.checkLoc(location).href"));
+
+  const docTernary = rewriteDocument({
+    body: ternaryChain,
+    contentType: "application/javascript",
+    documentUrl: BASE_OPTS.documentUrl,
+    proxyBase: BASE_OPTS.proxyBase,
+    proxyPrefix: BASE_OPTS.proxyPrefix,
+    token: BASE_OPTS.token,
+    rewriteScript: rewriteJs,
+  });
+  assert.equal(docTernary.passthrough, false);
+  assert.ok(docTernary.body.includes("__wh$.checkLoc(location).href"));
+
+  const docAssign = rewriteDocument({
+    body: assignChain,
+    contentType: "application/javascript",
+    documentUrl: BASE_OPTS.documentUrl,
+    proxyBase: BASE_OPTS.proxyBase,
+    proxyPrefix: BASE_OPTS.proxyPrefix,
+    token: BASE_OPTS.token,
+    rewriteScript: rewriteJs,
+  });
+  assert.equal(docAssign.passthrough, false);
+  assert.ok(docAssign.body.includes("__wh$.checkLoc(location).href"));
+
+  // Excessively nested parens exceed kMaxParseDepth and fail safely without crashing WASM.
+  const docParens = rewriteDocument({
+    body: deepParens,
+    contentType: "application/javascript",
+    documentUrl: BASE_OPTS.documentUrl,
+    proxyBase: BASE_OPTS.proxyBase,
+    proxyPrefix: BASE_OPTS.proxyPrefix,
+    token: BASE_OPTS.token,
+    rewriteScript: rewriteJs,
+  });
+  assert.equal(docParens.passthrough, false);
+  assert.equal(typeof docParens.body, "string");
 });

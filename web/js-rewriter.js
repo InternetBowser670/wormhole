@@ -1889,132 +1889,140 @@ export function rewriteJs(code, options = {}) {
     return left;
   }
 
-  function parseConditionalExpression(leftUncommitted, allowIn = true) {
-    let cond = leftUncommitted;
-    if (isPunct("?")) {
-      commitReadIfNeeded(cond, false);
-      next(true); // '?'
-      parseAssignmentExpression(true);
-      matchPunct(":", true);
-      const alt = parseAssignmentExpression(allowIn);
-      return { start: cond.start, end: alt.end };
-    }
-    return cond;
-  }
-
   function parseAssignmentExpression(allowIn = true, isStmtStart = false, inForHeader = false) {
-    if (isKeyword("yield")) {
-      const y = next(true);
-      if (!cur.lineBefore && isPunct("*")) {
-        next(true);
-        const expr = parseAssignmentExpression(allowIn);
-        return { start: y.start, end: expr.end };
-      }
-      if (
-        !cur.lineBefore &&
-        cur.type !== "EOF" &&
-        !isPunct(";") &&
-        !isPunct("}") &&
-        !isPunct(")") &&
-        !isPunct("]") &&
-        !isPunct(",") &&
-        !isPunct(":")
-      ) {
-        const expr = parseAssignmentExpression(allowIn);
-        return { start: y.start, end: expr.end };
-      }
-      return { start: y.start, end: y.end };
-    }
-
-    const lhsEdits = pushEditList();
-    let left = parseBinaryExpression(1, allowIn, isStmtStart, inForHeader);
-    popEditList();
-
-    if (cur.type === "PUNCT" && ASSIGN_OPS.has(cur.value)) {
-      const op = next(true);
-
-      // Case 1: Destructuring assignment `({ location } = expr)`
-      const isDestructLoc =
-        (left.isDestructObj || (left.isParenthesized && left.innerIsDestructObj)) &&
-        left.hasLocationKey &&
-        op.value === "=";
-      if (isDestructLoc) {
-        appendEdits(lhsEdits);
-        const rhsEdits = pushEditList();
-        const rhs = parseAssignmentExpression(allowIn);
-        popEditList();
-        addEdit({
-          start: rhs.start,
-          end: rhs.end,
-          build(s, render, shadowedFn) {
-            return `${rt}.wrapLoc(${render(rhs.start, rhs.end, rhsEdits, shadowedFn)})`;
-          },
-        });
-        return { start: left.start, end: rhs.end };
+    let outerStart;
+    let chained = false;
+    while (cur.type !== "EOF") {
+      if (isKeyword("yield")) {
+        const y = next(true);
+        if (!chained) outerStart = y.start;
+        if (!cur.lineBefore && isPunct("*")) {
+          next(true);
+          chained = true;
+          isStmtStart = false;
+          inForHeader = false;
+          continue;
+        }
+        if (
+          !cur.lineBefore &&
+          cur.type !== "EOF" &&
+          !isPunct(";") &&
+          !isPunct("}") &&
+          !isPunct(")") &&
+          !isPunct("]") &&
+          !isPunct(",") &&
+          !isPunct(":")
+        ) {
+          chained = true;
+          isStmtStart = false;
+          inForHeader = false;
+          continue;
+        }
+        return { start: outerStart, end: y.end };
       }
 
-      // Case 2: Member `obj.location = rhs` / `obj.location += rhs`
-      if (left.kind === "trapped-member" && left.prop === "location" && !left.optional && (op.value === "=" || op.value === "+=")) {
-        const rhsEdits = pushEditList();
-        const rhs = parseAssignmentExpression(allowIn);
-        popEditList();
-        const helper = op.value === "=" ? "setLoc" : "addLoc";
-        addEdit({
-          start: left.start,
-          end: rhs.end,
-          build(s, render, shadowedFn) {
-            return `${rt}.${helper}(${render(left.baseStart, left.baseEnd, left.baseEdits, shadowedFn)}, ${render(rhs.start, rhs.end, rhsEdits, shadowedFn)})`;
-          },
-        });
-        return { start: left.start, end: rhs.end };
+      const lhsEdits = pushEditList();
+      const left = parseBinaryExpression(1, allowIn, isStmtStart, inForHeader);
+      popEditList();
+      if (!chained) outerStart = left.start;
+
+      if (cur.type === "PUNCT" && ASSIGN_OPS.has(cur.value)) {
+        const op = next(true);
+
+        // Case 1: Destructuring assignment `({ location } = expr)`
+        const isDestructLoc =
+          (left.isDestructObj || (left.isParenthesized && left.innerIsDestructObj)) &&
+          left.hasLocationKey &&
+          op.value === "=";
+        if (isDestructLoc) {
+          appendEdits(lhsEdits);
+          const rhsEdits = pushEditList();
+          const rhs = parseAssignmentExpression(allowIn);
+          popEditList();
+          addEdit({
+            start: rhs.start,
+            end: rhs.end,
+            build(s, render, shadowedFn) {
+              return `${rt}.wrapLoc(${render(rhs.start, rhs.end, rhsEdits, shadowedFn)})`;
+            },
+          });
+          return { start: outerStart, end: rhs.end };
+        }
+
+        // Case 2: Member `obj.location = rhs` / `obj.location += rhs`
+        if (left.kind === "trapped-member" && left.prop === "location" && !left.optional && (op.value === "=" || op.value === "+=")) {
+          const rhsEdits = pushEditList();
+          const rhs = parseAssignmentExpression(allowIn);
+          popEditList();
+          const helper = op.value === "=" ? "setLoc" : "addLoc";
+          addEdit({
+            start: left.start,
+            end: rhs.end,
+            build(s, render, shadowedFn) {
+              return `${rt}.${helper}(${render(left.baseStart, left.baseEnd, left.baseEdits, shadowedFn)}, ${render(rhs.start, rhs.end, rhsEdits, shadowedFn)})`;
+            },
+          });
+          return { start: outerStart, end: rhs.end };
+        }
+
+        // Case 3: Bare `location = rhs` / `location += rhs`
+        if (left.bareIdent === "location" && (op.value === "=" || op.value === "+=")) {
+          const rhsEdits = pushEditList();
+          const rhs = parseAssignmentExpression(allowIn);
+          popEditList();
+          const helper = op.value === "=" ? "setLocHref" : "addLocHref";
+          const locScope = left.scope;
+          const needAsiSemi = isStmtStart;
+          addEdit({
+            start: left.start,
+            end: rhs.end,
+            build(s, render, shadowedFn) {
+              const rhsStr = render(rhs.start, rhs.end, rhsEdits, shadowedFn);
+              if (shadowedFn(locScope, "location")) {
+                return `${s.slice(left.start, left.end)} ${op.value} ${rhsStr}`;
+              }
+              const prefix = needAsiSemi ? ";" : "";
+              return `${prefix}(location === ${rt}.realLoc ? ${rt}.${helper}(${rhsStr}) : (location ${op.value} ${rhsStr}))`;
+            },
+          });
+          return { start: outerStart, end: rhs.end };
+        }
+
+        // Case 4: Other assignments (`top = ...`, `parent = ...`, `obj.top = ...`, `x = ...`)
+        if (left.kind === "trapped-member") {
+          appendEdits(left.baseEdits);
+        } else {
+          appendEdits(lhsEdits);
+        }
+        chained = true;
+        isStmtStart = false;
+        inForHeader = false;
+        continue;
       }
 
-      // Case 3: Bare `location = rhs` / `location += rhs`
-      if (left.bareIdent === "location" && (op.value === "=" || op.value === "+=")) {
-        const rhsEdits = pushEditList();
-        const rhs = parseAssignmentExpression(allowIn);
-        popEditList();
-        const helper = op.value === "=" ? "setLocHref" : "addLocHref";
-        const locScope = left.scope;
-        const needAsiSemi = isStmtStart;
-        addEdit({
-          start: left.start,
-          end: rhs.end,
-          build(s, render, shadowedFn) {
-            const rhsStr = render(rhs.start, rhs.end, rhsEdits, shadowedFn);
-            if (shadowedFn(locScope, "location")) {
-              return `${s.slice(left.start, left.end)} ${op.value} ${rhsStr}`;
-            }
-            const prefix = needAsiSemi ? ";" : "";
-            return `${prefix}(location === ${rt}.realLoc ? ${rt}.${helper}(${rhsStr}) : (location ${op.value} ${rhsStr}))`;
-          },
-        });
-        return { start: left.start, end: rhs.end };
+      appendEdits(lhsEdits);
+      if (isPunct("?")) {
+        commitReadIfNeeded(left, false);
+        next(true); // '?'
+        parseAssignmentExpression(true);
+        matchPunct(":", true);
+        chained = true;
+        isStmtStart = false;
+        inForHeader = false;
+        continue;
       }
-
-      // Case 4: Other assignments (`top = ...`, `parent = ...`, `obj.top = ...`, `x = ...`)
-      if (left.kind === "trapped-member") {
-        appendEdits(left.baseEdits);
-      } else {
-        appendEdits(lhsEdits);
+      if (!chained && inForHeader && (isKeyword("of") || isKeyword("in"))) {
+        // LHS of `for (lhs of/in rhs)`: do NOT rewrite target `location` / `obj.top` / `obj.parent`.
+        if (left.kind === "trapped-member") {
+          appendEdits(left.baseEdits);
+        }
+        return left;
       }
-      const rhs = parseAssignmentExpression(allowIn);
-      return { start: left.start, end: rhs.end };
-    }
-
-    appendEdits(lhsEdits);
-    if (isPunct("?")) {
-      return parseConditionalExpression(left, allowIn);
-    }
-    if (inForHeader && (isKeyword("of") || isKeyword("in"))) {
-      // LHS of `for (lhs of/in rhs)`: do NOT rewrite target `location` / `obj.top` / `obj.parent`.
-      if (left.kind === "trapped-member") {
-        appendEdits(left.baseEdits);
-      }
+      commitReadIfNeeded(left, false);
+      if (chained) return { start: outerStart, end: left.end };
       return left;
     }
-    commitReadIfNeeded(left, false);
-    return left;
+    return { start: outerStart ?? cur.start, end: cur.end };
   }
 
   function parseExpression(allowIn = true, isStmtStart = false, inForHeader = false) {

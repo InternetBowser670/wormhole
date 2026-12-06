@@ -321,52 +321,83 @@ function readSlotBytesCopy(slot) {
   return { bytes: copy, meta };
 }
 
+function handleWasmError(err) {
+  if (typeof WebAssembly !== "undefined" && err instanceof WebAssembly.RuntimeError) {
+    wasmReady = false;
+  }
+}
+
 // --- Public WASM-accelerated operations (return null when WASM unavailable) ---
 
 export function wasmEncodeTargetUrl(str) {
   if (!wasmReady) return null;
-  const { ptr, lens } = packStrings([str]);
-  const slot = wasmExports.rw_encode_target_url(ptr, lens[0]);
-  wasmExports.rw_release_in(ptr);
-  return readSlotString(slot);
+  try {
+    const { ptr, lens } = packStrings([str]);
+    const slot = wasmExports.rw_encode_target_url(ptr, lens[0]);
+    wasmExports.rw_release_in(ptr);
+    return readSlotString(slot);
+  } catch (err) {
+    handleWasmError(err);
+    return null;
+  }
 }
 
 export function wasmDecodeTargetUrl(encoded) {
   if (!wasmReady) return undefined;
-  const { ptr, lens } = packStrings([encoded]);
-  const slot = wasmExports.rw_decode_target_url(ptr, lens[0]);
-  wasmExports.rw_release_in(ptr);
-  if (slot < 0) return null;
-  return readSlotString(slot);
+  try {
+    const { ptr, lens } = packStrings([encoded]);
+    const slot = wasmExports.rw_decode_target_url(ptr, lens[0]);
+    wasmExports.rw_release_in(ptr);
+    if (slot < 0) return null;
+    return readSlotString(slot);
+  } catch (err) {
+    handleWasmError(err);
+    return undefined;
+  }
 }
 
 export function wasmResolveReference(raw, baseStr) {
   if (!wasmReady) return undefined;
-  const { ptr, lens } = packStrings([raw, baseStr]);
-  const slot = wasmExports.rw_resolve_reference(ptr, lens[0], lens[1]);
-  wasmExports.rw_release_in(ptr);
-  if (slot < 0) return null;
-  return readSlotString(slot);
+  try {
+    const { ptr, lens } = packStrings([raw, baseStr]);
+    const slot = wasmExports.rw_resolve_reference(ptr, lens[0], lens[1]);
+    wasmExports.rw_release_in(ptr);
+    if (slot < 0) return null;
+    return readSlotString(slot);
+  } catch (err) {
+    handleWasmError(err);
+    return undefined;
+  }
 }
 
 export function wasmRewriteUrl(rawUrl, docUrl, proxyBase, proxyPrefix, token, encodeTarget) {
   if (!wasmReady) return null;
-  const flags = encodeTarget ? FLAG_ENCODE_TARGET : 0;
-  const { ptr, lens } = packStrings([rawUrl, docUrl, proxyBase, proxyPrefix, token]);
-  const slot = wasmExports.rw_rewrite_url(ptr, lens[0], lens[1], lens[2], lens[3], lens[4], flags);
-  wasmExports.rw_release_in(ptr);
-  if (slot < 0) return rawUrl;
-  return readSlotString(slot);
+  try {
+    const flags = encodeTarget ? FLAG_ENCODE_TARGET : 0;
+    const { ptr, lens } = packStrings([rawUrl, docUrl, proxyBase, proxyPrefix, token]);
+    const slot = wasmExports.rw_rewrite_url(ptr, lens[0], lens[1], lens[2], lens[3], lens[4], flags);
+    wasmExports.rw_release_in(ptr);
+    if (slot < 0) return rawUrl;
+    return readSlotString(slot);
+  } catch (err) {
+    handleWasmError(err);
+    return null;
+  }
 }
 
 export function wasmRewriteCss(cssText, docUrl, proxyBase, proxyPrefix, token, encodeTarget) {
   if (!wasmReady) return null;
-  const flags = encodeTarget ? FLAG_ENCODE_TARGET : 0;
-  const { ptr, lens } = packStrings([cssText, docUrl, proxyBase, proxyPrefix, token]);
-  const slot = wasmExports.rw_rewrite_css(ptr, lens[0], lens[1], lens[2], lens[3], lens[4], flags);
-  wasmExports.rw_release_in(ptr);
-  if (slot < 0) return cssText;
-  return readSlotString(slot);
+  try {
+    const flags = encodeTarget ? FLAG_ENCODE_TARGET : 0;
+    const { ptr, lens } = packStrings([cssText, docUrl, proxyBase, proxyPrefix, token]);
+    const slot = wasmExports.rw_rewrite_css(ptr, lens[0], lens[1], lens[2], lens[3], lens[4], flags);
+    wasmExports.rw_release_in(ptr);
+    if (slot < 0) return cssText;
+    return readSlotString(slot);
+  } catch (err) {
+    handleWasmError(err);
+    return null;
+  }
 }
 
 export function wasmRewriteJs(code, opts) {
@@ -383,50 +414,60 @@ export function wasmRewriteJs(code, opts) {
     return code;
   }
   if (!wasmReady) return null;
-  let flags = 0;
-  if (opts.encodeTarget) flags |= FLAG_ENCODE_TARGET;
-  if (opts.isModule) flags |= FLAG_IS_MODULE;
-  if (opts.inlineEvent) flags |= FLAG_INLINE_EVENT;
+  try {
+    let flags = 0;
+    if (opts.encodeTarget) flags |= FLAG_ENCODE_TARGET;
+    if (opts.isModule) flags |= FLAG_IS_MODULE;
+    if (opts.inlineEvent) flags |= FLAG_INLINE_EVENT;
 
-  const { ptr, lens } = packStrings([
-    code,
-    opts.runtimeName,
-    opts.baseUrl,
-    opts.proxyBase,
-    opts.proxyPrefix,
-    opts.token,
-  ]);
-  const slot = wasmExports.rw_rewrite_js(
-    ptr,
-    lens[0],
-    lens[1],
-    lens[2],
-    lens[3],
-    lens[4],
-    lens[5],
-    flags,
-  );
-  wasmExports.rw_release_in(ptr);
-  if (slot < 0) return code;
-  return readSlotString(slot);
+    const { ptr, lens } = packStrings([
+      code,
+      opts.runtimeName,
+      opts.baseUrl,
+      opts.proxyBase,
+      opts.proxyPrefix,
+      opts.token,
+    ]);
+    const slot = wasmExports.rw_rewrite_js(
+      ptr,
+      lens[0],
+      lens[1],
+      lens[2],
+      lens[3],
+      lens[4],
+      lens[5],
+      flags,
+    );
+    wasmExports.rw_release_in(ptr);
+    if (slot < 0) return code;
+    return readSlotString(slot);
+  } catch (err) {
+    handleWasmError(err);
+    return null;
+  }
 }
 
 export function wasmRewriteImportMap(jsonText, baseUrl, proxyBase, proxyPrefix, token, encodeTarget) {
   if (!wasmReady) return null;
-  const flags = encodeTarget ? FLAG_ENCODE_TARGET : 0;
-  const { ptr, lens } = packStrings([jsonText, baseUrl, proxyBase, proxyPrefix, token]);
-  const slot = wasmExports.rw_rewrite_import_map(
-    ptr,
-    lens[0],
-    lens[1],
-    lens[2],
-    lens[3],
-    lens[4],
-    flags,
-  );
-  wasmExports.rw_release_in(ptr);
-  if (slot < 0) return jsonText;
-  return readSlotString(slot);
+  try {
+    const flags = encodeTarget ? FLAG_ENCODE_TARGET : 0;
+    const { ptr, lens } = packStrings([jsonText, baseUrl, proxyBase, proxyPrefix, token]);
+    const slot = wasmExports.rw_rewrite_import_map(
+      ptr,
+      lens[0],
+      lens[1],
+      lens[2],
+      lens[3],
+      lens[4],
+      flags,
+    );
+    wasmExports.rw_release_in(ptr);
+    if (slot < 0) return jsonText;
+    return readSlotString(slot);
+  } catch (err) {
+    handleWasmError(err);
+    return null;
+  }
 }
 
 export function wasmRewriteHtml(htmlText, docUrl, opts) {
@@ -487,6 +528,9 @@ export function wasmRewriteHtml(htmlText, docUrl, opts) {
     wasmExports.rw_release_in(ptr);
     if (slot < 0) return htmlText;
     return readSlotString(slot);
+  } catch (err) {
+    handleWasmError(err);
+    return null;
   } finally {
     if (needHook) hookStack.pop();
   }
@@ -652,6 +696,9 @@ export function wasmRewriteDocument(input, decodeBodyBytesFallback) {
       },
     });
     return result;
+  } catch (err) {
+    handleWasmError(err);
+    return null;
   } finally {
     if (needHook) hookStack.pop();
   }

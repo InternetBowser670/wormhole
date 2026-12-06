@@ -260,8 +260,13 @@ export function initFrame(options = {}) {
     return { isLiveSession: false, token };
   }
 
+  const hideFormForAutoNav = Boolean(autoNav && initialUrl);
   if (demoSection) demoSection.hidden = true;
-  if (sessionSection) sessionSection.hidden = false;
+  if (sessionSection) sessionSection.hidden = hideFormForAutoNav;
+  if (doc.documentElement) {
+    if (hideFormForAutoNav) doc.documentElement.dataset.autonav = "1";
+    else delete doc.documentElement.dataset.autonav;
+  }
 
   const proxyBase = resolveProxyBase(loc, backendOrigin);
   const rawTransportParam = (() => {

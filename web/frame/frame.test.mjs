@@ -16,6 +16,7 @@ import {
 } from "../tunnel.js";
 import {
   formatSessionError,
+  initFrame,
   parseFrameParams,
   parseTransportMode,
   resolveProxyBase,
@@ -256,11 +257,62 @@ test("formatSessionError returns clear messages for every error reason", () => {
 
 test("frame shell HTML preserves demo controls and exposes live session form", () => {
   const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const css = readFileSync(new URL("./frame.css", import.meta.url), "utf8");
   assert.match(html, /id="open-fixture"/);
   assert.match(html, /https:\/\/fixture\.local\/page/);
   assert.match(html, /id="browse-form"/);
   assert.match(html, /id="target-url"/);
   assert.match(html, /id="result"/);
+  assert.match(html, /dataset\.autonav\s*=\s*"1"/);
+  assert.match(css, /:root\[data-autonav="1"\]\s+#demo-mode/);
+  assert.match(css, /:root\[data-autonav="1"\]\s+#session-mode/);
+});
+
+test("initFrame keeps #demo-mode and #session-mode hidden when autonav=1 has an initial URL", async () => {
+  function makeEl() {
+    return {
+      hidden: false,
+      value: "",
+      textContent: "",
+      dataset: {},
+      addEventListener: () => {},
+    };
+  }
+  function setup(search) {
+    const els = {
+      "#demo-mode": makeEl(),
+      "#session-mode": makeEl(),
+      "#result": makeEl(),
+      "#browse-form": makeEl(),
+      "#target-url": makeEl(),
+      "#open-fixture": makeEl(),
+    };
+    const doc = {
+      documentElement: { dataset: {} },
+      querySelector: (s) => els[s] || null,
+    };
+    const loc = {
+      origin: "https://wormhole.test",
+      pathname: "/frame/",
+      search,
+      assign: () => {},
+      replace: () => {},
+    };
+    const win = { addEventListener: () => {} };
+    const state = initFrame({ doc, loc, win, nav: {} });
+    return { els, doc, state };
+  }
+
+  const auto = setup("?token=tok&url=https%3A%2F%2Fexample.com%2F&autonav=1&transport=v1");
+  assert.equal(auto.els["#demo-mode"].hidden, true);
+  assert.equal(auto.els["#session-mode"].hidden, true);
+  assert.equal(auto.doc.documentElement.dataset.autonav, "1");
+  await auto.state.autoNavPromise;
+
+  const manual = setup("?token=tok&transport=v1");
+  assert.equal(manual.els["#demo-mode"].hidden, true);
+  assert.equal(manual.els["#session-mode"].hidden, false);
+  assert.equal(manual.doc.documentElement.dataset.autonav, undefined);
 });
 
 test("buildTunnelUrl and normalizeTunnelTarget support cleartext, encoded, IPv6, and URL inputs", () => {

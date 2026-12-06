@@ -5,6 +5,15 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light dark">
   <title>Browse | Wormhole</title>
+  <script>
+    try {
+      var p = new URLSearchParams(location.search || "");
+      var a = (p.get("autonav") || "").trim().toLowerCase();
+      if ((a === "1" || a === "true" || a === "yes") && (p.get("url") || "").trim()) {
+        document.documentElement.dataset.autonav = "1";
+      }
+    } catch (_) {}
+  </script>
   <link rel="stylesheet" href="frame.css">
 </head>
 <body>

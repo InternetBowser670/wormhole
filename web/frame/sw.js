@@ -336,6 +336,15 @@ export function createV2Runtime(defaultConfig = {}) {
       ...(browserUserAgent !== undefined ? { userAgent: browserUserAgent } : {}),
     });
 
+    const maxConcurrentFetches =
+      Number.isInteger(config.maxConcurrentFetches) && config.maxConcurrentFetches > 0
+        ? config.maxConcurrentFetches
+        : existing && Number.isInteger(existing.maxConcurrentFetches) && existing.maxConcurrentFetches > 0
+          ? existing.maxConcurrentFetches
+          : Number.isInteger(defaultConfig.maxConcurrentFetches) && defaultConfig.maxConcurrentFetches > 0
+            ? defaultConfig.maxConcurrentFetches
+            : 6;
+
     const entry = {
       proxyBase,
       token,
@@ -354,9 +363,30 @@ export function createV2Runtime(defaultConfig = {}) {
       cookieJar,
       transport,
       httpClient,
+      maxConcurrentFetches,
+      inFlightFetches: existing ? existing.inFlightFetches || 0 : 0,
+      fetchWaiters: existing && Array.isArray(existing.fetchWaiters) ? existing.fetchWaiters : [],
     };
     sessions.set(key, entry);
     return entry;
+  }
+
+  async function withSessionFetchSlot(session, fn) {
+    const limit =
+      Number.isInteger(session.maxConcurrentFetches) && session.maxConcurrentFetches > 0
+        ? session.maxConcurrentFetches
+        : 6;
+    if (session.inFlightFetches >= limit) {
+      await new Promise((resolve) => session.fetchWaiters.push(resolve));
+    }
+    session.inFlightFetches += 1;
+    try {
+      return await fn();
+    } finally {
+      session.inFlightFetches -= 1;
+      const nextResolve = session.fetchWaiters.shift();
+      if (nextResolve) nextResolve();
+    }
   }
 
   function getOrCreateSession(proxyBase, token, encodeTargetHint = false) {
@@ -476,14 +506,16 @@ export function createV2Runtime(defaultConfig = {}) {
 
     let upstream;
     try {
-      upstream = await session.httpClient.fetch(parsed.targetWithoutFragment, {
-        method,
-        headers: reqHeaders,
-        body: reqBody,
-        redirect: "manual",
-        trustedCerts: session.trustedCerts,
-        rejectUnauthorized: session.rejectUnauthorized,
-      });
+      upstream = await withSessionFetchSlot(session, () =>
+        session.httpClient.fetch(parsed.targetWithoutFragment, {
+          method,
+          headers: reqHeaders,
+          body: reqBody,
+          redirect: "manual",
+          trustedCerts: session.trustedCerts,
+          rejectUnauthorized: session.rejectUnauthorized,
+        }),
+      );
     } catch (err) {
       if (err instanceof WormholeByteLimitError) {
         return makeErrorResponse(403, "Byte limit reached.");

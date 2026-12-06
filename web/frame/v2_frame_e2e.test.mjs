@@ -959,6 +959,19 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     const freePageHtml = await freePageResp.text();
     assert.ok(freePageHtml.includes('"bridge":true'));
 
+    // Burst 12 concurrent requests on free_demo (session_inflight_cap = 6); SW queuing prevents 503 BUSY.
+    const burst = await Promise.all(
+      Array.from({ length: 12 }, () =>
+        freeSwRuntime.handleRequest(
+          new Request(`${proxyBase}/frame/v2/${freeToken}/https://fixture.local/style.css`),
+        ),
+      ),
+    );
+    for (const r of burst) {
+      assert.equal(r.status, 200);
+      await r.arrayBuffer();
+    }
+
     // Close free-demo tunnel and verify free_demo_quotas recorded bytes and 1 request
     freeSwRuntime.closeAll(1000, "done");
     await new Promise((r) => setTimeout(r, 80));

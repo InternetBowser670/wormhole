@@ -4,7 +4,7 @@ SRCS := url.cpp charset.cpp css.cpp js_rewriter.cpp html.cpp wasm_api.cpp
 
 EMFLAGS := -std=c++20 -O3 -flto -fno-exceptions -fno-rtti \
   -Wall -Wextra \
-  -sSTANDALONE_WASM=1 -sMALLOC=emmalloc -sALLOW_MEMORY_GROWTH=1 \
+  -sSTANDALONE_WASM=1 -sMALLOC=emmalloc -sALLOW_MEMORY_GROWTH=1 -sSTACK_SIZE=2097152 \
   --no-entry
 
 ifeq ($(OS),Windows_NT)

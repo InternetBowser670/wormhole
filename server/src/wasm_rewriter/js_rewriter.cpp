@@ -1114,13 +1114,14 @@ class JsRewriter {
 
   std::optional<std::string> run() {
     bool prev_ended_without_semi = false;
-    while (cur_.type != TokType::Eof) {
+    while (cur_.type != TokType::Eof && !depth_exceeded_) {
       const std::uint32_t before = cur_.start;
       prev_ended_without_semi = parse_statement(prev_ended_without_semi);
       if (cur_.start == before && cur_.type != TokType::Eof) {
         next(true);
       }
     }
+    if (depth_exceeded_) return std::nullopt;
     const EditSpan root_edits = edit_stack_[0];
     if (root_edits.head == -1) return std::nullopt;
     std::string out;
@@ -1130,6 +1131,19 @@ class JsRewriter {
   }
 
  private:
+  static constexpr std::uint32_t kMaxParseDepth = 1500;
+
+  struct DepthGuard {
+    explicit DepthGuard(JsRewriter* self) : self_(self) {
+      ++self_->depth_;
+      if (self_->depth_ > kMaxParseDepth) {
+        self_->depth_exceeded_ = true;
+      }
+    }
+    ~DepthGuard() { --self_->depth_; }
+    bool ok() const { return !self_->depth_exceeded_; }
+    JsRewriter* self_;
+  };
   std::string_view val(const Token& t) const { return tok_.tok_value(t); }
   bool is_punct(std::string_view p) const { return tok_.tok_is_punct(cur_, p); }
   bool is_kw(std::string_view kw) const { return tok_.tok_is_kw(cur_, kw); }
@@ -2282,6 +2296,8 @@ class JsRewriter {
   }
 
   ExprInfo parse_unary_expression(bool is_stmt_start = false, bool in_for_header = false) {
+    DepthGuard depth(this);
+    if (!depth.ok()) return ExprInfo{cur_.start, cur_.start};
     if ((cur_.type == TokType::Punct && is_unary_punct(val(cur_))) ||
         (cur_.type == TokType::Ident && is_unary_kw(val(cur_))) || is_kw("await")) {
       const Token op = next(true);
@@ -2320,12 +2336,15 @@ class JsRewriter {
 
   ExprInfo parse_binary_expression(int min_prec, bool allow_in = true,
                                    bool is_stmt_start = false, bool in_for_header = false) {
+    DepthGuard depth(this);
+    if (!depth.ok()) return ExprInfo{cur_.start, cur_.start};
     ExprInfo left = parse_unary_expression(is_stmt_start, in_for_header);
+    if (depth_exceeded_) return left;
     const int first_prec = binary_precedence(cur_.type, val(cur_));
     if (first_prec >= 0 && (allow_in || val(cur_) != "in")) {
       commit_read_if_needed(left, false);
     }
-    while (true) {
+    while (!depth_exceeded_) {
       const int prec = binary_precedence(cur_.type, val(cur_));
       if (prec < 0 || (!allow_in && val(cur_) == "in") || prec < min_prec) break;
       const Token op = next(true);
@@ -2337,115 +2356,127 @@ class JsRewriter {
     return left;
   }
 
-  ExprInfo parse_conditional_expression(const ExprInfo& cond, bool allow_in = true) {
-    if (is_punct("?")) {
-      commit_read_if_needed(cond, false);
-      next(true);
-      parse_assignment_expression(true);
-      match_punct(":", true);
-      const ExprInfo alt = parse_assignment_expression(allow_in);
-      return ExprInfo{cond.start, alt.end};
-    }
-    return cond;
-  }
-
   ExprInfo parse_assignment_expression(bool allow_in = true, bool is_stmt_start = false,
                                        bool in_for_header = false) {
-    if (is_kw("yield")) {
-      const Token y = next(true);
-      if (!cur_.line_before && is_punct("*")) {
+    DepthGuard depth(this);
+    if (!depth.ok()) return ExprInfo{cur_.start, cur_.start};
+    std::uint32_t outer_start = cur_.start;
+    bool chained = false;
+    while (cur_.type != TokType::Eof && !depth_exceeded_) {
+      if (is_kw("yield")) {
+        const Token y = next(true);
+        if (!chained) outer_start = y.start;
+        if (!cur_.line_before && is_punct("*")) {
+          next(true);
+          chained = true;
+          is_stmt_start = false;
+          in_for_header = false;
+          continue;
+        }
+        if (!cur_.line_before && cur_.type != TokType::Eof && !is_punct(";") && !is_punct("}") &&
+            !is_punct(")") && !is_punct("]") && !is_punct(",") && !is_punct(":")) {
+          chained = true;
+          is_stmt_start = false;
+          in_for_header = false;
+          continue;
+        }
+        return ExprInfo{outer_start, y.end};
+      }
+
+      push_edit_list();
+      const ExprInfo left = parse_binary_expression(1, allow_in, is_stmt_start, in_for_header);
+      const EditSpan lhs_edits = pop_edit_list();
+      if (!chained) outer_start = left.start;
+      if (depth_exceeded_) return ExprInfo{outer_start, left.end};
+
+      if (cur_.type == TokType::Punct && is_assign_op(val(cur_))) {
+        const Token op = next(true);
+        const std::string_view op_v = val(op);
+
+        const bool is_destruct_loc =
+            (left.is_destruct_obj || (left.is_parenthesized && left.inner_is_destruct_obj)) &&
+            left.has_location_key && op_v == "=";
+        if (is_destruct_loc) {
+          append_edits(lhs_edits);
+          push_edit_list();
+          const ExprInfo rhs = parse_assignment_expression(allow_in);
+          const EditSpan rhs_edits = pop_edit_list();
+          EditNode n;
+          n.kind = EditKind::WrapLoc;
+          n.start = rhs.start;
+          n.end = rhs.end;
+          n.children = rhs_edits;
+          add_edit(n);
+          return ExprInfo{outer_start, rhs.end};
+        }
+
+        if (left.is_trapped_member && left.trapped_prop == TRAP_LOCATION && !left.optional &&
+            (op_v == "=" || op_v == "+=")) {
+          push_edit_list();
+          const ExprInfo rhs = parse_assignment_expression(allow_in);
+          const EditSpan rhs_edits = pop_edit_list();
+          // Pack base and rhs into two child nodes or store base as extra_args_[idx]
+          const std::uint32_t pair_off = static_cast<std::uint32_t>(extra_args_.size());
+          extra_args_.push_back(ArgSpan{left.base_start, left.base_end, false, left.base_edits});
+          extra_args_.push_back(ArgSpan{rhs.start, rhs.end, false, rhs_edits});
+          EditNode n;
+          n.kind = EditKind::SetLocMember;
+          n.start = left.start;
+          n.end = rhs.end;
+          n.extra_off = pair_off;
+          n.extra_count = 2;
+          n.flags = (op_v == "+=") ? 1u : 0u;
+          add_edit(n);
+          return ExprInfo{outer_start, rhs.end};
+        }
+
+        if (left.bare_ident == TRAP_LOCATION && (op_v == "=" || op_v == "+=")) {
+          push_edit_list();
+          const ExprInfo rhs = parse_assignment_expression(allow_in);
+          const EditSpan rhs_edits = pop_edit_list();
+          EditNode n;
+          n.kind = EditKind::SetLocBare;
+          n.start = left.start;
+          n.end = rhs.end;
+          n.sub_start = rhs.start;
+          n.sub_end = rhs.end;
+          n.children = rhs_edits;
+          n.text_off = left.start;
+          n.text_len = left.end - left.start;
+          n.scope_id = left.bare_scope;
+          n.flags = ((op_v == "+=") ? 1u : 0u) | (is_stmt_start ? 4u : 0u);
+          add_edit(n);
+          return ExprInfo{outer_start, rhs.end};
+        }
+
+        if (left.is_trapped_member) append_edits(left.base_edits);
+        else append_edits(lhs_edits);
+        chained = true;
+        is_stmt_start = false;
+        in_for_header = false;
+        continue;
+      }
+
+      append_edits(lhs_edits);
+      if (is_punct("?")) {
+        commit_read_if_needed(left, false);
         next(true);
-        const ExprInfo expr = parse_assignment_expression(allow_in);
-        return ExprInfo{y.start, expr.end};
+        parse_assignment_expression(true);
+        match_punct(":", true);
+        chained = true;
+        is_stmt_start = false;
+        in_for_header = false;
+        continue;
       }
-      if (!cur_.line_before && cur_.type != TokType::Eof && !is_punct(";") && !is_punct("}") &&
-          !is_punct(")") && !is_punct("]") && !is_punct(",") && !is_punct(":")) {
-        const ExprInfo expr = parse_assignment_expression(allow_in);
-        return ExprInfo{y.start, expr.end};
+      if (!chained && in_for_header && (is_kw("of") || is_kw("in"))) {
+        if (left.is_trapped_member) append_edits(left.base_edits);
+        return left;
       }
-      return ExprInfo{y.start, y.end};
-    }
-
-    push_edit_list();
-    const ExprInfo left = parse_binary_expression(1, allow_in, is_stmt_start, in_for_header);
-    const EditSpan lhs_edits = pop_edit_list();
-
-    if (cur_.type == TokType::Punct && is_assign_op(val(cur_))) {
-      const Token op = next(true);
-      const std::string_view op_v = val(op);
-
-      const bool is_destruct_loc =
-          (left.is_destruct_obj || (left.is_parenthesized && left.inner_is_destruct_obj)) &&
-          left.has_location_key && op_v == "=";
-      if (is_destruct_loc) {
-        append_edits(lhs_edits);
-        push_edit_list();
-        const ExprInfo rhs = parse_assignment_expression(allow_in);
-        const EditSpan rhs_edits = pop_edit_list();
-        EditNode n;
-        n.kind = EditKind::WrapLoc;
-        n.start = rhs.start;
-        n.end = rhs.end;
-        n.children = rhs_edits;
-        add_edit(n);
-        return ExprInfo{left.start, rhs.end};
-      }
-
-      if (left.is_trapped_member && left.trapped_prop == TRAP_LOCATION && !left.optional &&
-          (op_v == "=" || op_v == "+=")) {
-        push_edit_list();
-        const ExprInfo rhs = parse_assignment_expression(allow_in);
-        const EditSpan rhs_edits = pop_edit_list();
-        // Pack base and rhs into two child nodes or store base as extra_args_[idx]
-        const std::uint32_t pair_off = static_cast<std::uint32_t>(extra_args_.size());
-        extra_args_.push_back(ArgSpan{left.base_start, left.base_end, false, left.base_edits});
-        extra_args_.push_back(ArgSpan{rhs.start, rhs.end, false, rhs_edits});
-        EditNode n;
-        n.kind = EditKind::SetLocMember;
-        n.start = left.start;
-        n.end = rhs.end;
-        n.extra_off = pair_off;
-        n.extra_count = 2;
-        n.flags = (op_v == "+=") ? 1u : 0u;
-        add_edit(n);
-        return ExprInfo{left.start, rhs.end};
-      }
-
-      if (left.bare_ident == TRAP_LOCATION && (op_v == "=" || op_v == "+=")) {
-        push_edit_list();
-        const ExprInfo rhs = parse_assignment_expression(allow_in);
-        const EditSpan rhs_edits = pop_edit_list();
-        EditNode n;
-        n.kind = EditKind::SetLocBare;
-        n.start = left.start;
-        n.end = rhs.end;
-        n.sub_start = rhs.start;
-        n.sub_end = rhs.end;
-        n.children = rhs_edits;
-        n.text_off = left.start;
-        n.text_len = left.end - left.start;
-        n.scope_id = left.bare_scope;
-        n.flags = ((op_v == "+=") ? 1u : 0u) | (is_stmt_start ? 4u : 0u);
-        add_edit(n);
-        return ExprInfo{left.start, rhs.end};
-      }
-
-      if (left.is_trapped_member) append_edits(left.base_edits);
-      else append_edits(lhs_edits);
-      const ExprInfo rhs = parse_assignment_expression(allow_in);
-      return ExprInfo{left.start, rhs.end};
-    }
-
-    append_edits(lhs_edits);
-    if (is_punct("?")) {
-      return parse_conditional_expression(left, allow_in);
-    }
-    if (in_for_header && (is_kw("of") || is_kw("in"))) {
-      if (left.is_trapped_member) append_edits(left.base_edits);
+      commit_read_if_needed(left, false);
+      if (chained) return ExprInfo{outer_start, left.end};
       return left;
     }
-    commit_read_if_needed(left, false);
-    return left;
+    return ExprInfo{outer_start, cur_.end};
   }
 
   ExprInfo parse_expression(bool allow_in = true, bool is_stmt_start = false,
@@ -2738,6 +2769,8 @@ class JsRewriter {
   }
 
   bool parse_statement(bool prev_ended_without_semi = false) {
+    DepthGuard depth(this);
+    if (!depth.ok()) return false;
     if (is_punct(";")) {
       next(true);
       return false;
@@ -3174,6 +3207,8 @@ class JsRewriter {
   std::vector<EditSpan> edit_stack_;
   std::vector<ArgSpan> extra_args_;
   std::string text_pool_;
+  std::uint32_t depth_ = 0;
+  bool depth_exceeded_ = false;
 };
 
 }  // namespace
