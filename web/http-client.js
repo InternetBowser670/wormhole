@@ -3,10 +3,13 @@
 // browser-side WormholeCookieJar integration, and clean teardown on 1008 byte-limit closes.
 
 import { WormholeCookieJar } from "./cookie-jar.js";
+import { initNetWasm, isNetWasmReady, wasmInflate } from "./net-wasm.js";
 import { WormholeByteLimitError, WormholeTlsStream } from "./tls.js";
 
+const EMPTY_BYTES = new Uint8Array(0);
 const textEncoder = new TextEncoder();
 const textDecoderUtf8 = new TextDecoder("utf-8");
+const textDecoderLatin1 = new TextDecoder("latin1");
 
 export class WormholeHttpError extends Error {
   constructor(code, message, cause) {
@@ -22,31 +25,35 @@ export class WormholeHttpError extends Error {
 export class WormholeHeaders {
   constructor(entries = []) {
     this._entries = [];
+    this._index = new Map();
     for (const [k, v] of entries) {
       this.append(k, v);
     }
   }
 
   append(name, value) {
-    this._entries.push([String(name), String(value)]);
+    const key = String(name);
+    const val = String(value);
+    const lower = key.toLowerCase();
+    this._entries.push([key, val]);
+    let bucket = this._index.get(lower);
+    if (!bucket) {
+      bucket = [val];
+      this._index.set(lower, bucket);
+    } else {
+      bucket.push(val);
+    }
   }
 
   get(name) {
-    const lower = String(name).toLowerCase();
-    const values = [];
-    for (const [k, v] of this._entries) {
-      if (k.toLowerCase() === lower) values.push(v);
-    }
-    return values.length > 0 ? values.join(", ") : null;
+    const bucket = this._index.get(String(name).toLowerCase());
+    if (!bucket || bucket.length === 0) return null;
+    return bucket.length === 1 ? bucket[0] : bucket.join(", ");
   }
 
   getAll(name) {
-    const lower = String(name).toLowerCase();
-    const values = [];
-    for (const [k, v] of this._entries) {
-      if (k.toLowerCase() === lower) values.push(v);
-    }
-    return values;
+    const bucket = this._index.get(String(name).toLowerCase());
+    return bucket ? bucket.slice() : [];
   }
 
   getSetCookie() {
@@ -54,8 +61,7 @@ export class WormholeHeaders {
   }
 
   has(name) {
-    const lower = String(name).toLowerCase();
-    return this._entries.some(([k]) => k.toLowerCase() === lower);
+    return this._index.has(String(name).toLowerCase());
   }
 
   entries() {
@@ -68,13 +74,8 @@ export class WormholeHeaders {
 
   toObject() {
     const obj = {};
-    for (const [k, v] of this._entries) {
-      const lower = k.toLowerCase();
-      if (lower in obj) {
-        obj[lower] = `${obj[lower]}, ${v}`;
-      } else {
-        obj[lower] = v;
-      }
+    for (const [lower, bucket] of this._index) {
+      obj[lower] = bucket.length === 1 ? bucket[0] : bucket.join(", ");
     }
     return obj;
   }
@@ -144,12 +145,27 @@ function formatHostHeader(parsedUrl) {
 }
 
 function findSequence(haystack, needle, start = 0) {
-  const limit = haystack.byteLength - needle.length;
-  outer: for (let i = start; i <= limit; i += 1) {
-    for (let j = 0; j < needle.length; j += 1) {
-      if (haystack[i + j] !== needle[j]) continue outer;
+  const nLen = needle.length;
+  if (nLen === 0) return start;
+  const limit = haystack.byteLength - nLen;
+  if (start > limit) return -1;
+  const first = needle[0];
+  if (nLen === 1) {
+    return haystack.indexOf(first, start);
+  }
+  let pos = start;
+  while (pos <= limit) {
+    const idx = haystack.indexOf(first, pos);
+    if (idx === -1 || idx > limit) return -1;
+    let matched = true;
+    for (let j = 1; j < nLen; j += 1) {
+      if (haystack[idx + j] !== needle[j]) {
+        matched = false;
+        break;
+      }
     }
-    return i;
+    if (matched) return idx;
+    pos = idx + 1;
   }
   return -1;
 }
@@ -180,8 +196,181 @@ class BufferedStreamReader {
   constructor(ioStream, rawTunnelStream) {
     this._io = ioStream;
     this._raw = rawTunnelStream;
-    this._buf = new Uint8Array(0);
+    this._chunks = [];
+    this._head = 0;
+    this._offset = 0;
+    this._available = 0;
     this._eof = false;
+  }
+
+  _compactIfNeeded() {
+    if (this._head >= 32 && this._head * 2 >= this._chunks.length) {
+      this._chunks = this._chunks.slice(this._head);
+      this._head = 0;
+    }
+  }
+
+  _byteAt(globalOffset) {
+    let rem = globalOffset + this._offset;
+    for (let i = this._head; i < this._chunks.length; i += 1) {
+      const c = this._chunks[i];
+      if (rem < c.byteLength) return c[rem];
+      rem -= c.byteLength;
+    }
+    return -1;
+  }
+
+  _findInQueue(delimiter, startGlobal) {
+    const dLen = delimiter.length;
+    if (this._available < startGlobal + dLen) return -1;
+
+    // Fast single-chunk path
+    if (this._chunks.length - this._head === 1) {
+      const c = this._chunks[this._head];
+      const idx = findSequence(c, delimiter, this._offset + startGlobal);
+      return idx === -1 ? -1 : idx - this._offset;
+    }
+
+    const firstByte = delimiter[0];
+    const limitGlobal = this._available - dLen;
+    let chunkIdx = this._head;
+    let chunkStartGlobal = 0;
+    let localOff = this._offset;
+
+    // Skip to chunk containing startGlobal
+    while (chunkIdx < this._chunks.length) {
+      const c = this._chunks[chunkIdx];
+      const cAvail = c.byteLength - localOff;
+      if (startGlobal < chunkStartGlobal + cAvail) {
+        break;
+      }
+      chunkStartGlobal += cAvail;
+      chunkIdx += 1;
+      localOff = 0;
+    }
+
+    let searchLocal = localOff + (startGlobal - chunkStartGlobal);
+    while (chunkIdx < this._chunks.length && chunkStartGlobal <= limitGlobal) {
+      const c = this._chunks[chunkIdx];
+      let pos = searchLocal;
+      while (pos < c.byteLength) {
+        const idx = c.indexOf(firstByte, pos);
+        if (idx === -1) break;
+        const gIdx = chunkStartGlobal + (idx - localOff);
+        if (gIdx > limitGlobal) return -1;
+
+        if (idx + dLen <= c.byteLength) {
+          let ok = true;
+          for (let j = 1; j < dLen; j += 1) {
+            if (c[idx + j] !== delimiter[j]) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) return gIdx;
+        } else {
+          let ok = true;
+          for (let j = 1; j < dLen; j += 1) {
+            if (this._byteAt(gIdx + j) !== delimiter[j]) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) return gIdx;
+        }
+        pos = idx + 1;
+      }
+      chunkStartGlobal += c.byteLength - localOff;
+      chunkIdx += 1;
+      localOff = 0;
+      searchLocal = 0;
+    }
+    return -1;
+  }
+
+  _consumeBytes(count, copyToTight = false) {
+    if (count === 0) return EMPTY_BYTES;
+    if (this._chunks.length - this._head >= 1) {
+      const c = this._chunks[this._head];
+      const avail = c.byteLength - this._offset;
+      if (avail >= count) {
+        let out;
+        if (this._offset === 0 && count === c.byteLength) {
+          out = c;
+        } else if (copyToTight && c.byteLength > 4096 && count < c.byteLength) {
+          out = c.slice(this._offset, this._offset + count);
+        } else {
+          out = c.subarray(this._offset, this._offset + count);
+        }
+        this._offset += count;
+        this._available -= count;
+        if (this._offset === c.byteLength) {
+          this._chunks[this._head] = undefined;
+          this._head += 1;
+          this._offset = 0;
+          this._compactIfNeeded();
+        }
+        return out;
+      }
+    }
+
+    const out = new Uint8Array(count);
+    let written = 0;
+    while (written < count) {
+      const c = this._chunks[this._head];
+      const avail = c.byteLength - this._offset;
+      const take = Math.min(avail, count - written);
+      out.set(c.subarray(this._offset, this._offset + take), written);
+      written += take;
+      this._offset += take;
+      this._available -= take;
+      if (this._offset === c.byteLength) {
+        this._chunks[this._head] = undefined;
+        this._head += 1;
+        this._offset = 0;
+      }
+    }
+    this._compactIfNeeded();
+    return out;
+  }
+
+  _skipBytes(count) {
+    let rem = count;
+    while (rem > 0) {
+      const c = this._chunks[this._head];
+      const avail = c.byteLength - this._offset;
+      if (avail > rem) {
+        this._offset += rem;
+        this._available -= rem;
+        rem = 0;
+      } else {
+        rem -= avail;
+        this._available -= avail;
+        this._chunks[this._head] = undefined;
+        this._head += 1;
+        this._offset = 0;
+      }
+    }
+    this._compactIfNeeded();
+  }
+
+  tryReadUntilSync(delimiter, maxBytes, searchFrom = 0) {
+    const idx = this._findInQueue(delimiter, searchFrom);
+    if (idx !== -1) {
+      const result = this._consumeBytes(idx, false);
+      this._skipBytes(delimiter.length);
+      return result;
+    }
+    if (this._available > maxBytes) {
+      throw new WormholeHttpError("HEADER_TOO_LARGE", `HTTP header block exceeded ${maxBytes} bytes.`);
+    }
+    return undefined;
+  }
+
+  tryReadExactSync(length) {
+    if (length === 0) return EMPTY_BYTES;
+    if (this._available < length) return undefined;
+    return this._consumeBytes(length, true);
   }
 
   async _fill() {
@@ -192,23 +381,19 @@ class BufferedStreamReader {
       await checkTunnelByteLimit(this._raw);
       return false;
     }
-    this._buf = this._buf.byteLength === 0 ? chunk : concatBytes(this._buf, chunk);
+    if (chunk.byteLength > 0) {
+      this._chunks.push(chunk);
+      this._available += chunk.byteLength;
+    }
     return true;
   }
 
   async readUntil(delimiter, maxBytes) {
     let searchFrom = 0;
     for (;;) {
-      const idx = findSequence(this._buf, delimiter, searchFrom);
-      if (idx !== -1) {
-        const result = this._buf.subarray(0, idx);
-        this._buf = this._buf.subarray(idx + delimiter.length);
-        return result;
-      }
-      if (this._buf.byteLength > maxBytes) {
-        throw new WormholeHttpError("HEADER_TOO_LARGE", `HTTP header block exceeded ${maxBytes} bytes.`);
-      }
-      searchFrom = Math.max(0, this._buf.byteLength - delimiter.length + 1);
+      const res = this.tryReadUntilSync(delimiter, maxBytes, searchFrom);
+      if (res !== undefined) return res;
+      searchFrom = Math.max(0, this._available - delimiter.length + 1);
       const gotMore = await this._fill();
       if (!gotMore) {
         await checkTunnelByteLimit(this._raw);
@@ -218,13 +403,15 @@ class BufferedStreamReader {
   }
 
   async readExact(length) {
-    if (length === 0) return new Uint8Array(0);
+    if (length === 0) return EMPTY_BYTES;
+    const syncRes = this.tryReadExactSync(length);
+    if (syncRes !== undefined) return syncRes;
+
     const chunks = [];
     let remaining = length;
-    if (this._buf.byteLength > 0) {
-      const take = Math.min(remaining, this._buf.byteLength);
-      chunks.push(this._buf.subarray(0, take));
-      this._buf = this._buf.subarray(take);
+    if (this._available > 0) {
+      const take = this._available;
+      chunks.push(this._consumeBytes(take, false));
       remaining -= take;
     }
     while (remaining > 0) {
@@ -233,12 +420,15 @@ class BufferedStreamReader {
         await checkTunnelByteLimit(this._raw);
         throw new WormholeHttpError("TRUNCATED_BODY", `Unexpected EOF with ${remaining} bytes remaining.`);
       }
+      if (chunk.byteLength === 0) continue;
       if (chunk.byteLength <= remaining) {
         chunks.push(chunk);
         remaining -= chunk.byteLength;
       } else {
         chunks.push(chunk.subarray(0, remaining));
-        this._buf = chunk.subarray(remaining);
+        this._chunks.push(chunk);
+        this._offset = remaining;
+        this._available = chunk.byteLength - remaining;
         remaining = 0;
       }
     }
@@ -248,13 +438,12 @@ class BufferedStreamReader {
   async readToEof(maxBytes) {
     const chunks = [];
     let total = 0;
-    if (this._buf.byteLength > 0) {
-      if (this._buf.byteLength > maxBytes) {
+    if (this._available > 0) {
+      if (this._available > maxBytes) {
         throw new WormholeHttpError("BODY_TOO_LARGE", `HTTP response body exceeded ${maxBytes} bytes.`);
       }
-      chunks.push(this._buf);
-      total += this._buf.byteLength;
-      this._buf = new Uint8Array(0);
+      total += this._available;
+      chunks.push(this._consumeBytes(this._available, true));
     }
     for (;;) {
       const chunk = await this._io.read();
@@ -262,28 +451,31 @@ class BufferedStreamReader {
         await checkTunnelByteLimit(this._raw);
         break;
       }
+      if (chunk.byteLength === 0) continue;
       total += chunk.byteLength;
       if (total > maxBytes) {
         throw new WormholeHttpError("BODY_TOO_LARGE", `HTTP response body exceeded ${maxBytes} bytes.`);
       }
       chunks.push(chunk);
     }
+    if (chunks.length === 0) return EMPTY_BYTES;
     return chunks.length === 1 ? chunks[0] : concatBytes(...chunks);
   }
 }
 
 function parseResponseHead(headBytes) {
-  const text = new TextDecoder("latin1").decode(headBytes);
+  const text = textDecoderLatin1.decode(headBytes);
   const lines = text.split("\r\n");
   if (lines.length === 0 || !lines[0]) {
     throw new WormholeHttpError("INVALID_RESPONSE", "Empty HTTP status line.");
   }
-  const statusMatch = /^HTTP\/1\.[01]\s+(\d{3})(?:\s+(.*))?$/.exec(lines[0]);
+  const statusMatch = /^HTTP\/1\.([01])\s+(\d{3})(?:\s+(.*))?$/.exec(lines[0]);
   if (!statusMatch) {
     throw new WormholeHttpError("INVALID_RESPONSE", `Malformed HTTP status line: "${lines[0]}".`);
   }
-  const status = Number(statusMatch[1]);
-  const statusText = statusMatch[2] || "";
+  const httpMinor = Number(statusMatch[1]);
+  const status = Number(statusMatch[2]);
+  const statusText = statusMatch[3] || "";
   const headers = new WormholeHeaders();
 
   for (let i = 1; i < lines.length; i += 1) {
@@ -298,7 +490,7 @@ function parseResponseHead(headBytes) {
     headers.append(name, value);
   }
 
-  return { status, statusText, headers };
+  return { httpMinor, status, statusText, headers };
 }
 
 async function readChunkedBody(reader, maxBytes) {
@@ -306,11 +498,14 @@ async function readChunkedBody(reader, maxBytes) {
   let total = 0;
 
   for (;;) {
-    const sizeLineBytes = await reader.readUntil(CRLF, 8192);
+    let sizeLineBytes = reader.tryReadUntilSync(CRLF, 8192);
+    if (sizeLineBytes === undefined) {
+      sizeLineBytes = await reader.readUntil(CRLF, 8192);
+    }
     if (sizeLineBytes === null) {
       throw new WormholeHttpError("INVALID_CHUNKED", "Unexpected EOF reading chunk size.");
     }
-    const sizeLine = new TextDecoder("latin1").decode(sizeLineBytes).trim();
+    const sizeLine = textDecoderLatin1.decode(sizeLineBytes).trim();
     const semi = sizeLine.indexOf(";");
     const hexPart = (semi === -1 ? sizeLine : sizeLine.slice(0, semi)).trim();
     if (!/^[0-9a-fA-F]+$/.test(hexPart)) {
@@ -323,7 +518,10 @@ async function readChunkedBody(reader, maxBytes) {
     if (chunkSize === 0) {
       // Read optional trailer headers until empty line.
       for (;;) {
-        const trailerLine = await reader.readUntil(CRLF, 8192);
+        let trailerLine = reader.tryReadUntilSync(CRLF, 8192);
+        if (trailerLine === undefined) {
+          trailerLine = await reader.readUntil(CRLF, 8192);
+        }
         if (trailerLine === null || trailerLine.byteLength === 0) {
           break;
         }
@@ -333,8 +531,14 @@ async function readChunkedBody(reader, maxBytes) {
     if (total + chunkSize > maxBytes) {
       throw new WormholeHttpError("BODY_TOO_LARGE", `Chunked HTTP response exceeded ${maxBytes} bytes.`);
     }
-    const data = await reader.readExact(chunkSize);
-    const term = await reader.readExact(2);
+    let data = reader.tryReadExactSync(chunkSize);
+    if (data === undefined) {
+      data = await reader.readExact(chunkSize);
+    }
+    let term = reader.tryReadExactSync(2);
+    if (term === undefined) {
+      term = await reader.readExact(2);
+    }
     if (term[0] !== 13 || term[1] !== 10) {
       throw new WormholeHttpError("INVALID_CHUNKED", "Missing CRLF after chunk payload.");
     }
@@ -342,6 +546,7 @@ async function readChunkedBody(reader, maxBytes) {
     total += chunkSize;
   }
 
+  if (chunks.length === 0) return EMPTY_BYTES;
   return chunks.length === 1 ? chunks[0] : concatBytes(...chunks);
 }
 
@@ -393,12 +598,43 @@ export async function decodeContentEncoding(rawBytes, contentEncodingHeader, max
 
   if (encodings.length === 0) return rawBytes;
 
+  if (!isNetWasmReady()) {
+    await initNetWasm();
+  }
+  const useWasm = isNetWasmReady();
+
   let current = rawBytes;
   for (let i = encodings.length - 1; i >= 0; i -= 1) {
     const enc = encodings[i];
     if (enc === "gzip" || enc === "x-gzip") {
+      if (useWasm) {
+        const res = wasmInflate("gzip", current, maxBytes);
+        if (res) {
+          if (res.ok) {
+            current = res.data;
+            continue;
+          }
+          if (res.tooBig) {
+            throw new WormholeHttpError("BODY_TOO_LARGE", `Decompressed response exceeded ${maxBytes} bytes.`);
+          }
+          throw new WormholeHttpError("DECOMPRESSION_ERROR", "Corrupt gzip response stream.");
+        }
+      }
       current = await decompressSingle(current, "gzip", maxBytes);
     } else if (enc === "deflate") {
+      if (useWasm) {
+        const res = wasmInflate("deflate", current, maxBytes);
+        if (res) {
+          if (res.ok) {
+            current = res.data;
+            continue;
+          }
+          if (res.tooBig) {
+            throw new WormholeHttpError("BODY_TOO_LARGE", `Decompressed response exceeded ${maxBytes} bytes.`);
+          }
+          throw new WormholeHttpError("DECOMPRESSION_ERROR", "Corrupt deflate response stream.");
+        }
+      }
       try {
         current = await decompressSingle(current, "deflate", maxBytes);
       } catch (err) {
@@ -418,7 +654,7 @@ function parseCharsetFromContentType(contentType) {
   return m ? m[1].toLowerCase() : "utf-8";
 }
 
-function buildRequestBytes({ method, parsedUrl, headersList, bodyBytes, cookieHeader, userAgent }) {
+function buildRequestBytes({ method, parsedUrl, headersList, bodyBytes, cookieHeader, userAgent, keepAlive }) {
   const upperMethod = String(method || "GET").toUpperCase();
   assertNoCrLf("HTTP method", upperMethod);
 
@@ -469,7 +705,7 @@ function buildRequestBytes({ method, parsedUrl, headersList, bodyBytes, cookieHe
   if (bodyBytes !== null) {
     finalHeaders.push(["Content-Length", String(bodyBytes.byteLength)]);
   }
-  finalHeaders.push(["Connection", "close"]);
+  finalHeaders.push(["Connection", keepAlive ? "keep-alive" : "close"]);
 
   let head = `${upperMethod} ${requestTarget} HTTP/1.1\r\n`;
   for (const [k, v] of finalHeaders) {
@@ -479,6 +715,62 @@ function buildRequestBytes({ method, parsedUrl, headersList, bodyBytes, cookieHe
 
   const headBytes = textEncoder.encode(head);
   return bodyBytes !== null ? concatBytes(headBytes, bodyBytes) : headBytes;
+}
+
+const TRUSTED_CERTS_IDS = new WeakMap();
+let nextTrustedCertsId = 1;
+
+function trustedCertsKey(tc) {
+  if (!tc) return "0";
+  if (typeof tc === "string") return `s:${tc.length}:${tc.slice(0, 64)}`;
+  if (typeof tc === "object") {
+    let id = TRUSTED_CERTS_IDS.get(tc);
+    if (!id) {
+      id = nextTrustedCertsId++;
+      TRUSTED_CERTS_IDS.set(tc, id);
+    }
+    return `o:${id}`;
+  }
+  return String(tc);
+}
+
+function responseAllowsKeepAlive(parsedHead) {
+  const connValues = parsedHead.headers.getAll("connection");
+  let hasClose = false;
+  let hasKeepAlive = false;
+  for (const val of connValues) {
+    const tokens = val.split(",");
+    for (const tok of tokens) {
+      const t = tok.trim().toLowerCase();
+      if (t === "close") hasClose = true;
+      else if (t === "keep-alive") hasKeepAlive = true;
+    }
+  }
+  if (hasClose) return false;
+  if (parsedHead.httpMinor === 0) return hasKeepAlive;
+  return true;
+}
+
+async function closeStreamPair(tlsStream, rawStream) {
+  if (tlsStream) {
+    await tlsStream.close(1000, "http-done").catch(() => {});
+  }
+  if (rawStream) {
+    try {
+      rawStream.close(1000, "http-done");
+    } catch {
+      // Ignore close error.
+    }
+    if (rawStream.closed && rawStream.state !== "closed") {
+      await Promise.race([
+        rawStream.closed.catch(() => {}),
+        new Promise((resolve) => {
+          const t = setTimeout(resolve, 250);
+          if (t && typeof t.unref === "function") t.unref();
+        }),
+      ]);
+    }
+  }
 }
 
 export class WormholeHttpClient {
@@ -497,158 +789,310 @@ export class WormholeHttpClient {
     this._userAgent =
       options.userAgent !== undefined ? options.userAgent : "Mozilla/5.0 (compatible; Wormhole/2.0)";
     this._now = typeof options.now === "function" ? options.now : () => Date.now();
+    this._tlsSessionCache = new Map();
+    this._keepAlive = Boolean(options.keepAlive);
+    this._maxPoolPerOrigin =
+      Number.isInteger(options.maxPoolPerOrigin) && options.maxPoolPerOrigin > 0
+        ? options.maxPoolPerOrigin
+        : 4;
+    this._maxPoolTotal =
+      Number.isInteger(options.maxPoolTotal) && options.maxPoolTotal > 0 ? options.maxPoolTotal : 16;
+    this._keepAliveTimeoutMs =
+      Number.isInteger(options.keepAliveTimeoutMs) && options.keepAliveTimeoutMs >= 0
+        ? options.keepAliveTimeoutMs
+        : 30000;
+    this._pool = new Map(); // poolKey -> Array<entry>
+    this._totalPooled = 0;
   }
 
-  async _executeSingleHop(parsedUrl, { method, headersList, bodyBytes, maxBodyBytes, tlsOptions, useCookies }) {
+  _prunePool(nowMs = this._now()) {
+    if (this._totalPooled === 0) return;
+    for (const [key, list] of this._pool) {
+      let writeIdx = 0;
+      for (let i = 0; i < list.length; i += 1) {
+        const entry = list[i];
+        const alive =
+          nowMs < entry.expiresAt &&
+          entry.rawStream.state === "open" &&
+          (!entry.tlsStream || (entry.tlsStream.state === "open" && !entry.tlsStream._eof));
+        if (alive) {
+          list[writeIdx++] = entry;
+        } else {
+          this._totalPooled -= 1;
+          closeStreamPair(entry.tlsStream, entry.rawStream).catch(() => {});
+        }
+      }
+      if (writeIdx === 0) {
+        this._pool.delete(key);
+      } else if (writeIdx < list.length) {
+        list.length = writeIdx;
+      }
+    }
+  }
+
+  _acquirePooled(poolKey) {
+    const nowMs = this._now();
+    this._prunePool(nowMs);
+    const list = this._pool.get(poolKey);
+    if (!list || list.length === 0) return null;
+    while (list.length > 0) {
+      const entry = list.pop();
+      this._totalPooled -= 1;
+      if (list.length === 0) this._pool.delete(poolKey);
+      if (
+        nowMs < entry.expiresAt &&
+        entry.rawStream.state === "open" &&
+        (!entry.tlsStream || (entry.tlsStream.state === "open" && !entry.tlsStream._eof))
+      ) {
+        return entry;
+      }
+      closeStreamPair(entry.tlsStream, entry.rawStream).catch(() => {});
+    }
+    return null;
+  }
+
+  _releasePooled(poolKey, entry) {
+    const nowMs = this._now();
+    this._prunePool(nowMs);
+    if (
+      this._keepAliveTimeoutMs <= 0 ||
+      entry.rawStream.state !== "open" ||
+      (entry.tlsStream && (entry.tlsStream.state !== "open" || entry.tlsStream._eof))
+    ) {
+      closeStreamPair(entry.tlsStream, entry.rawStream).catch(() => {});
+      return;
+    }
+
+    let list = this._pool.get(poolKey);
+    if (list && list.length >= this._maxPoolPerOrigin) {
+      const evicted = list.shift();
+      this._totalPooled -= 1;
+      closeStreamPair(evicted.tlsStream, evicted.rawStream).catch(() => {});
+    }
+    if (this._totalPooled >= this._maxPoolTotal) {
+      // Evict oldest idle connection across all origins.
+      let oldestKey = null;
+      let oldestList = null;
+      let oldestTime = Infinity;
+      for (const [k, l] of this._pool) {
+        if (l.length > 0 && l[0].lastUsedAt < oldestTime) {
+          oldestTime = l[0].lastUsedAt;
+          oldestKey = k;
+          oldestList = l;
+        }
+      }
+      if (oldestList) {
+        const evicted = oldestList.shift();
+        this._totalPooled -= 1;
+        if (oldestList.length === 0) this._pool.delete(oldestKey);
+        closeStreamPair(evicted.tlsStream, evicted.rawStream).catch(() => {});
+      }
+    }
+
+    if (!list) {
+      list = [];
+      this._pool.set(poolKey, list);
+    }
+    entry.lastUsedAt = nowMs;
+    entry.expiresAt = nowMs + this._keepAliveTimeoutMs;
+    list.push(entry);
+    this._totalPooled += 1;
+  }
+
+  async close() {
+    const closers = [];
+    for (const list of this._pool.values()) {
+      for (const entry of list) {
+        closers.push(closeStreamPair(entry.tlsStream, entry.rawStream));
+      }
+    }
+    this._pool.clear();
+    this._totalPooled = 0;
+    await Promise.all(closers);
+  }
+
+  async _executeSingleHop(parsedUrl, { method, headersList, bodyBytes, maxBodyBytes, tlsOptions, useCookies, keepAlive }) {
     const isHttps = parsedUrl.protocol === "https:";
     const host = parsedUrl.hostname.startsWith("[") && parsedUrl.hostname.endsWith("]")
       ? parsedUrl.hostname.slice(1, -1)
       : parsedUrl.hostname;
     const port = parsedUrl.port ? Number(parsedUrl.port) : isHttps ? 443 : 80;
 
-    let rawStream = null;
-    let tlsStream = null;
-    try {
-      rawStream = await this.transport.openStream({ host, port });
+    const effTrustedCerts =
+      (tlsOptions && (tlsOptions.trustedCerts || tlsOptions.trustAnchors || tlsOptions.ca)) ||
+      this._trustedCerts;
+    const effRejectUnauthorized =
+      tlsOptions && tlsOptions.rejectUnauthorized !== undefined
+        ? tlsOptions.rejectUnauthorized
+        : this._rejectUnauthorized;
+    const sniOverride = (tlsOptions && (tlsOptions.servername || tlsOptions.host)) || "";
+    const poolKey = keepAlive
+      ? `${isHttps ? "https" : "http"}://${host}:${port}|${effRejectUnauthorized ? "1" : "0"}|${sniOverride}|${trustedCertsKey(effTrustedCerts)}`
+      : null;
 
-      let ioStream = rawStream;
-      if (isHttps) {
-        tlsStream = new WormholeTlsStream(rawStream, {
-          ...this._tlsOptions,
-          ...tlsOptions,
-          host,
-          port,
-          trustedCerts:
-            (tlsOptions && (tlsOptions.trustedCerts || tlsOptions.trustAnchors || tlsOptions.ca)) ||
-            this._trustedCerts,
-          rejectUnauthorized:
-            tlsOptions && tlsOptions.rejectUnauthorized !== undefined
-              ? tlsOptions.rejectUnauthorized
-              : this._rejectUnauthorized,
-          now: (tlsOptions && tlsOptions.now) || this._now(),
-        });
-        await tlsStream.ready;
-        ioStream = tlsStream;
-      }
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const pooled = poolKey ? this._acquirePooled(poolKey) : null;
+      const reused = pooled !== null;
+      let rawStream = pooled ? pooled.rawStream : null;
+      let tlsStream = pooled ? pooled.tlsStream : null;
+      let keepConn = false;
 
-      const cookieHeader = useCookies ? this.cookieJar.getCookieHeader(parsedUrl, { nowMs: this._now() }) : "";
-      const reqBytes = buildRequestBytes({
-        method,
-        parsedUrl,
-        headersList,
-        bodyBytes,
-        cookieHeader,
-        userAgent: this._userAgent,
-      });
-
-      await ioStream.send(reqBytes);
-
-      const reader = new BufferedStreamReader(ioStream, rawStream);
-      let parsedHead;
-      for (;;) {
-        const headBytes = await reader.readUntil(CRLFCRLF, this._maxHeaderBytes);
-        if (headBytes === null) {
-          throw new WormholeHttpError("UNEXPECTED_EOF", "Connection closed before HTTP response headers completed.");
+      try {
+        if (!rawStream) {
+          rawStream = await this.transport.openStream({ host, port });
         }
-        parsedHead = parseResponseHead(headBytes);
-        // Skip interim 1xx informational responses (e.g. 100 Continue, 103 Early Hints).
-        if (parsedHead.status >= 100 && parsedHead.status < 200 && parsedHead.status !== 101) {
+        const startSent = rawStream.bytesSent || 0;
+        const startReceived = rawStream.bytesReceived || 0;
+
+        let ioStream = rawStream;
+        if (isHttps) {
+          if (!tlsStream) {
+            tlsStream = new WormholeTlsStream(rawStream, {
+              sessionCache: this._tlsSessionCache,
+              ...this._tlsOptions,
+              ...tlsOptions,
+              host,
+              port,
+              trustedCerts: effTrustedCerts,
+              rejectUnauthorized: effRejectUnauthorized,
+              now: (tlsOptions && tlsOptions.now) || this._now(),
+            });
+            await tlsStream.ready;
+          }
+          ioStream = tlsStream;
+        }
+
+        const cookieHeader = useCookies ? this.cookieJar.getCookieHeader(parsedUrl, { nowMs: this._now() }) : "";
+        const reqBytes = buildRequestBytes({
+          method,
+          parsedUrl,
+          headersList,
+          bodyBytes,
+          cookieHeader,
+          userAgent: this._userAgent,
+          keepAlive,
+        });
+
+        await ioStream.send(reqBytes);
+
+        const reader = new BufferedStreamReader(ioStream, rawStream);
+        let parsedHead;
+        for (;;) {
+          const headBytes = await reader.readUntil(CRLFCRLF, this._maxHeaderBytes);
+          if (headBytes === null) {
+            throw new WormholeHttpError("UNEXPECTED_EOF", "Connection closed before HTTP response headers completed.");
+          }
+          parsedHead = parseResponseHead(headBytes);
+          // Skip interim 1xx informational responses (e.g. 100 Continue, 103 Early Hints).
+          if (parsedHead.status >= 100 && parsedHead.status < 200 && parsedHead.status !== 101) {
+            continue;
+          }
+          break;
+        }
+
+        if (useCookies) {
+          const setCookies = parsedHead.headers.getSetCookie();
+          if (setCookies.length > 0) {
+            this.cookieJar.setCookies(parsedUrl, setCookies, this._now());
+          }
+        }
+
+        const upperMethod = String(method || "GET").toUpperCase();
+        let rawBody;
+        let framedBody = true;
+        if (
+          upperMethod === "HEAD" ||
+          parsedHead.status === 204 ||
+          parsedHead.status === 304 ||
+          (parsedHead.status >= 100 && parsedHead.status < 200)
+        ) {
+          rawBody = EMPTY_BYTES;
+        } else {
+          const teValues = parsedHead.headers.getAll("transfer-encoding");
+          const teTokens = teValues
+            .flatMap((v) => v.split(","))
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean);
+          const isChunked = teTokens.length > 0 && teTokens[teTokens.length - 1] === "chunked";
+
+          if (isChunked) {
+            rawBody = await readChunkedBody(reader, maxBodyBytes);
+          } else {
+            const clValues = parsedHead.headers.getAll("content-length");
+            if (clValues.length > 0) {
+              const parsedLens = clValues
+                .flatMap((v) => v.split(","))
+                .map((s) => s.trim())
+                .filter(Boolean);
+              const uniqueLens = new Set(parsedLens);
+              if (uniqueLens.size !== 1 || !/^\d+$/.test(parsedLens[0])) {
+                throw new WormholeHttpError("INVALID_CONTENT_LENGTH", "Invalid or conflicting Content-Length headers.");
+              }
+              const contentLength = Number(parsedLens[0]);
+              if (contentLength > maxBodyBytes) {
+                throw new WormholeHttpError("BODY_TOO_LARGE", `Content-Length ${contentLength} exceeds ${maxBodyBytes} bytes.`);
+              }
+              rawBody = await reader.readExact(contentLength);
+            } else {
+              framedBody = false;
+              rawBody = await reader.readToEof(maxBodyBytes);
+            }
+          }
+        }
+
+        const contentEncoding = parsedHead.headers.get("content-encoding");
+        const body =
+          upperMethod === "HEAD"
+            ? rawBody
+            : await decodeContentEncoding(rawBody, contentEncoding, maxBodyBytes);
+
+        const tlsMeta = tlsStream
+          ? {
+              version: tlsStream.version,
+              cipherSuite: tlsStream.cipherSuite,
+              alpnProtocol: tlsStream.alpnProtocol,
+              peerCertificate: tlsStream.peerCertificate,
+            }
+          : null;
+
+        if (
+          keepAlive &&
+          poolKey &&
+          framedBody &&
+          reader._available === 0 &&
+          responseAllowsKeepAlive(parsedHead) &&
+          rawStream.state === "open" &&
+          (!tlsStream || (tlsStream.state === "open" && !tlsStream._eof))
+        ) {
+          keepConn = true;
+          this._releasePooled(poolKey, {
+            rawStream,
+            tlsStream,
+            lastUsedAt: 0,
+            expiresAt: 0,
+          });
+        }
+
+        return {
+          status: parsedHead.status,
+          statusText: parsedHead.statusText,
+          headers: parsedHead.headers,
+          body,
+          rawBody,
+          tls: tlsMeta,
+          bytesSent: Math.max(0, (rawStream.bytesSent || 0) - startSent),
+          bytesReceived: Math.max(0, (rawStream.bytesReceived || 0) - startReceived),
+        };
+      } catch (err) {
+        if (reused && attempt === 0 && !(err instanceof WormholeByteLimitError)) {
+          // Stale pooled connection: discard and retry once on a fresh connection.
+          await closeStreamPair(tlsStream, rawStream);
           continue;
         }
-        break;
-      }
-
-      if (useCookies) {
-        const setCookies = parsedHead.headers.getSetCookie();
-        if (setCookies.length > 0) {
-          this.cookieJar.setCookies(parsedUrl, setCookies, this._now());
-        }
-      }
-
-      const upperMethod = String(method || "GET").toUpperCase();
-      let rawBody;
-      if (
-        upperMethod === "HEAD" ||
-        parsedHead.status === 204 ||
-        parsedHead.status === 304 ||
-        (parsedHead.status >= 100 && parsedHead.status < 200)
-      ) {
-        rawBody = new Uint8Array(0);
-      } else {
-        const teValues = parsedHead.headers.getAll("transfer-encoding");
-        const teTokens = teValues
-          .flatMap((v) => v.split(","))
-          .map((s) => s.trim().toLowerCase())
-          .filter(Boolean);
-        const isChunked = teTokens.length > 0 && teTokens[teTokens.length - 1] === "chunked";
-
-        if (isChunked) {
-          rawBody = await readChunkedBody(reader, maxBodyBytes);
-        } else {
-          const clValues = parsedHead.headers.getAll("content-length");
-          if (clValues.length > 0) {
-            const parsedLens = clValues
-              .flatMap((v) => v.split(","))
-              .map((s) => s.trim())
-              .filter(Boolean);
-            const uniqueLens = new Set(parsedLens);
-            if (uniqueLens.size !== 1 || !/^\d+$/.test(parsedLens[0])) {
-              throw new WormholeHttpError("INVALID_CONTENT_LENGTH", "Invalid or conflicting Content-Length headers.");
-            }
-            const contentLength = Number(parsedLens[0]);
-            if (contentLength > maxBodyBytes) {
-              throw new WormholeHttpError("BODY_TOO_LARGE", `Content-Length ${contentLength} exceeds ${maxBodyBytes} bytes.`);
-            }
-            rawBody = await reader.readExact(contentLength);
-          } else {
-            rawBody = await reader.readToEof(maxBodyBytes);
-          }
-        }
-      }
-
-      const contentEncoding = parsedHead.headers.get("content-encoding");
-      const body =
-        upperMethod === "HEAD"
-          ? rawBody
-          : await decodeContentEncoding(rawBody, contentEncoding, maxBodyBytes);
-
-      const tlsMeta = tlsStream
-        ? {
-            version: tlsStream.version,
-            cipherSuite: tlsStream.cipherSuite,
-            alpnProtocol: tlsStream.alpnProtocol,
-            peerCertificate: tlsStream.peerCertificate,
-          }
-        : null;
-
-      return {
-        status: parsedHead.status,
-        statusText: parsedHead.statusText,
-        headers: parsedHead.headers,
-        body,
-        rawBody,
-        tls: tlsMeta,
-        bytesSent: rawStream.bytesSent || 0,
-        bytesReceived: rawStream.bytesReceived || 0,
-      };
-    } finally {
-      if (tlsStream) {
-        await tlsStream.close(1000, "http-done").catch(() => {});
-      }
-      if (rawStream) {
-        try {
-          rawStream.close(1000, "http-done");
-        } catch {
-          // Ignore close error.
-        }
-        if (rawStream.closed && rawStream.state !== "closed") {
-          await Promise.race([
-            rawStream.closed.catch(() => {}),
-            new Promise((resolve) => {
-              const t = setTimeout(resolve, 250);
-              if (t && typeof t.unref === "function") t.unref();
-            }),
-          ]);
+        throw err;
+      } finally {
+        if (!keepConn) {
+          await closeStreamPair(tlsStream, rawStream);
         }
       }
     }
@@ -682,6 +1126,8 @@ export class WormholeHttpClient {
         : {}),
     };
 
+    const keepAlive =
+      options.keepAlive !== undefined ? Boolean(options.keepAlive) : this._keepAlive;
     const redirectChain = [currentUrl.href];
     let totalSent = 0;
     let totalReceived = 0;
@@ -694,6 +1140,7 @@ export class WormholeHttpClient {
         maxBodyBytes,
         tlsOptions,
         useCookies,
+        keepAlive,
       });
       totalSent += hop.bytesSent;
       totalReceived += hop.bytesReceived;

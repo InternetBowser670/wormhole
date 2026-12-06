@@ -208,9 +208,34 @@ export class WormholeCookieJar {
       : 3000;
     this._seq = 0;
     this._cookies = new Map();
+    this._byDomain = new Map();
+    this._minExpiresAt = Infinity;
 
     if (this._storage) {
       this._loadFromStorage();
+    }
+  }
+
+  _addToDomainBucket(key, cookie) {
+    let bucket = this._byDomain.get(cookie.domain);
+    if (!bucket) {
+      bucket = new Map();
+      this._byDomain.set(cookie.domain, bucket);
+    }
+    bucket.set(key, cookie);
+    if (cookie.expiresAt !== null && cookie.expiresAt < this._minExpiresAt) {
+      this._minExpiresAt = cookie.expiresAt;
+    }
+  }
+
+  _deleteEntry(key, cookie) {
+    this._cookies.delete(key);
+    const bucket = this._byDomain.get(cookie.domain);
+    if (bucket) {
+      bucket.delete(key);
+      if (bucket.size === 0) {
+        this._byDomain.delete(cookie.domain);
+      }
     }
   }
 
@@ -236,57 +261,88 @@ export class WormholeCookieJar {
     }
   }
 
-  _pruneExpired(nowMs) {
+  _pruneExpired(nowMs, save = true) {
+    if (nowMs < this._minExpiresAt) return false;
     let removed = false;
+    let nextMin = Infinity;
     for (const [key, cookie] of this._cookies.entries()) {
-      if (cookie.expiresAt !== null && cookie.expiresAt <= nowMs) {
-        this._cookies.delete(key);
-        removed = true;
+      if (cookie.expiresAt !== null) {
+        if (cookie.expiresAt <= nowMs) {
+          this._deleteEntry(key, cookie);
+          removed = true;
+        } else if (cookie.expiresAt < nextMin) {
+          nextMin = cookie.expiresAt;
+        }
       }
     }
-    if (removed) {
+    this._minExpiresAt = nextMin;
+    if (removed && save) {
       this._saveToStorage();
     }
+    return removed;
   }
 
-  setCookie(requestUrl, setCookieHeader, nowMs = this._now()) {
+  _setCookieInternal(requestUrl, setCookieHeader, nowMs) {
     const parsed = parseSetCookieHeader(setCookieHeader, requestUrl, nowMs);
-    if (!parsed) return false;
+    if (!parsed) return { accepted: false, dirty: false };
 
     const key = cookieStorageKey(parsed);
     if (parsed.expiresAt !== null && parsed.expiresAt <= nowMs) {
-      const deleted = this._cookies.delete(key);
-      if (deleted) this._saveToStorage();
-      return true;
+      const existing = this._cookies.get(key);
+      if (existing) {
+        this._deleteEntry(key, existing);
+        return { accepted: true, dirty: true };
+      }
+      return { accepted: true, dirty: false };
     }
 
     const existing = this._cookies.get(key);
     if (existing) {
       parsed.creationTime = existing.creationTime;
       parsed._order = existing._order;
+      if (existing.expiresAt !== null && existing.expiresAt === this._minExpiresAt) {
+        // Recompute min on next prune check if we replaced the min-expiry cookie with a later one
+        if (parsed.expiresAt === null || parsed.expiresAt > existing.expiresAt) {
+          this._minExpiresAt = 0;
+        }
+      }
     } else {
       parsed._order = ++this._seq;
       if (this._cookies.size >= this._maxCookies) {
-        this._pruneExpired(nowMs);
+        this._pruneExpired(nowMs, false);
         if (this._cookies.size >= this._maxCookies) {
-          const oldestKey = this._cookies.keys().next().value;
-          if (oldestKey !== undefined) {
-            this._cookies.delete(oldestKey);
+          const oldestEntry = this._cookies.entries().next().value;
+          if (oldestEntry) {
+            this._deleteEntry(oldestEntry[0], oldestEntry[1]);
           }
         }
       }
     }
 
     this._cookies.set(key, parsed);
-    this._saveToStorage();
-    return true;
+    this._addToDomainBucket(key, parsed);
+    return { accepted: true, dirty: true };
+  }
+
+  setCookie(requestUrl, setCookieHeader, nowMs = this._now()) {
+    const res = this._setCookieInternal(requestUrl, setCookieHeader, nowMs);
+    if (res.dirty) {
+      this._saveToStorage();
+    }
+    return res.accepted;
   }
 
   setCookies(requestUrl, headers, nowMs = this._now()) {
     if (!Array.isArray(headers)) return 0;
     let count = 0;
+    let dirty = false;
     for (const h of headers) {
-      if (this.setCookie(requestUrl, h, nowMs)) count += 1;
+      const res = this._setCookieInternal(requestUrl, h, nowMs);
+      if (res.accepted) count += 1;
+      if (res.dirty) dirty = true;
+    }
+    if (dirty) {
+      this._saveToStorage();
     }
     return count;
   }
@@ -303,16 +359,27 @@ export class WormholeCookieJar {
     const reqSecure = isSecureScheme(url.protocol);
 
     const matched = [];
-    for (const cookie of this._cookies.values()) {
-      if (cookie.secure && !reqSecure) continue;
-      if (!includeHttpOnly && cookie.httpOnly) continue;
-      if (cookie.hostOnly) {
-        if (reqHost !== cookie.domain) continue;
-      } else {
-        if (!domainMatches(reqHost, cookie.domain)) continue;
+    const collectBucket = (bucket, allowHostOnly) => {
+      if (!bucket) return;
+      for (const cookie of bucket.values()) {
+        if (!allowHostOnly && cookie.hostOnly) continue;
+        if (cookie.secure && !reqSecure) continue;
+        if (!includeHttpOnly && cookie.httpOnly) continue;
+        if (!pathMatches(reqPath, cookie.path)) continue;
+        matched.push(cookie);
       }
-      if (!pathMatches(reqPath, cookie.path)) continue;
-      matched.push(cookie);
+    };
+
+    collectBucket(this._byDomain.get(reqHost), true);
+    if (!isIpAddress(reqHost)) {
+      let dotIdx = reqHost.indexOf(".");
+      while (dotIdx !== -1) {
+        const parentDomain = reqHost.slice(dotIdx + 1);
+        if (parentDomain) {
+          collectBucket(this._byDomain.get(parentDomain), false);
+        }
+        dotIdx = reqHost.indexOf(".", dotIdx + 1);
+      }
     }
 
     // RFC 6265 §5.4 ordering: longer Path first, then earlier creationTime/insertion order.
@@ -343,6 +410,8 @@ export class WormholeCookieJar {
 
   clear() {
     this._cookies.clear();
+    this._byDomain.clear();
+    this._minExpiresAt = Infinity;
     this._saveToStorage();
   }
 
@@ -375,6 +444,8 @@ export class WormholeCookieJar {
     if (!Array.isArray(entries)) return;
     const nowMs = this._now();
     this._cookies.clear();
+    this._byDomain.clear();
+    this._minExpiresAt = Infinity;
     for (const item of entries) {
       if (!item || typeof item.name !== "string" || typeof item.domain !== "string") continue;
       if (item.expiresAt !== null && item.expiresAt !== undefined && item.expiresAt <= nowMs) {
@@ -394,7 +465,9 @@ export class WormholeCookieJar {
         _order: ++this._seq,
       };
       if (!cookie.name || !cookie.domain) continue;
-      this._cookies.set(cookieStorageKey(cookie), cookie);
+      const key = cookieStorageKey(cookie);
+      this._cookies.set(key, cookie);
+      this._addToDomainBucket(key, cookie);
     }
   }
 }

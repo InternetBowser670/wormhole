@@ -30,7 +30,9 @@ export class WormholeTunnelStream {
     this._closeListeners = new Set();
     this._errorListeners = new Set();
     this._readQueue = [];
+    this._readQueueHead = 0;
     this._readWaiters = [];
+    this._readWaitersHead = 0;
     this._closedInfo = null;
 
     try {
@@ -64,10 +66,14 @@ export class WormholeTunnelStream {
         bytesReceived: this.bytesReceived,
       };
       this._closedInfo = info;
-      while (this._readWaiters.length > 0) {
-        const waiter = this._readWaiters.shift();
+      while (this._readWaitersHead < this._readWaiters.length) {
+        const waiter = this._readWaiters[this._readWaitersHead];
+        this._readWaiters[this._readWaitersHead] = undefined;
+        this._readWaitersHead += 1;
         waiter(null);
       }
+      this._readWaiters.length = 0;
+      this._readWaitersHead = 0;
       if (!opened) {
         rejectReady(new Error(info.reason || `Tunnel closed before open (${info.code})`));
       }
@@ -92,8 +98,14 @@ export class WormholeTunnelStream {
       if (raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) {
         const chunk = toUint8Array(raw);
         this.bytesReceived += chunk.byteLength;
-        if (this._readWaiters.length > 0) {
-          const waiter = this._readWaiters.shift();
+        if (this._readWaitersHead < this._readWaiters.length) {
+          const waiter = this._readWaiters[this._readWaitersHead];
+          this._readWaiters[this._readWaitersHead] = undefined;
+          this._readWaitersHead += 1;
+          if (this._readWaitersHead >= 64 && this._readWaitersHead * 2 >= this._readWaiters.length) {
+            this._readWaiters = this._readWaiters.slice(this._readWaitersHead);
+            this._readWaitersHead = 0;
+          }
           waiter(chunk);
         } else if (this._dataListeners.size === 0) {
           this._readQueue.push(chunk);
@@ -177,9 +189,23 @@ export class WormholeTunnelStream {
     return bytes.byteLength;
   }
 
+  _dequeueRead() {
+    if (this._readQueueHead >= this._readQueue.length) {
+      return undefined;
+    }
+    const chunk = this._readQueue[this._readQueueHead];
+    this._readQueue[this._readQueueHead] = undefined;
+    this._readQueueHead += 1;
+    if (this._readQueueHead >= 64 && this._readQueueHead * 2 >= this._readQueue.length) {
+      this._readQueue = this._readQueue.slice(this._readQueueHead);
+      this._readQueueHead = 0;
+    }
+    return chunk;
+  }
+
   read() {
-    if (this._readQueue.length > 0) {
-      return Promise.resolve(this._readQueue.shift());
+    if (this._readQueueHead < this._readQueue.length) {
+      return Promise.resolve(this._dequeueRead());
     }
     if (this._closedInfo) {
       return Promise.resolve(null);
@@ -199,8 +225,8 @@ export class WormholeTunnelStream {
 
   onData(listener) {
     this._dataListeners.add(listener);
-    while (this._readQueue.length > 0) {
-      const chunk = this._readQueue.shift();
+    while (this._readQueueHead < this._readQueue.length) {
+      const chunk = this._dequeueRead();
       try {
         listener(chunk);
       } catch {
@@ -379,8 +405,12 @@ export function attachTunnelBridge(win, transport, options = {}) {
         });
         streams.set(id, stream);
         stream.onData((chunk) => {
-          const copy = chunk.slice();
-          reply({ type: "wormhole:tunnel-data", id, data: copy.buffer }, [copy.buffer]);
+          const isUnsharedFull =
+            stream._dataListeners.size === 1 &&
+            chunk.byteOffset === 0 &&
+            chunk.byteLength === chunk.buffer.byteLength;
+          const transferBuf = isUnsharedFull ? chunk.buffer : chunk.slice().buffer;
+          reply({ type: "wormhole:tunnel-data", id, data: transferBuf }, [transferBuf]);
         });
         stream.onClose((info) => {
           streams.delete(id);

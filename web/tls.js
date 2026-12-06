@@ -2,6 +2,18 @@
 // built on top of WormholeTunnelStream using standard WebCrypto (crypto.subtle).
 // Zero third-party or Node-only runtime dependencies.
 
+import {
+  initNetWasm,
+  isNetWasmReady,
+  wasmDeriveSecret,
+  wasmHash,
+  wasmHkdfExpand,
+  wasmHkdfExpandLabel,
+  wasmHkdfExtract,
+  wasmHmac,
+  wasmTls12Prf,
+  wasmX25519,
+} from "./net-wasm.js";
 import { isIpLiteral, verifyCertificateChain, verifyTlsSignature, X509Error } from "./x509.js";
 
 const CONTENT_CHANGE_CIPHER_SPEC = 20;
@@ -30,6 +42,8 @@ const EXT_ALPN = 0x0010;
 const EXT_EXTENDED_MASTER_SECRET = 0x0017;
 const EXT_SUPPORTED_VERSIONS = 0x002b;
 const EXT_COOKIE = 0x002c;
+const EXT_PSK_KEY_EXCHANGE_MODES = 0x002d;
+const EXT_PRE_SHARED_KEY = 0x0029;
 const EXT_KEY_SHARE = 0x0033;
 const EXT_RENEGOTIATION_INFO = 0xff01;
 
@@ -65,6 +79,7 @@ const DOWNGRADE_TLS11_SENTINEL = new Uint8Array([0x44, 0x4f, 0x57, 0x4e, 0x47, 0
 const MAX_TLS_PLAINTEXT = 16384;
 const MAX_TLS_RECORD_CIPHERTEXT = 16384 + 256;
 
+const EMPTY_BYTES = new Uint8Array(0);
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8");
 
@@ -145,14 +160,26 @@ function u24(v) {
   return new Uint8Array([(v >> 16) & 0xff, (v >> 8) & 0xff, v & 0xff]);
 }
 
-function u64be(seqBigInt) {
-  const out = new Uint8Array(8);
-  let v = BigInt(seqBigInt);
-  for (let i = 7; i >= 0; i -= 1) {
-    out[i] = Number(v & 0xffn);
-    v >>= 8n;
-  }
-  return out;
+function writeU64BeParts(out, offset, hi, lo) {
+  out[offset] = (hi >>> 24) & 0xff;
+  out[offset + 1] = (hi >>> 16) & 0xff;
+  out[offset + 2] = (hi >>> 8) & 0xff;
+  out[offset + 3] = hi & 0xff;
+  out[offset + 4] = (lo >>> 24) & 0xff;
+  out[offset + 5] = (lo >>> 16) & 0xff;
+  out[offset + 6] = (lo >>> 8) & 0xff;
+  out[offset + 7] = lo & 0xff;
+}
+
+function xorU64BeParts(out, offset, iv, hi, lo) {
+  out[offset] = iv[offset] ^ ((hi >>> 24) & 0xff);
+  out[offset + 1] = iv[offset + 1] ^ ((hi >>> 16) & 0xff);
+  out[offset + 2] = iv[offset + 2] ^ ((hi >>> 8) & 0xff);
+  out[offset + 3] = iv[offset + 3] ^ (hi & 0xff);
+  out[offset + 4] = iv[offset + 4] ^ ((lo >>> 24) & 0xff);
+  out[offset + 5] = iv[offset + 5] ^ ((lo >>> 16) & 0xff);
+  out[offset + 6] = iv[offset + 6] ^ ((lo >>> 8) & 0xff);
+  out[offset + 7] = iv[offset + 7] ^ (lo & 0xff);
 }
 
 function vec8(bytes) {
@@ -217,6 +244,10 @@ function encodeLe25519(n) {
 export function x25519(scalarBytes, uCoordBytes) {
   if (scalarBytes.byteLength !== 32 || uCoordBytes.byteLength !== 32) {
     throw new WormholeTlsError("KEY_EXCHANGE_ERROR", "X25519 inputs must be 32 bytes.");
+  }
+  const wasmOut = wasmX25519(scalarBytes, uCoordBytes);
+  if (wasmOut) {
+    return wasmOut;
   }
   const kBytes = new Uint8Array(scalarBytes);
   kBytes[0] &= 248;
@@ -311,13 +342,17 @@ async function computeSharedSecret(keyPair, peerPublicBytes) {
   );
 }
 
-// --- WebCrypto Hash, HMAC, HKDF, TLS 1.2 PRF, and AES-GCM helpers ---
+// --- WASM-first (with WebCrypto fallback) Hash, HMAC, HKDF, TLS 1.2 PRF, and AES-GCM helpers ---
 
 async function hashDigest(hashName, data) {
+  const w = wasmHash(hashName, data);
+  if (w) return w;
   return new Uint8Array(await getCrypto().subtle.digest(hashName, data));
 }
 
 async function hmacSign(hashName, keyBytes, data) {
+  const w = wasmHmac(hashName, keyBytes, data);
+  if (w) return w;
   const subtle = getCrypto().subtle;
   const hashLen = hashName === "SHA-384" ? 48 : 32;
   const usableKey = keyBytes.byteLength > 0 ? keyBytes : new Uint8Array(hashLen);
@@ -326,12 +361,16 @@ async function hmacSign(hashName, keyBytes, data) {
 }
 
 async function hkdfExtract(hashName, salt, ikm) {
+  const w = wasmHkdfExtract(hashName, salt, ikm);
+  if (w) return w;
   const hashLen = hashName === "SHA-384" ? 48 : 32;
   const actualSalt = salt && salt.byteLength > 0 ? salt : new Uint8Array(hashLen);
   return hmacSign(hashName, actualSalt, ikm);
 }
 
 async function hkdfExpand(hashName, prk, info, length) {
+  const w = wasmHkdfExpand(hashName, prk, info, length);
+  if (w) return w;
   const hashLen = hashName === "SHA-384" ? 48 : 32;
   const blocks = [];
   let prev = new Uint8Array(0);
@@ -347,19 +386,25 @@ async function hkdfExpand(hashName, prk, info, length) {
 }
 
 async function hkdfExpandLabel(hashName, secret, label, context, length) {
+  const w = wasmHkdfExpandLabel(hashName, secret, label, context, length);
+  if (w) return w;
   const fullLabel = textEncoder.encode("tls13 " + label);
-  const ctx = context || new Uint8Array(0);
+  const ctx = context || EMPTY_BYTES;
   const hkdfLabel = concatBytes(u16(length), vec8(fullLabel), vec8(ctx));
   return hkdfExpand(hashName, secret, hkdfLabel, length);
 }
 
 async function deriveSecret(hashName, secret, label, transcriptBytes) {
+  const w = wasmDeriveSecret(hashName, secret, label, transcriptBytes);
+  if (w) return w;
   const hashLen = hashName === "SHA-384" ? 48 : 32;
   const hashed = await hashDigest(hashName, transcriptBytes);
   return hkdfExpandLabel(hashName, secret, label, hashed, hashLen);
 }
 
 async function tls12Prf(hashName, secret, label, seed, length) {
+  const w = wasmTls12Prf(hashName, secret, label, seed, length);
+  if (w) return w;
   const labelSeed = concatBytes(textEncoder.encode(label), seed);
   const chunks = [];
   let total = 0;
@@ -379,42 +424,59 @@ async function importAesGcmKey(rawKey) {
   return getCrypto().subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
 }
 
-function xorTls13Nonce(iv, seqBigInt) {
-  const nonce = new Uint8Array(iv);
-  const seqBytes = u64be(seqBigInt);
-  for (let i = 0; i < 8; i += 1) {
-    nonce[4 + i] ^= seqBytes[i];
-  }
-  return nonce;
-}
-
 class Tls13CipherState {
   constructor(cryptoKey, iv, trafficSecret) {
     this.key = cryptoKey;
     this.iv = iv;
     this.trafficSecret = trafficSecret;
-    this.seq = 0n;
+    this.seqHi = 0;
+    this.seqLo = 0;
+    this._nonceScratch = new Uint8Array(12);
+    this._headerScratch = new Uint8Array(5);
+    this._innerScratch = new Uint8Array(MAX_TLS_PLAINTEXT + 1);
   }
 
   static async fromTrafficSecret(hashName, keyLen, trafficSecret) {
-    const rawKey = await hkdfExpandLabel(hashName, trafficSecret, "key", new Uint8Array(0), keyLen);
-    const iv = await hkdfExpandLabel(hashName, trafficSecret, "iv", new Uint8Array(0), 12);
+    const rawKey = await hkdfExpandLabel(hashName, trafficSecret, "key", EMPTY_BYTES, keyLen);
+    const iv = await hkdfExpandLabel(hashName, trafficSecret, "iv", EMPTY_BYTES, 12);
     const key = await importAesGcmKey(rawKey);
     return new Tls13CipherState(key, iv, trafficSecret);
   }
 
+  _nextNonce() {
+    const nonce = this._nonceScratch;
+    nonce[0] = this.iv[0];
+    nonce[1] = this.iv[1];
+    nonce[2] = this.iv[2];
+    nonce[3] = this.iv[3];
+    xorU64BeParts(nonce, 4, this.iv, this.seqHi, this.seqLo);
+    this.seqLo = (this.seqLo + 1) >>> 0;
+    if (this.seqLo === 0) {
+      this.seqHi = (this.seqHi + 1) >>> 0;
+    }
+    return nonce;
+  }
+
   async encryptRecord(innerContentType, plaintext) {
-    const inner = concatBytes(plaintext, new Uint8Array([innerContentType]));
-    const ciphertextLen = inner.byteLength + 16;
-    const header = new Uint8Array([
-      CONTENT_APPLICATION_DATA,
-      0x03,
-      0x03,
-      (ciphertextLen >> 8) & 0xff,
-      ciphertextLen & 0xff,
-    ]);
-    const nonce = xorTls13Nonce(this.iv, this.seq);
-    this.seq += 1n;
+    const innerLen = plaintext.byteLength + 1;
+    let inner;
+    if (innerLen <= this._innerScratch.byteLength) {
+      this._innerScratch.set(plaintext, 0);
+      this._innerScratch[plaintext.byteLength] = innerContentType;
+      inner = this._innerScratch.subarray(0, innerLen);
+    } else {
+      inner = new Uint8Array(innerLen);
+      inner.set(plaintext, 0);
+      inner[plaintext.byteLength] = innerContentType;
+    }
+    const ciphertextLen = innerLen + 16;
+    const header = this._headerScratch;
+    header[0] = CONTENT_APPLICATION_DATA;
+    header[1] = 0x03;
+    header[2] = 0x03;
+    header[3] = (ciphertextLen >> 8) & 0xff;
+    header[4] = ciphertextLen & 0xff;
+    const nonce = this._nextNonce();
     const ct = new Uint8Array(
       await getCrypto().subtle.encrypt(
         { name: "AES-GCM", iv: nonce, additionalData: header, tagLength: 128 },
@@ -422,15 +484,17 @@ class Tls13CipherState {
         inner,
       ),
     );
-    return concatBytes(header, ct);
+    const out = new Uint8Array(5 + ct.byteLength);
+    out.set(header, 0);
+    out.set(ct, 5);
+    return out;
   }
 
   async decryptRecord(header5, payload) {
     if (payload.byteLength < 17) {
       throw new WormholeTlsError("RECORD_ERROR", "TLS 1.3 encrypted record is too short.");
     }
-    const nonce = xorTls13Nonce(this.iv, this.seq);
-    this.seq += 1n;
+    const nonce = this._nextNonce();
     let inner;
     try {
       inner = new Uint8Array(
@@ -461,7 +525,11 @@ class Tls12CipherState {
   constructor(cryptoKey, implicitIv) {
     this.key = cryptoKey;
     this.implicitIv = implicitIv; // 4 bytes
-    this.seq = 0n;
+    this.seqHi = 0;
+    this.seqLo = 0;
+    this._ivScratch = new Uint8Array(12);
+    this._ivScratch.set(implicitIv, 0);
+    this._aadScratch = new Uint8Array(13);
   }
 
   static async create(rawKey, implicitIv) {
@@ -469,12 +537,38 @@ class Tls12CipherState {
     return new Tls12CipherState(key, implicitIv);
   }
 
+  _nextSeq(aadBuf, ivBuf) {
+    const hi = this.seqHi;
+    const lo = this.seqLo;
+    writeU64BeParts(aadBuf, 0, hi, lo);
+    if (ivBuf) {
+      writeU64BeParts(ivBuf, 4, hi, lo);
+    }
+    this.seqLo = (lo + 1) >>> 0;
+    if (this.seqLo === 0) {
+      this.seqHi = (hi + 1) >>> 0;
+    }
+  }
+
   async encryptRecord(contentType, plaintext) {
-    const seqBytes = u64be(this.seq);
-    this.seq += 1n;
-    const explicitNonce = seqBytes;
-    const iv = concatBytes(this.implicitIv, explicitNonce);
-    const aad = concatBytes(seqBytes, new Uint8Array([contentType, 0x03, 0x03]), u16(plaintext.byteLength));
+    const iv = this._ivScratch;
+    const aad = this._aadScratch;
+    this._nextSeq(aad, iv);
+    const ptLen = plaintext.byteLength;
+    aad[8] = contentType;
+    aad[9] = 0x03;
+    aad[10] = 0x03;
+    aad[11] = (ptLen >> 8) & 0xff;
+    aad[12] = ptLen & 0xff;
+    // Copy explicit nonce before awaiting subtle.encrypt
+    const out = new Uint8Array(5 + 8 + ptLen + 16);
+    out[0] = contentType;
+    out[1] = 0x03;
+    out[2] = 0x03;
+    const payloadLen = 8 + ptLen + 16;
+    out[3] = (payloadLen >> 8) & 0xff;
+    out[4] = payloadLen & 0xff;
+    out.set(iv.subarray(4, 12), 5);
     const ct = new Uint8Array(
       await getCrypto().subtle.encrypt(
         { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 },
@@ -482,8 +576,8 @@ class Tls12CipherState {
         plaintext,
       ),
     );
-    const payload = concatBytes(explicitNonce, ct);
-    return makeRecord(contentType, 0x0303, payload);
+    out.set(ct, 13);
+    return out;
   }
 
   async decryptRecord(contentType, payload) {
@@ -493,10 +587,15 @@ class Tls12CipherState {
     const explicitNonce = payload.subarray(0, 8);
     const ct = payload.subarray(8);
     const ptLen = ct.byteLength - 16;
-    const seqBytes = u64be(this.seq);
-    this.seq += 1n;
-    const iv = concatBytes(this.implicitIv, explicitNonce);
-    const aad = concatBytes(seqBytes, new Uint8Array([contentType, 0x03, 0x03]), u16(ptLen));
+    const iv = this._ivScratch;
+    const aad = this._aadScratch;
+    iv.set(explicitNonce, 4);
+    this._nextSeq(aad, null);
+    aad[8] = contentType;
+    aad[9] = 0x03;
+    aad[10] = 0x03;
+    aad[11] = (ptLen >> 8) & 0xff;
+    aad[12] = ptLen & 0xff;
     try {
       const pt = new Uint8Array(
         await getCrypto().subtle.decrypt(
@@ -516,7 +615,7 @@ function buildExtension(type, data) {
   return concatBytes(u16(type), u16(data.byteLength), data);
 }
 
-function buildClientHello({
+async function buildClientHello({
   sniHost,
   clientRandom,
   sessionId,
@@ -525,6 +624,8 @@ function buildClientHello({
   keyShares,
   alpnProtocols,
   cookie,
+  pskTicket,
+  nowMs,
 }) {
   const suitesBuf = new Uint8Array(cipherSuites.length * 2);
   for (let i = 0; i < cipherSuites.length; i += 1) {
@@ -600,6 +701,30 @@ function buildClientHello({
     exts.push(buildExtension(EXT_COOKIE, vec16(cookie)));
   }
 
+  let bindersTotalLen = 0;
+  if (pskTicket && supportedVersions.includes(0x0304)) {
+    // psk_key_exchange_modes: psk_dhe_ke (1)
+    exts.push(buildExtension(EXT_PSK_KEY_EXCHANGE_MODES, new Uint8Array([0x01, 0x01])));
+
+    const ageMs = Math.max(0, Math.floor((nowMs || Date.now()) - pskTicket.receivedAt));
+    const obfuscatedAge = (ageMs + (pskTicket.ticketAgeAdd >>> 0)) >>> 0;
+    const ageBytes = new Uint8Array([
+      (obfuscatedAge >>> 24) & 0xff,
+      (obfuscatedAge >>> 16) & 0xff,
+      (obfuscatedAge >>> 8) & 0xff,
+      obfuscatedAge & 0xff,
+    ]);
+    const identities = vec16(concatBytes(vec16(pskTicket.ticket), ageBytes));
+    const binderEntryLen = 1 + pskTicket.hashLen;
+    bindersTotalLen = 2 + binderEntryLen;
+    const placeholderBinders = new Uint8Array(bindersTotalLen);
+    placeholderBinders[0] = (binderEntryLen >> 8) & 0xff;
+    placeholderBinders[1] = binderEntryLen & 0xff;
+    placeholderBinders[2] = pskTicket.hashLen;
+    // pre_shared_key MUST be the last extension in ClientHello (RFC 8446 §4.2.11)
+    exts.push(buildExtension(EXT_PRE_SHARED_KEY, concatBytes(identities, placeholderBinders)));
+  }
+
   const body = concatBytes(
     u16(0x0303), // legacy_version = TLS 1.2
     clientRandom,
@@ -608,7 +733,16 @@ function buildClientHello({
     new Uint8Array([0x01, 0x00]), // legacy_compression_methods = [null]
     vec16(concatBytes(...exts)),
   );
-  return makeHandshakeMessage(HS_CLIENT_HELLO, body);
+  const chMsg = makeHandshakeMessage(HS_CLIENT_HELLO, body);
+
+  if (pskTicket && bindersTotalLen > 0) {
+    const truncated = chMsg.subarray(0, chMsg.byteLength - bindersTotalLen);
+    const binderHash = await hashDigest(pskTicket.hash, truncated);
+    const binder = await hmacSign(pskTicket.hash, pskTicket.binderFinishedKey, binderHash);
+    chMsg.set(binder, chMsg.byteLength - pskTicket.hashLen);
+  }
+
+  return chMsg;
 }
 
 function parseExtensionsMap(bytes, offset, end) {
@@ -717,13 +851,21 @@ export class WormholeTlsStream {
     this.bytesSent = 0;
     this.bytesReceived = 0;
 
-    this._rawBuffer = new Uint8Array(0);
-    this._hsBuffer = new Uint8Array(0);
+    this._rawChunks = [];
+    this._rawHead = 0;
+    this._rawOffset = 0;
+    this._rawAvailable = 0;
+    this._recHdrScratch = new Uint8Array(5);
+    this._hsBuffer = EMPTY_BYTES;
     this._appReadQueue = [];
+    this._appReadHead = 0;
     this._readCipher = null;
     this._writeCipher = null;
     this._cipherInfo = null;
     this._isTls13 = false;
+    this._resumptionMasterSecret = null;
+    this._sessionCache = options.sessionCache instanceof Map ? options.sessionCache : null;
+    this._sessionCacheKey = null;
     this._eof = false;
     this._closedInfo = null;
     this._closeNotifySent = false;
@@ -783,18 +925,72 @@ export class WormholeTlsStream {
     }
   }
 
-  async _readExactRaw(length) {
-    while (this._rawBuffer.byteLength < length) {
+  _consumeRawInto(dest, length) {
+    let written = 0;
+    while (written < length) {
+      const chunk = this._rawChunks[this._rawHead];
+      const avail = chunk.byteLength - this._rawOffset;
+      const take = Math.min(avail, length - written);
+      dest.set(chunk.subarray(this._rawOffset, this._rawOffset + take), written);
+      written += take;
+      this._rawOffset += take;
+      this._rawAvailable -= take;
+      if (this._rawOffset === chunk.byteLength) {
+        this._rawChunks[this._rawHead] = undefined;
+        this._rawHead += 1;
+        this._rawOffset = 0;
+      }
+    }
+    if (this._rawHead >= 32 && this._rawHead * 2 >= this._rawChunks.length) {
+      this._rawChunks = this._rawChunks.slice(this._rawHead);
+      this._rawHead = 0;
+    }
+  }
+
+  async _readExactRaw(length, targetBuf = null) {
+    if (length === 0) return EMPTY_BYTES;
+    while (this._rawAvailable < length) {
       const chunk = await this._transport.read();
       if (chunk === null) {
         await this._checkUnderlyingByteLimit();
         return null;
       }
-      this._rawBuffer =
-        this._rawBuffer.byteLength === 0 ? chunk : concatBytes(this._rawBuffer, chunk);
+      if (chunk.byteLength > 0) {
+        this._rawChunks.push(chunk);
+        this._rawAvailable += chunk.byteLength;
+      }
     }
-    const out = this._rawBuffer.subarray(0, length);
-    this._rawBuffer = this._rawBuffer.subarray(length);
+    if (targetBuf) {
+      this._consumeRawInto(targetBuf, length);
+      return targetBuf;
+    }
+    const headChunk = this._rawChunks[this._rawHead];
+    const headAvail = headChunk.byteLength - this._rawOffset;
+    if (headAvail >= length) {
+      let out;
+      if (this._rawOffset === 0 && length === headChunk.byteLength) {
+        out = headChunk;
+      } else if (headChunk.byteLength > 4096 && length < headChunk.byteLength) {
+        // Avoid retaining a large backing ArrayBuffer for a small slice.
+        out = headChunk.slice(this._rawOffset, this._rawOffset + length);
+      } else {
+        out = headChunk.subarray(this._rawOffset, this._rawOffset + length);
+      }
+      this._rawOffset += length;
+      this._rawAvailable -= length;
+      if (this._rawOffset === headChunk.byteLength) {
+        this._rawChunks[this._rawHead] = undefined;
+        this._rawHead += 1;
+        this._rawOffset = 0;
+        if (this._rawHead >= 32 && this._rawHead * 2 >= this._rawChunks.length) {
+          this._rawChunks = this._rawChunks.slice(this._rawHead);
+          this._rawHead = 0;
+        }
+      }
+      return out;
+    }
+    const out = new Uint8Array(length);
+    this._consumeRawInto(out, length);
     return out;
   }
 
@@ -809,7 +1005,7 @@ export class WormholeTlsStream {
   }
 
   async _readRecord() {
-    const header = await this._readExactRaw(5);
+    const header = await this._readExactRaw(5, this._recHdrScratch);
     if (header === null) {
       return null;
     }
@@ -819,7 +1015,7 @@ export class WormholeTlsStream {
     if (length > MAX_TLS_RECORD_CIPHERTEXT) {
       throw new WormholeTlsError("RECORD_OVERFLOW", `TLS record length ${length} exceeds maximum.`);
     }
-    const payload = length > 0 ? await this._readExactRaw(length) : new Uint8Array(0);
+    const payload = length > 0 ? await this._readExactRaw(length) : EMPTY_BYTES;
     if (payload === null) {
       throw new WormholeTlsError("UNEXPECTED_EOF", "Connection closed mid-TLS record.");
     }
@@ -875,9 +1071,10 @@ export class WormholeTlsStream {
         const hsType = this._hsBuffer[0];
         const hsLen = (this._hsBuffer[1] << 16) | (this._hsBuffer[2] << 8) | this._hsBuffer[3];
         if (this._hsBuffer.byteLength >= 4 + hsLen) {
-          const raw = this._hsBuffer.subarray(0, 4 + hsLen);
+          const raw = this._hsBuffer.slice(0, 4 + hsLen);
           const body = raw.subarray(4);
-          this._hsBuffer = this._hsBuffer.subarray(4 + hsLen);
+          const remaining = this._hsBuffer.byteLength - (4 + hsLen);
+          this._hsBuffer = remaining === 0 ? EMPTY_BYTES : this._hsBuffer.slice(4 + hsLen);
           return { type: hsType, body, raw };
         }
       }
@@ -909,6 +1106,9 @@ export class WormholeTlsStream {
     if (this._transport.ready) {
       await this._transport.ready;
     }
+    if (!isNetWasmReady()) {
+      await initNetWasm();
+    }
     const minVersion = this._options.minVersion || "TLSv1.2";
     const maxVersion = this._options.maxVersion || "TLSv1.3";
     const allowTls13 = maxVersion === "TLSv1.3";
@@ -938,17 +1138,41 @@ export class WormholeTlsStream {
     const keyPairMap = new Map();
     const initialKeyShares = [];
     if (allowTls13) {
-      const kpX25519 = await generateKeyPairForGroup(GROUP_X25519);
-      const kpP256 = await generateKeyPairForGroup(GROUP_SECP256R1);
-      keyPairMap.set(GROUP_X25519, kpX25519);
-      keyPairMap.set(GROUP_SECP256R1, kpP256);
-      initialKeyShares.push(kpX25519, kpP256);
+      // Defer P-256 ECDH keygen unless explicitly requested or server asks via HelloRetryRequest.
+      const shareGroups = Array.isArray(this._options.keyShareGroups) && this._options.keyShareGroups.length > 0
+        ? this._options.keyShareGroups
+        : [GROUP_X25519];
+      for (const grp of shareGroups) {
+        const kp = await generateKeyPairForGroup(grp);
+        keyPairMap.set(grp, kp);
+        initialKeyShares.push(kp);
+      }
     }
 
     const alpnProtocols =
       this._options.alpnProtocols !== undefined ? this._options.alpnProtocols : ["http/1.1"];
 
-    let ch1 = buildClientHello({
+    const nowMs = this._options.now instanceof Date
+      ? this._options.now.getTime()
+      : typeof this._options.now === "number"
+        ? this._options.now
+        : Date.now();
+    const alpnKey = Array.isArray(alpnProtocols) ? alpnProtocols.join(",") : "";
+    this._sessionCacheKey = `${String(this.host || "").toLowerCase()}:${this.port}:${alpnKey}`;
+
+    let offeredPsk = null;
+    if (allowTls13 && this._sessionCache && this._options.enableSessionResumption !== false) {
+      const cached = this._sessionCache.get(this._sessionCacheKey);
+      if (cached) {
+        if (nowMs < cached.expiresAt) {
+          offeredPsk = cached;
+        } else {
+          this._sessionCache.delete(this._sessionCacheKey);
+        }
+      }
+    }
+
+    let ch1 = await buildClientHello({
       sniHost: this.host,
       clientRandom,
       sessionId,
@@ -956,6 +1180,8 @@ export class WormholeTlsStream {
       supportedVersions,
       keyShares: initialKeyShares,
       alpnProtocols,
+      pskTicket: offeredPsk,
+      nowMs,
     });
 
     const transcript = [ch1];
@@ -972,6 +1198,7 @@ export class WormholeTlsStream {
       if (!allowTls13) {
         throw new WormholeTlsError("PROTOCOL_VERSION", "Received HelloRetryRequest when TLS 1.3 is disabled.");
       }
+      offeredPsk = null;
       const hrrCipher = CIPHER_INFO[sh.cipherSuite];
       if (!hrrCipher || !hrrCipher.tls13) {
         throw new WormholeTlsError("UNSUPPORTED_CIPHER", `Unsupported HRR cipher suite 0x${sh.cipherSuite.toString(16)}.`);
@@ -999,7 +1226,7 @@ export class WormholeTlsStream {
       transcript.length = 0;
       transcript.push(messageHash, shMsg.raw);
 
-      const ch2 = buildClientHello({
+      const ch2 = await buildClientHello({
         sniHost: this.host,
         clientRandom,
         sessionId,
@@ -1042,7 +1269,7 @@ export class WormholeTlsStream {
       }
       this.version = "TLSv1.3";
       this._isTls13 = true;
-      await this._finishTls13Handshake(sh, keyPairMap, transcript, cipherInfo);
+      await this._finishTls13Handshake(sh, keyPairMap, transcript, cipherInfo, offeredPsk);
     } else if (negotiatedVersion === 0x0303) {
       if (!allowTls12 || cipherInfo.tls13) {
         throw new WormholeTlsError("PROTOCOL_VERSION", "Server negotiated TLS 1.2 with incompatible cipher or policy.");
@@ -1062,7 +1289,7 @@ export class WormholeTlsStream {
     }
   }
 
-  async _finishTls13Handshake(sh, keyPairMap, transcript, cipherInfo) {
+  async _finishTls13Handshake(sh, keyPairMap, transcript, cipherInfo, offeredPsk = null) {
     const ksExt = sh.extensions.get(EXT_KEY_SHARE);
     if (!ksExt || ksExt.byteLength < 4) {
       throw new WormholeTlsError("HANDSHAKE_ERROR", "TLS 1.3 ServerHello missing key_share extension.");
@@ -1078,12 +1305,36 @@ export class WormholeTlsStream {
       throw new WormholeTlsError("KEY_EXCHANGE_ERROR", `Server selected unoffered group 0x${serverGroup.toString(16)}.`);
     }
 
-    const sharedSecret = await computeSharedSecret(clientKp, serverPub);
     const { hash, hashLen, keyLen: aesKeyLen } = cipherInfo;
 
+    const pskExt = sh.extensions.get(EXT_PRE_SHARED_KEY);
+    let pskAccepted = false;
+    if (pskExt !== undefined) {
+      if (!offeredPsk || pskExt.byteLength !== 2) {
+        throw new WormholeTlsError("HANDSHAKE_ERROR", "Unexpected or malformed pre_shared_key extension in ServerHello.");
+      }
+      const selectedIdentity = (pskExt[0] << 8) | pskExt[1];
+      if (selectedIdentity !== 0) {
+        throw new WormholeTlsError("HANDSHAKE_ERROR", `Server selected invalid PSK identity ${selectedIdentity}.`);
+      }
+      if (offeredPsk.hash !== hash) {
+        throw new WormholeTlsError("HANDSHAKE_ERROR", "Server selected PSK with mismatched hash algorithm.");
+      }
+      pskAccepted = true;
+      // Single-use ticket: consume on acceptance.
+      if (this._sessionCache && this._sessionCacheKey) {
+        if (this._sessionCache.get(this._sessionCacheKey) === offeredPsk) {
+          this._sessionCache.delete(this._sessionCacheKey);
+        }
+      }
+    }
+
+    const sharedSecret = await computeSharedSecret(clientKp, serverPub);
     const zeros = new Uint8Array(hashLen);
-    const earlySecret = await hkdfExtract(hash, zeros, zeros);
-    const derived1 = await deriveSecret(hash, earlySecret, "derived", new Uint8Array(0));
+    const earlySecret = pskAccepted
+      ? await hkdfExtract(hash, zeros, offeredPsk.psk)
+      : await hkdfExtract(hash, zeros, zeros);
+    const derived1 = await deriveSecret(hash, earlySecret, "derived", EMPTY_BYTES);
     const handshakeSecret = await hkdfExtract(hash, derived1, sharedSecret);
 
     const chToSh = concatBytes(...transcript);
@@ -1108,83 +1359,91 @@ export class WormholeTlsStream {
       }
     }
 
-    // 2. Optional CertificateRequest, then Certificate
-    let nextMsg = await this._readHandshakeMessage();
-    let certRequested = false;
-    let certRequestContext = new Uint8Array(0);
-    if (nextMsg.type === HS_CERTIFICATE_REQUEST) {
-      certRequested = true;
-      if (nextMsg.body.byteLength >= 1) {
-        const ctxLen = nextMsg.body[0];
-        certRequestContext = nextMsg.body.subarray(1, 1 + ctxLen);
+    let sfMsg;
+    if (pskAccepted) {
+      this.peerCertificate = offeredPsk.peerCertificate || null;
+      this.peerCertificates = offeredPsk.peerCertificates || [];
+      sfMsg = await this._readHandshakeMessage();
+    } else {
+      // 2. Optional CertificateRequest, then Certificate
+      let nextMsg = await this._readHandshakeMessage();
+      let certRequested = false;
+      let certRequestContext = EMPTY_BYTES;
+      if (nextMsg.type === HS_CERTIFICATE_REQUEST) {
+        certRequested = true;
+        if (nextMsg.body.byteLength >= 1) {
+          const ctxLen = nextMsg.body[0];
+          certRequestContext = nextMsg.body.subarray(1, 1 + ctxLen);
+        }
+        transcript.push(nextMsg.raw);
+        nextMsg = await this._readHandshakeMessage();
+      }
+
+      if (nextMsg.type !== HS_CERTIFICATE) {
+        throw new WormholeTlsError("UNEXPECTED_MESSAGE", `Expected Certificate (11), got ${nextMsg.type}.`);
       }
       transcript.push(nextMsg.raw);
-      nextMsg = await this._readHandshakeMessage();
-    }
 
-    if (nextMsg.type !== HS_CERTIFICATE) {
-      throw new WormholeTlsError("UNEXPECTED_MESSAGE", `Expected Certificate (11), got ${nextMsg.type}.`);
-    }
-    transcript.push(nextMsg.raw);
-
-    const derCerts = parseTls13CertificateList(nextMsg.body);
-    let verifyResult;
-    try {
-      verifyResult = await verifyCertificateChain(derCerts, {
-        hostname: this.host,
-        trustedCerts: this._options.trustedCerts || this._options.trustAnchors || this._options.ca,
-        rejectUnauthorized: this._options.rejectUnauthorized !== false,
-        checkHostname: this._options.checkHostname !== false,
-        now: this._options.now,
-      });
-    } catch (err) {
-      if (err instanceof X509Error) {
-        throw new WormholeTlsError(err.code, err.message, err);
+      const derCerts = parseTls13CertificateList(nextMsg.body);
+      let verifyResult;
+      try {
+        verifyResult = await verifyCertificateChain(derCerts, {
+          hostname: this.host,
+          trustedCerts: this._options.trustedCerts || this._options.trustAnchors || this._options.ca,
+          rejectUnauthorized: this._options.rejectUnauthorized !== false,
+          checkHostname: this._options.checkHostname !== false,
+          now: this._options.now,
+        });
+      } catch (err) {
+        if (err instanceof X509Error) {
+          throw new WormholeTlsError(err.code, err.message, err);
+        }
+        throw err;
       }
-      throw err;
-    }
-    this.peerCertificate = verifyResult.leaf;
-    this.peerCertificates = verifyResult.chain;
+      this.peerCertificate = verifyResult.leaf;
+      this.peerCertificates = verifyResult.chain;
 
-    // 3. CertificateVerify
-    const cvMsg = await this._readHandshakeMessage();
-    if (cvMsg.type !== HS_CERTIFICATE_VERIFY) {
-      throw new WormholeTlsError("UNEXPECTED_MESSAGE", `Expected CertificateVerify (15), got ${cvMsg.type}.`);
-    }
-    if (cvMsg.body.byteLength < 4) {
-      throw new WormholeTlsError("HANDSHAKE_ERROR", "CertificateVerify too short.");
-    }
-    const sigScheme = (cvMsg.body[0] << 8) | cvMsg.body[1];
-    const sigLen = (cvMsg.body[2] << 8) | cvMsg.body[3];
-    if (4 + sigLen > cvMsg.body.byteLength) {
-      throw new WormholeTlsError("HANDSHAKE_ERROR", "Truncated CertificateVerify signature.");
-    }
-    const signature = cvMsg.body.subarray(4, 4 + sigLen);
+      // 3. CertificateVerify
+      const cvMsg = await this._readHandshakeMessage();
+      if (cvMsg.type !== HS_CERTIFICATE_VERIFY) {
+        throw new WormholeTlsError("UNEXPECTED_MESSAGE", `Expected CertificateVerify (15), got ${cvMsg.type}.`);
+      }
+      if (cvMsg.body.byteLength < 4) {
+        throw new WormholeTlsError("HANDSHAKE_ERROR", "CertificateVerify too short.");
+      }
+      const sigScheme = (cvMsg.body[0] << 8) | cvMsg.body[1];
+      const sigLen = (cvMsg.body[2] << 8) | cvMsg.body[3];
+      if (4 + sigLen > cvMsg.body.byteLength) {
+        throw new WormholeTlsError("HANDSHAKE_ERROR", "Truncated CertificateVerify signature.");
+      }
+      const signature = cvMsg.body.subarray(4, 4 + sigLen);
 
-    const transcriptBeforeCvHash = await hashDigest(hash, concatBytes(...transcript));
-    const cvContent = concatBytes(
-      new Uint8Array(64).fill(0x20),
-      textEncoder.encode("TLS 1.3, server CertificateVerify"),
-      new Uint8Array([0x00]),
-      transcriptBeforeCvHash,
-    );
-    const cvValid = await verifyTlsSignature(
-      verifyResult.leaf.subjectPublicKeyInfo,
-      sigScheme,
-      cvContent,
-      signature,
-    );
-    if (!cvValid) {
-      throw new WormholeTlsError("CERT_VERIFY_FAILED", "TLS 1.3 CertificateVerify signature verification failed.");
+      const transcriptBeforeCvHash = await hashDigest(hash, concatBytes(...transcript));
+      const cvContent = concatBytes(
+        new Uint8Array(64).fill(0x20),
+        textEncoder.encode("TLS 1.3, server CertificateVerify"),
+        new Uint8Array([0x00]),
+        transcriptBeforeCvHash,
+      );
+      const cvValid = await verifyTlsSignature(
+        verifyResult.leaf.subjectPublicKeyInfo,
+        sigScheme,
+        cvContent,
+        signature,
+      );
+      if (!cvValid) {
+        throw new WormholeTlsError("CERT_VERIFY_FAILED", "TLS 1.3 CertificateVerify signature verification failed.");
+      }
+      transcript.push(cvMsg.raw);
+      sfMsg = await this._readHandshakeMessage();
+      this._pendingCertRequest = certRequested ? certRequestContext : null;
     }
-    transcript.push(cvMsg.raw);
 
     // 4. Server Finished
-    const sfMsg = await this._readHandshakeMessage();
     if (sfMsg.type !== HS_FINISHED) {
       throw new WormholeTlsError("UNEXPECTED_MESSAGE", `Expected Server Finished (20), got ${sfMsg.type}.`);
     }
-    const serverFinishedKey = await hkdfExpandLabel(hash, serverHsSecret, "finished", new Uint8Array(0), hashLen);
+    const serverFinishedKey = await hkdfExpandLabel(hash, serverHsSecret, "finished", EMPTY_BYTES, hashLen);
     const transcriptBeforeSfHash = await hashDigest(hash, concatBytes(...transcript));
     const expectedServerVerifyData = await hmacSign(hash, serverFinishedKey, transcriptBeforeSfHash);
     if (!constantTimeEqual(sfMsg.body, expectedServerVerifyData)) {
@@ -1194,25 +1453,32 @@ export class WormholeTlsStream {
 
     // Derive application traffic secrets using transcript(CH..ServerFinished)
     const chToSf = concatBytes(...transcript);
-    const derived2 = await deriveSecret(hash, handshakeSecret, "derived", new Uint8Array(0));
+    const derived2 = await deriveSecret(hash, handshakeSecret, "derived", EMPTY_BYTES);
     const masterSecret = await hkdfExtract(hash, derived2, zeros);
     const clientAppSecret = await deriveSecret(hash, masterSecret, "c ap traffic", chToSf);
     const serverAppSecret = await deriveSecret(hash, masterSecret, "s ap traffic", chToSf);
 
     // Send compatibility CCS + optional empty Certificate + Client Finished
     const flight = [makeRecord(CONTENT_CHANGE_CIPHER_SPEC, 0x0303, new Uint8Array([0x01]))];
-    if (certRequested) {
-      const emptyCert = makeHandshakeMessage(HS_CERTIFICATE, concatBytes(vec8(certRequestContext), u24(0)));
+    if (this._pendingCertRequest) {
+      const emptyCert = makeHandshakeMessage(HS_CERTIFICATE, concatBytes(vec8(this._pendingCertRequest), u24(0)));
+      this._pendingCertRequest = null;
       transcript.push(emptyCert);
       flight.push(await this._writeCipher.encryptRecord(CONTENT_HANDSHAKE, emptyCert));
     }
 
-    const clientFinishedKey = await hkdfExpandLabel(hash, clientHsSecret, "finished", new Uint8Array(0), hashLen);
+    const clientFinishedKey = await hkdfExpandLabel(hash, clientHsSecret, "finished", EMPTY_BYTES, hashLen);
     const transcriptBeforeCfHash = await hashDigest(hash, concatBytes(...transcript));
     const clientVerifyData = await hmacSign(hash, clientFinishedKey, transcriptBeforeCfHash);
     const cfMsg = makeHandshakeMessage(HS_FINISHED, clientVerifyData);
+    transcript.push(cfMsg);
     flight.push(await this._writeCipher.encryptRecord(CONTENT_HANDSHAKE, cfMsg));
     await this._sendRaw(concatBytes(...flight));
+
+    // Derive resumption_master_secret using transcript(CH..ClientFinished) for NewSessionTicket
+    if (this._sessionCache && this._options.enableSessionResumption !== false) {
+      this._resumptionMasterSecret = await deriveSecret(hash, masterSecret, "res master", concatBytes(...transcript));
+    }
 
     // Switch to application traffic keys
     this._readCipher = await Tls13CipherState.fromTrafficSecret(hash, aesKeyLen, serverAppSecret);
@@ -1406,6 +1672,58 @@ export class WormholeTlsStream {
     }
   }
 
+  async _handleNewSessionTicket(body) {
+    if (!this._isTls13 || !this._resumptionMasterSecret || !this._sessionCache || !this._sessionCacheKey) {
+      return;
+    }
+    if (body.byteLength < 13) return;
+    let pos = 0;
+    const lifetimeSec = ((body[0] << 24) | (body[1] << 16) | (body[2] << 8) | body[3]) >>> 0;
+    const ageAdd = ((body[4] << 24) | (body[5] << 16) | (body[6] << 8) | body[7]) >>> 0;
+    pos = 8;
+    const nonceLen = body[pos++];
+    if (pos + nonceLen + 2 > body.byteLength) return;
+    const ticketNonce = body.subarray(pos, pos + nonceLen);
+    pos += nonceLen;
+    const ticketLen = (body[pos] << 8) | body[pos + 1];
+    pos += 2;
+    if (ticketLen === 0 || pos + ticketLen + 2 > body.byteLength) return;
+    const ticket = body.slice(pos, pos + ticketLen);
+    if (lifetimeSec === 0) return;
+
+    const { hash, hashLen } = this._cipherInfo;
+    const psk = await hkdfExpandLabel(hash, this._resumptionMasterSecret, "resumption", ticketNonce, hashLen);
+    const zeros = new Uint8Array(hashLen);
+    const earlySecret = await hkdfExtract(hash, zeros, psk);
+    const binderKey = await deriveSecret(hash, earlySecret, "res binder", EMPTY_BYTES);
+    const binderFinishedKey = await hkdfExpandLabel(hash, binderKey, "finished", EMPTY_BYTES, hashLen);
+
+    const nowMs = this._options.now instanceof Date
+      ? this._options.now.getTime()
+      : typeof this._options.now === "number"
+        ? this._options.now
+        : Date.now();
+    const cappedLifetimeMs = Math.min(lifetimeSec, 604800) * 1000;
+
+    // Cap session cache size cleanly
+    if (this._sessionCache.size >= 128 && !this._sessionCache.has(this._sessionCacheKey)) {
+      const oldest = this._sessionCache.keys().next().value;
+      if (oldest !== undefined) this._sessionCache.delete(oldest);
+    }
+    this._sessionCache.set(this._sessionCacheKey, {
+      ticket,
+      ticketAgeAdd: ageAdd,
+      receivedAt: nowMs,
+      expiresAt: nowMs + cappedLifetimeMs,
+      hash,
+      hashLen,
+      psk,
+      binderFinishedKey,
+      peerCertificate: this.peerCertificate,
+      peerCertificates: this.peerCertificates,
+    });
+  }
+
   async _handlePostHandshake(hsData) {
     this._hsBuffer =
       this._hsBuffer.byteLength === 0 ? hsData : concatBytes(this._hsBuffer, hsData);
@@ -1413,10 +1731,12 @@ export class WormholeTlsStream {
       const hsType = this._hsBuffer[0];
       const hsLen = (this._hsBuffer[1] << 16) | (this._hsBuffer[2] << 8) | this._hsBuffer[3];
       if (this._hsBuffer.byteLength < 4 + hsLen) break;
-      const body = this._hsBuffer.subarray(4, 4 + hsLen);
-      this._hsBuffer = this._hsBuffer.subarray(4 + hsLen);
+      const body = this._hsBuffer.slice(4, 4 + hsLen);
+      const remaining = this._hsBuffer.byteLength - (4 + hsLen);
+      this._hsBuffer = remaining === 0 ? EMPTY_BYTES : this._hsBuffer.slice(4 + hsLen);
 
       if (hsType === HS_NEW_SESSION_TICKET) {
+        await this._handleNewSessionTicket(body);
         continue;
       }
       if (hsType === HS_KEY_UPDATE && this._isTls13) {
@@ -1529,6 +1849,15 @@ export class WormholeTlsStream {
       this._transport.close(code, reason);
     } catch {
       // Ignore underlying close errors.
+    }
+    if (this._transport.closed && this._transport.state !== "closed") {
+      await Promise.race([
+        this._transport.closed.catch(() => {}),
+        new Promise((resolve) => {
+          const t = setTimeout(resolve, 250);
+          if (t && typeof t.unref === "function") t.unref();
+        }),
+      ]);
     }
     this._finishClose(null);
   }

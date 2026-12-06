@@ -68,12 +68,58 @@ function toBytes(input) {
   throw new X509Error("CERT_PARSE_ERROR", "Expected binary certificate bytes.");
 }
 
+const B64_LUT = new Uint8Array(256).fill(0xff);
+for (let i = 0; i < 26; i += 1) {
+  B64_LUT[65 + i] = i;      // A-Z
+  B64_LUT[97 + i] = 26 + i; // a-z
+}
+for (let i = 0; i < 10; i += 1) {
+  B64_LUT[48 + i] = 52 + i; // 0-9
+}
+B64_LUT[43] = 62; // '+'
+B64_LUT[47] = 63; // '/'
+
 export function decodeBase64(b64) {
-  const clean = String(b64 || "").replace(/\s+/g, "");
-  const bin = atob(clean);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i += 1) {
-    out[i] = bin.charCodeAt(i);
+  const str = String(b64 || "");
+  const len = str.length;
+  // Pass 1: count valid non-whitespace base64 chars and trailing '=' padding.
+  let validCount = 0;
+  let pad = 0;
+  for (let i = 0; i < len; i += 1) {
+    const c = str.charCodeAt(i);
+    if (c <= 32) continue;
+    if (c === 61) { // '='
+      pad += 1;
+      validCount += 1;
+    } else {
+      if (pad > 0 || c >= 256 || B64_LUT[c] === 0xff) {
+        throw new X509Error("CERT_PARSE_ERROR", "Invalid base64 character in certificate.");
+      }
+      validCount += 1;
+    }
+  }
+  if (validCount === 0) return new Uint8Array(0);
+  if ((validCount & 3) !== 0 || pad > 2) {
+    throw new X509Error("CERT_PARSE_ERROR", "Invalid base64 length in certificate.");
+  }
+
+  const outLen = ((validCount >> 2) * 3) - pad;
+  const out = new Uint8Array(outLen);
+  let outPos = 0;
+  let acc = 0;
+  let bits = 0;
+
+  for (let i = 0; i < len; i += 1) {
+    const c = str.charCodeAt(i);
+    if (c <= 32 || c === 61) continue;
+    acc = (acc << 6) | B64_LUT[c];
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      if (outPos < outLen) {
+        out[outPos++] = (acc >> bits) & 0xff;
+      }
+    }
   }
   return out;
 }
@@ -547,6 +593,29 @@ function ecCoordLen(namedCurve) {
   return 0;
 }
 
+async function getCachedVerifyKey(spki, cacheTag, subtle, algorithm) {
+  let cache = spki._keyCache;
+  if (!cache) {
+    cache = new Map();
+    spki._keyCache = cache;
+  }
+  let keyPromise = cache.get(cacheTag);
+  if (!keyPromise) {
+    keyPromise = subtle.importKey("spki", spki.raw, algorithm, false, ["verify"]).then(
+      (key) => {
+        spki._cryptoKey = key;
+        return key;
+      },
+      (err) => {
+        cache.delete(cacheTag);
+        throw err;
+      },
+    );
+    cache.set(cacheTag, keyPromise);
+  }
+  return keyPromise;
+}
+
 export async function verifySignatureWithSpki(spki, sigAlg, data, signature) {
   const subtle = getSubtle();
   const oid = sigAlg.oid;
@@ -562,12 +631,11 @@ export async function verifySignatureWithSpki(spki, sigAlg, data, signature) {
     } catch {
       return false;
     }
-    const key = await subtle.importKey(
-      "spki",
-      spki.raw,
+    const key = await getCachedVerifyKey(
+      spki,
+      `ECDSA:${spki.namedCurve}`,
+      subtle,
       { name: "ECDSA", namedCurve: spki.namedCurve },
-      false,
-      ["verify"],
     );
     return subtle.verify({ name: "ECDSA", hash }, key, rawSig, data);
   }
@@ -587,12 +655,11 @@ export async function verifySignatureWithSpki(spki, sigAlg, data, signature) {
           : oid === OID_SHA512_WITH_RSA
             ? "SHA-512"
             : "SHA-1";
-    const key = await subtle.importKey(
-      "spki",
-      spki.raw,
+    const key = await getCachedVerifyKey(
+      spki,
+      `RSASSA-PKCS1-v1_5:${hash}`,
+      subtle,
       { name: "RSASSA-PKCS1-v1_5", hash },
-      false,
-      ["verify"],
     );
     return subtle.verify("RSASSA-PKCS1-v1_5", key, signature, data);
   }
@@ -601,19 +668,18 @@ export async function verifySignatureWithSpki(spki, sigAlg, data, signature) {
     if (spki.keyType !== "RSA") return false;
     const hash = (sigAlg.pss && sigAlg.pss.hashName) || "SHA-256";
     const saltLength = (sigAlg.pss && sigAlg.pss.saltLength) ?? hashByteLength(hash);
-    const key = await subtle.importKey(
-      "spki",
-      spki.raw,
+    const key = await getCachedVerifyKey(
+      spki,
+      `RSA-PSS:${hash}`,
+      subtle,
       { name: "RSA-PSS", hash },
-      false,
-      ["verify"],
     );
     return subtle.verify({ name: "RSA-PSS", saltLength }, key, signature, data);
   }
 
   if (oid === OID_ED25519) {
     if (spki.keyType !== "Ed25519") return false;
-    const key = await subtle.importKey("spki", spki.raw, { name: "Ed25519" }, false, ["verify"]);
+    const key = await getCachedVerifyKey(spki, "Ed25519", subtle, { name: "Ed25519" });
     return subtle.verify("Ed25519", key, signature, data);
   }
 
@@ -637,12 +703,11 @@ export async function verifyTlsSignature(spki, scheme, data, signature) {
       } catch {
         return false;
       }
-      const key = await subtle.importKey(
-        "spki",
-        spki.raw,
+      const key = await getCachedVerifyKey(
+        spki,
+        `ECDSA:${spki.namedCurve}`,
+        subtle,
         { name: "ECDSA", namedCurve: spki.namedCurve },
-        false,
-        ["verify"],
       );
       return subtle.verify({ name: "ECDSA", hash }, key, rawSig, data);
     }
@@ -661,7 +726,12 @@ export async function verifyTlsSignature(spki, scheme, data, signature) {
             ? "SHA-384"
             : "SHA-512";
       const saltLength = hashByteLength(hash);
-      const key = await subtle.importKey("spki", spki.raw, { name: "RSA-PSS", hash }, false, ["verify"]);
+      const key = await getCachedVerifyKey(
+        spki,
+        `RSA-PSS:${hash}`,
+        subtle,
+        { name: "RSA-PSS", hash },
+      );
       return subtle.verify({ name: "RSA-PSS", saltLength }, key, signature, data);
     }
     case 0x0401: // rsa_pkcs1_sha256
@@ -670,19 +740,18 @@ export async function verifyTlsSignature(spki, scheme, data, signature) {
     {
       if (spki.keyType !== "RSA") return false;
       const hash = scheme === 0x0401 ? "SHA-256" : scheme === 0x0501 ? "SHA-384" : "SHA-512";
-      const key = await subtle.importKey(
-        "spki",
-        spki.raw,
+      const key = await getCachedVerifyKey(
+        spki,
+        `RSASSA-PKCS1-v1_5:${hash}`,
+        subtle,
         { name: "RSASSA-PKCS1-v1_5", hash },
-        false,
-        ["verify"],
       );
       return subtle.verify("RSASSA-PKCS1-v1_5", key, signature, data);
     }
     case 0x0807: // ed25519
     {
       if (spki.keyType !== "Ed25519") return false;
-      const key = await subtle.importKey("spki", spki.raw, { name: "Ed25519" }, false, ["verify"]);
+      const key = await getCachedVerifyKey(spki, "Ed25519", subtle, { name: "Ed25519" });
       return subtle.verify("Ed25519", key, signature, data);
     }
     default:
@@ -797,8 +866,48 @@ export function verifyHostname(certOrDer, hostname) {
   return cert.subject.commonNames.some((cn) => dnsNameMatches(cn, normalizedHost));
 }
 
+const TRUST_BUNDLE_WEAK_CACHE = new WeakMap();
+const TRUST_BUNDLE_STR_LRU = new Map();
+const MAX_TRUST_STR_CACHE = 32;
+
+function nameKey(rawBytes) {
+  return textDecoderLatin1.decode(rawBytes);
+}
+
+function indexTrustAnchors(anchors) {
+  const bySubjectKey = new Map();
+  const byDerKey = new Map();
+  for (const anchor of anchors) {
+    const sk = nameKey(anchor.subject.raw);
+    let list = bySubjectKey.get(sk);
+    if (!list) {
+      list = [];
+      bySubjectKey.set(sk, list);
+    }
+    list.push(anchor);
+    byDerKey.set(nameKey(anchor.der), anchor);
+  }
+  return { anchors, bySubjectKey, byDerKey };
+}
+
+const EMPTY_TRUST_BUNDLE = indexTrustAnchors([]);
+
 function normalizeTrustedCerts(trustedCerts) {
-  if (!trustedCerts) return [];
+  if (!trustedCerts) return EMPTY_TRUST_BUNDLE;
+
+  if (typeof trustedCerts === "string") {
+    const cached = TRUST_BUNDLE_STR_LRU.get(trustedCerts);
+    if (cached) {
+      // Refresh LRU order
+      TRUST_BUNDLE_STR_LRU.delete(trustedCerts);
+      TRUST_BUNDLE_STR_LRU.set(trustedCerts, cached);
+      return cached;
+    }
+  } else if (typeof trustedCerts === "object") {
+    const cached = TRUST_BUNDLE_WEAK_CACHE.get(trustedCerts);
+    if (cached) return cached;
+  }
+
   const items = Array.isArray(trustedCerts) ? trustedCerts : [trustedCerts];
   const parsed = [];
   for (const item of items) {
@@ -813,7 +922,18 @@ function normalizeTrustedCerts(trustedCerts) {
       parsed.push(parseX509Certificate(item));
     }
   }
-  return parsed;
+
+  const bundle = indexTrustAnchors(parsed);
+  if (typeof trustedCerts === "string") {
+    if (TRUST_BUNDLE_STR_LRU.size >= MAX_TRUST_STR_CACHE) {
+      const oldestKey = TRUST_BUNDLE_STR_LRU.keys().next().value;
+      if (oldestKey !== undefined) TRUST_BUNDLE_STR_LRU.delete(oldestKey);
+    }
+    TRUST_BUNDLE_STR_LRU.set(trustedCerts, bundle);
+  } else if (typeof trustedCerts === "object") {
+    TRUST_BUNDLE_WEAK_CACHE.set(trustedCerts, bundle);
+  }
+  return bundle;
 }
 
 function checkValidity(cert, nowMs) {
@@ -885,8 +1005,8 @@ export async function verifyCertificateChain(derCerts, options = {}) {
     return { ok: true, leaf, chain, trusted: false };
   }
 
-  const trustAnchors = normalizeTrustedCerts(options.trustedCerts || options.trustAnchors || options.ca);
-  if (trustAnchors.length === 0) {
+  const trustBundle = normalizeTrustedCerts(options.trustedCerts || options.trustAnchors || options.ca);
+  if (trustBundle.anchors.length === 0) {
     throw new X509Error(
       "CERT_UNTRUSTED",
       "No trusted CA certificates configured (pass trustedCerts or set rejectUnauthorized: false for dev).",
@@ -900,14 +1020,14 @@ export async function verifyCertificateChain(derCerts, options = {}) {
 
   for (let depth = 0; depth < 16; depth += 1) {
     // 1. Direct trust match (e.g. pinned leaf or pinned CA in chain).
-    const directAnchor = trustAnchors.find((anchor) => bytesEqual(anchor.der, current.der));
-    if (directAnchor) {
+    const directAnchor = trustBundle.byDerKey.get(nameKey(current.der));
+    if (directAnchor && bytesEqual(directAnchor.der, current.der)) {
       checkValidity(directAnchor, nowMs);
       return { ok: true, leaf, chain, trusted: true, anchor: directAnchor };
     }
 
     // 2. Signed directly by a trust anchor.
-    const matchingAnchors = trustAnchors.filter((anchor) => bytesEqual(anchor.subject.raw, current.issuer.raw));
+    const matchingAnchors = trustBundle.bySubjectKey.get(nameKey(current.issuer.raw)) || [];
     for (const anchor of matchingAnchors) {
       checkValidity(anchor, nowMs);
       const validSig = await verifySignatureWithSpki(

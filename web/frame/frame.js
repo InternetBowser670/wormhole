@@ -1,6 +1,7 @@
 import { backendOrigin } from "../backend.js";
 import { WormholeCookieJar } from "../cookie-jar.js";
 import { WormholeHttpClient } from "../http-client.js";
+import { initNetWasm } from "../net-wasm.js";
 import { attachTunnelBridge, WormholeTransport } from "../tunnel.js";
 import { buildSessionProxyUrl, buildV2ProxyUrl, proxyCall } from "../url.js";
 
@@ -152,29 +153,48 @@ export async function ensureV2ServiceWorker({
     type: "module",
     scope,
   });
-  const readyReg = serviceWorkerContainer.ready ? await serviceWorkerContainer.ready : registration;
-  const activeReg = readyReg || registration;
-  const controller = await waitForController(serviceWorkerContainer, activeReg);
-  const targetWorker =
-    controller ||
-    (activeReg && (activeReg.active || activeReg.waiting || activeReg.installing)) ||
+  let targetWorker =
+    serviceWorkerContainer.controller ||
+    (registration && registration.active) ||
     null;
-
-  if (targetWorker) {
-    const initPayload = {
-      type: "wormhole:v2-init",
-      proxyBase: cleanBase,
-      token,
-      encodeTarget: Boolean(encodeTarget),
-      trustedCerts,
-      rejectUnauthorized: rejectUnauthorized !== false,
-    };
-    if (enableJsRewriting !== undefined) {
-      initPayload.enableJsRewriting = Boolean(enableJsRewriting);
+  if (!targetWorker) {
+    const readyReg = serviceWorkerContainer.ready ? await serviceWorkerContainer.ready : registration;
+    const activeReg = readyReg || registration;
+    const controller = await waitForController(serviceWorkerContainer, activeReg);
+    targetWorker =
+      controller ||
+      (activeReg && (activeReg.active || activeReg.waiting || activeReg.installing)) ||
+      null;
+    if (targetWorker) {
+      const initPayload = {
+        type: "wormhole:v2-init",
+        proxyBase: cleanBase,
+        token,
+        encodeTarget: Boolean(encodeTarget),
+        trustedCerts,
+        rejectUnauthorized: rejectUnauthorized !== false,
+      };
+      if (enableJsRewriting !== undefined) {
+        initPayload.enableJsRewriting = Boolean(enableJsRewriting);
+      }
+      await sendSwInit(targetWorker, initPayload);
     }
-    await sendSwInit(targetWorker, initPayload);
+    return { registration: activeReg, worker: targetWorker };
   }
-  return { registration: activeReg, worker: targetWorker };
+
+  const initPayload = {
+    type: "wormhole:v2-init",
+    proxyBase: cleanBase,
+    token,
+    encodeTarget: Boolean(encodeTarget),
+    trustedCerts,
+    rejectUnauthorized: rejectUnauthorized !== false,
+  };
+  if (enableJsRewriting !== undefined) {
+    initPayload.enableJsRewriting = Boolean(enableJsRewriting);
+  }
+  await sendSwInit(targetWorker, initPayload);
+  return { registration, worker: targetWorker };
 }
 
 export function initFrame(options = {}) {
@@ -238,10 +258,12 @@ export function initFrame(options = {}) {
     cookieJar,
     trustedCerts,
     rejectUnauthorized,
+    keepAlive: true,
   });
 
   let swReadyPromise = null;
   if (transportMode === "v2") {
+    initNetWasm().catch(() => {});
     const swContainer = options.serviceWorkerContainer || (nav && nav.serviceWorker) || null;
     if (swContainer && typeof swContainer.register === "function") {
       swReadyPromise = ensureV2ServiceWorker({
@@ -276,6 +298,7 @@ export function initFrame(options = {}) {
     if (typeof win.addEventListener === "function") {
       win.addEventListener("pagehide", () => {
         detachBridge();
+        httpClient.close().catch(() => {});
         transport.closeAll(1000, "pagehide");
       });
     }
