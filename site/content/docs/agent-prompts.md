@@ -7,7 +7,7 @@ badge: Fastest
 
 For most projects, **agentic setup is the fastest and safest way to integrate Wormhole**. Instead of wiring up environment variables, user-ID persistence, session minting, `Cache-Control: no-store`, error handling, and `<WormholeFrame />` by hand, let **Claude Code, Codex, Cursor, Windsurf, or Antigravity** inspect your codebase and build the exact integration for your stack.
 
-Every prompt below encodes Wormhole `{{VERSION}}`'s exact API routes, security invariants, and v1 boundaries so your agent will not hallucinate endpoints, leak `whk_...` secrets into client bundles, or build unmounted v2 billing flows.
+Every prompt below encodes Wormhole `{{VERSION}}`'s exact API routes, security invariants, and v2/v1 boundaries so your agent will not hallucinate endpoints, leak `whk_...` secrets into client bundles, or put operator x402 billing inside visitor-facing bundles.
 
 ## How agentic setup works (60 seconds)
 
@@ -48,8 +48,8 @@ Follow the exact Wormhole v1 contract strictly:
   - Headers: `Authorization: Bearer <secret>`, `Content-Type: application/json`
   - Body: `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, 60..86400)
   - Response: HTTP 201 JSON `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<public-base>/frame/?token=<token>[&enc=1]"}` (treat `iframeUrl` as opaque: if the embedder verifies a custom domain in `/dashboard`, Wormhole automatically switches `iframeUrl` to their custom subdomain or path-rewrite base without code changes)
-- `POST /v1/topup` is NOT mounted in v1 (returns 404). Do not implement billing or top-up UI.
-- v1 rewrites HTML and CSS on the server (JavaScript is untouched; no WebSockets yet).
+- `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, and Service Worker; append `&transport=v1` for server-side HTML/CSS fallback). Proxied WebSockets and in-proxy OAuth are still planned.
+- Operator billing (free 10 min / 40 MB Operator Trial, then $12 / 200 GB and $0.03 / GB overage via x402 `POST /v1/topup`) is handled by the operator in `/dashboard` or server scripts—do not put payment signing in visitor UI.
 
 Tasks:
 1. Inspect this repo to detect its framework/hosting model (full-stack app, separate API + SPA, or static site needing a single Cloudflare/Netlify/Vercel serverless function) and follow its existing conventions.
@@ -78,8 +78,8 @@ Wormhole v1 contract (follow strictly):
   - Headers: `Authorization: Bearer <secret>`, `Content-Type: application/json`
   - Body: `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, 60..86400)
   - Response: HTTP 201 JSON `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<public-base>/frame/?token=<token>[&enc=1]"}` (treat `iframeUrl` as opaque: if the embedder verifies a custom domain in `/dashboard`, Wormhole automatically switches `iframeUrl` to their custom subdomain or path-rewrite base without code changes)
-- `POST /v1/topup` is NOT mounted in v1 (returns 404). Do not implement billing or top-up UI.
-- v1 rewrites HTML and CSS on the server (leaving JavaScript untouched; no WebSockets).
+- `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, and Service Worker; pass `?transport=v1` for server-side HTML/CSS fallback). Proxied WebSockets and in-proxy OAuth are still planned.
+- Do not put operator x402 top-up (`POST /v1/topup`) or payment signing in visitor-facing bundles—top-ups happen in `/dashboard` or backend ops.
 
 Tasks:
 1. Inspect how this project stores users/sessions and environment variables.
@@ -102,7 +102,7 @@ Exact Wormhole v1 API contract:
 - Server env vars: `WORMHOLE_API_ORIGIN` (default `https://wormhole-api.internetbowser.com`) and `WORMHOLE_API_SECRET` (`whk_...`, server-only).
 - Create end user: `POST <origin>/v1/users` with `Authorization: Bearer <secret>` and JSON `{"remainingBytes": 10485760}` -> HTTP 201 `{"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}`.
 - Mint browse session: `POST <origin>/v1/sessions` with `Authorization: Bearer <secret>` and JSON `{"userId":"usr_...","ttlSeconds":3600}` -> HTTP 201 `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"..."}`.
-- Do NOT implement billing (`POST /v1/topup` is unmounted in v1).
+- Keep operator billing (`POST /v1/topup`) out of visitor UI; end users never pay.
 
 Tasks:
 1. Create a backend module `wormholeClient` wrapping `POST /v1/users` and `POST /v1/sessions` with timeouts and typed error handling.
@@ -121,7 +121,7 @@ Wormhole v1 API details:
 - Read `WORMHOLE_API_ORIGIN` (default `https://wormhole-api.internetbowser.com`) and `WORMHOLE_API_SECRET` (`whk_...`) from environment variables on the server only.
 - `POST <origin>/v1/users` with header `Authorization: Bearer <secret>` and JSON `{"remainingBytes": 10485760}` -> HTTP 201 returning `{"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}`.
 - `POST <origin>/v1/sessions` with header `Authorization: Bearer <secret>` and JSON `{"userId":"usr_...","ttlSeconds":3600}` -> HTTP 201 returning `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"..."}`.
-- `POST /v1/topup` does not exist in v1; do not add billing code.
+- Keep operator billing (`POST /v1/topup`) out of visitor UI; end users never pay.
 
 Tasks:
 1. Detect which framework this repo uses (FastAPI, Flask, or Django) and follow its existing conventions.
@@ -142,7 +142,7 @@ Check every item and report concrete file:line findings (fix any issues you find
 3. User persistence: verify each visitor reuses their `usr_...` ID across sessions instead of leaking a brand-new Wormhole user on every page load (which would lose server-side cookies and bypass per-user byte caps).
 4. Cross-user isolation: verify one visitor cannot pass another visitor's `userId` to our session-minting endpoint.
 5. Session expiry & error UX: verify the UI handles expired 1-hour tokens, HTTP 403 byte-limit responses, HTTP 503 per-session concurrency responses, and network errors cleanly.
-6. v1 scope honesty: verify no code calls unmounted `POST /v1/topup` or promises client-side JS rewriting / WebSockets / end-to-end encryption in v1.
+6. Scope & billing hygiene: verify visitor bundles never call `POST /v1/topup` or import payment signers, and verify docs/UI do not promise unshipped features (proxied target WebSockets or in-proxy OAuth popups).
 7. Custom-domain hygiene (if configured): verify `session.iframeUrl` is passed verbatim to `<WormholeFrame />` (never rewriting its origin in client code), verify app auth cookies are host-only (not scoped to `.embedder.com`) when using a dedicated subdomain, verify same-domain path rewrites use a neutral prefix (not `/proxy`) with encoded targets enabled and iframe sandboxing warnings reviewed, and verify `/v1/*` API calls still target Wormhole's primary API origin (not the custom domain).
 :::
 
@@ -181,7 +181,7 @@ Exact Wormhole v1 contract:
 - Embedder secret: `WORMHOLE_API_SECRET` (`whk_...`, stored ONLY in platform secrets — NEVER in static HTML, client JS, `wrangler.toml`, or git).
 - `POST <origin>/v1/users` with `Authorization: Bearer <secret>` and JSON `{"remainingBytes": 10485760}` -> HTTP 201 `{"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}`.
 - `POST <origin>/v1/sessions` with `Authorization: Bearer <secret>` and JSON `{"userId":"usr_...","ttlSeconds":3600}` -> HTTP 201 `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<origin>/frame/?token=<token>"}`.
-- `POST /v1/topup` is NOT mounted in v1.
+- Keep operator billing (`POST /v1/topup`) out of visitor UI; end users never pay.
 
 Tasks:
 1. Detect how this static site is hosted (GitHub Pages -> Cloudflare Worker; Cloudflare Pages -> `functions/api/wormhole-session.js`; Netlify -> `netlify/functions/wormhole-session.mjs`; Vercel -> `api/wormhole-session.js`). If unclear, default to a Cloudflare Worker (`worker.js` + `wrangler.toml`) with strict `ALLOWED_ORIGIN` CORS checking.

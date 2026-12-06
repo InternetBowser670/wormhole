@@ -11,32 +11,32 @@ import { ChevronIcon } from "@/components/icons";
 
 const limits = [
   {
-    value: "scripts",
-    title: "Scripts are not rewritten",
-    body: "Script source is left unchanged. A page that builds URLs in JavaScript leaves the proxy.",
+    value: "pricing",
+    title: "Pricing & Operator Trial ($12 / month)",
+    body: "New operator accounts get a free one-time trial (10 minutes or 40 MB, whichever comes first; audio/video streams blocked on v1). After the trial, the Operator plan is $12 / month for 200 GB included, then $0.03 / GB overage—paid via x402 USDC on Base from /dashboard. End users never pay.",
   },
   {
-    value: "cookies",
-    title: "Cookies stay on the server",
-    body: "Cookies stay in a server-side jar per end user and target site. They are not handed to the visitor’s browser.",
+    value: "roadmap",
+    title: "WebSockets & in-proxy OAuth are still planned",
+    body: "v2 rewrites HTML, CSS, and JavaScript (ES modules, fetch, XHR, location, Workers, cookies, and scoped Storage) over an encrypted browser-to-target TLS tunnel. Proxied target WebSockets and in-proxy Google/OAuth popups are the remaining v2 milestones.",
   },
   {
     value: "meter",
-    title: "The meter stops the next fetch",
-    body: "The meter counts the upstream request body plus the response body. The next fetch stops when either budget is 0.",
+    title: "The meter stops the next fetch or stream",
+    body: "Wormhole counts upstream request plus response bytes (ciphertext on v2) atomically against both the end user and embedder budgets. Once either hits 0, new requests return HTTP 403 and active v2 tunnels close with WebSocket Close 1008.",
   },
   {
     value: "demo",
-    title: "The demo is not an open proxy",
-    body: "It only opens https://fixture.local/page and its linked follow-up page. Arbitrary URLs are blocked.",
+    title: "Public demo vs. signed-in browser demo",
+    body: "The anonymous demo token is strictly locked to https://fixture.local/*. Sign in with Google at /demo for the free-tier browser demo, or activate your Operator Trial at /dashboard to test live /v1/sessions embeds.",
   },
 ] as const;
 
 export function LimitsAccordion() {
   return (
     <section className="section" aria-labelledby="limits-title">
-      <h2 id="limits-title">v1 limits</h2>
-      <Accordion hiddenUntilFound defaultValue={["scripts"]}>
+      <h2 id="limits-title">Pricing &amp; current boundaries</h2>
+      <Accordion hiddenUntilFound defaultValue={["pricing"]}>
         {limits.map((limit) => (
           <AccordionItem key={limit.value} value={limit.value}>
             <AccordionHeader>

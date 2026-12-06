@@ -440,7 +440,7 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.match(instRes.headers.get("content-type") ?? "", /^text\/markdown\b/i);
     const instBody = await instRes.text();
     assert.match(instBody, /## When to Use Wormhole/);
-    assert.match(instBody, /## When Not to Use Wormhole v1/);
+    assert.match(instBody, /## When Not to Use Wormhole/);
     assert.match(instBody, /POST https:\/\/wormhole-api\.internetbowser\.com\/v1\/users/);
     assert.match(instBody, /\/docs\/custom-domains/);
     assert.match(instBody, /\/internal\/tls-check/);

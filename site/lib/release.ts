@@ -14,6 +14,25 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "1.12.1",
+    date: "2026-12-06",
+    displayDate: "6 December 2026",
+    summary:
+      "Updated the homepage, Quickstart, AI agent prompts, and machine-readable Markdown/llms endpoints to reflect v2 browser-side TLS & JS rewriting, Operator Trial, and x402 pricing, and enabled Caddy on-demand TLS with --trust-proxy on the hosted API server.",
+    notes: [
+      {
+        id: "v1-12-1-homepage-and-docs-v2-pricing",
+        title: "Updated homepage, docs, and agent prompts for v2 engine and Operator pricing",
+        body: "Replaced stale v1-only and unmounted-topup copy across site/components/hero.tsx, how-tabs.tsx, limits-accordion.tsx, embedder-dashboard.tsx, site/content/docs/ (index, quickstart, agent-prompts), /llms.txt, /agent-instructions.md, and Accept: text/markdown responses with accurate v2 default routing, Operator Trial, and $12 / 200 GB x402 pricing.",
+      },
+      {
+        id: "v1-12-1-hosted-caddy-on-demand-tls",
+        title: "Wired Caddy on-demand TLS and --trust-proxy for verified custom subdomains",
+        body: "Configured the live GCE API node's /etc/caddy/Caddyfile with on_demand_tls ask http://127.0.0.1:8080/internal/tls-check and forwarded X-Forwarded-Host/Proto headers, and added --trust-proxy 127.0.0.1 to wormhole.service.",
+      },
+    ],
+  },
+  {
     version: "1.12.0",
     date: "2026-12-06",
     displayDate: "6 December 2026",

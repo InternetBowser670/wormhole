@@ -8,7 +8,7 @@ eyebrow: Getting Started
 Using **Claude Code, Codex, Cursor, Windsurf, or Antigravity**? Generate your API secret in Step 1 below, save it to `.env.local`, and then paste our one-shot prompt from [AI Agent Setup & Prompts](/docs/agent-prompts) (or pass [`/llms-full.txt`](/llms-full.txt)) to wire up your backend and `<WormholeFrame />` automatically.
 :::
 
-This guide walks through the manual setup from zero to a working embedded Wormhole proxy in about five minutes. All v1 APIs are free (`POST /v1/topup` is unmounted).
+This guide walks through the manual setup from zero to a working embedded Wormhole proxy in about five minutes. Start free with the one-time **Operator Trial** (10 minutes or 40 MB) in `/dashboard`, then top up with x402 USDC on Base (**$12 / month** for 200 GB, **$0.03 / GB** overage).
 
 :::info Prerequisites
 - A Google account to sign in to the [Embedder Dashboard](/dashboard).
@@ -33,13 +33,12 @@ Wormhole stores only the SHA-256 hash of your API secret plus its 12-character n
 Never put `WORMHOLE_API_SECRET` in `NEXT_PUBLIC_*`, `VITE_*`, or any client-side JavaScript bundle.
 :::
 
-## Step 2 — Check your embedder balance
+## Step 2 — Activate your Operator Trial or top up balance
 
-New embedder accounts start with a byte balance of **`0`** until an operator/admin credits your account or grants **unlimited embed**.
+New embedder accounts start with a byte balance of **`0`**.
 
-- Check your current balance and unlimited status on `/dashboard`.
+- On the **hosted Wormhole API** (`https://wormhole-api.internetbowser.com`), open `/dashboard` and click **Start free trial** for a once-per-account **Operator Trial** (10 minutes or 40 MB, audio/video streams off on v1), or top up bandwidth directly via **x402 USDC on Base** (`POST /v1/topup`, **$12 / 200 GB** Operator plan or **$0.03 / GB** overage). You can also test browsing anytime in the [Free-Tier Browser Demo](/demo) (5 MiB / 24h, 60 requests / 24h).
 - If you are **self-hosting**, sign in once, add your Google email or subject to the SQLite `admins` table (see [Self-Hosting](/docs/self-hosting)), and then use `/admin` (`POST /dashboard/balance` or **Grant unlimited**) to fund your embedder account.
-- If you are using the **hosted Wormhole API** (`https://wormhole-api.internetbowser.com`), you can immediately test browsing via the built-in [Free-Tier Browser Demo](/demo) (5 MiB / 24h, 60 requests / 24h), or contact the operator to enable balance / unlimited access on your embedder account for `/v1/*` sessions.
 
 :::tip How budgets work
 Before every upstream fetch, Wormhole checks two budgets:
@@ -125,7 +124,7 @@ Or copy `web/embed/WormholeFrame.tsx` directly from the Wormhole repository, the
 </div>
 ```
 
-When loaded with a minted `?token=<token>`, Wormhole's iframe shell renders a live URL bar that validates `http`/`https` input and navigates directly into `/p/<token>/<target-url>`.
+When loaded with a minted `?token=<token>`, Wormhole's iframe shell renders a live URL bar that defaults to **v2** (browser-side TLS + HTML/CSS/JS rewriter over `/t/<token>/...`, with automatic v1 `/p/<token>/...` fallback when Service Workers are unavailable or `?transport=v1` is passed).
 
 ## Step 6 — Verify locally before shipping
 

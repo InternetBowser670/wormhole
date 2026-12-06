@@ -28,15 +28,15 @@ Most teams integrate Wormhole in **under two minutes** with a coding agent (**Cl
 2. Paste the universal prompt below into your coding agent — or see [AI Agent Setup & Prompts](/docs/agent-prompts) for framework-specific, static-site, audit, and self-hosting prompts.
 
 :::prompt title="Universal auto-detect setup (any stack)" agents="Claude Code · Codex · Cursor · Windsurf · Antigravity"
-Integrate Wormhole v1 ({{VERSION}}) into this repository.
+Integrate Wormhole ({{VERSION}}) into this repository.
 
 First, fetch the full specification if you have web access: https://wormhole.internetbowser.com/llms-full.txt
-Otherwise follow the exact Wormhole v1 contract below:
+Otherwise follow the exact Wormhole contract below:
 - API origin env var: `WORMHOLE_API_ORIGIN` (default `https://wormhole-api.internetbowser.com`, strip trailing slash).
 - API secret env var: `WORMHOLE_API_SECRET` (format `whk_...`). SERVER-ONLY — never expose in client bundles, `NEXT_PUBLIC_*` / `VITE_*`, static HTML, or git.
 - Create end user: `POST <origin>/v1/users` with `Authorization: Bearer <secret>` and JSON `{"remainingBytes": 10485760}` -> HTTP 201 `{"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}`.
-- Mint browse session: `POST <origin>/v1/sessions` with `Authorization: Bearer <secret>` and JSON `{"userId":"usr_...","ttlSeconds":3600}` (`ttlSeconds` 60..86400) -> HTTP 201 `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<origin>/frame/?token=<token>"}`.
-- Do NOT implement billing (`POST /v1/topup` is unmounted in v1 and returns 404). v1 rewrites HTML and CSS on the server (no JS rewriting or WebSockets yet).
+- Mint browse session: `POST <origin>/v1/sessions` with `Authorization: Bearer <secret>` and JSON `{"userId":"usr_...","ttlSeconds":3600}` (`ttlSeconds` 60..86400) -> HTTP 201 `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<origin>/frame/?token=<token>","tunnelUrl":"wss://<host>/t/<token>"}`.
+- `iframeUrl` defaults to Wormhole v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, and Service Worker; append `&transport=v1` for server-side HTML/CSS fallback). Proxied WebSockets and in-proxy OAuth are still planned. Operator billing (free trial + x402 `POST /v1/topup`) stays in `/dashboard` or server ops—never in visitor bundles.
 
 Tasks:
 1. Inspect this repo's stack (Next.js, Express, FastAPI/Flask/Django, Go, or static site needing a serverless Worker/Function) and follow its existing conventions.
@@ -74,7 +74,7 @@ Visitor Browser                  Your Backend Server                 Wormhole C+
 
 - **Your secret never touches the browser.** Only your server holds `whk_...`. The browser receives a short-lived `iframeUrl` bound to one `(embedder, end-user)` pair.
 - **Origin isolation by default.** The iframe loads from Wormhole's origin (`https://wormhole-api.internetbowser.com`), so proxied pages cannot read your site's cookies or `localStorage`.
-- **Transparent about v1 encryption.** Because v1 fetches and rewrites HTML/CSS on the C++ server, the Wormhole server reads proxied documents. **v1 is free** and never claims end-to-end blindness. The encrypted byte tunnel where Wormhole only forwards ciphertext arrives in **v2**.
+- **Transparent encryption boundaries.** By default, v2 opens an encrypted byte tunnel (`/t/<token>/...`) where the visitor's browser terminates target TLS and runs the HTML/CSS/JS/WASM rewriter locally—Wormhole carries ciphertext and meters bytes without reading headers, cookies, or bodies. The optional v1 fallback (`/p/<token>/...`) fetches and rewrites HTML/CSS on the C++ server.
 - **Stable embed contract.** `<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />` will not change when custom domains, script rewriting, WebSockets, or the v2 encrypted tunnel land.
 
 ## What works today in `{{VERSION}}`
