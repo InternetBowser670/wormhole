@@ -3,6 +3,7 @@
 // browser-side WormholeCookieJar integration, and clean teardown on 1008 byte-limit closes.
 
 import { WormholeCookieJar } from "./cookie-jar.js";
+import { WormholeH2Error, WormholeH2Session } from "./h2-client.js";
 import { initNetWasm, isNetWasmReady, wasmInflate } from "./net-wasm.js";
 import { WormholeByteLimitError, WormholeTlsStream } from "./tls.js";
 
@@ -804,7 +805,8 @@ export class WormholeHttpClient {
       options.userAgent !== undefined ? options.userAgent : "Mozilla/5.0 (compatible; Wormhole/2.0)";
     this._now = typeof options.now === "function" ? options.now : () => Date.now();
     this._tlsSessionCache = new Map();
-    this._keepAlive = Boolean(options.keepAlive);
+    this._keepAlive = options.keepAlive !== false;
+    this._http2 = options.http2 !== false;
     this._maxPoolPerOrigin =
       Number.isInteger(options.maxPoolPerOrigin) && options.maxPoolPerOrigin > 0
         ? options.maxPoolPerOrigin
@@ -817,6 +819,38 @@ export class WormholeHttpClient {
         : 30000;
     this._pool = new Map(); // poolKey -> Array<entry>
     this._totalPooled = 0;
+    this._h2ByKey = new Map();
+    this._alpnByKey = new Map();
+    this._connectFlight = new Map();
+    this._h1Active = new Map();
+    this._h1Waiters = new Map();
+  }
+
+  async _takeH1(key) {
+    const max = this._maxPoolPerOrigin;
+    while ((this._h1Active.get(key) || 0) >= max) {
+      await new Promise((resolve) => {
+        let waiters = this._h1Waiters.get(key);
+        if (!waiters) {
+          waiters = [];
+          this._h1Waiters.set(key, waiters);
+        }
+        waiters.push(resolve);
+      });
+    }
+    this._h1Active.set(key, (this._h1Active.get(key) || 0) + 1);
+  }
+
+  _releaseH1(key) {
+    const next = (this._h1Active.get(key) || 1) - 1;
+    if (next <= 0) this._h1Active.delete(key);
+    else this._h1Active.set(key, next);
+    const waiters = this._h1Waiters.get(key);
+    if (waiters && waiters.length > 0) {
+      const wake = waiters.shift();
+      if (waiters.length === 0) this._h1Waiters.delete(key);
+      wake();
+    }
   }
 
   _prunePool(nowMs = this._now()) {
@@ -915,6 +949,14 @@ export class WormholeHttpClient {
 
   async close() {
     const closers = [];
+    for (const session of this._h2ByKey.values()) {
+      try {
+        session.close();
+      } catch {
+        // Ignore.
+      }
+    }
+    this._h2ByKey.clear();
     for (const list of this._pool.values()) {
       for (const entry of list) {
         closers.push(closeStreamPair(entry.tlsStream, entry.rawStream));
@@ -923,6 +965,182 @@ export class WormholeHttpClient {
     this._pool.clear();
     this._totalPooled = 0;
     await Promise.all(closers);
+  }
+
+  _requestAlpn(tlsOptions) {
+    if (tlsOptions && tlsOptions.alpnProtocols !== undefined) return tlsOptions.alpnProtocols;
+    if (this._tlsOptions && this._tlsOptions.alpnProtocols !== undefined) return this._tlsOptions.alpnProtocols;
+    return undefined;
+  }
+
+  async _openTls(host, port, tlsOptions, alpnProtocols, effTrustedCerts, effRejectUnauthorized) {
+    const rawStream = await this.transport.openStream({ host, port });
+    let tlsStream = null;
+    try {
+      tlsStream = new WormholeTlsStream(rawStream, {
+        sessionCache: this._tlsSessionCache,
+        ...this._tlsOptions,
+        ...tlsOptions,
+        alpnProtocols,
+        host,
+        port,
+        trustedCerts: effTrustedCerts,
+        rejectUnauthorized: effRejectUnauthorized,
+        now: (tlsOptions && tlsOptions.now) || this._now(),
+      });
+      await tlsStream.ready;
+      return { rawStream, tlsStream };
+    } catch (err) {
+      if (tlsStream) {
+        await tlsStream.close(1000, "tls-failed").catch(() => {});
+      }
+      try {
+        rawStream.close(1000, "tls-failed");
+      } catch {
+        // Ignore.
+      }
+      if (rawStream.closed) {
+        await Promise.race([
+          rawStream.closed.catch(() => {}),
+          new Promise((resolve) => {
+            const timer = setTimeout(resolve, 250);
+            if (typeof timer.unref === "function") timer.unref();
+          }),
+        ]);
+      }
+      throw err;
+    }
+  }
+
+  async _acquireHttps(poolKey, host, port, tlsOptions, effTrustedCerts, effRejectUnauthorized) {
+    const known = this._alpnByKey.get(poolKey);
+    if (known === "h2") {
+      const session = this._h2ByKey.get(poolKey);
+      if (session && session.open && session.accepting) return { h2: session };
+      this._h2ByKey.delete(poolKey);
+    }
+    if (known === "h1") {
+      await this._takeH1(poolKey);
+      try {
+        const pooled = this._acquirePooled(poolKey);
+        if (pooled) return { rawStream: pooled.rawStream, tlsStream: pooled.tlsStream, reused: true, h1Slot: true };
+        const opened = await this._openTls(host, port, tlsOptions, ["http/1.1"], effTrustedCerts, effRejectUnauthorized);
+        return { ...opened, reused: false, h1Slot: true };
+      } catch (err) {
+        this._releaseH1(poolKey);
+        throw err;
+      }
+    }
+
+    let flight = this._connectFlight.get(poolKey);
+    const leader = !flight;
+    if (!flight) {
+      flight = this._openTls(host, port, tlsOptions, ["h2", "http/1.1"], effTrustedCerts, effRejectUnauthorized);
+      this._connectFlight.set(poolKey, flight);
+    }
+    let opened;
+    try {
+      opened = await flight;
+    } finally {
+      if (leader) this._connectFlight.delete(poolKey);
+    }
+    if (opened.tlsStream.alpnProtocol === "h2") {
+      if (leader) {
+        const authority = formatHostHeader({ protocol: "https:", hostname: host, port: String(port === 443 ? "" : port) });
+        const session = new WormholeH2Session(opened.tlsStream, { authority });
+        this._h2ByKey.set(poolKey, session);
+        this._alpnByKey.set(poolKey, "h2");
+        return { h2: session };
+      }
+      const session = this._h2ByKey.get(poolKey);
+      if (session && session.open && session.accepting) return { h2: session };
+    }
+    this._alpnByKey.set(poolKey, "h1");
+    await this._takeH1(poolKey);
+    if (leader) return { rawStream: opened.rawStream, tlsStream: opened.tlsStream, reused: false, h1Slot: true };
+    try {
+      const pooled = this._acquirePooled(poolKey);
+      if (pooled) return { rawStream: pooled.rawStream, tlsStream: pooled.tlsStream, reused: true, h1Slot: true };
+      const extra = await this._openTls(host, port, tlsOptions, ["http/1.1"], effTrustedCerts, effRejectUnauthorized);
+      return { ...extra, reused: false, h1Slot: true };
+    } catch (err) {
+      this._releaseH1(poolKey);
+      throw err;
+    }
+  }
+
+  async _exchangeOnH2(session, parsedUrl, { method, headersList, bodyBytes, maxBodyBytes, useCookies }) {
+    const cookieHeader = useCookies ? this.cookieJar.getCookieHeader(parsedUrl, { nowMs: this._now() }) : "";
+    const upperMethod = String(method || "GET").toUpperCase();
+    const hasHeader = (name) => headersList.some(([k]) => k.toLowerCase() === name);
+    const h2Headers = [];
+    if (!hasHeader("user-agent") && this._userAgent) h2Headers.push(["user-agent", this._userAgent]);
+    if (!hasHeader("accept")) h2Headers.push(["accept", "*/*"]);
+    if (!hasHeader("accept-encoding")) h2Headers.push(["accept-encoding", "gzip, deflate"]);
+    const explicitCookies = [];
+    for (const [k, v] of headersList) {
+      const lower = k.toLowerCase();
+      if (lower === "host" || lower === "connection" || lower === "content-length" || lower === "keep-alive") continue;
+      if (lower === "cookie") {
+        explicitCookies.push(v);
+        continue;
+      }
+      h2Headers.push([k, v]);
+    }
+    const cookies = [];
+    if (cookieHeader) cookies.push(cookieHeader);
+    for (const c of explicitCookies) if (c) cookies.push(c);
+    if (cookies.length > 0) h2Headers.push(["cookie", cookies.join("; ")]);
+    if (
+      (bodyBytes && bodyBytes.byteLength > 0) ||
+      upperMethod === "POST" ||
+      upperMethod === "PUT" ||
+      upperMethod === "PATCH"
+    ) {
+      h2Headers.push(["content-length", String(bodyBytes ? bodyBytes.byteLength : 0)]);
+    }
+    const body = bodyBytes && bodyBytes.byteLength > 0 ? bodyBytes : null;
+    let result;
+    try {
+      result = await session.request({
+        method: upperMethod,
+        scheme: parsedUrl.protocol.replace(":", ""),
+        authority: formatHostHeader(parsedUrl),
+        path: (parsedUrl.pathname || "/") + (parsedUrl.search || ""),
+        headers: h2Headers,
+        body,
+        maxBodyBytes,
+      });
+    } catch (err) {
+      if (err instanceof WormholeH2Error) {
+        throw new WormholeHttpError("HTTP2_ERROR", err.message, err);
+      }
+      throw err;
+    }
+    const headers = new WormholeHeaders(result.headers.filter(([name]) => !name.startsWith(":")));
+    if (useCookies) {
+      const setCookies = headers.getSetCookie();
+      if (setCookies.length > 0) this.cookieJar.setCookies(parsedUrl, setCookies, this._now());
+    }
+    const rawBody = result.body || EMPTY_BYTES;
+    const contentEncoding = headers.get("content-encoding");
+    const decoded = upperMethod === "HEAD" ? rawBody : await decodeContentEncoding(rawBody, contentEncoding, maxBodyBytes);
+    return {
+      status: result.status,
+      statusText: "",
+      headers,
+      body: decoded,
+      rawBody,
+      tls: {
+        version: session.io.version || null,
+        cipherSuite: session.io.cipherSuite || null,
+        alpnProtocol: "h2",
+        peerCertificate: session.io.peerCertificate || null,
+      },
+      bytesSent: 0,
+      bytesReceived: rawBody.byteLength,
+      framed: true,
+    };
   }
 
   async _executeSingleHop(parsedUrl, { method, headersList, bodyBytes, maxBodyBytes, tlsOptions, useCookies, keepAlive }) {
@@ -949,12 +1167,65 @@ export class WormholeHttpClient {
       ? `${isHttps ? "https" : "http"}://${host}:${port}|${effRejectUnauthorized ? "1" : "0"}|${sniOverride}|${trustedCertsKey(effTrustedCerts)}`
       : null;
 
+    const requestedAlpn = this._requestAlpn(tlsOptions);
+    const allowH2 =
+      isHttps &&
+      Boolean(poolKey) &&
+      this._http2 &&
+      (requestedAlpn === undefined ||
+        (Array.isArray(requestedAlpn) && requestedAlpn.includes("h2")));
+
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const pooled = poolKey ? this._acquirePooled(poolKey) : null;
-      const reused = pooled !== null;
-      let rawStream = pooled ? pooled.rawStream : null;
-      let tlsStream = pooled ? pooled.tlsStream : null;
+      let reused = false;
+      let rawStream = null;
+      let tlsStream = null;
       let keepConn = false;
+      let h1Slot = false;
+      if (allowH2) {
+        const acquired = await this._acquireHttps(
+          poolKey,
+          host,
+          port,
+          tlsOptions,
+          effTrustedCerts,
+          effRejectUnauthorized,
+        );
+        if (acquired.h2) {
+          try {
+            return await this._exchangeOnH2(acquired.h2, parsedUrl, {
+              method,
+              headersList,
+              bodyBytes,
+              maxBodyBytes,
+              useCookies,
+            });
+          } catch (err) {
+            if (attempt === 0 && !(err instanceof WormholeByteLimitError)) {
+              try {
+                acquired.h2.close();
+              } catch {
+                // Ignore.
+              }
+              if (this._h2ByKey.get(poolKey) === acquired.h2) this._h2ByKey.delete(poolKey);
+              continue;
+            }
+            throw err;
+          }
+        }
+        rawStream = acquired.rawStream;
+        tlsStream = acquired.tlsStream;
+        reused = Boolean(acquired.reused);
+        h1Slot = Boolean(acquired.h1Slot);
+      } else {
+        if (poolKey) {
+          await this._takeH1(poolKey);
+          h1Slot = true;
+        }
+        const pooled = poolKey ? this._acquirePooled(poolKey) : null;
+        reused = pooled !== null;
+        rawStream = pooled ? pooled.rawStream : null;
+        tlsStream = pooled ? pooled.tlsStream : null;
+      }
 
       try {
         if (!rawStream) {
@@ -1110,6 +1381,10 @@ export class WormholeHttpClient {
         }
         throw err;
       } finally {
+        if (h1Slot && poolKey) {
+          this._releaseH1(poolKey);
+          h1Slot = false;
+        }
         if (!keepConn) {
           await closeStreamPair(tlsStream, rawStream);
         }

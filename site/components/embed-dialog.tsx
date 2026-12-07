@@ -27,17 +27,17 @@ export function EmbedDialog() {
   }
 
   return (
-    <section className="section embed-band" aria-labelledby="embed-title">
+    <section className="section embed-band home-reveal" aria-labelledby="embed-title">
       <div className="embed-copy">
         <p className="eyebrow">Integration</p>
-        <h2 id="embed-title">Embed</h2>
+        <h2 id="embed-title">Drop in a frame</h2>
         <p className="lede">
-          Shown as text. This site does not load the component as a dependency.
+          The snippet is text on this page. This site does not load the
+          component as a dependency.
         </p>
         <p className="aside">
-          Using Claude Code, Codex, Cursor, Windsurf, or Antigravity? Let your
-          agent wire up the backend session route and{" "}
-          <code>&lt;WormholeFrame&gt;</code> in one shot.
+          Claude Code, Codex, Cursor, Windsurf, or Antigravity can wire the
+          session route and <code>&lt;WormholeFrame&gt;</code> in one pass.
         </p>
         <div className="actions">
           <Link className="button primary" href="/docs/agent-prompts">

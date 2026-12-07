@@ -350,3 +350,252 @@ export function wasmInflate(mode, srcBytes, maxBytes = 16 * 1024 * 1024) {
     return { ok: true, tooBig: false, data: outCopy };
   });
 }
+
+function readU32(ptr) {
+  refreshViews();
+  return wasmU32[ptr >>> 2];
+}
+
+export function wasmAesGcmOpen(keyBytes) {
+  if (!wasmExports || typeof wasmExports.wh_aes_gcm_open !== "function") return 0;
+  const key = toBytesMaybe(keyBytes);
+  if (key.byteLength !== 16 && key.byteLength !== 32) return 0;
+  return withScratch(key.byteLength, (base) => {
+    wasmU8.set(key, base);
+    const id = wasmExports.wh_aes_gcm_open(base, key.byteLength);
+    refreshViews();
+    return id | 0;
+  });
+}
+
+export function wasmAesGcmClose(ctx) {
+  if (!wasmExports || !ctx || typeof wasmExports.wh_aes_gcm_close !== "function") return;
+  wasmExports.wh_aes_gcm_close(ctx | 0);
+}
+
+export function wasmAesGcmEncrypt(ctx, nonce, aad, plaintext) {
+  if (!wasmExports || !ctx) return null;
+  const n = toBytesMaybe(nonce);
+  const a = toBytesMaybe(aad);
+  const p = toBytesMaybe(plaintext);
+  const outLen = p.byteLength + 16;
+  return withScratch(n.byteLength + a.byteLength + p.byteLength + outLen, (base) => {
+    let cursor = base;
+    const pNonce = cursor;
+    cursor += n.byteLength;
+    const pAad = cursor;
+    cursor += a.byteLength;
+    const pPt = cursor;
+    cursor += p.byteLength;
+    const pOut = cursor;
+    if (n.byteLength) wasmU8.set(n, pNonce);
+    if (a.byteLength) wasmU8.set(a, pAad);
+    if (p.byteLength) wasmU8.set(p, pPt);
+    const rc = wasmExports.wh_aes_gcm_encrypt(ctx, pNonce, n.byteLength, pAad, a.byteLength, pPt, p.byteLength, pOut);
+    refreshViews();
+    if (rc !== 0) return null;
+    return wasmU8.slice(pOut, pOut + outLen);
+  });
+}
+
+export function wasmAesGcmDecrypt(ctx, nonce, aad, ciphertextAndTag) {
+  if (!wasmExports || !ctx) return null;
+  const n = toBytesMaybe(nonce);
+  const a = toBytesMaybe(aad);
+  const c = toBytesMaybe(ciphertextAndTag);
+  if (c.byteLength < 16) return null;
+  const outLen = c.byteLength - 16;
+  return withScratch(n.byteLength + a.byteLength + c.byteLength + outLen, (base) => {
+    let cursor = base;
+    const pNonce = cursor;
+    cursor += n.byteLength;
+    const pAad = cursor;
+    cursor += a.byteLength;
+    const pIn = cursor;
+    cursor += c.byteLength;
+    const pOut = cursor;
+    if (n.byteLength) wasmU8.set(n, pNonce);
+    if (a.byteLength) wasmU8.set(a, pAad);
+    wasmU8.set(c, pIn);
+    const rc = wasmExports.wh_aes_gcm_decrypt(ctx, pNonce, n.byteLength, pAad, a.byteLength, pIn, c.byteLength, pOut);
+    refreshViews();
+    if (rc !== 0) return null;
+    return outLen === 0 ? new Uint8Array(0) : wasmU8.slice(pOut, pOut + outLen);
+  });
+}
+
+function align4(ptr) {
+  return (ptr + 3) & ~3;
+}
+
+export function wasmTls13SealApp(ctx, iv, seqHi, seqLo, plaintext) {
+  if (!wasmExports || !ctx) return null;
+  const ivBytes = toBytesMaybe(iv);
+  const pt = toBytesMaybe(plaintext);
+  if (ivBytes.byteLength !== 12) return null;
+  const records = Math.max(1, Math.ceil(pt.byteLength / 16384));
+  const outCap = pt.byteLength + records * 22;
+  const bytes = 16 + 12 + pt.byteLength + outCap;
+  return withScratch(bytes, (base) => {
+    const pSeq = align4(base);
+    const pOutLen = pSeq + 8;
+    const pIv = pOutLen + 4;
+    const pPt = pIv + 12;
+    const pOut = pPt + pt.byteLength;
+    wasmU32[pSeq >>> 2] = seqHi >>> 0;
+    wasmU32[(pSeq + 4) >>> 2] = seqLo >>> 0;
+    wasmU8.set(ivBytes, pIv);
+    if (pt.byteLength) wasmU8.set(pt, pPt);
+    const rc = wasmExports.wh_tls13_seal_app(ctx, pIv, pSeq, pPt, pt.byteLength, pOut, outCap, pOutLen);
+    refreshViews();
+    if (rc !== 0) return null;
+    const n = readU32(pOutLen);
+    return {
+      bytes: wasmU8.slice(pOut, pOut + n),
+      seqHi: readU32(pSeq),
+      seqLo: readU32(pSeq + 4),
+    };
+  });
+}
+
+export function wasmTls12SealApp(ctx, implicitIv, seqHi, seqLo, plaintext) {
+  if (!wasmExports || !ctx) return null;
+  const ivBytes = toBytesMaybe(implicitIv);
+  const pt = toBytesMaybe(plaintext);
+  if (ivBytes.byteLength !== 4) return null;
+  const records = Math.max(1, Math.ceil(pt.byteLength / 16384));
+  const outCap = pt.byteLength + records * 29;
+  const bytes = 16 + 4 + pt.byteLength + outCap;
+  return withScratch(bytes, (base) => {
+    const pSeq = align4(base);
+    const pOutLen = pSeq + 8;
+    const pIv = pOutLen + 4;
+    const pPt = pIv + 4;
+    const pOut = pPt + pt.byteLength;
+    wasmU32[pSeq >>> 2] = seqHi >>> 0;
+    wasmU32[(pSeq + 4) >>> 2] = seqLo >>> 0;
+    wasmU8.set(ivBytes, pIv);
+    if (pt.byteLength) wasmU8.set(pt, pPt);
+    const rc = wasmExports.wh_tls12_seal_app(ctx, pIv, pSeq, pPt, pt.byteLength, pOut, outCap, pOutLen);
+    refreshViews();
+    if (rc !== 0) return null;
+    const n = readU32(pOutLen);
+    return {
+      bytes: wasmU8.slice(pOut, pOut + n),
+      seqHi: readU32(pSeq),
+      seqLo: readU32(pSeq + 4),
+    };
+  });
+}
+
+export function wasmTls13OpenRecords(ctx, iv, seqHi, seqLo, records) {
+  if (!wasmExports || !ctx) return null;
+  const ivBytes = toBytesMaybe(iv);
+  const input = toBytesMaybe(records);
+  if (ivBytes.byteLength !== 12) return null;
+  const maxRecords = Math.min(1024, Math.ceil(input.byteLength / 21) + 1);
+  const outCap = input.byteLength;
+  const metaBytes = maxRecords * 8;
+  const bytes = 32 + 12 + input.byteLength + outCap + metaBytes;
+  return withScratch(bytes, (base) => {
+    const pSeq = align4(base);
+    const pConsumed = pSeq + 8;
+    const pIv = pConsumed + 4;
+    const pIn = pIv + 12;
+    const pOut = pIn + input.byteLength;
+    const pMeta = align4(pOut + outCap);
+    wasmU32[pSeq >>> 2] = seqHi >>> 0;
+    wasmU32[(pSeq + 4) >>> 2] = seqLo >>> 0;
+    wasmU8.set(ivBytes, pIv);
+    if (input.byteLength) wasmU8.set(input, pIn);
+    const rc = wasmExports.wh_tls13_open_records(
+      ctx,
+      pIv,
+      pSeq,
+      pIn,
+      input.byteLength,
+      pOut,
+      outCap,
+      pMeta,
+      maxRecords,
+      pConsumed,
+    );
+    refreshViews();
+    if (rc < 0) return { ok: false, authFail: rc === -1, overflow: rc === -2 };
+    const count = rc;
+    const types = new Array(count);
+    const lengths = new Array(count);
+    let plainLen = 0;
+    for (let i = 0; i < count; i += 1) {
+      types[i] = wasmU32[(pMeta >>> 2) + i * 2];
+      lengths[i] = wasmU32[(pMeta >>> 2) + i * 2 + 1];
+      plainLen += lengths[i];
+    }
+    return {
+      ok: true,
+      count,
+      types,
+      lengths,
+      plain: plainLen > 0 ? wasmU8.slice(pOut, pOut + plainLen) : new Uint8Array(0),
+      consumed: readU32(pConsumed),
+      seqHi: readU32(pSeq),
+      seqLo: readU32(pSeq + 4),
+    };
+  });
+}
+
+export function wasmTls12OpenRecords(ctx, implicitIv, seqHi, seqLo, records) {
+  if (!wasmExports || !ctx) return null;
+  const ivBytes = toBytesMaybe(implicitIv);
+  const input = toBytesMaybe(records);
+  if (ivBytes.byteLength !== 4) return null;
+  const maxRecords = Math.min(1024, Math.ceil(input.byteLength / 29) + 1);
+  const outCap = input.byteLength;
+  const metaBytes = maxRecords * 8;
+  const bytes = 32 + 4 + input.byteLength + outCap + metaBytes;
+  return withScratch(bytes, (base) => {
+    const pSeq = align4(base);
+    const pConsumed = pSeq + 8;
+    const pIv = pConsumed + 4;
+    const pIn = pIv + 4;
+    const pOut = pIn + input.byteLength;
+    const pMeta = align4(pOut + outCap);
+    wasmU32[pSeq >>> 2] = seqHi >>> 0;
+    wasmU32[(pSeq + 4) >>> 2] = seqLo >>> 0;
+    wasmU8.set(ivBytes, pIv);
+    if (input.byteLength) wasmU8.set(input, pIn);
+    const rc = wasmExports.wh_tls12_open_records(
+      ctx,
+      pIv,
+      pSeq,
+      pIn,
+      input.byteLength,
+      pOut,
+      outCap,
+      pMeta,
+      maxRecords,
+      pConsumed,
+    );
+    refreshViews();
+    if (rc < 0) return { ok: false, authFail: rc === -1, overflow: rc === -2 };
+    const count = rc;
+    const types = new Array(count);
+    const lengths = new Array(count);
+    let plainLen = 0;
+    for (let i = 0; i < count; i += 1) {
+      types[i] = wasmU32[(pMeta >>> 2) + i * 2];
+      lengths[i] = wasmU32[(pMeta >>> 2) + i * 2 + 1];
+      plainLen += lengths[i];
+    }
+    return {
+      ok: true,
+      count,
+      types,
+      lengths,
+      plain: plainLen > 0 ? wasmU8.slice(pOut, pOut + plainLen) : new Uint8Array(0),
+      consumed: readU32(pConsumed),
+      seqHi: readU32(pSeq),
+      seqLo: readU32(pSeq + 4),
+    };
+  });
+}

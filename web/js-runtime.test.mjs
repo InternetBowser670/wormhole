@@ -1083,6 +1083,7 @@ test("installWormholeRuntime works cleanly in Worker-like global without documen
 
 test("buildClassicRuntimeBundle links real web/ modules and executes in node:vm", async () => {
   assert.deepEqual(RUNTIME_MODULE_ORDER, [
+    "rewriter-wasm.js",
     "url.js",
     "rewriter.js",
     "js-rewriter.js",
@@ -1093,6 +1094,7 @@ test("buildClassicRuntimeBundle links real web/ modules and executes in node:vm"
     message: /Missing required Wormhole runtime module source/,
   });
 
+  const rewriterWasmSrc = fs.readFileSync(path.join(__dirname, "rewriter-wasm.js"), "utf8");
   const urlSrc = fs.readFileSync(path.join(__dirname, "url.js"), "utf8");
   const rewriterSrc = fs.readFileSync(path.join(__dirname, "rewriter.js"), "utf8");
   const jsRuntimeSrc = fs.readFileSync(path.join(__dirname, "js-runtime.js"), "utf8");
@@ -1121,20 +1123,17 @@ test("buildClassicRuntimeBundle links real web/ modules and executes in node:vm"
       }
     `;
 
-  const bundleCode = buildClassicRuntimeBundle({
+  const bundleSources = {
+    "rewriter-wasm.js": rewriterWasmSrc,
     "url.js": urlSrc,
     "rewriter.js": rewriterSrc,
     "js-rewriter.js": jsRewriterSrc,
     "js-runtime.js": jsRuntimeSrc,
-  });
+  };
+  const bundleCode = buildClassicRuntimeBundle(bundleSources);
 
   // Bundle must be deterministic and classic-script valid (no top-level import/export syntax)
-  const bundleCode2 = buildClassicRuntimeBundle({
-    "url.js": urlSrc,
-    "rewriter.js": rewriterSrc,
-    "js-rewriter.js": jsRewriterSrc,
-    "js-runtime.js": jsRuntimeSrc,
-  });
+  const bundleCode2 = buildClassicRuntimeBundle(bundleSources);
   assert.equal(bundleCode, bundleCode2);
 
   const { win, navCalls, swMessages } = createMockDomEnvironment();
@@ -1190,6 +1189,7 @@ test("buildClassicRuntimeBundle links real web/ modules and executes in node:vm"
 
 test("buildClassicRuntimeBundle handles ESM syntax edge cases (ASI, multiline, re-exports, regex/templates)", () => {
   const bundle = buildClassicRuntimeBundle({
+    "rewriter-wasm.js": "export function wasmRewriteJs() { return null; }\n",
     "url.js": [
       "const re = /import\\s+x/g",
       'const tpl = `export const fake = ${"1"}`',

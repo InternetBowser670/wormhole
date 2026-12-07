@@ -3,6 +3,7 @@
 // without duplicating code between ESM and synchronous <script> / Worker execution.
 
 export const RUNTIME_MODULE_ORDER = Object.freeze([
+  "rewriter-wasm.js",
   "url.js",
   "rewriter.js",
   "js-rewriter.js",
@@ -1029,6 +1030,13 @@ function transformModuleSource(source, moduleId) {
       let end = pos + 1;
       while (end < src.length && isIdentPart(src[end])) end += 1;
       const ident = src.slice(pos, end);
+      if (ident === "import" && src.slice(end, end + 5) === ".meta" && src.slice(end + 5, end + 9) === ".url") {
+        out += "__wh_import_meta_url";
+        pos = end + 9;
+        prevToken = { type: "ident", value: "__wh_import_meta_url" };
+        sawNewlineSinceToken = false;
+        continue;
+      }
       out += ident;
       pos = end;
       prevToken = { type: "ident", value: ident };
@@ -1105,6 +1113,10 @@ export function buildClassicRuntimeBundle(moduleSources, options = {}) {
   return [
     `(function (__global) {`,
     `  "use strict";`,
+    `  const __wh_cfg__ = __global && __global.__wormholeConfig;`,
+    `  const __wh_import_meta_url = (__wh_cfg__ && typeof __wh_cfg__.proxyBase === "string" && __wh_cfg__.proxyBase)`,
+    `    ? String(__wh_cfg__.proxyBase).replace(/\\/+$/, "") + "/rewriter-wasm.js"`,
+    `    : "file:///wormhole/rewriter-wasm.js";`,
     `  const __wh_bundle_modules__ = Object.create(null);`,
     `  const __wh_wasm_stub__ = Object.freeze({`,
     `    markBuiltinJsRewriter: function (fn) { return fn; },`,

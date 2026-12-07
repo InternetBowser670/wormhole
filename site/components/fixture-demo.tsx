@@ -81,7 +81,7 @@ export function FixtureDemo({
 
   return (
     <section
-      className="section demo-section"
+      className="section demo-section home-reveal"
       id={embeddedOnDemoPage ? "fixture-demo" : "demo"}
       aria-labelledby={embeddedOnDemoPage ? "fixture-demo-title" : "demo-title"}
     >
@@ -96,8 +96,8 @@ export function FixtureDemo({
             {embeddedOnDemoPage ? "Built-in fixture demo" : "Demo"}
           </h2>
           <p className="lede" id="origin-note">
-            Loads the built-in fixture through the live Wormhole proxy with
-            rewritten links and styles.
+            Loads the built-in fixture through the live proxy. Links and styles
+            come back rewritten.
           </p>
           <div className="demo-meta">
             <span className="demo-pill">
@@ -210,11 +210,11 @@ export function FixtureDemo({
               <div className="viewport-ready">
                 <p className="demo-mark">Demo fixture</p>
                 <h3>Ready to request the built-in fixture</h3>
+                <p>This demo is not an open proxy.</p>
                 <p>
-                  This demo is not an open proxy. Opening the fixture fetches{" "}
-                  <code>{FIXTURE_TARGET}</code>, rewrites its stylesheet and
-                  follow-up link on the server, and renders the response inside
-                  this frame.
+                  Opening the fixture fetches <code>{FIXTURE_TARGET}</code>.
+                  The server rewrites its stylesheet and follow-up link, then
+                  draws the response in this frame.
                 </p>
                 <button
                   type="button"

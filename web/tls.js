@@ -5,13 +5,21 @@
 import {
   initNetWasm,
   isNetWasmReady,
+  wasmAesGcmClose,
+  wasmAesGcmDecrypt,
+  wasmAesGcmEncrypt,
+  wasmAesGcmOpen,
   wasmDeriveSecret,
   wasmHash,
   wasmHkdfExpand,
   wasmHkdfExpandLabel,
   wasmHkdfExtract,
   wasmHmac,
+  wasmTls12OpenRecords,
   wasmTls12Prf,
+  wasmTls12SealApp,
+  wasmTls13OpenRecords,
+  wasmTls13SealApp,
   wasmX25519,
 } from "./net-wasm.js";
 import { isIpLiteral, verifyCertificateChain, verifyTlsSignature, X509Error } from "./x509.js";
@@ -424,11 +432,16 @@ async function importAesGcmKey(rawKey) {
   return getCrypto().subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
 }
 
+function dropCipher(cipher) {
+  if (cipher && typeof cipher.dispose === "function") cipher.dispose();
+}
+
 class Tls13CipherState {
-  constructor(cryptoKey, iv, trafficSecret) {
+  constructor(cryptoKey, iv, trafficSecret, wasmCtx = 0) {
     this.key = cryptoKey;
     this.iv = iv;
     this.trafficSecret = trafficSecret;
+    this._wasmCtx = wasmCtx || 0;
     this.seqHi = 0;
     this.seqLo = 0;
     this._nonceScratch = new Uint8Array(12);
@@ -439,8 +452,26 @@ class Tls13CipherState {
   static async fromTrafficSecret(hashName, keyLen, trafficSecret) {
     const rawKey = await hkdfExpandLabel(hashName, trafficSecret, "key", EMPTY_BYTES, keyLen);
     const iv = await hkdfExpandLabel(hashName, trafficSecret, "iv", EMPTY_BYTES, 12);
-    const key = await importAesGcmKey(rawKey);
-    return new Tls13CipherState(key, iv, trafficSecret);
+    const wasmCtx = wasmAesGcmOpen(rawKey);
+    const key = wasmCtx ? null : await importAesGcmKey(rawKey);
+    return new Tls13CipherState(key, iv, trafficSecret, wasmCtx);
+  }
+
+  dispose() {
+    if (this._wasmCtx) {
+      wasmAesGcmClose(this._wasmCtx);
+      this._wasmCtx = 0;
+    }
+  }
+
+  sealApplication(plaintext) {
+    const sealed = wasmTls13SealApp(this._wasmCtx, this.iv, this.seqHi, this.seqLo, plaintext);
+    if (!sealed) {
+      throw new WormholeTlsError("RECORD_ERROR", "WASM TLS 1.3 seal failed.");
+    }
+    this.seqHi = sealed.seqHi;
+    this.seqLo = sealed.seqLo;
+    return sealed.bytes;
   }
 
   _nextNonce() {
@@ -457,7 +488,42 @@ class Tls13CipherState {
     return nonce;
   }
 
-  async encryptRecord(innerContentType, plaintext) {
+  encryptRecord(innerContentType, plaintext) {
+    if (this._wasmCtx) return this._encryptWasm(innerContentType, plaintext);
+    return this._encryptWebCrypto(innerContentType, plaintext);
+  }
+
+  _encryptWasm(innerContentType, plaintext) {
+    const innerLen = plaintext.byteLength + 1;
+    let inner;
+    if (innerLen <= this._innerScratch.byteLength) {
+      this._innerScratch.set(plaintext, 0);
+      this._innerScratch[plaintext.byteLength] = innerContentType;
+      inner = this._innerScratch.subarray(0, innerLen);
+    } else {
+      inner = new Uint8Array(innerLen);
+      inner.set(plaintext, 0);
+      inner[plaintext.byteLength] = innerContentType;
+    }
+    const ciphertextLen = innerLen + 16;
+    const header = this._headerScratch;
+    header[0] = CONTENT_APPLICATION_DATA;
+    header[1] = 0x03;
+    header[2] = 0x03;
+    header[3] = (ciphertextLen >> 8) & 0xff;
+    header[4] = ciphertextLen & 0xff;
+    const nonce = this._nextNonce();
+    const ct = wasmAesGcmEncrypt(this._wasmCtx, nonce.slice(), header.slice(), inner);
+    if (!ct) {
+      throw new WormholeTlsError("RECORD_ERROR", "WASM AES-GCM encrypt failed.");
+    }
+    const out = new Uint8Array(5 + ct.byteLength);
+    out.set(header, 0);
+    out.set(ct, 5);
+    return out;
+  }
+
+  async _encryptWebCrypto(innerContentType, plaintext) {
     const innerLen = plaintext.byteLength + 1;
     let inner;
     if (innerLen <= this._innerScratch.byteLength) {
@@ -490,7 +556,29 @@ class Tls13CipherState {
     return out;
   }
 
-  async decryptRecord(header5, payload) {
+  decryptRecord(header5, payload) {
+    if (this._wasmCtx) return this._decryptWasm(header5, payload);
+    return this._decryptWebCrypto(header5, payload);
+  }
+
+  _decryptWasm(header5, payload) {
+    if (payload.byteLength < 17) {
+      throw new WormholeTlsError("RECORD_ERROR", "TLS 1.3 encrypted record is too short.");
+    }
+    const nonce = this._nextNonce();
+    const inner = wasmAesGcmDecrypt(this._wasmCtx, nonce.slice(), header5.slice(), payload);
+    if (!inner) {
+      throw new WormholeTlsError("BAD_RECORD_MAC", "TLS 1.3 record decryption/authentication failed.");
+    }
+    let idx = inner.byteLength - 1;
+    while (idx >= 0 && inner[idx] === 0) idx -= 1;
+    if (idx < 0) {
+      throw new WormholeTlsError("UNEXPECTED_MESSAGE", "TLS 1.3 inner plaintext had no content type.");
+    }
+    return { contentType: inner[idx], data: inner.subarray(0, idx) };
+  }
+
+  async _decryptWebCrypto(header5, payload) {
     if (payload.byteLength < 17) {
       throw new WormholeTlsError("RECORD_ERROR", "TLS 1.3 encrypted record is too short.");
     }
@@ -522,9 +610,10 @@ class Tls13CipherState {
 }
 
 class Tls12CipherState {
-  constructor(cryptoKey, implicitIv) {
+  constructor(cryptoKey, implicitIv, wasmCtx = 0) {
     this.key = cryptoKey;
     this.implicitIv = implicitIv; // 4 bytes
+    this._wasmCtx = wasmCtx || 0;
     this.seqHi = 0;
     this.seqLo = 0;
     this._ivScratch = new Uint8Array(12);
@@ -533,8 +622,26 @@ class Tls12CipherState {
   }
 
   static async create(rawKey, implicitIv) {
-    const key = await importAesGcmKey(rawKey);
-    return new Tls12CipherState(key, implicitIv);
+    const wasmCtx = wasmAesGcmOpen(rawKey);
+    const key = wasmCtx ? null : await importAesGcmKey(rawKey);
+    return new Tls12CipherState(key, implicitIv, wasmCtx);
+  }
+
+  dispose() {
+    if (this._wasmCtx) {
+      wasmAesGcmClose(this._wasmCtx);
+      this._wasmCtx = 0;
+    }
+  }
+
+  sealApplication(plaintext) {
+    const sealed = wasmTls12SealApp(this._wasmCtx, this.implicitIv, this.seqHi, this.seqLo, plaintext);
+    if (!sealed) {
+      throw new WormholeTlsError("RECORD_ERROR", "WASM TLS 1.2 seal failed.");
+    }
+    this.seqHi = sealed.seqHi;
+    this.seqLo = sealed.seqLo;
+    return sealed.bytes;
   }
 
   _nextSeq(aadBuf, ivBuf) {
@@ -550,7 +657,38 @@ class Tls12CipherState {
     }
   }
 
-  async encryptRecord(contentType, plaintext) {
+  encryptRecord(contentType, plaintext) {
+    if (this._wasmCtx) return this._encryptWasm(contentType, plaintext);
+    return this._encryptWebCrypto(contentType, plaintext);
+  }
+
+  _encryptWasm(contentType, plaintext) {
+    const iv = this._ivScratch;
+    const aad = this._aadScratch;
+    this._nextSeq(aad, iv);
+    const ptLen = plaintext.byteLength;
+    aad[8] = contentType;
+    aad[9] = 0x03;
+    aad[10] = 0x03;
+    aad[11] = (ptLen >> 8) & 0xff;
+    aad[12] = ptLen & 0xff;
+    const out = new Uint8Array(5 + 8 + ptLen + 16);
+    out[0] = contentType;
+    out[1] = 0x03;
+    out[2] = 0x03;
+    const payloadLen = 8 + ptLen + 16;
+    out[3] = (payloadLen >> 8) & 0xff;
+    out[4] = payloadLen & 0xff;
+    out.set(iv.subarray(4, 12), 5);
+    const ct = wasmAesGcmEncrypt(this._wasmCtx, iv.slice(), aad.slice(), plaintext);
+    if (!ct) {
+      throw new WormholeTlsError("RECORD_ERROR", "WASM AES-GCM encrypt failed.");
+    }
+    out.set(ct, 13);
+    return out;
+  }
+
+  async _encryptWebCrypto(contentType, plaintext) {
     const iv = this._ivScratch;
     const aad = this._aadScratch;
     this._nextSeq(aad, iv);
@@ -580,7 +718,35 @@ class Tls12CipherState {
     return out;
   }
 
-  async decryptRecord(contentType, payload) {
+  decryptRecord(contentType, payload) {
+    if (this._wasmCtx) return this._decryptWasm(contentType, payload);
+    return this._decryptWebCrypto(contentType, payload);
+  }
+
+  _decryptWasm(contentType, payload) {
+    if (payload.byteLength < 24) {
+      throw new WormholeTlsError("RECORD_ERROR", "TLS 1.2 AES-GCM record is too short.");
+    }
+    const explicitNonce = payload.subarray(0, 8);
+    const ct = payload.subarray(8);
+    const ptLen = ct.byteLength - 16;
+    const iv = this._ivScratch;
+    const aad = this._aadScratch;
+    iv.set(explicitNonce, 4);
+    this._nextSeq(aad, null);
+    aad[8] = contentType;
+    aad[9] = 0x03;
+    aad[10] = 0x03;
+    aad[11] = (ptLen >> 8) & 0xff;
+    aad[12] = ptLen & 0xff;
+    const pt = wasmAesGcmDecrypt(this._wasmCtx, iv.slice(), aad.slice(), ct);
+    if (!pt) {
+      throw new WormholeTlsError("BAD_RECORD_MAC", "TLS 1.2 record decryption/authentication failed.");
+    }
+    return { contentType, data: pt };
+  }
+
+  async _decryptWebCrypto(contentType, payload) {
     if (payload.byteLength < 24) {
       throw new WormholeTlsError("RECORD_ERROR", "TLS 1.2 AES-GCM record is too short.");
     }
@@ -859,6 +1025,7 @@ export class WormholeTlsStream {
     this._hsBuffer = EMPTY_BYTES;
     this._appReadQueue = [];
     this._appReadHead = 0;
+    this._pendingPostHandshake = [];
     this._readCipher = null;
     this._writeCipher = null;
     this._cipherInfo = null;
@@ -897,6 +1064,10 @@ export class WormholeTlsStream {
     if (this._closedInfo) return;
     this.state = "closed";
     this._eof = true;
+    dropCipher(this._readCipher);
+    dropCipher(this._writeCipher);
+    this._readCipher = null;
+    this._writeCipher = null;
     const info = {
       error,
       byteLimitExceeded: Boolean(error && error.byteLimitExceeded),
@@ -1341,8 +1512,12 @@ export class WormholeTlsStream {
     const clientHsSecret = await deriveSecret(hash, handshakeSecret, "c hs traffic", chToSh);
     const serverHsSecret = await deriveSecret(hash, handshakeSecret, "s hs traffic", chToSh);
 
-    this._readCipher = await Tls13CipherState.fromTrafficSecret(hash, aesKeyLen, serverHsSecret);
-    this._writeCipher = await Tls13CipherState.fromTrafficSecret(hash, aesKeyLen, clientHsSecret);
+    const hsRead = await Tls13CipherState.fromTrafficSecret(hash, aesKeyLen, serverHsSecret);
+    const hsWrite = await Tls13CipherState.fromTrafficSecret(hash, aesKeyLen, clientHsSecret);
+    dropCipher(this._readCipher);
+    dropCipher(this._writeCipher);
+    this._readCipher = hsRead;
+    this._writeCipher = hsWrite;
 
     // 1. EncryptedExtensions
     const eeMsg = await this._readHandshakeMessage();
@@ -1487,8 +1662,12 @@ export class WormholeTlsStream {
     }
 
     // Switch to application traffic keys
-    this._readCipher = await Tls13CipherState.fromTrafficSecret(hash, aesKeyLen, serverAppSecret);
-    this._writeCipher = await Tls13CipherState.fromTrafficSecret(hash, aesKeyLen, clientAppSecret);
+    const appRead = await Tls13CipherState.fromTrafficSecret(hash, aesKeyLen, serverAppSecret);
+    const appWrite = await Tls13CipherState.fromTrafficSecret(hash, aesKeyLen, clientAppSecret);
+    dropCipher(this._readCipher);
+    dropCipher(this._writeCipher);
+    this._readCipher = appRead;
+    this._writeCipher = appWrite;
   }
 
   async _finishTls12Handshake(sh, clientRandom, transcript, cipherInfo) {
@@ -1623,7 +1802,9 @@ export class WormholeTlsStream {
     const clientWriteIv = keyBlock.subarray(aesKeyLen * 2, aesKeyLen * 2 + 4);
     const serverWriteIv = keyBlock.subarray(aesKeyLen * 2 + 4, aesKeyLen * 2 + 8);
 
-    this._writeCipher = await Tls12CipherState.create(clientWriteKey, clientWriteIv);
+    const clientWriteCipher = await Tls12CipherState.create(clientWriteKey, clientWriteIv);
+    dropCipher(this._writeCipher);
+    this._writeCipher = clientWriteCipher;
     const pendingReadCipher = await Tls12CipherState.create(serverWriteKey, serverWriteIv);
 
     // ChangeCipherSpec + Encrypted Client Finished
@@ -1672,6 +1853,7 @@ export class WormholeTlsStream {
     }
 
     // Activate server read cipher and verify Server Finished
+    dropCipher(this._readCipher);
     this._readCipher = pendingReadCipher;
     const sfMsg = await this._readHandshakeMessage();
     if (sfMsg.type !== HS_FINISHED) {
@@ -1763,7 +1945,9 @@ export class WormholeTlsStream {
           new Uint8Array(0),
           hashLen,
         );
-        this._readCipher = await Tls13CipherState.fromTrafficSecret(hash, keyLen, nextServerSecret);
+        const nextRead = await Tls13CipherState.fromTrafficSecret(hash, keyLen, nextServerSecret);
+        dropCipher(this._readCipher);
+        this._readCipher = nextRead;
 
         if (body[0] === 1) {
           const kuMsg = makeHandshakeMessage(HS_KEY_UPDATE, new Uint8Array([0]));
@@ -1776,7 +1960,9 @@ export class WormholeTlsStream {
             new Uint8Array(0),
             hashLen,
           );
-          this._writeCipher = await Tls13CipherState.fromTrafficSecret(hash, keyLen, nextClientSecret);
+          const nextWrite = await Tls13CipherState.fromTrafficSecret(hash, keyLen, nextClientSecret);
+          dropCipher(this._writeCipher);
+          this._writeCipher = nextWrite;
         }
       }
     }
@@ -1790,6 +1976,13 @@ export class WormholeTlsStream {
     const bytes = toUint8(data);
     if (bytes.byteLength === 0) return 0;
 
+    if (this._writeCipher._wasmCtx && typeof this._writeCipher.sealApplication === "function") {
+      const wire = this._writeCipher.sealApplication(bytes);
+      if (this._transport.state === "closed") await this._checkUnderlyingByteLimit();
+      this._transport.send(wire);
+      this.bytesSent += bytes.byteLength;
+      return bytes.byteLength;
+    }
     for (let offset = 0; offset < bytes.byteLength; offset += MAX_TLS_PLAINTEXT) {
       const slice = bytes.subarray(offset, Math.min(offset + MAX_TLS_PLAINTEXT, bytes.byteLength));
       const record = await this._writeCipher.encryptRecord(CONTENT_APPLICATION_DATA, slice);
@@ -1799,12 +1992,134 @@ export class WormholeTlsStream {
     return bytes.byteLength;
   }
 
+  _bufferRaw(chunk) {
+    if (chunk && chunk.byteLength > 0) {
+      this._rawChunks.push(chunk);
+      this._rawAvailable += chunk.byteLength;
+    }
+  }
+
+  _discardRaw(length) {
+    let left = length;
+    while (left > 0) {
+      const chunk = this._rawChunks[this._rawHead];
+      const avail = chunk.byteLength - this._rawOffset;
+      const take = Math.min(avail, left);
+      this._rawOffset += take;
+      this._rawAvailable -= take;
+      left -= take;
+      if (this._rawOffset === chunk.byteLength) {
+        this._rawChunks[this._rawHead] = undefined;
+        this._rawHead += 1;
+        this._rawOffset = 0;
+      }
+    }
+    if (this._rawHead >= 32 && this._rawHead * 2 >= this._rawChunks.length) {
+      this._rawChunks = this._rawChunks.slice(this._rawHead);
+      this._rawHead = 0;
+    }
+  }
+
+  _snapshotRaw() {
+    if (this._rawAvailable === 0) return EMPTY_BYTES;
+    const head = this._rawChunks[this._rawHead];
+    const headAvail = head.byteLength - this._rawOffset;
+    if (headAvail === this._rawAvailable) return head.subarray(this._rawOffset);
+    const out = new Uint8Array(this._rawAvailable);
+    let written = 0;
+    for (let i = this._rawHead; i < this._rawChunks.length && written < out.length; i += 1) {
+      const chunk = this._rawChunks[i];
+      const off = i === this._rawHead ? this._rawOffset : 0;
+      const slice = chunk.subarray(off);
+      out.set(slice, written);
+      written += slice.length;
+    }
+    return out;
+  }
+
+  _dispatchDecrypted(type, data) {
+    if (type === CONTENT_APPLICATION_DATA) {
+      if (data.byteLength === 0) return;
+      this.bytesReceived += data.byteLength;
+      this._appReadQueue.push(data.byteLength === data.buffer.byteLength ? data : data.slice());
+      return;
+    }
+    if (type === CONTENT_HANDSHAKE) {
+      this._pendingPostHandshake.push(data.byteLength === data.buffer.byteLength ? data : data.slice());
+      return;
+    }
+    if (type === CONTENT_ALERT) {
+      const kind = this._handleAlert(data);
+      if (kind === "close_notify") this._eof = true;
+      return;
+    }
+    if (type === CONTENT_CHANGE_CIPHER_SPEC && this._isTls13) return;
+    throw new WormholeTlsError("UNEXPECTED_MESSAGE", `Unexpected TLS record type ${type}.`);
+  }
+
+  _openBufferedWasm() {
+    const cipher = this._readCipher;
+    if (!cipher || !cipher._wasmCtx || this._rawAvailable < 5) return false;
+    const snap = this._snapshotRaw();
+    const opened = this._isTls13
+      ? wasmTls13OpenRecords(cipher._wasmCtx, cipher.iv, cipher.seqHi, cipher.seqLo, snap)
+      : wasmTls12OpenRecords(cipher._wasmCtx, cipher.implicitIv, cipher.seqHi, cipher.seqLo, snap);
+    if (!opened) return false;
+    if (!opened.ok) {
+      throw new WormholeTlsError("BAD_RECORD_MAC", "TLS record decryption/authentication failed.");
+    }
+    if (!opened.consumed) return false;
+    cipher.seqHi = opened.seqHi;
+    cipher.seqLo = opened.seqLo;
+    this._discardRaw(opened.consumed);
+    let off = 0;
+    for (let i = 0; i < opened.count; i += 1) {
+      const len = opened.lengths[i];
+      const data = len === 0 ? EMPTY_BYTES : opened.plain.subarray(off, off + len);
+      off += len;
+      this._dispatchDecrypted(opened.types[i], data);
+    }
+    return true;
+  }
+
+  async _readWasm() {
+    for (;;) {
+      if (this._pendingPostHandshake.length > 0) {
+        const batch = this._pendingPostHandshake;
+        this._pendingPostHandshake = [];
+        for (const hs of batch) await this._handlePostHandshake(hs);
+      }
+      if (this._appReadQueue.length > 0) return this._appReadQueue.shift();
+      if (this._eof) return null;
+      const before = this._rawAvailable;
+      if (before >= 5) this._openBufferedWasm();
+      if (
+        this._pendingPostHandshake.length > 0 ||
+        this._appReadQueue.length > 0 ||
+        this._eof
+      ) {
+        continue;
+      }
+      if (this._rawAvailable !== before) continue;
+      const chunk = await this._transport.read();
+      if (chunk === null) {
+        await this._checkUnderlyingByteLimit();
+        this._finishClose(null);
+        return null;
+      }
+      this._bufferRaw(chunk);
+    }
+  }
+
   async read() {
     if (this._appReadQueue.length > 0) {
       return this._appReadQueue.shift();
     }
     if (this._eof) {
       return null;
+    }
+    if (this._readCipher && this._readCipher._wasmCtx) {
+      return this._readWasm();
     }
 
     for (;;) {

@@ -1,6 +1,6 @@
 // Wormhole v2 Service Worker runtime.
 // Intercepts local /frame/v2/<token>/... requests inside the proxy scope and fulfills them
-// via WormholeHttpClient (browser-side TLS 1.2/1.3 + HTTP/1.1 + WormholeCookieJar) over
+// via WormholeHttpClient (browser-side TLS 1.2/1.3 + HTTP/2 or HTTP/1.1 + WormholeCookieJar) over
 // WormholeTransport (/t/<token>/...), then rewrites HTML/CSS/URLs in the browser.
 
 import { parseSetCookieHeader, WormholeCookieJar } from "../cookie-jar.js";
@@ -616,7 +616,7 @@ export function createV2Runtime(defaultConfig = {}) {
           ? existing.maxConcurrentFetches
           : Number.isInteger(defaultConfig.maxConcurrentFetches) && defaultConfig.maxConcurrentFetches > 0
             ? defaultConfig.maxConcurrentFetches
-            : 6;
+            : 64;
 
     const entry = {
       proxyBase,
@@ -653,7 +653,7 @@ export function createV2Runtime(defaultConfig = {}) {
     const limit =
       Number.isInteger(session.maxConcurrentFetches) && session.maxConcurrentFetches > 0
         ? session.maxConcurrentFetches
-        : 6;
+        : 64;
     if (session.inFlightFetches >= limit) {
       await new Promise((resolve) => session.fetchWaiters.push(resolve));
     }

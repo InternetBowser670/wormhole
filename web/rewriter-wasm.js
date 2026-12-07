@@ -257,6 +257,16 @@ export async function initRewriterWasm(wasmUrlOverride) {
   return res;
 }
 
+function maybeStartBrowserWasm() {
+  if (wasmReady || typeof fetch !== "function") return;
+  const g = typeof globalThis !== "undefined" ? globalThis : null;
+  const cfg = g && g.__wormholeConfig;
+  if (!cfg || typeof cfg.proxyBase !== "string" || !cfg.proxyBase) return;
+  initRewriterWasm().catch(() => {});
+}
+
+maybeStartBrowserWasm();
+
 // --- Contiguous argument packing helpers ---
 
 function packStrings(strings) {

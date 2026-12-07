@@ -123,6 +123,88 @@ function getDirectiveAttr(attrs: string, name: string): string | null {
   return quoted ? quoted[1] : null;
 }
 
+function formatPromptInline(text: string): string {
+  const withoutBold = text.replace(/\*\*([^*]+)\*\*/g, "$1");
+  return escapeHtml(withoutBold).replace(/`([^`]+)`/g, "<code>$1</code>");
+}
+
+function promptStepLabel(text: string): { label: string; shortened: boolean } {
+  const cleaned = text.replace(/\s+that:?$/i, "").replace(/:$/, "").trim();
+  const colon = cleaned.indexOf(":");
+  const prefix = colon > 0 ? cleaned.slice(0, colon) : "";
+  const chosen =
+    colon > 0 && colon <= 48 && cleaned.length > colon + 48 && !prefix.includes("`")
+      ? prefix
+      : cleaned;
+  if (chosen.length <= 118) {
+    return { label: chosen, shortened: chosen !== text.trim() };
+  }
+  const window = chosen.slice(0, 119);
+  const breakAt = Math.max(window.lastIndexOf(", "), window.lastIndexOf(" and "), window.lastIndexOf("; "));
+  const spaceAt = window.lastIndexOf(" ");
+  let cut = breakAt >= 48 ? breakAt : spaceAt >= 48 ? spaceAt : 118;
+  const openParen = chosen.lastIndexOf("(", cut);
+  const closeParen = chosen.lastIndexOf(")", cut);
+  if (openParen > closeParen && openParen >= 48) cut = openParen;
+  const label = chosen
+    .slice(0, cut)
+    .replace(/[(:,\s]+$/, "")
+    .replace(/\s+(and|or)$/i, "");
+  return { label, shortened: true };
+}
+
+function renderPromptOutline(promptText: string): { outlineHtml: string; shortened: boolean } {
+  const lines = promptText.replace(/\r\n/g, "\n").split("\n");
+  const leadLines: string[] = [];
+  let index = 0;
+  while (index < lines.length && lines[index].trim() === "") index += 1;
+  while (index < lines.length && lines[index].trim() !== "") {
+    leadLines.push(lines[index].trim());
+    index += 1;
+  }
+  const leadEnd = index;
+  const lead = leadLines.join(" ");
+
+  let actionAt = -1;
+  for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+    const trimmed = lines[lineIndex].trim();
+    if (/^(Tasks|Generate):\s*$/i.test(trimmed) || /^Check every item\b/i.test(trimmed)) {
+      actionAt = lineIndex;
+      break;
+    }
+  }
+
+  const steps: string[] = [];
+  if (actionAt !== -1) {
+    for (let lineIndex = actionAt + 1; lineIndex < lines.length; lineIndex += 1) {
+      const match = lines[lineIndex].match(/^(\d+)\.\s+(.*)$/);
+      if (match) steps.push(match[2].trim());
+    }
+  }
+
+  const labeled = steps.map((step) => promptStepLabel(step));
+  const shortened = labeled.some((step) => step.shortened);
+  const hasHiddenContract =
+    actionAt > leadEnd && lines.slice(leadEnd, actionAt).some((line) => line.trim() !== "");
+  const stepsHtml =
+    labeled.length === 0
+      ? ""
+      : `<ol class="doc-prompt-steps">${labeled
+          .map(
+            (step, stepIndex) =>
+              `<li class="doc-prompt-step"><span class="doc-prompt-num" aria-hidden="true">${stepIndex + 1}</span><span>${formatPromptInline(step.label)}</span></li>`,
+          )
+          .join("")}</ol>`;
+  const hint =
+    hasHiddenContract || shortened ? "The copied prompt keeps the full contract." : "";
+  const hintHtml = hint ? `<p class="doc-prompt-hint">${escapeHtml(hint)}</p>` : "";
+  const leadHtml = lead ? `<p class="doc-prompt-lead">${formatPromptInline(lead)}</p>` : "";
+  return {
+    outlineHtml: `<div class="doc-prompt-outline">${leadHtml}${stepsHtml}${hintHtml}</div>`,
+    shortened,
+  };
+}
+
 function cardIconSvg(icon: string | null): string {
   switch (icon) {
     case "spark":
@@ -606,6 +688,7 @@ async function renderMarkdownWithDirectives(
         .filter(Boolean)
         .map((a) => `<span class="doc-prompt-agent-chip">${escapeHtml(a)}</span>`)
         .join("");
+      const { outlineHtml } = renderPromptOutline(promptText);
 
       pushBlock(
         `<section class="doc-prompt" data-doc-prompt="true">` +
@@ -617,7 +700,8 @@ async function renderMarkdownWithDirectives(
           `</div>` +
           `<button type="button" class="doc-copy-btn" data-copy-prompt="true">Copy prompt</button>` +
           `</div>` +
-          `<pre class="doc-prompt-body"><code>${escapeHtml(promptText)}</code></pre>` +
+          outlineHtml +
+          `<pre class="doc-prompt-body doc-prompt-source" aria-hidden="true"><code>${escapeHtml(promptText)}</code></pre>` +
           `</section>`,
       );
       continue;

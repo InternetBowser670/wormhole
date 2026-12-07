@@ -14,6 +14,39 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.1.0",
+    date: "2026-12-07",
+    displayDate: "7 December 2026",
+    summary:
+      "The v2 browser engine loads pages through one HTTP/2 connection per origin, decrypts TLS records in WebAssembly, and rewrites dynamic JavaScript with the same WASM rewriter the Service Worker already uses.",
+    notes: [
+      {
+        id: "v2-1-0-http2-and-wasm-tls",
+        title: "HTTP/2 multiplexing and WASM AES-GCM",
+        body: "HTTPS fetches offer ALPN h2 and, when the origin agrees, share one tunnel and one TLS session across concurrent requests. TLS 1.2 and 1.3 application data is sealed and opened in net-wasm in a single call per buffer, with WebCrypto kept as the fallback. HTTP/1.1 keep-alive is on by default for origins that do not speak HTTP/2. The Service Worker allows 64 in-flight fetches so a page is no longer capped at six serialized handshakes.",
+      },
+      {
+        id: "v2-1-0-page-wasm-rewriter",
+        title: "In-page WASM rewriter",
+        body: "The classic runtime bundle now includes the real rewriter-wasm bridge and loads rewriter-wasm.wasm from the proxy origin, so innerHTML, eval, and dynamic scripts use the C++ rewriter instead of the JavaScript tokenizer.",
+      },
+    ],
+  },
+  {
+    version: "2.0.2",
+    date: "2026-12-07",
+    displayDate: "7 December 2026",
+    summary:
+      "The homepage opens the product story into shorter blocks, with scroll-driven motion that stays still when reduced motion is requested.",
+    notes: [
+      {
+        id: "v2-0-2-homepage-motion",
+        title: "Spaced homepage with scroll-driven motion",
+        body: "The homepage hero, feature cards, session steps, pricing rows, embed band, and fixture demo use shorter copy and more space between ideas. Rings, the hero grid, the headline, card borders, and step markers keep moving, with a Pause motion control. Motion stays off when reduced motion is requested.",
+      },
+    ],
+  },
+  {
     version: "2.0.1",
     date: "2026-12-07",
     displayDate: "7 December 2026",

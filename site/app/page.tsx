@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { EmbedDialog } from "@/components/embed-dialog";
 import { FixtureDemo } from "@/components/fixture-demo";
 import { Hero } from "@/components/hero";
+import { HomeHighlights } from "@/components/home-highlights";
 import { HowTabs } from "@/components/how-tabs";
 import { LimitsAccordion } from "@/components/limits-accordion";
 import { SITE_ORIGIN } from "@/lib/api-error";
@@ -44,13 +45,10 @@ export default function HomePage() {
       </div>
 
       <div className="container home-body">
-        <div className="two-col-band">
-          <HowTabs />
-          <LimitsAccordion />
-        </div>
-        <hr className="section-rule" />
+        <HomeHighlights />
+        <HowTabs />
+        <LimitsAccordion />
         <EmbedDialog />
-        <hr className="section-rule" />
         <FixtureDemo />
       </div>
     </div>

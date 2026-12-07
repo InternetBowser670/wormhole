@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import crypto from "node:crypto";
 import http from "node:http";
+import http2 from "node:http2";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +21,7 @@ import {
   WormholeCookieJar,
 } from "./cookie-jar.js";
 import { WormholeHttpClient, WormholeHttpError } from "./http-client.js";
+import { wasmAesGcmClose, wasmAesGcmDecrypt, wasmAesGcmEncrypt, wasmAesGcmOpen } from "./net-wasm.js";
 import { connectTls, WormholeByteLimitError, WormholeTlsError, x25519 } from "./tls.js";
 import { WormholeTransport } from "./tunnel.js";
 import {
@@ -845,7 +848,7 @@ test("End-to-end TLS 1.3, TLS 1.2, plain HTTP, chunked, gzip/deflate, redirects,
     assert.equal(rHello.json().secret, "wormhole-v2-e2e-ciphertext-only");
     assert.equal(rHello.json().scheme, "https");
     assert.ok(fixtureMain.seenSni.includes("fixture.local"));
-    assert.equal(transportMain.activeStreamCount, 0);
+    assert.equal(transportMain.activeStreamCount, 1);
 
     // (B) HTTPS over TLS 1.3 with RSA-2048 leaf cert (RSA-PSS CertificateVerify)
     const rRsa13 = await client.fetch("https://rsa.fixture.local/hello");
@@ -1012,14 +1015,16 @@ test("End-to-end TLS 1.3, TLS 1.2, plain HTTP, chunked, gzip/deflate, redirects,
     );
     assert.equal(transportUntrusted.activeStreamCount, 0);
 
-    // Hostname mismatch: connecting with servername override "wrong.example" against fixture.local cert
+    // Hostname mismatch: connecting with servername override "wrong.example" against fixture.local cert.
+    // Warm HTTP/2 and keep-alive tunnels stay open. The failed handshake must not add another.
+    const openBeforeMismatch = transportMain.activeStreamCount;
     await assert.rejects(
       client.fetch("https://fixture.local/hello", {
         tlsOptions: { servername: "wrong.example" },
       }),
       (err) => err instanceof WormholeTlsError && err.code === "HOSTNAME_MISMATCH",
     );
-    assert.equal(transportMain.activeStreamCount, 0);
+    assert.equal(transportMain.activeStreamCount, openBeforeMismatch);
 
     // (I) 1008 Byte-Limit close: tiny-budget session requesting 16 KiB HTTPS body closes cleanly with WormholeByteLimitError
     const transportTiny = new WormholeTransport({
@@ -1091,5 +1096,122 @@ test("WormholeHttpClient sends Content-Length: 0 on empty-body POST, PUT, and PA
     assert.equal(resp.status, 200);
     assert.match(sentRaw, /\r\nContent-Length: 0\r\n/i, `${method} must include Content-Length: 0`);
     assert.match(sentRaw, /\r\nX-Same-Domain: 1\r\n/i);
+  }
+});
+
+test("WASM AES-GCM matches Node crypto for AES-128 and AES-256", () => {
+  function check(keyLen, ptLen, aadLen) {
+    const key = crypto.randomBytes(keyLen);
+    const nonce = crypto.randomBytes(12);
+    const pt = crypto.randomBytes(ptLen);
+    const aad = crypto.randomBytes(aadLen);
+    const algo = keyLen === 16 ? "aes-128-gcm" : "aes-256-gcm";
+    const cipher = crypto.createCipheriv(algo, key, nonce);
+    if (aadLen > 0) cipher.setAAD(aad);
+    const expected = Buffer.concat([cipher.update(pt), cipher.final(), cipher.getAuthTag()]);
+    const ctx = wasmAesGcmOpen(key);
+    assert.ok(ctx > 0);
+    const out = wasmAesGcmEncrypt(ctx, nonce, aad, pt);
+    assert.equal(Buffer.from(out).toString("hex"), expected.toString("hex"));
+    const back = wasmAesGcmDecrypt(ctx, nonce, aad, out);
+    assert.equal(Buffer.from(back).toString("hex"), Buffer.from(pt).toString("hex"));
+    const bad = new Uint8Array(out);
+    bad[bad.length - 1] ^= 1;
+    assert.equal(wasmAesGcmDecrypt(ctx, nonce, aad, bad), null);
+    wasmAesGcmClose(ctx);
+  }
+  check(16, 0, 0);
+  check(16, 1000, 5);
+  check(16, 20000, 13);
+  check(32, 64, 0);
+});
+
+test("HTTPS fetches to one origin share a single HTTP/2 connection", async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "wh-h2-"));
+  const pki = generateTestPki(tmpDir);
+  let sessions = 0;
+  const server = http2.createSecureServer(
+    { key: pki.ecKeyPem, cert: pki.ecCertPem, allowHTTP1: true },
+    (req, res) => {
+      res.writeHead(200, { "content-type": "text/plain", "set-cookie": "sid=abc; Path=/" });
+      res.end(req.url || "/");
+    },
+  );
+  server.on("session", () => {
+    sessions += 1;
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+
+  function openStream() {
+    return new Promise((resolve, reject) => {
+      const socket = net.connect(port, "127.0.0.1");
+      const queue = [];
+      const waiters = [];
+      let closed = false;
+      socket.on("data", (buf) => {
+        const copy = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
+        if (waiters.length > 0) waiters.shift()(copy);
+        else queue.push(copy);
+      });
+      socket.on("error", (err) => {
+        if (!closed) reject(err);
+      });
+      socket.on("close", () => {
+        closed = true;
+        while (waiters.length > 0) waiters.shift()(null);
+      });
+      socket.once("connect", () => {
+        const stream = {
+          get state() {
+            return closed || socket.destroyed ? "closed" : "open";
+          },
+          bytesSent: 0,
+          bytesReceived: 0,
+          ready: Promise.resolve(),
+          send(data) {
+            const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+            stream.bytesSent += bytes.length;
+            socket.write(bytes);
+            return bytes.length;
+          },
+          read() {
+            if (queue.length > 0) return Promise.resolve(queue.shift());
+            if (closed) return Promise.resolve(null);
+            return new Promise((res) => waiters.push(res));
+          },
+          close() {
+            closed = true;
+            socket.end();
+          },
+        };
+        resolve(stream);
+      });
+    });
+  }
+
+  const client = new WormholeHttpClient({
+    transport: { openStream() { return openStream(); } },
+    trustedCerts: pki.caPem,
+    rejectUnauthorized: true,
+  });
+  try {
+    const paths = ["/a", "/b", "/c", "/d", "/e", "/f", "/g", "/h"];
+    const responses = await Promise.all(
+      paths.map((p) => client.fetch(`https://fixture.local:${port}${p}`)),
+    );
+    assert.equal(sessions, 1);
+    for (let i = 0; i < paths.length; i += 1) {
+      assert.equal(responses[i].status, 200);
+      assert.equal(responses[i].text(), paths[i]);
+      assert.equal(responses[i].tls.alpnProtocol, "h2");
+    }
+    const again = await client.fetch(`https://fixture.local:${port}/again`);
+    assert.equal(again.text(), "/again");
+    assert.equal(sessions, 1);
+  } finally {
+    await client.close();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(tmpDir, { recursive: true, force: true });
   }
 });

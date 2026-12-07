@@ -1480,6 +1480,7 @@
 
   /* AI Agent Prompt cards */
   .doc-prompt {
+    position: relative;
     margin: 1.55rem 0;
     border: 1px solid color-mix(in oklab, var(--accent-fill) 42%, var(--line-strong));
     border-radius: var(--radius-card);
@@ -1548,27 +1549,76 @@
     line-height: 1.25;
   }
 
-  .doc-prompt-body {
-    margin: 0;
-    padding: 1rem 1.15rem;
-    border: 0;
-    border-radius: 0;
-    border-inline-start: 3px solid color-mix(in oklab, var(--accent-fill) 45%, transparent);
-    overflow-x: auto;
-    white-space: pre-wrap;
-    word-break: break-word;
-    font-family: var(--font-mono);
-    font-size: 0.825rem;
-    line-height: 1.62;
-    color: var(--ink);
-    background: var(--bg-raised);
+  .doc-prompt-outline {
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+    padding: 1.05rem 1.15rem 1.15rem;
   }
 
-  .doc-prompt-body code {
-    font-family: inherit;
-    background: transparent;
-    border: 0;
+  .doc-prompt-lead {
+    margin: 0;
+    max-inline-size: 62ch;
+    font-size: 0.98rem;
+    line-height: 1.5;
+    color: var(--ink);
+  }
+
+  .doc-prompt-steps {
+    list-style: none;
+    margin: 0;
     padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+
+  .doc-prompt-step {
+    display: grid;
+    grid-template-columns: 1.65rem minmax(0, 1fr);
+    gap: 0.7rem;
+    align-items: start;
+    margin: 0;
+    padding: 0.55rem 0.7rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-control);
+    background: var(--bg-sunken);
+    font-size: 0.92rem;
+    line-height: 1.45;
+    color: var(--ink);
+  }
+
+  .doc-prompt-num {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    inline-size: 1.65rem;
+    block-size: 1.65rem;
+    border-radius: 999px;
+    background: var(--accent-tint);
+    color: var(--link);
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    font-weight: 700;
+  }
+
+  .doc-prompt-hint {
+    margin: 0;
+    font-size: 0.84rem;
+    line-height: 1.45;
+    color: var(--muted);
+  }
+
+  .doc-prompt-source {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: pre;
+    border: 0;
   }
 
   /* Prev / Next pagination */

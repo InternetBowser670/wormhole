@@ -5,29 +5,77 @@ InternetBowser, https://internetbowser.com
 
 # Wormhole
 
-Wormhole is a hosted web proxy. An embedder adds a React component to their site. The component renders an iframe on Wormhole's origin. A visitor opens an `http` or `https` URL in that frame. Wormhole fetches the page, rewrites it, and serves its subresources through the same session.
-
-The paying customer is the person who runs the site. Their visitors do not pay, and they do not get a Wormhole password. v1 does not charge. v2 is $12 a month with 200 GB included, then $0.03 per GB. A new operator can try it once, for 10 minutes, with a 40 MB cap. The operator's server creates visitors and trades a user id for a short browse session. The browser only receives that session. The price and the encrypted tunnel are specified in [PLAN.md](PLAN.md).
+A hosted web proxy. The operator adds one React component. Visitors open an `http` or `https` URL inside that iframe.
 
 ```tsx
 <WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />
 ```
 
-## v2 (default) & v1 fallback
+| | |
+| --- | --- |
+| Who pays | The site operator. Visitors are not accounts and do not get a Wormhole password. |
+| What the browser receives | A short browse session. Never the API secret. |
+| v1 | Free. The C++ server fetches the page and rewrites it. |
+| v2, the default | **$12 / month**, 200 GB included, then **$0.03 / GB**. |
+| Trial | Once per new operator: 10 minutes or 40 MB, whichever comes first. |
 
-The server is C++20. It hosts the user/session/billing API (`POST /v1/users`, `POST /v1/sessions`, `POST /v1/topup`), the v2 encrypted byte tunnel (`/t/<token>/<host:port>`), and the v1 HTTP/1.1 HTML/CSS fallback (`/p/<token>/...`). The embed component is TypeScript/React (`<WormholeFrame>`) and calls that server—see [docs/embedders.md](docs/embedders.md) for the integration guide, boundaries, and roadmap. On single-host deploys, the C++ process serves the static dashboard at `/dashboard/`; on hosted deploys, the main Next.js site serves the live dashboard (`/dashboard`) and restricted admin dashboard (`/admin`) backed directly by the C++ server's SQLite/PostgreSQL ledger (there is no second database). Embedders sign in with Google and generate a hashed API secret (`whk_...`) for server-to-server calls. Admin is a row in that database, not a process flag. A saved admin sees the admin list, saved embedder accounts, and end users, and can grant admin, grant unlimited embed, edit an embedder's remaining balance, and set an end user's remaining bytes.
+Price and tunnel rules: [PLAN.md](PLAN.md).
 
-By default, `/frame/?token=<token>` runs **v2**: a browser Service Worker (`web/frame/sw.js`) and C++20/WASM engine terminate TLS 1.2/1.3 inside the visitor's browser over `/t/<token>/...`, rewrite HTML, CSS, URLs, and JavaScript (`fetch`, `XHR`, `import`/`eval`, `location`, Workers, `document.cookie`, DOM setters, and scoped `Storage`), and tunnel proxied `ws://`/`wss://` `WebSocket` connections (`web/ws-client.js`), keeping target cookies in the visitor's browser while Wormhole forwards ciphertext and meters bytes. When Service Workers are unavailable (or `?transport=v1` is passed), the frame falls back cleanly to **v1**, where the C++ server fetches targets and rewrites HTML, CSS, and `Location` redirects with a per-user server-side cookie jar.
+## How a visit moves
 
-The meter counts upstream request and response bytes (ciphertext bytes on v2). A request already in flight can finish. If the user's remaining bytes are 0, HTTP 403 byte limit (or WebSocket Close `1008` on active v2 tunnels). If the embedder balance is 0, unlimited is off, and no active Operator Trial is running, same refusal. If unlimited is on, the embedder balance does not block. A user at 0 is still refused when the embedder is unlimited.
+```mermaid
+flowchart LR
+  visitor[Visitor] --> site[Operator site]
+  site --> api[Operator backend]
+  api -->|POST /v1/users and /v1/sessions| wormhole[Wormhole]
+  wormhole -->|iframeUrl only| frame[WormholeFrame]
+  frame -->|v2 /t or v1 /p| wormhole
+  wormhole --> target[Target site]
+```
 
-## Remaining v2 work
+The operator's server creates the visitor and trades that user id for the session. `<WormholeFrame>` renders the iframe and nothing else.
 
-In-proxy OAuth / Google sign-in popups and redirect/framing fallbacks (`X-Frame-Options` / `frame-ancestors`). That in-page sign-in is not the embedder dashboard's Google sign-in. The React prop stays `sessionUrl`. All requirements are specified in [PLAN.md](PLAN.md).
+## v2 default and v1 fallback
+
+The server is C++20. It hosts `POST /v1/users`, `POST /v1/sessions`, `POST /v1/topup`, the v2 tunnel, and the v1 HTML/CSS proxy. Integration boundaries are in [docs/embedders.md](docs/embedders.md).
+
+| | v2, default | v1 fallback |
+| --- | --- | --- |
+| When | `/frame/?token=<token>` | Service Worker unavailable, or `?transport=v1` |
+| Path | `/t/<token>/<host:port>` | `/p/<token>/...` |
+| TLS to the target | Visitor's browser | C++ server, OpenSSL |
+| What Wormhole reads | Ciphertext and the byte count | The document, so it can rewrite HTML and CSS |
+| Rewrite | HTML, CSS, URLs, JavaScript, `fetch`, `XHR`, `location`, Workers, `document.cookie`, DOM setters, scoped storage, `ws://` / `wss://` | HTML, CSS, and `Location` |
+| Cookies | Stay in the visitor's browser | Per-user, per-site jar on the server |
+| Code | `web/frame/sw.js`, `web/tls.js`, `web/ws-client.js` | HTTP/1.1 on the C++ server |
+
+| Deploy | Where the dashboard lives |
+| --- | --- |
+| One machine | The C++ process serves `/dashboard/` |
+| Hosted | Next.js serves `/dashboard` and a restricted `/admin` |
+| Ledger | One SQLite or PostgreSQL store. There is no second database. |
+
+Sign-in is Google. The API secret (`whk_...`) is stored as a hash. Admin is a row in that database, not a process flag. A saved admin sees the admin list, embedder accounts, and end users, and can grant admin, grant unlimited embed, edit an embedder's remaining balance, and set an end user's remaining bytes.
+
+## When the next fetch stops
+
+The meter counts upstream request bytes plus response bytes. On v2 those are ciphertext bytes. A fetch already in flight can finish.
+
+| Condition | Result |
+| --- | --- |
+| User remaining bytes are 0 | HTTP 403 byte limit. An open v2 tunnel closes with WebSocket `1008`. |
+| Embedder balance is 0, unlimited is off, and no Operator Trial is active | Same refusal |
+| Unlimited is on | The embedder balance does not block |
+| User remaining bytes are 0 while unlimited is on | Still refused |
+
+## Still open
+
+> [!NOTE]
+> In-proxy OAuth and Google sign-in popups, and a fallback when the target sends `X-Frame-Options` or `frame-ancestors`. That sign-in is separate from the dashboard's Google sign-in. The React prop stays `sessionUrl`. The requirements are in [PLAN.md](PLAN.md).
 
 ## Run
 
-One C++ process and one SQLite file. On the Linux machine that will run it:
+One C++ process and one SQLite file. Build on the Linux machine that will run it.
 
 ```
 sudo apt install g++ make libsqlite3-dev libssl-dev
@@ -35,12 +83,22 @@ make -C server/src/http
 ./server/src/http/wormhole --demo --listen 127.0.0.1:8080 --public-origin https://your.host --db /var/lib/wormhole/wormhole.sqlite --web web
 ```
 
-The process links OpenSSL for identity-assertion checks, outbound OAuth token and JWKS fetches, and outbound `https` upstream proxy fetches (with SNI and hostname verification). `--demo` serves the pages in `web/` and locks the anonymous `demo` token to the built-in fixture, while minted `/v1/sessions` tokens proxy public `http` and `https` targets. Put Caddy, or another reverse proxy, on the public hostname and proxy it to that port. Build on the server.
+| Piece | What it does |
+| --- | --- |
+| OpenSSL | Identity checks, OAuth token and JWKS fetches, outbound `https` with SNI and hostname verification |
+| `--demo` | Serves `web/`. The anonymous `demo` token stays on the built-in fixture. Minted `/v1/sessions` tokens proxy public `http` and `https`. |
+| Reverse proxy | Caddy, or another proxy, owns the public hostname and forwards to that port |
 
-The full server guide is [DEPLOY.md](DEPLOY.md). Local demo: `scripts/start.sh` or `scripts/start.ps1`. Add `test` to either script to run the proxy checks. GitHub Actions runs those checks. Vercel deploys the site from `main`.
+| Next | |
+| --- | --- |
+| Server guide | [DEPLOY.md](DEPLOY.md) |
+| Local demo | `scripts/start.sh` or `scripts/start.ps1`. Add `test` to run the proxy checks. |
+| CI | GitHub Actions runs those checks. Vercel deploys the site from `main`. |
 
-## Docs
+## Read next
 
-- [docs/embedders.md](docs/embedders.md) is the embedder integration guide for v1.
-- [PLAN.md](PLAN.md) is the product contract.
-- [AGENTS.md](AGENTS.md) is the development procedure.
+| File | What it is |
+| --- | --- |
+| [docs/embedders.md](docs/embedders.md) | Embedder integration guide |
+| [PLAN.md](PLAN.md) | Product contract |
+| [AGENTS.md](AGENTS.md) | Development procedure |
