@@ -60,6 +60,12 @@ class WsFrameDecoder {
   bool failed_ = false;
 };
 
+// Writes an unmasked server -> client frame header at dest. Returns 2, 4, or 10.
+std::size_t write_unmasked_ws_header(char* dest, WsOpcode opcode, std::size_t payload_len, bool fin = true);
+
+// Appends an unmasked server -> client RFC 6455 frame to an existing buffer.
+void append_ws_frame(std::string& out, WsOpcode opcode, std::string_view payload, bool fin = true);
+
 // Encodes an unmasked server -> client RFC 6455 frame.
 std::string encode_ws_frame(WsOpcode opcode, std::string_view payload, bool fin = true);
 

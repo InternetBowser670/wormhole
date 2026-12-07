@@ -147,6 +147,60 @@ void write_http_error(Socket fd, int status, std::string_view code, std::string_
   send_all_blocking_timeout(fd, wire);
 }
 
+void enlarge_socket_buffers(Socket fd) {
+  const int bufsz = 4 * 1024 * 1024;
+  setsockopt(fd, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bufsz), sizeof bufsz);
+  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bufsz), sizeof bufsz);
+}
+
+struct ByteQueue {
+  std::vector<char> buf;
+  std::size_t begin = 0;
+  std::size_t end = 0;
+
+  explicit ByteQueue(std::size_t cap) : buf(cap) {}
+
+  std::size_t size() const { return end - begin; }
+  bool empty() const { return begin == end; }
+  char* data() { return buf.data() + begin; }
+
+  void clear() { begin = end = 0; }
+
+  void consume(std::size_t n) {
+    begin += n;
+    if (begin >= end) begin = end = 0;
+  }
+
+  char* prepare_write(std::size_t n) {
+    if (begin == end) {
+      begin = end = 0;
+    } else if (end + n > buf.size() && begin > 0) {
+      std::memmove(buf.data(), buf.data() + begin, end - begin);
+      end -= begin;
+      begin = 0;
+    }
+    if (end + n > buf.size()) return nullptr;
+    return buf.data() + end;
+  }
+
+  void commit_write(std::size_t n) { end += n; }
+
+  void append(std::string_view bytes) {
+    char* slot = prepare_write(bytes.size());
+    if (slot == nullptr) {
+      const std::size_t keep = size();
+      std::vector<char> bigger(std::max(buf.size() * 2, keep + bytes.size()));
+      if (keep > 0) std::memcpy(bigger.data(), data(), keep);
+      buf.swap(bigger);
+      begin = 0;
+      end = keep;
+      slot = buf.data() + end;
+    }
+    if (!bytes.empty()) std::memcpy(slot, bytes.data(), bytes.size());
+    end += bytes.size();
+  }
+};
+
 void compact_buffer(std::string& buf, std::size_t& off) {
   if (off == 0) return;
   if (off >= buf.size()) {
@@ -196,6 +250,7 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
   set_sock_nonblocking(client_fd);
   const int one = 1;
   setsockopt(client_fd, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one);
+  enlarge_socket_buffers(client_fd);
 
   // Resolve custom domain prefix if this tunnel arrived on a verified embedder custom domain.
   if (auth != nullptr && !incoming.request_host.empty() && incoming.request_host != primary_host) {
@@ -271,16 +326,16 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
   }
 
   // Full-duplex raw ciphertext relay with live byte metering and budget enforcement.
-  constexpr std::size_t k_max_buf = 64 * 1024;
-  constexpr std::int64_t k_flush_bytes = 16 * 1024;
+  constexpr std::size_t k_max_buf = 1024 * 1024;
+  constexpr std::int64_t k_flush_bytes = 8 * 1024 * 1024;
   constexpr auto k_flush_interval = std::chrono::milliseconds(250);
   constexpr auto k_idle_timeout = std::chrono::seconds(120);
 
   proxy::WsFrameDecoder decoder(1024 * 1024);
   std::string to_upstream;
+  to_upstream.reserve(k_max_buf + 64);
   std::size_t to_upstream_off = 0;
-  std::string to_client;
-  std::size_t to_client_off = 0;
+  ByteQueue to_client(k_max_buf + 256);
 
   std::int64_t pending_up = 0;
   std::int64_t pending_down = 0;
@@ -317,9 +372,11 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
     to_client.append(proxy::encode_ws_close(code, reason));
   };
 
+  std::vector<proxy::WsEvent> events;
+  events.reserve(8);
   auto process_client_bytes = [&](std::string_view chunk) {
     if (chunk.empty() || closing) return;
-    std::vector<proxy::WsEvent> events;
+    events.clear();
     decoder.feed(chunk, events);
     for (auto& ev : events) {
       if (closing) break;
@@ -370,12 +427,79 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
 
   const Socket upstream_fd = static_cast<Socket>(dialed.stream->native_fd());
 
+  enum class Pull { Data, Block, Done };
+  auto pull_upstream = [&]() -> Pull {
+    if (closing || upstream_eof || to_client.size() >= k_max_buf) return Pull::Done;
+    const std::size_t room = k_max_buf - to_client.size();
+    if (room <= 2) return Pull::Block;
+    int budget_cap = -1;
+    if (!grant.is_admin) {
+      const std::int64_t local_rem = remaining_budget - (pending_up + pending_down);
+      if (local_rem <= 0) {
+        flush_meter(true);
+        begin_close(1008, "byte limit");
+        return Pull::Done;
+      }
+      budget_cap = static_cast<int>(std::min<std::int64_t>(local_rem, static_cast<std::int64_t>(k_max_buf)));
+    }
+    std::size_t max_payload = room - 2;
+    if (max_payload > 125) {
+      if (room < 4) {
+        max_payload = 125;
+      } else {
+        max_payload = room - 4;
+      }
+    }
+    if (max_payload > 65535) {
+      if (room < 10) {
+        max_payload = 65535;
+      } else {
+        max_payload = room - 10;
+      }
+    }
+    if (budget_cap >= 0) {
+      max_payload = std::min<std::size_t>(max_payload, static_cast<std::size_t>(budget_cap));
+    }
+    if (max_payload == 0) return Pull::Block;
+    const std::size_t hdr = max_payload <= 125 ? 2 : (max_payload <= 65535 ? 4 : 10);
+    char* slot = to_client.prepare_write(hdr + max_payload);
+    if (slot == nullptr) return Pull::Block;
+    const int n = dialed.stream->read_some(slot + hdr, static_cast<int>(max_payload));
+    if (n > 0) {
+      const std::size_t use_hdr =
+          static_cast<std::size_t>(n) <= 125 ? 2 : (static_cast<std::size_t>(n) <= 65535 ? 4 : 10);
+      if (use_hdr != hdr) {
+        std::memmove(slot + use_hdr, slot + hdr, static_cast<std::size_t>(n));
+      }
+      const std::size_t wrote =
+          proxy::write_unmasked_ws_header(slot, proxy::WsOpcode::Binary, static_cast<std::size_t>(n), true);
+      to_client.commit_write(wrote + static_cast<std::size_t>(n));
+      pending_down += n;
+      last_activity = std::chrono::steady_clock::now();
+      if (!grant.is_admin && (remaining_budget - (pending_up + pending_down)) <= 0) {
+        flush_meter(true);
+        begin_close(1008, "byte limit");
+        return Pull::Done;
+      }
+      return Pull::Data;
+    }
+    if (n == -2) return Pull::Block;
+    if (n == 0) {
+      upstream_eof = true;
+      begin_close(1000, "");
+      return Pull::Done;
+    }
+    upstream_eof = true;
+    begin_close(1011, "upstream error");
+    return Pull::Done;
+  };
+
   while (true) {
     // 1. Drain outbound writes to upstream TCP socket.
     while (to_upstream_off < to_upstream.size()) {
       const std::size_t rem = to_upstream.size() - to_upstream_off;
       const int n = dialed.stream->write_some(to_upstream.data() + to_upstream_off,
-                                              static_cast<int>(std::min<std::size_t>(rem, 65536)));
+                                              static_cast<int>(std::min<std::size_t>(rem, k_max_buf)));
       if (n > 0) {
         to_upstream_off += static_cast<std::size_t>(n);
         last_activity = std::chrono::steady_clock::now();
@@ -395,17 +519,15 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
     }
 
     // 2. Drain outbound WebSocket frames to client.
-    while (to_client_off < to_client.size()) {
-      const std::size_t rem = to_client.size() - to_client_off;
+    while (!to_client.empty()) {
 #ifdef _WIN32
       constexpr int k_flags = 0;
 #else
       constexpr int k_flags = MSG_NOSIGNAL;
 #endif
-      const int n = ::send(client_fd, to_client.data() + to_client_off,
-                           static_cast<int>(std::min<std::size_t>(rem, 65536)), k_flags);
+      const int n = ::send(client_fd, to_client.data(), static_cast<int>(to_client.size()), k_flags);
       if (n > 0) {
-        to_client_off += static_cast<std::size_t>(n);
+        to_client.consume(static_cast<std::size_t>(n));
         last_activity = std::chrono::steady_clock::now();
         continue;
       }
@@ -418,10 +540,8 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
       client_eof = true;
       closing = true;
       to_client.clear();
-      to_client_off = 0;
       break;
     }
-    compact_buffer(to_client, to_client_off);
 
     // 3. Periodic ledger flush and live budget check.
     const auto now = std::chrono::steady_clock::now();
@@ -449,48 +569,20 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
       continue;
     }
 
-    // 4. Handle buffered decrypted bytes on an https:// egress peer stream before polling.
-    if (!closing && !upstream_eof && dialed.stream->has_pending_read() &&
-        (to_client.size() - to_client_off) < k_max_buf) {
-      char buf[16384];
-      int cap = static_cast<int>(sizeof buf);
-      if (!grant.is_admin) {
-        const std::int64_t local_rem = remaining_budget - (pending_up + pending_down);
-        if (local_rem <= 0) {
-          flush_meter(true);
-          begin_close(1008, "byte limit");
-          continue;
-        }
-        cap = static_cast<int>(std::min<std::int64_t>(cap, local_rem));
+    // 4. Pull upstream bytes that are already buffered (kernel or an https peer) before polling.
+    if (!closing && !upstream_eof && to_client.size() < k_max_buf) {
+      const std::size_t before = to_client.size();
+      for (;;) {
+        if (closing || upstream_eof || to_client.size() >= k_max_buf) break;
+        if (pull_upstream() != Pull::Data) break;
       }
-      const int n = dialed.stream->read_some(buf, cap);
-      if (n > 0) {
-        pending_down += n;
-        last_activity = std::chrono::steady_clock::now();
-        to_client.append(proxy::encode_ws_frame(proxy::WsOpcode::Binary,
-                                                std::string_view(buf, static_cast<std::size_t>(n))));
-        if (!grant.is_admin && (remaining_budget - (pending_up + pending_down)) <= 0) {
-          flush_meter(true);
-          begin_close(1008, "byte limit");
-        }
-        continue;
-      }
-      if (n == 0) {
-        upstream_eof = true;
-        begin_close(1000, "");
-        continue;
-      }
-      if (n == -1) {
-        upstream_eof = true;
-        begin_close(1011, "upstream error");
-        continue;
-      }
+      if (to_client.size() > before) continue;
     }
 
     // 5. Wait for socket readiness with poll()/WSAPoll().
     const bool want_client_read = !closing && !client_eof && (to_upstream.size() - to_upstream_off) < k_max_buf;
-    const bool want_client_write = to_client_off < to_client.size();
-    const bool want_up_read = !closing && !upstream_eof && (to_client.size() - to_client_off) < k_max_buf;
+    const bool want_client_write = !to_client.empty();
+    const bool want_up_read = !closing && !upstream_eof && to_client.size() < k_max_buf;
     const bool want_up_write = to_upstream_off < to_upstream.size();
 
     if (!want_client_read && !want_client_write && !want_up_read && !want_up_write) {
@@ -525,7 +617,7 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
 #endif
 
     if (want_client_read && client_readable) {
-      char buf[16384];
+      char buf[65536];
       for (;;) {
         if (closing || (to_upstream.size() - to_upstream_off) >= k_max_buf) break;
         const int n = ::recv(client_fd, buf, static_cast<int>(sizeof buf), 0);
@@ -550,41 +642,9 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
     }
 
     if (want_up_read && up_readable && !closing) {
-      char buf[16384];
       for (;;) {
-        if (closing || upstream_eof || (to_client.size() - to_client_off) >= k_max_buf) break;
-        int cap = static_cast<int>(sizeof buf);
-        if (!grant.is_admin) {
-          const std::int64_t local_rem = remaining_budget - (pending_up + pending_down);
-          if (local_rem <= 0) {
-            flush_meter(true);
-            begin_close(1008, "byte limit");
-            break;
-          }
-          cap = static_cast<int>(std::min<std::int64_t>(cap, local_rem));
-        }
-        const int n = dialed.stream->read_some(buf, cap);
-        if (n > 0) {
-          pending_down += n;
-          last_activity = std::chrono::steady_clock::now();
-          to_client.append(proxy::encode_ws_frame(proxy::WsOpcode::Binary,
-                                                  std::string_view(buf, static_cast<std::size_t>(n))));
-          if (!grant.is_admin && (remaining_budget - (pending_up + pending_down)) <= 0) {
-            flush_meter(true);
-            begin_close(1008, "byte limit");
-            break;
-          }
-          continue;
-        }
-        if (n == 0) {
-          upstream_eof = true;
-          begin_close(1000, "");
-          break;
-        }
-        if (n == -2) break;
-        upstream_eof = true;
-        begin_close(1011, "upstream error");
-        break;
+        if (closing || upstream_eof || to_client.size() >= k_max_buf) break;
+        if (pull_upstream() != Pull::Data) break;
       }
     }
   }
