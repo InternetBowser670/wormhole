@@ -10,7 +10,7 @@ export function Hero() {
           <MotionToggle />
         </div>
         <h1 id="hero-title">
-          A hosted web proxy.
+          Wormhole, a hosted web proxy.
           <span className="hero-title-line">Inside an iframe.</span>
         </h1>
         <p className="lede">
