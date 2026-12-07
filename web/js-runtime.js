@@ -572,6 +572,7 @@ export class WormholeLocation {
       this._token,
       nextUrl.href,
       this._encodeTarget,
+      this._isPopupDocument(),
     );
     if (this._onNavigate) {
       this._onNavigate(proxyUrl, nextUrl.href, mode);
@@ -602,6 +603,17 @@ export class WormholeLocation {
     this._navigateToUrl(resolved.url, "replace");
   }
 
+  _isPopupDocument() {
+    try {
+      const href = this._realLoc && typeof this._realLoc.href === "string" ? this._realLoc.href : "";
+      if (!href) return false;
+      const parsed = parseV2ProxyUrl(href, this._proxyBase);
+      return Boolean(parsed.ok && parsed.popupNav);
+    } catch {
+      return false;
+    }
+  }
+
   reload(forceReload) {
     const proxyUrl = formatProxyUrl(
       this._proxyBase,
@@ -609,6 +621,7 @@ export class WormholeLocation {
       this._token,
       this._url.href,
       this._encodeTarget,
+      this._isPopupDocument(),
     );
     if (this._onNavigate) {
       this._onNavigate(proxyUrl, this._url.href, "reload");
@@ -715,6 +728,36 @@ export class WormholeLocation {
 
 // --- URL helpers & runtime factory ---
 
+const POPUP_META = Symbol.for("wormhole.popupMeta");
+const RAW_FRAME_ELEMENT_FN = Symbol.for("wormhole.rawFrameElement");
+
+function getWindowPopupMeta(win) {
+  if (!win || (typeof win !== "object" && typeof win !== "function")) return null;
+  try {
+    const rawGetter = win[RAW_FRAME_ELEMENT_FN];
+    const fe = typeof rawGetter === "function" ? rawGetter() : win.frameElement;
+    if (fe && typeof fe === "object" && fe[POPUP_META]) {
+      return fe[POPUP_META];
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function urlsMatchIgnoringFragment(a, b) {
+  if (!a || !b) return false;
+  try {
+    const ua = new URL(a);
+    const ub = new URL(b);
+    ua.hash = "";
+    ub.hash = "";
+    return ua.href === ub.href;
+  } catch {
+    return String(a).split("#")[0] === String(b).split("#")[0];
+  }
+}
+
 function inferConfigFromGlobal(globalObj, rawConfig = {}) {
   const cfg = rawConfig && typeof rawConfig === "object" ? rawConfig : {};
   const realLoc = cfg.realLoc || (globalObj && globalObj.location) || REAL_LOC_FALLBACK;
@@ -732,13 +775,28 @@ function inferConfigFromGlobal(globalObj, rawConfig = {}) {
       : inferred.ok
         ? Boolean(inferred.encodeTarget)
         : false;
-  const documentUrl = String(
+  let documentUrl = String(
     cfg.documentUrl ||
       cfg.targetUrl ||
       cfg.url ||
       (inferred.ok ? inferred.target : "") ||
       "https://example.invalid/",
   );
+  if (!documentUrl.includes("#")) {
+    const rawHash =
+      realLoc && typeof realLoc.hash === "string" && realLoc.hash.startsWith("#")
+        ? realLoc.hash
+        : inferred.ok && inferred.fragment
+          ? inferred.fragment
+          : "";
+    if (
+      rawHash &&
+      rawHash.length > 1 &&
+      (!inferred.ok || urlsMatchIgnoringFragment(inferred.targetWithoutFragment, documentUrl))
+    ) {
+      documentUrl += rawHash;
+    }
+  }
   const baseUrl = String(cfg.baseUrl || documentUrl);
 
   return {
@@ -773,6 +831,9 @@ export function createWormholeRuntime(rawConfig = {}) {
     const seen = new Set();
     if (cur) seen.add(cur);
     while (cur) {
+      if (getWindowPopupMeta(cur)) {
+        break;
+      }
       let p = null;
       try {
         p = cur.parent;
@@ -890,6 +951,7 @@ export function createWormholeRuntime(rawConfig = {}) {
         cfg.token,
         already.target,
         cfg.encodeTarget,
+        already.popupNav,
       );
     }
 
@@ -1262,10 +1324,12 @@ export function createWormholeRuntime(rawConfig = {}) {
   }
 
   function resolveSandboxedTop(val) {
+    if (getWindowPopupMeta(globalObj)) return globalObj;
     if (isProxiedWormholeWindow(val)) return val;
     let cur = globalObj;
     const seen = new Set();
     while (cur && !seen.has(cur)) {
+      if (getWindowPopupMeta(cur)) break;
       seen.add(cur);
       let p = null;
       try {
@@ -1282,6 +1346,9 @@ export function createWormholeRuntime(rawConfig = {}) {
   }
 
   function checkTop(val) {
+    if (getWindowPopupMeta(globalObj)) {
+      return globalObj;
+    }
     const candidate = arguments.length === 0 ? globalObj.top : val;
     if (candidate === globalObj.top || arguments.length === 0) {
       return wrapCrossWindowFn(resolveSandboxedTop(candidate));
@@ -1306,6 +1373,9 @@ export function createWormholeRuntime(rawConfig = {}) {
   }
 
   function checkParent(val) {
+    if (getWindowPopupMeta(globalObj)) {
+      return globalObj;
+    }
     const candidate = arguments.length === 0 ? globalObj.parent : val;
     if (isProxiedWormholeWindow(candidate)) return wrapCrossWindowFn(candidate);
     return globalObj;
@@ -1384,6 +1454,24 @@ export function createWormholeRuntime(rawConfig = {}) {
   const swContainer =
     cfg.serviceWorkerContainer ||
     (globalObj && globalObj.navigator ? globalObj.navigator.serviceWorker : null);
+  const origSwCtrlDesc = swContainer ? getPropDescriptor(swContainer, "controller") : null;
+
+  function getRealSwController() {
+    if (!swContainer) return null;
+    try {
+      if (origSwCtrlDesc && origSwCtrlDesc.desc) {
+        if (typeof origSwCtrlDesc.desc.get === "function") {
+          return origSwCtrlDesc.desc.get.call(swContainer);
+        }
+        if ("value" in origSwCtrlDesc.desc) {
+          return origSwCtrlDesc.desc.value;
+        }
+      }
+      return swContainer.controller || null;
+    } catch {
+      return null;
+    }
+  }
 
   if (swContainer && typeof swContainer.addEventListener === "function") {
     try {
@@ -1432,12 +1520,9 @@ export function createWormholeRuntime(rawConfig = {}) {
       }
     }
     try {
-      if (
-        swContainer &&
-        swContainer.controller &&
-        typeof swContainer.controller.postMessage === "function"
-      ) {
-        swContainer.controller.postMessage(payload);
+      const ctrl = getRealSwController();
+      if (ctrl && typeof ctrl.postMessage === "function") {
+        ctrl.postMessage(payload);
       }
     } catch {
       // Ignore postMessage failures when SW controller is unavailable.
@@ -1512,6 +1597,7 @@ export function createWormholeRuntime(rawConfig = {}) {
     _getRuntimeForWindow: getRuntimeForWindow,
     _isProxiedWormholeWindow: isProxiedWormholeWindow,
     _isWindowLike: isWindowLike,
+    _getRealSwController: getRealSwController,
     _setCrossWindowWrapper(fn) {
       if (typeof fn === "function") wrapCrossWindowFn = fn;
     },
@@ -1697,6 +1783,21 @@ export function installWormholeRuntime(global, config = {}) {
   defineNonEnumerable(g, "__wormholeRuntime", runtime);
   defineNonEnumerable(g, INSTALLED_MARK, true);
 
+  const origFrameElPropEarly = getPropDescriptor(g, "frameElement");
+  defineNonEnumerable(g, RAW_FRAME_ELEMENT_FN, () => {
+    try {
+      if (origFrameElPropEarly && origFrameElPropEarly.desc) {
+        if (typeof origFrameElPropEarly.desc.get === "function") {
+          return origFrameElPropEarly.desc.get.call(g);
+        }
+        return origFrameElPropEarly.desc.value || null;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  });
+
   function isInternalWormholeMessage(data) {
     return (
       data &&
@@ -1834,7 +1935,8 @@ export function installWormholeRuntime(global, config = {}) {
     if (!win || (typeof win !== "object" && typeof win !== "function")) return win;
     const target = unwrapCrossWindow(win);
     if (target === g) return g;
-    if (!runtime._isProxiedWormholeWindow(target)) return target;
+    const targetPopup = getWindowPopupMeta(target);
+    if (!targetPopup && !runtime._isProxiedWormholeWindow(target)) return target;
     let hasPostMessage = false;
     try {
       hasPostMessage = typeof target.postMessage === "function";
@@ -1882,6 +1984,18 @@ export function installWormholeRuntime(global, config = {}) {
         }
         if (prop === "postMessage" && crossPostMessage) {
           return crossPostMessage;
+        }
+        if (prop === "closed") {
+          const popupMeta = getWindowPopupMeta(t);
+          if (popupMeta) {
+            return Boolean(popupMeta.closed || !popupMeta.frameEl || !popupMeta.frameEl.isConnected);
+          }
+        }
+        if (prop === "close") {
+          const popupMeta = getWindowPopupMeta(t);
+          if (popupMeta && typeof popupMeta.closePopup === "function") {
+            return popupMeta.closePopup;
+          }
         }
         const value = Reflect.get(t, prop, t);
         if (value && typeof value === "object") {
@@ -1946,8 +2060,14 @@ export function installWormholeRuntime(global, config = {}) {
     }
   }
   const isTopProxiedFrame = runtime.checkTop() === g;
+  const isVirtualPopup = Boolean(getWindowPopupMeta(g));
   const bridgeEnabled = Boolean(
-    config.bridge && isTopProxiedFrame && realParentWin && realParentWin !== g && rawParentPostMessage,
+    config.bridge &&
+      !isVirtualPopup &&
+      isTopProxiedFrame &&
+      realParentWin &&
+      realParentWin !== g &&
+      rawParentPostMessage,
   );
   const bridgeDocId = bridgeEnabled
     ? `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
@@ -2025,7 +2145,7 @@ export function installWormholeRuntime(global, config = {}) {
     patchProperty(frameElTargets, "frameElement", (origDesc) => ({
       get() {
         try {
-          if (runtime.checkTop() === g) {
+          if (getWindowPopupMeta(g) || runtime.checkTop() === g) {
             return null;
           }
           const parentWin = g.parent;
@@ -2398,6 +2518,175 @@ export function installWormholeRuntime(global, config = {}) {
           // Ignore non-configurable.
         }
       }
+      for (const [methodName, returnVal] of [
+        ["getRegistration", () => Promise.resolve(undefined)],
+        ["getRegistrations", () => Promise.resolve([])],
+      ]) {
+        if (typeof swObj[methodName] === "function") {
+          try {
+            Object.defineProperty(swObj, methodName, {
+              value: returnVal,
+              writable: true,
+              enumerable: true,
+              configurable: true,
+            });
+          } catch {
+            // Ignore non-configurable.
+          }
+        }
+      }
+      for (const [propName, getterFn] of [
+        ["controller", () => null],
+        ["ready", () => new Promise(() => {})],
+      ]) {
+        try {
+          const own = Object.getOwnPropertyDescriptor(swObj, propName);
+          const protoDesc = getPropDescriptor(swObj, propName);
+          if ((own && own.configurable) || (!own && protoDesc && protoDesc.desc && protoDesc.desc.configurable)) {
+            Object.defineProperty(swObj, propName, {
+              get: getterFn,
+              configurable: true,
+            });
+          }
+        } catch {
+          // Ignore non-configurable.
+        }
+      }
+    }
+
+    // Disable browser-native FedCM so Google/IdP OAuth uses proxied popup/redirect flows
+    const creds = g.navigator.credentials;
+    if (creds && typeof creds === "object" && typeof creds.get === "function") {
+      const credsTarget =
+        g.CredentialsContainer &&
+        g.CredentialsContainer.prototype &&
+        typeof g.CredentialsContainer.prototype.get === "function"
+          ? g.CredentialsContainer.prototype
+          : creds;
+      const origCredGet = credsTarget.get;
+      try {
+        Object.defineProperty(credsTarget, "get", {
+          value(options) {
+            if (options && typeof options === "object" && "identity" in options) {
+              const err =
+                typeof g.DOMException === "function"
+                  ? new g.DOMException("FedCM is not supported inside Wormhole proxy sessions.", "NotSupportedError")
+                  : Object.assign(new Error("FedCM is not supported inside Wormhole proxy sessions."), {
+                      name: "NotSupportedError",
+                    });
+              return Promise.reject(err);
+            }
+            return origCredGet.apply(this, arguments);
+          },
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } catch {
+        // Ignore non-configurable credentials.get.
+      }
+    }
+  }
+
+  for (const fedGlobal of ["IdentityCredential", "IdentityProvider", "IdentityUserInfo"]) {
+    if (fedGlobal in g) {
+      try {
+        const desc = Object.getOwnPropertyDescriptor(g, fedGlobal);
+        if (!desc || desc.configurable) {
+          Object.defineProperty(g, fedGlobal, {
+            value: undefined,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+      } catch {
+        // Ignore non-configurable FedCM globals.
+      }
+    }
+  }
+
+  if (g.indexedDB && typeof g.indexedDB === "object") {
+    const idbProto = g.IDBFactory && g.IDBFactory.prototype;
+    const idbTarget =
+      idbProto && typeof idbProto.databases === "function"
+        ? idbProto
+        : typeof g.indexedDB.databases === "function"
+          ? g.indexedDB
+          : null;
+    if (idbTarget && typeof idbTarget.databases === "function") {
+      const origDatabases = idbTarget.databases;
+      try {
+        Object.defineProperty(idbTarget, "databases", {
+          value() {
+            return Promise.resolve(origDatabases.apply(this, arguments)).then((list) =>
+              Array.isArray(list) ? list.filter((d) => !d || d.name !== "wormhole_v2_sw") : list,
+            );
+          },
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
+      } catch {
+        // Ignore.
+      }
+    }
+  }
+
+  // Virtualize window.opener & window.close for OAuth popups (real or virtual modal)
+  const origOpenerProp = getPropDescriptor(g, "opener");
+  if (origOpenerProp && origOpenerProp.desc && origOpenerProp.desc.configurable) {
+    const origOpenerGet = origOpenerProp.desc.get;
+    const origOpenerVal = origOpenerProp.desc.value;
+    const origOpenerSet = origOpenerProp.desc.set;
+    try {
+      Object.defineProperty(g, "opener", {
+        get() {
+          const pm = getWindowPopupMeta(g);
+          if (pm) {
+            return pm.opener ? wrapCrossWindow(pm.opener) : null;
+          }
+          const raw =
+            typeof origOpenerGet === "function" ? origOpenerGet.call(this) : origOpenerVal;
+          if (!raw) return raw;
+          if (runtime._isProxiedWormholeWindow(raw)) {
+            return wrapCrossWindow(raw);
+          }
+          return null;
+        },
+        set(val) {
+          if (val === null) {
+            const pm = getWindowPopupMeta(g);
+            if (pm) pm.opener = null;
+            if (typeof origOpenerSet === "function") origOpenerSet.call(this, null);
+          }
+        },
+        configurable: true,
+        enumerable: true,
+      });
+    } catch {
+      // Ignore non-configurable opener.
+    }
+  }
+
+  if (typeof g.close === "function") {
+    const origClose = g.close;
+    try {
+      Object.defineProperty(g, "close", {
+        value() {
+          const pm = getWindowPopupMeta(g);
+          if (pm && typeof pm.closePopup === "function") {
+            pm.closePopup();
+            return;
+          }
+          return origClose.apply(this === undefined ? g : this, arguments);
+        },
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } catch {
+      // Ignore.
     }
   }
 
@@ -2584,6 +2873,8 @@ export function installWormholeRuntime(global, config = {}) {
     }
 
     function getSwController() {
+      const liveCtrl = runtime._getRealSwController();
+      if (liveCtrl) return liveCtrl;
       const container =
         config.serviceWorkerContainer ||
         (g.navigator && typeof g.navigator === "object" ? g.navigator.serviceWorker : null);
@@ -3068,15 +3359,191 @@ export function installWormholeRuntime(global, config = {}) {
     };
   }
 
-  // --- 7. window.open ---
+  // --- 7. window.open (with in-proxy virtual popup fallback for OAuth/sandboxed frames) ---
+  function markPopupProxyUrl(proxyUrl) {
+    const raw = String(proxyUrl || "");
+    if (!raw || /^about:blank$/i.test(raw)) return raw;
+    let parsed;
+    try {
+      parsed = new URL(raw, runtime.proxyBase || undefined);
+    } catch {
+      return raw;
+    }
+    const marker = `${runtime.proxyPrefix || "/frame/v2"}/`;
+    const path = parsed.pathname;
+    const idx = path.indexOf(marker);
+    if (idx === -1) return raw;
+    const after = path.slice(idx + marker.length);
+    const slash = after.indexOf("/");
+    if (slash <= 0) return raw;
+    const rest = after.slice(slash + 1);
+    if (rest.startsWith("popup/")) return parsed.href;
+    parsed.pathname = `${path.slice(0, idx)}${marker}${after.slice(0, slash)}/popup/${rest}`;
+    return parsed.href;
+  }
+
+  function openVirtualPopup(finalSrc, targetName, openerWin) {
+    const hostWin = unwrapCrossWindow(runtime.checkTop()) || g;
+    const hostDoc = hostWin && hostWin.document ? hostWin.document : doc;
+    if (!hostDoc || typeof hostDoc.createElement !== "function") {
+      return null;
+    }
+    const cleanName = typeof targetName === "string" ? targetName.trim() : "";
+    const namedKey =
+      cleanName && !/^(_blank|_self|_top|_parent)$/i.test(cleanName) ? cleanName : "";
+    if (!hostWin.__wormholeOpenPopups) {
+      defineNonEnumerable(hostWin, "__wormholeOpenPopups", new Map());
+    }
+    if (namedKey) {
+      const existingMeta = hostWin.__wormholeOpenPopups.get(namedKey);
+      if (
+        existingMeta &&
+        !existingMeta.closed &&
+        existingMeta.frameEl &&
+        existingMeta.frameEl.isConnected
+      ) {
+        if (finalSrc && !/^about:blank$/i.test(finalSrc)) {
+          existingMeta.frameEl.setAttribute("src", markPopupProxyUrl(finalSrc));
+        }
+        return wrapCrossWindow(existingMeta.frameEl.contentWindow);
+      }
+    }
+
+    const overlay = hostDoc.createElement("div");
+    overlay.setAttribute("data-wormhole-popup-overlay", "1");
+    overlay.setAttribute(
+      "style",
+      "position:fixed;inset:0;z-index:2147483647;background:rgba(15,23,42,0.58);display:flex;align-items:center;justify-content:center;padding:16px;box-sizing:border-box;",
+    );
+
+    const dialog = hostDoc.createElement("div");
+    dialog.setAttribute(
+      "style",
+      "width:min(520px,100%);height:min(700px,92vh);background:#fff;border-radius:12px;overflow:hidden;box-shadow:0 24px 48px rgba(0,0,0,0.38);display:flex;flex-direction:column;border:1px solid rgba(148,163,184,0.35);",
+    );
+
+    const bar = hostDoc.createElement("div");
+    bar.setAttribute(
+      "style",
+      "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 12px;background:#0f172a;color:#e2e8f0;font:500 12px/1.3 system-ui,-apple-system,sans-serif;flex-shrink:0;",
+    );
+
+    const titleEl = hostDoc.createElement("span");
+    titleEl.setAttribute(
+      "style",
+      "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;opacity:0.9;",
+    );
+    const updatePopupBarTitle = (rawHref) => {
+      const unwrapped = runtime.unwrapUrl(String(rawHref || ""));
+      try {
+        const u = new URL(unwrapped);
+        titleEl.textContent = u.host || unwrapped;
+      } catch {
+        titleEl.textContent = unwrapped || "Authentication";
+      }
+    };
+    updatePopupBarTitle(finalSrc === "about:blank" ? "" : finalSrc);
+
+    const closeBtn = hostDoc.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "Close";
+    closeBtn.setAttribute(
+      "style",
+      "border:1px solid rgba(148,163,184,0.4);background:rgba(255,255,255,0.08);color:#f8fafc;border-radius:6px;padding:3px 9px;cursor:pointer;font:inherit;",
+    );
+
+    const frameEl = hostDoc.createElement("iframe");
+    frameEl.setAttribute("data-wormhole-popup", "1");
+    frameEl.setAttribute("style", "flex:1 1 auto;width:100%;height:100%;border:0;background:#fff;");
+    if (namedKey) frameEl.name = namedKey;
+
+    const meta = {
+      opener: openerWin || g,
+      frameEl,
+      overlay,
+      name: namedKey,
+      closed: false,
+      closePopup: null,
+    };
+    meta.closePopup = () => {
+      if (meta.closed) return;
+      meta.closed = true;
+      if (namedKey && hostWin.__wormholeOpenPopups.get(namedKey) === meta) {
+        hostWin.__wormholeOpenPopups.delete(namedKey);
+      }
+      try {
+        if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+      } catch {
+        // Ignore DOM removal errors.
+      }
+    };
+    frameEl[POPUP_META] = meta;
+    closeBtn.addEventListener("click", meta.closePopup);
+    frameEl.addEventListener("load", () => {
+      try {
+        const cw = frameEl.contentWindow;
+        const innerTarget =
+          (cw && cw.__wormholeRuntime && cw.__wormholeRuntime.targetUrl) ||
+          (cw && cw.location && cw.location.href) ||
+          "";
+        if (innerTarget && innerTarget !== "about:blank") {
+          updatePopupBarTitle(innerTarget);
+        }
+      } catch {
+        // Ignore.
+      }
+    });
+
+    bar.appendChild(titleEl);
+    bar.appendChild(closeBtn);
+    dialog.appendChild(bar);
+    dialog.appendChild(frameEl);
+    overlay.appendChild(dialog);
+
+    const mountPoint = hostDoc.body || hostDoc.documentElement;
+    if (!mountPoint || typeof mountPoint.appendChild !== "function") {
+      return null;
+    }
+    if (namedKey) {
+      hostWin.__wormholeOpenPopups.set(namedKey, meta);
+    }
+    mountPoint.appendChild(overlay);
+    const popupSrc =
+      finalSrc && !/^about:blank$/i.test(finalSrc) ? markPopupProxyUrl(finalSrc) : finalSrc || "about:blank";
+    frameEl.setAttribute("src", popupSrc);
+
+    const cw = frameEl.contentWindow;
+    return cw ? wrapCrossWindow(cw) : null;
+  }
+
   if (typeof g.open === "function") {
     const origOpen = g.open;
     g.open = function open(url, target, features) {
-      if (bridgeEnabled && url !== undefined && url !== null) {
-        const raw = String(url).trim();
-        if (raw && !/^about:blank$/i.test(raw) && !isLeftAloneScheme(raw) && !isJavaScriptUrl(raw)) {
+      const targetStr = typeof target === "string" ? target.trim() : "";
+      const lowerTarget = targetStr.toLowerCase();
+      const featuresStr = typeof features === "string" ? features.trim() : "";
+      const rawUrlStr = url === undefined || url === null ? "" : String(url).trim();
+      const isBlankTargetUrl = !rawUrlStr || /^about:blank$/i.test(rawUrlStr);
+      const isNamedPopup = Boolean(
+        targetStr &&
+          lowerTarget !== "_blank" &&
+          lowerTarget !== "_self" &&
+          lowerTarget !== "_top" &&
+          lowerTarget !== "_parent",
+      );
+      const wantsPopupWindow = Boolean(
+        featuresStr || isNamedPopup || (isBlankTargetUrl && lowerTarget !== "_self" && lowerTarget !== "_top" && lowerTarget !== "_parent"),
+      );
+
+      let rewrittenUrl = isBlankTargetUrl ? "about:blank" : url;
+      if (!isBlankTargetUrl && url !== undefined && url !== null) {
+        rewrittenUrl = runtime._rewriteAttrUrlOrJs(String(url));
+      }
+
+      if (bridgeEnabled && !wantsPopupWindow && url !== undefined && url !== null) {
+        if (rawUrlStr && !/^about:blank$/i.test(rawUrlStr) && !isLeftAloneScheme(rawUrlStr) && !isJavaScriptUrl(rawUrlStr)) {
           try {
-            const unwrapped = runtime.unwrapUrl(raw);
+            const unwrapped = runtime.unwrapUrl(rawUrlStr);
             const resolved = new URL(unwrapped, runtime.targetUrl);
             if (resolved.protocol === "http:" || resolved.protocol === "https:") {
               postDemoBridge({
@@ -3093,21 +3560,30 @@ export function installWormholeRuntime(global, config = {}) {
           }
         }
       }
-      let rewrittenUrl = url;
-      if (url !== undefined && url !== null) {
-        const str = String(url);
-        if (str !== "" && !/^about:blank$/i.test(str.trim())) {
-          rewrittenUrl = runtime._rewriteAttrUrlOrJs(str);
-        }
-      }
+
       let safeTarget = target;
-      if (typeof target === "string") {
-        const lower = target.trim().toLowerCase();
-        if (lower === "_top" || lower === "_parent") {
-          safeTarget = "_self";
+      if (lowerTarget === "_top" || lowerTarget === "_parent") {
+        safeTarget = "_self";
+      }
+      let opened = null;
+      if (!(bridgeEnabled && !wantsPopupWindow)) {
+        try {
+          opened = origOpen.call(this === undefined ? g : this, rewrittenUrl, safeTarget, features);
+        } catch {
+          opened = null;
         }
       }
-      return origOpen.call(this === undefined ? g : this, rewrittenUrl, safeTarget, features);
+      if (opened) {
+        return wrapCrossWindow(opened);
+      }
+      if (wantsPopupWindow || lowerTarget === "_blank") {
+        return openVirtualPopup(
+          typeof rewrittenUrl === "string" ? rewrittenUrl : "about:blank",
+          targetStr,
+          g,
+        );
+      }
+      return opened;
     };
   }
 

@@ -179,6 +179,21 @@ function createMockDomEnvironment(options = {}) {
     insertAdjacentHTML(pos, html) {
       this.adjacentCalls.push({ pos, html });
     }
+    appendChild(node) {
+      if (!this.children) this.children = [];
+      this.children.push(node);
+      if (node && typeof node === "object") node.parentNode = this;
+      return node;
+    }
+    removeChild(node) {
+      if (!this.children) return node;
+      this.children = this.children.filter((child) => child !== node);
+      return node;
+    }
+    addEventListener() {}
+    get isConnected() {
+      return true;
+    }
   }
 
   class MockHTMLElement extends MockElement {}
@@ -382,6 +397,34 @@ function createMockDomEnvironment(options = {}) {
     constructor() {
       this._referrer = options.rawReferrer || "";
       this._cookie = "";
+      this.created = [];
+      this.body = new MockElement("BODY");
+      this.documentElement = this.body;
+    }
+    createElement(tag) {
+      const upper = String(tag || "DIV").toUpperCase();
+      let el;
+      if (upper === "IFRAME") {
+        el = new MockHTMLIFrameElement();
+        const child = new MockWindow();
+        child.location = new MockLocation("about:blank");
+        child.document = {};
+        child.frameElement = el;
+        child.closed = false;
+        child.focus = () => {};
+        child.close = () => {};
+        child.window = child;
+        child.self = child;
+        el._cw = child;
+      } else if (upper === "A") {
+        el = new MockHTMLAnchorElement();
+      } else if (upper === "BUTTON") {
+        el = new MockHTMLButtonElement();
+      } else {
+        el = new MockElement(upper);
+      }
+      this.created.push(el);
+      return el;
     }
     get referrer() {
       return this._referrer;
@@ -490,6 +533,7 @@ function createMockDomEnvironment(options = {}) {
     },
     open(url, target, features) {
       openCalls.push({ url, target, features });
+      if (options.openReturnsNull) return null;
       return { closed: false };
     },
     history: {
@@ -1268,7 +1312,7 @@ test("demo bridge mode emits wormhole:navigated, wormhole:loading, and wormhole:
       outerPosted.push({ msg, targetOrigin });
     },
   };
-  const { win } = createMockDomEnvironment({
+  const { win, openCalls } = createMockDomEnvironment({
     parent: outerShell,
     top: outerShell,
   });
@@ -1306,10 +1350,57 @@ test("demo bridge mode emits wormhole:navigated, wormhole:loading, and wormhole:
   assert.equal(outerPosted.at(-1).msg.type, "wormhole:open-tab");
   assert.equal(outerPosted.at(-1).msg.url, "https://example.com/result");
 
+  // OAuth-style window.open(url, name, features) uses a real window when the browser allows it.
+  const beforeOpens = openCalls.length;
+  const beforePosted = outerPosted.length;
+  const authPopup = win.open(
+    "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc",
+    "gsi_popup",
+    "width=500,height=600",
+  );
+  assert.ok(authPopup);
+  assert.equal(authPopup.closed, false);
+  assert.equal(openCalls.length, beforeOpens + 1);
+  assert.match(String(openCalls.at(-1).url), /\/frame\/v2\/tok_runtime_test\/https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth/);
+  assert.equal(openCalls.at(-1).target, "gsi_popup");
+  assert.equal(outerPosted.length, beforePosted);
+
   // location navigation emits wormhole:loading
   rt.setLocHref(win.location, "https://example.com/next");
   assert.equal(outerPosted.at(-1).msg.type, "wormhole:loading");
   assert.equal(outerPosted.at(-1).msg.url, "https://example.com/next");
+});
+
+test("blocked OAuth window.open falls back to an in-page popup", () => {
+  const outerShell = {
+    location: { href: "https://wormhole.example/demo" },
+    postMessage() {},
+  };
+  const { win } = createMockDomEnvironment({
+    parent: outerShell,
+    top: outerShell,
+    openReturnsNull: true,
+  });
+  installWormholeRuntime(win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://x.com/",
+    bridge: true,
+    bridgeOrigin: "https://wormhole.example",
+  });
+  const popup = win.open(
+    "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc",
+    "gsi_popup",
+    "width=500,height=600",
+  );
+  assert.ok(popup);
+  assert.equal(popup.closed, false);
+  assert.equal(popup.opener, win);
+  const popupFrame = win.document.created.find((el) => el.tagName === "IFRAME");
+  assert.ok(popupFrame);
+  assert.match(popupFrame._attrs.get("src"), /\/popup\/https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth/);
+  popup.close();
+  assert.equal(popup.closed, true);
 });
 
 test("installWormholeRuntime hooks WebSocket across Window, Worker, and SW handshake sync", async () => {

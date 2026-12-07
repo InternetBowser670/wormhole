@@ -14,6 +14,20 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.0.1",
+    date: "2026-12-07",
+    displayDate: "7 December 2026",
+    summary:
+      "Dashboard Google sign-in reads GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET from the environment, and no longer treats a following flag as the OAuth client id.",
+    notes: [
+      {
+        id: "v2-0-1-oauth-env-client-id",
+        title: "OAuth client credentials from the environment",
+        body: "The server uses GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET when --google-client-id and --google-client-secret are omitted. A value that is another flag is ignored, so an empty systemd ${GOOGLE_CLIENT_ID} substitution cannot be sent to Google as client_id (401 invalid_client).",
+      },
+    ],
+  },
+  {
     version: "2.0.0",
     date: "2026-12-06",
     displayDate: "6 December 2026",

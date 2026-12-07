@@ -185,7 +185,15 @@ export function parseV2ProxyUrl(rawProxyUrl, expectedProxyBase = "") {
     return { ok: false, reason: "missing-token" };
   }
 
-  const rawTargetWithFrag = rest.slice(slashIdx + 1);
+  let rawTargetWithFrag = rest.slice(slashIdx + 1);
+  if (!rawTargetWithFrag) {
+    return { ok: false, reason: "missing-target" };
+  }
+  let popupNav = false;
+  if (rawTargetWithFrag.startsWith("popup/")) {
+    popupNav = true;
+    rawTargetWithFrag = rawTargetWithFrag.slice("popup/".length);
+  }
   if (!rawTargetWithFrag) {
     return { ok: false, reason: "missing-target" };
   }
@@ -239,6 +247,7 @@ export function parseV2ProxyUrl(rawProxyUrl, expectedProxyBase = "") {
     proxyBase,
     token,
     encodeTarget,
+    popupNav,
     target: targetUrl.href + fragment,
     targetWithoutFragment: targetUrl.href,
     fragment,

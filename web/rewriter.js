@@ -178,6 +178,7 @@ export function formatProxyUrl(
   token,
   absoluteUrl,
   encodeTarget = false,
+  popupNav = false,
 ) {
   const cleanBase = String(proxyBase ?? "").trim().replace(/\/+$/, "");
   let cleanPrefix = String(proxyPrefix || V2_PROXY_PREFIX).trim();
@@ -189,11 +190,12 @@ export function formatProxyUrl(
   const hashIdx = abs.indexOf("#");
   const bare = hashIdx === -1 ? abs : abs.slice(0, hashIdx);
   const fragment = hashIdx === -1 ? "" : abs.slice(hashIdx);
+  const popupSeg = popupNav ? "/popup" : "";
 
   if (encodeTarget) {
-    return `${cleanBase}${cleanPrefix}/${cleanToken}/e/${encodeTargetUrl(bare)}${fragment}`;
+    return `${cleanBase}${cleanPrefix}/${cleanToken}${popupSeg}/e/${encodeTargetUrl(bare)}${fragment}`;
   }
-  return `${cleanBase}${cleanPrefix}/${cleanToken}/${bare}${fragment}`;
+  return `${cleanBase}${cleanPrefix}/${cleanToken}${popupSeg}/${bare}${fragment}`;
 }
 
 export function rewriteUrl(rawUrl, documentUrl, options = {}) {

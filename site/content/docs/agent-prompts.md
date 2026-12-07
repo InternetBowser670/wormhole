@@ -158,7 +158,7 @@ Verified Wormhole deployment rules:
 - Listen on `127.0.0.1:8080` only; terminate visitor TLS on Caddy (`reverse_proxy 127.0.0.1:8080`).
 - `--public-origin` must match the public HTTPS origin with NO trailing slash.
 - Single-host deploy (no separate Next.js site): pass `--dashboard-origin self` so `/dashboard/` is served directly by the C++ server.
-- Google OAuth dashboard flags: `--google-client-id` and `--google-client-secret` (loaded from a root-only systemd `EnvironmentFile`, never committed to git).
+- Google OAuth credentials: set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in a root-only systemd `EnvironmentFile` (never committed to git). Do not put `${GOOGLE_CLIENT_ID}` on `ExecStart`; the server reads those variables itself. `--google-client-id` and `--google-client-secret` still override the environment when passed with real values.
 - Admin is NOT a CLI flag — after starting once so the SQLite file is initialized, seed an admin with:
   `sqlite3 /var/lib/wormhole/wormhole.sqlite "INSERT INTO admins (entry) VALUES ('you@example.com');"`
 - Backup copies `/var/lib/wormhole/wormhole.sqlite` (SQLite WAL — cookies live inside the `cookies` table in the same database, no separate `.jar` file) while `wormhole.service` is stopped.

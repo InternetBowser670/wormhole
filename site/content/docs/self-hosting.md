@@ -56,13 +56,13 @@ ExecStart=/opt/wormhole/server/src/http/wormhole \
   --db /var/lib/wormhole/wormhole.sqlite \
   --web web \
   --max-body 2097152 \
-  --inflight 16 \
-  --google-client-id ${GOOGLE_CLIENT_ID} \
-  --google-client-secret ${GOOGLE_CLIENT_SECRET}
+  --inflight 16
 
 [Install]
 WantedBy=multi-user.target
 ```
+
+`EnvironmentFile` puts `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in the process environment. Wormhole reads those variables when `--google-client-id` and `--google-client-secret` are omitted. Do not expand them on the `ExecStart` line. systemd drops an empty `${GOOGLE_CLIENT_ID}`, and the following `--google-client-secret` flag is then sent to Google as `client_id` (`401 invalid_client`).
 
 Enable and start the service:
 
@@ -145,7 +145,7 @@ Now sign in at `/dashboard/` with that Google account. You can then:
 | `--trust-proxy CIDR\|IP` | Repeatable/comma-separated trusted reverse-proxy IPv4/IPv6 addresses or CIDRs whose `X-Forwarded-*` headers are honored (untrusted peers are stripped). |
 | `--tls-check-token TOKEN` | Optional bearer/query token authorizing non-loopback callers to `GET /internal/tls-check` (loopback peers without forwarded headers are allowed by default). |
 | `--dashboard-origin ORIGIN` | Main-site origin for `/dashboard` CORS/redirects; pass `self` to serve `/dashboard/` directly from C++. |
-| `--google-client-id` / `--google-client-secret` | Google OAuth credentials for dashboard sign-in. |
+| `--google-client-id` / `--google-client-secret` | Google OAuth credentials for dashboard sign-in. Optional when `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set in the environment. |
 | `--free-demo-bytes`, `--free-demo-requests`, `--free-demo-rpm`, `--free-demo-max-body`, `--free-demo-ttl`, `--free-demo-inflight` | Optional overrides for the account-gated Free-Tier Browser Demo. |
 
 ## Backups

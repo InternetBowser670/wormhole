@@ -292,6 +292,7 @@ export function createV2Runtime(defaultConfig = {}) {
         : createIndexedDbSessionStore();
   let cachedRuntimeBundle = null;
   let runtimeBundlePromise = null;
+  const popupClients = new Set();
 
   function persistSession(entry) {
     if (!sessionStore || !entry || typeof sessionStore.put !== "function") return;
@@ -677,7 +678,7 @@ export function createV2Runtime(defaultConfig = {}) {
     });
   }
 
-  async function handleRequest(request) {
+  async function handleRequest(request, navInfo) {
     await initRewriterWasm();
     let reqUrlObj = null;
     try {
@@ -724,6 +725,20 @@ export function createV2Runtime(defaultConfig = {}) {
     const session = await restoreSession(parsed.proxyBase, parsed.token, parsed.encodeTarget);
     if (!session) {
       return makeErrorResponse(401, "Missing v2 browse session.");
+    }
+
+    const nav = navInfo && typeof navInfo === "object" ? navInfo : {};
+    const replacesClientId = typeof nav.replacesClientId === "string" ? nav.replacesClientId : "";
+    const resultingClientId = typeof nav.resultingClientId === "string" ? nav.resultingClientId : "";
+    const requestMode = String(request.mode || "");
+    let popupNav = false;
+    if (requestMode === "navigate") {
+      if (parsed.popupNav) popupNav = true;
+      if (replacesClientId && popupClients.has(replacesClientId)) popupNav = true;
+    }
+    if (popupNav) {
+      if (replacesClientId) popupClients.delete(replacesClientId);
+      if (resultingClientId) popupClients.add(resultingClientId);
     }
 
     const method = String(request.method || "GET").toUpperCase();
@@ -823,6 +838,17 @@ export function createV2Runtime(defaultConfig = {}) {
     if (refParsed.ok) {
       reqHeaders.push(["Referer", refParsed.targetWithoutFragment]);
     }
+    if (popupNav) {
+      for (let i = reqHeaders.length - 1; i >= 0; i -= 1) {
+        const lower = String(reqHeaders[i][0] || "").toLowerCase();
+        if (lower === "sec-fetch-dest" || lower === "sec-fetch-mode" || lower === "sec-fetch-user") {
+          reqHeaders.splice(i, 1);
+        }
+      }
+      reqHeaders.push(["sec-fetch-dest", "document"]);
+      reqHeaders.push(["sec-fetch-mode", "navigate"]);
+      reqHeaders.push(["sec-fetch-user", "?1"]);
+    }
 
     let reqBody = null;
     if (method !== "GET" && method !== "HEAD" && request.body !== null) {
@@ -893,6 +919,7 @@ export function createV2Runtime(defaultConfig = {}) {
           parsed.token,
           nextUrl.href,
           encodeTarget,
+          popupNav,
         );
         outHeaders.set("Location", rewrittenLocation);
       }
@@ -1138,7 +1165,11 @@ if (isServiceWorker) {
     }
     event.respondWith(
       initRewriterWasm().then(() =>
-        runtime.handleRequest(event.request).then((res) => res || fetch(event.request)),
+        runtime.handleRequest(event.request, {
+          clientId: event.clientId || "",
+          resultingClientId: event.resultingClientId || "",
+          replacesClientId: event.replacesClientId || "",
+        }).then((res) => res || fetch(event.request)),
       ),
     );
   });

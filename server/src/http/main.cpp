@@ -543,8 +543,8 @@ void usage() {
       << "  --free-demo-ttl SECONDS           default 600 (10 min)\n"
       << "  --free-demo-inflight N            default 2\n"
       << "  --jar FILE              deprecated no-op (cookies are stored in --db)\n"
-      << "  --google-client-id ID\n"
-      << "  --google-client-secret SECRET\n"
+      << "  --google-client-id ID       optional; defaults to GOOGLE_CLIENT_ID\n"
+      << "  --google-client-secret SECRET  optional; defaults to GOOGLE_CLIENT_SECRET\n"
       << "  --dashboard-origin ORIGIN         optional main-site origin for /dashboard (self disables auto-detect)\n"
       << "  --oauth-issuer ISSUER             empty means https://accounts.google.com\n"
       << "  --oauth-token-url URL             default https://oauth2.googleapis.com/token\n"
@@ -640,10 +640,18 @@ Options parse_args(int argc, char** argv) {
       if (!load_server_config_file(argv[++i], options, err)) fail(err);
     }
   }
+  bool saw_google_client_id = false;
+  bool saw_google_client_secret = false;
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
     auto need = [&](std::string_view flag) {
       if (i + 1 >= argc) fail(std::string(flag) + " needs a value");
+      return std::string(argv[++i]);
+    };
+    auto optional_credential = [&]() {
+      if (i + 1 >= argc) return std::string();
+      const std::string_view next = argv[i + 1];
+      if (next.empty() || next.rfind("--", 0) == 0) return std::string();
       return std::string(argv[++i]);
     };
     if (arg == "--help" || arg == "-h") {
@@ -776,9 +784,11 @@ Options parse_args(int argc, char** argv) {
       seed.embedder = std::string(parts[2]);
       options.sessions.push_back(std::move(seed));
     } else if (arg == "--google-client-id") {
-      options.google_client_id = need(arg);
+      saw_google_client_id = true;
+      options.google_client_id = optional_credential();
     } else if (arg == "--google-client-secret") {
-      options.google_client_secret = need(arg);
+      saw_google_client_secret = true;
+      options.google_client_secret = optional_credential();
     } else if (arg == "--dashboard-origin") {
       options.dashboard_origin = need(arg);
       options.dashboard_origin_set = true;
@@ -895,6 +905,19 @@ Options parse_args(int argc, char** argv) {
   if (options.db_path == "wormhole.sqlite") {
     // Keep database passwords out of the process list: WORMHOLE_DB_URL supplies a postgres:// URL.
     if (const char* env_db = std::getenv("WORMHOLE_DB_URL"); env_db != nullptr && *env_db != '\0') options.db_path = env_db;
+  }
+  auto fill_oauth = [](std::string& slot, const char* env_name) {
+    if (!slot.empty()) return;
+    const char* env = std::getenv(env_name);
+    if (env != nullptr && *env != '\0' && std::string_view(env).rfind("--", 0) != 0) slot = env;
+  };
+  fill_oauth(options.google_client_id, "GOOGLE_CLIENT_ID");
+  fill_oauth(options.google_client_secret, "GOOGLE_CLIENT_SECRET");
+  if (saw_google_client_id && options.google_client_id.empty()) {
+    fail("--google-client-id needs a value, or set GOOGLE_CLIENT_ID. Do not put an empty ${GOOGLE_CLIENT_ID} on a systemd ExecStart line; the next flag is sent to Google as client_id.");
+  }
+  if (saw_google_client_secret && options.google_client_secret.empty()) {
+    fail("--google-client-secret needs a value, or set GOOGLE_CLIENT_SECRET.");
   }
   const bool is_local_origin = proxy::is_loopback_host(proxy::origin_host(options.public_origin));
   if (!options.billing_enabled_set && options.billing.facilitator_url.empty() && !is_local_origin) {

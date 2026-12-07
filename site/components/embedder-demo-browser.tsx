@@ -1319,7 +1319,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                             key={`${tab.id}-${tab.reloadKey}`}
                             title={entry.label}
                             src={tab.renderedSrc}
-                            sandbox="allow-same-origin allow-scripts allow-forms"
+                            sandbox="allow-same-origin allow-scripts allow-forms allow-popups"
                             onLoad={() => handleTabLoad(tab.id, tab.reloadKey)}
                           />
                         ) : (

@@ -32,10 +32,23 @@ test("buildV2ProxyUrl and parseV2ProxyUrl handle cleartext, encoded, prefixes, G
     proxyBase,
     token,
     encodeTarget: false,
+    popupNav: false,
     target: "https://example.com/path?a=1#frag",
     targetWithoutFragment: "https://example.com/path?a=1",
     fragment: "#frag",
   });
+  const popupUrl = `${proxyBase}/frame/v2/${token}/popup/https://accounts.google.com/o/oauth2/v2/auth?client_id=abc#z`;
+  const parsedPopup = parseV2ProxyUrl(popupUrl, proxyBase);
+  assert.equal(parsedPopup.ok, true);
+  assert.equal(parsedPopup.popupNav, true);
+  assert.equal(parsedPopup.targetWithoutFragment, "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc");
+  assert.equal(parsedPopup.fragment, "#z");
+  const popupEnc = `${proxyBase}/frame/v2/${token}/popup/e/${encodeTargetUrl("https://accounts.google.com/signin")}?hl=en`;
+  const parsedPopupEnc = parseV2ProxyUrl(popupEnc, proxyBase);
+  assert.equal(parsedPopupEnc.ok, true);
+  assert.equal(parsedPopupEnc.popupNav, true);
+  assert.equal(parsedPopupEnc.encodeTarget, true);
+  assert.equal(parsedPopupEnc.targetWithoutFragment, "https://accounts.google.com/signin?hl=en");
 
   const customBase = "https://embedder.example/portal";
   const builtEnc = buildV2ProxyUrl(customBase, "tok_1", "https://hidden.example/search?lang=en#top", {
