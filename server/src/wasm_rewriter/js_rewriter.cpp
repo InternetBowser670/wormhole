@@ -3242,9 +3242,230 @@ std::string encode_json_string(std::string_view s) {
   return out;
 }
 
+struct SimpleJs {
+  enum class Kind { Bail, Unchanged, Rewritten };
+  Kind kind = Kind::Bail;
+  std::string text;
+};
+
+bool is_reserved_ident(std::string_view id) {
+  switch (id.size()) {
+    case 2:
+      return id == "do" || id == "if" || id == "in" || id == "of";
+    case 3:
+      return id == "for" || id == "let" || id == "new" || id == "try" || id == "var" ||
+             id == "int";
+    case 4:
+      return id == "case" || id == "else" || id == "enum" || id == "eval" || id == "this" ||
+             id == "true" || id == "null" || id == "void" || id == "with";
+    case 5:
+      return id == "async" || id == "await" || id == "break" || id == "catch" || id == "class" ||
+             id == "const" || id == "false" || id == "super" || id == "throw" || id == "while" ||
+             id == "yield";
+    case 6:
+      return id == "delete" || id == "export" || id == "import" || id == "return" ||
+             id == "static" || id == "switch" || id == "typeof";
+    case 7:
+      return id == "default" || id == "extends" || id == "finally" || id == "package" ||
+             id == "private";
+    case 8:
+      return id == "continue" || id == "debugger" || id == "function";
+    case 9:
+      return id == "interface" || id == "protected" || id == "public";
+    case 10:
+      return id == "implements" || id == "instanceof";
+    default:
+      return false;
+  }
+}
+
+char trap_kind_of(std::string_view id) {
+  if (id == "location") return 'l';
+  if (id == "top") return 't';
+  if (id == "parent") return 'p';
+  return 0;
+}
+
+std::string_view check_helper(char kind) {
+  if (kind == 'l') return "checkLoc";
+  if (kind == 't') return "checkTop";
+  return "checkParent";
+}
+
+std::string_view get_helper(char kind) {
+  if (kind == 'l') return "getLoc";
+  if (kind == 't') return "getTop";
+  return "getParent";
+}
+
+SimpleJs try_fast_simple_js(std::string_view src, const JsRewriteOptions& opts) {
+  SimpleJs result;
+  if (opts.is_module || opts.inline_event) return result;
+  const std::string_view rt =
+      opts.runtime_name.empty() ? std::string_view("__wh$") : opts.runtime_name;
+  std::string out;
+  out.reserve(src.size() + src.size() / 4 + 32);
+  std::string expr;
+  std::string scratch;
+  expr.reserve(96);
+  scratch.reserve(96);
+  const std::size_t n = src.size();
+  std::size_t i = 0;
+  bool mutated = false;
+
+  auto ident_start = [](unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$';
+  };
+  auto ident_cont = [&](unsigned char c) {
+    return ident_start(c) || (c >= '0' && c <= '9');
+  };
+  auto copy_spaces = [&]() {
+    while (i < n && src[i] == ' ') out.push_back(src[i++]);
+  };
+  auto read_ident = [&](std::string_view& id) {
+    if (i >= n || !ident_start(static_cast<unsigned char>(src[i]))) return false;
+    const std::size_t start = i++;
+    while (i < n && ident_cont(static_cast<unsigned char>(src[i]))) ++i;
+    id = src.substr(start, i - start);
+    return true;
+  };
+  auto wrap_call = [&](std::string_view inner, std::string_view helper) {
+    scratch.clear();
+    scratch.append(rt);
+    scratch.push_back('.');
+    scratch.append(helper);
+    scratch.push_back('(');
+    scratch.append(inner);
+    scratch.push_back(')');
+    expr.swap(scratch);
+    mutated = true;
+  };
+
+  auto parse_expr = [&]() -> bool {
+    copy_spaces();
+    if (i >= n) return false;
+    if (src[i] == '"' || src[i] == '\'') {
+      const char quote = src[i];
+      const std::size_t start = i++;
+      while (i < n && src[i] != quote) {
+        if (src[i] == '\\') {
+          ++i;
+          if (i < n) ++i;
+          continue;
+        }
+        if (src[i] == '\n' || src[i] == '\r') return false;
+        ++i;
+      }
+      if (i < n && src[i] == quote) ++i;
+      out.append(src.data() + start, i - start);
+      return true;
+    }
+    std::string_view base;
+    if (!read_ident(base) || is_reserved_ident(base)) return false;
+    struct Prop {
+      std::string_view name;
+      char trap;
+    };
+    Prop props[8];
+    int nprops = 0;
+    while (i < n && src[i] == '.') {
+      ++i;
+      std::string_view prop;
+      if (!read_ident(prop) || is_reserved_ident(prop)) return false;
+      if (nprops == 8) return false;
+      props[nprops++] = Prop{prop, trap_kind_of(prop)};
+    }
+    std::size_t look = i;
+    while (look < n && src[look] == ' ') ++look;
+    const char next = look < n ? src[look] : 0;
+    if (next == '+' || next == '-' || next == '?' || next == '(' || next == '[' || next == '{' ||
+        next == '!' || next == '~' || next == '*' || next == '/' || next == '%' || next == '&' ||
+        next == '|' || next == '^' || next == '<' || next == '>' || next == ',' || next == ':') {
+      return false;
+    }
+    const bool assign = next == '=';
+    if (assign && nprops == 0 && trap_kind_of(base) != 0) return false;
+    if (assign && nprops > 0 && props[nprops - 1].trap != 0) return false;
+
+    expr.clear();
+    const char base_trap = trap_kind_of(base);
+    if (base_trap != 0) wrap_call(base, check_helper(base_trap));
+    else expr.append(base);
+    for (int p = 0; p < nprops; ++p) {
+      if (props[p].trap != 0) wrap_call(expr, get_helper(props[p].trap));
+      else {
+        expr.push_back('.');
+        expr.append(props[p].name);
+      }
+    }
+    out.append(expr);
+    return true;
+  };
+
+  while (i < n) {
+    copy_spaces();
+    if (i >= n) break;
+    if (src[i] == ';') {
+      out.push_back(';');
+      ++i;
+      continue;
+    }
+    if (i + 3 <= n && src[i] == 'v' && src[i + 1] == 'a' && src[i + 2] == 'r' &&
+        (i + 3 == n || !ident_cont(static_cast<unsigned char>(src[i + 3])))) {
+      out.append("var");
+      i += 3;
+      copy_spaces();
+      std::string_view name;
+      if (!read_ident(name) || is_reserved_ident(name)) return result;
+      out.append(name);
+      copy_spaces();
+      if (i < n && src[i] == '=') {
+        out.push_back('=');
+        ++i;
+        if (!parse_expr()) return result;
+        copy_spaces();
+      }
+      if (i < n && src[i] == ';') {
+        out.push_back(';');
+        ++i;
+        continue;
+      }
+      if (i >= n) break;
+      return result;
+    }
+    if (!parse_expr()) return result;
+    copy_spaces();
+    while (i < n && src[i] == '=') {
+      out.push_back('=');
+      ++i;
+      if (!parse_expr()) return result;
+      copy_spaces();
+    }
+    if (i < n && src[i] == ';') {
+      out.push_back(';');
+      ++i;
+      continue;
+    }
+    if (i < n) return result;
+  }
+
+  if (!mutated) {
+    result.kind = SimpleJs::Kind::Unchanged;
+    return result;
+  }
+  result.kind = SimpleJs::Kind::Rewritten;
+  result.text = std::move(out);
+  return result;
+}
+
 std::optional<std::string> rewrite_js(std::string_view src, const JsRewriteOptions& opts) {
   if (src.empty()) return std::nullopt;
   if (!might_need_js_rewrite(src)) return std::nullopt;
+  if (!opts.is_module && !opts.inline_event) {
+    const SimpleJs fast = try_fast_simple_js(src, opts);
+    if (fast.kind == SimpleJs::Kind::Rewritten) return fast.text;
+    if (fast.kind == SimpleJs::Kind::Unchanged) return std::nullopt;
+  }
   JsRewriter rewriter(src, opts);
   return rewriter.run();
 }
