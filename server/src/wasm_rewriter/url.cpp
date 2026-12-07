@@ -512,13 +512,11 @@ std::string encode_uri_component(std::string_view s) {
   return out;
 }
 
-std::string encode_target_url(std::string_view target_url) {
+void append_encode_target_url(std::string& out, std::string_view target_url) {
   static constexpr char kB64[] =
       "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-  std::string out;
-  out.reserve(((target_url.size() + 2) / 3) * 4);
-  std::size_t i = 0;
   const std::size_t n = target_url.size();
+  std::size_t i = 0;
   while (i + 3 <= n) {
     const std::uint32_t v = (std::uint32_t(static_cast<unsigned char>(target_url[i])) << 16) |
                             (std::uint32_t(static_cast<unsigned char>(target_url[i + 1])) << 8) |
@@ -541,6 +539,12 @@ std::string encode_target_url(std::string_view target_url) {
     out.push_back(kB64[(v >> 12) & 0x3Fu]);
     out.push_back(kB64[(v >> 6) & 0x3Fu]);
   }
+}
+
+std::string encode_target_url(std::string_view target_url) {
+  std::string out;
+  out.reserve(((target_url.size() + 2) / 3) * 4);
+  append_encode_target_url(out, target_url);
   return out;
 }
 
@@ -589,9 +593,8 @@ std::optional<std::string> decode_target_url(std::string_view encoded) {
   return out;
 }
 
-std::string format_proxy_url(std::string_view proxy_base, std::string_view proxy_prefix,
-                             std::string_view token, std::string_view absolute_url,
-                             bool encode_target) {
+ProxyHead make_proxy_head(std::string_view proxy_base, std::string_view proxy_prefix,
+                          std::string_view token, bool encode_target) {
   proxy_base = trim_ws(proxy_base);
   while (!proxy_base.empty() && proxy_base.back() == '/') proxy_base.remove_suffix(1);
   proxy_prefix = trim_ws(proxy_prefix);
@@ -599,36 +602,96 @@ std::string format_proxy_url(std::string_view proxy_base, std::string_view proxy
   while (proxy_prefix.size() > 1 && proxy_prefix.back() == '/') proxy_prefix.remove_suffix(1);
   const std::string enc_token = encode_uri_component(trim_ws(token));
 
+  ProxyHead head;
+  head.encode_target = encode_target;
+  head.prefix.reserve(proxy_base.size() + proxy_prefix.size() + enc_token.size() + 8);
+  head.prefix.append(proxy_base);
+  if (proxy_prefix.front() != '/') head.prefix.push_back('/');
+  head.prefix.append(proxy_prefix);
+  head.prefix.push_back('/');
+  head.prefix.append(enc_token);
+  if (encode_target) head.prefix.append("/e/");
+  else head.prefix.push_back('/');
+  for (unsigned char c : head.prefix) {
+    if (c == '&' || c == '<' || c == '"' || c == '\'' || c == '>' || c == '`' || c == '=' ||
+        is_html_ws(c)) {
+      head.attr_safe = false;
+    }
+    if (is_html_ws(c) || c == '"' || c == '\'' || c == '(' || c == ')' || c == '\\' || c < 0x20u ||
+        c == 0x7Fu) {
+      head.css_unquoted_safe = false;
+    }
+  }
+  return head;
+}
+
+void append_proxy_absolute(std::string& out, const ProxyHead& head, std::string_view absolute_url) {
   const auto hash = absolute_url.find('#');
   const std::string_view bare =
       hash == std::string_view::npos ? absolute_url : absolute_url.substr(0, hash);
   const std::string_view fragment =
       hash == std::string_view::npos ? std::string_view{} : absolute_url.substr(hash);
-
-  std::string out;
-  if (encode_target) {
-    const std::string encoded = encode_target_url(bare);
-    out.reserve(proxy_base.size() + proxy_prefix.size() + enc_token.size() + encoded.size() +
-                fragment.size() + 6);
-    out.append(proxy_base);
-    if (proxy_prefix.front() != '/') out.push_back('/');
-    out.append(proxy_prefix);
-    out.push_back('/');
-    out.append(enc_token);
-    out.append("/e/");
-    out.append(encoded);
-  } else {
-    out.reserve(proxy_base.size() + proxy_prefix.size() + enc_token.size() + bare.size() +
-                fragment.size() + 4);
-    out.append(proxy_base);
-    if (proxy_prefix.front() != '/') out.push_back('/');
-    out.append(proxy_prefix);
-    out.push_back('/');
-    out.append(enc_token);
-    out.push_back('/');
-    out.append(bare);
-  }
+  out.append(head.prefix);
+  if (head.encode_target) append_encode_target_url(out, bare);
+  else out.append(bare);
   out.append(fragment);
+}
+
+bool is_verbatim_http_url(std::string_view raw) {
+  std::size_t i = 0;
+  if (raw.size() >= 8 && raw[0] == 'h' && raw[1] == 't' && raw[2] == 't' && raw[3] == 'p' &&
+      raw[4] == 's' && raw[5] == ':' && raw[6] == '/' && raw[7] == '/') {
+    i = 8;
+  } else if (raw.size() >= 7 && raw[0] == 'h' && raw[1] == 't' && raw[2] == 't' && raw[3] == 'p' &&
+             raw[4] == ':' && raw[5] == '/' && raw[6] == '/') {
+    i = 7;
+  } else {
+    return false;
+  }
+  const std::size_t host_start = i;
+  while (i < raw.size() && raw[i] != '/') {
+    const unsigned char c = static_cast<unsigned char>(raw[i]);
+    const bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-' ||
+                    c == '_';
+    if (!ok) return false;
+    ++i;
+  }
+  if (i == host_start || i >= raw.size() || raw[i] != '/') return false;
+  while (i < raw.size()) {
+    if (raw[i] == '/') {
+      ++i;
+      continue;
+    }
+    const std::size_t seg = i;
+    while (i < raw.size() && raw[i] != '/') {
+      const unsigned char c = static_cast<unsigned char>(raw[i]);
+      const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                      c == '-' || c == '_' || c == '.' || c == '~';
+      if (!ok) return false;
+      ++i;
+    }
+    const std::size_t seglen = i - seg;
+    if (seglen == 1 && raw[seg] == '.') return false;
+    if (seglen == 2 && raw[seg] == '.' && raw[seg + 1] == '.') return false;
+  }
+  return true;
+}
+
+bool append_verbatim_proxy(std::string& out, const ProxyHead& head, std::string_view raw) {
+  if (!is_verbatim_http_url(raw)) return false;
+  out.append(head.prefix);
+  if (head.encode_target) append_encode_target_url(out, raw);
+  else out.append(raw);
+  return true;
+}
+
+std::string format_proxy_url(std::string_view proxy_base, std::string_view proxy_prefix,
+                             std::string_view token, std::string_view absolute_url,
+                             bool encode_target) {
+  const ProxyHead head = make_proxy_head(proxy_base, proxy_prefix, token, encode_target);
+  std::string out;
+  out.reserve(head.prefix.size() + absolute_url.size() + 8);
+  append_proxy_absolute(out, head, absolute_url);
   return out;
 }
 
