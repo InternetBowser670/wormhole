@@ -127,11 +127,12 @@ bool read_quoted_url(std::string_view css, std::size_t& i, char quote, std::stri
   return false;
 }
 
-void emit_rewritten_url(std::string& out, const AbsoluteUrl& abs, std::string_view proxy_base,
-                        std::string_view proxy_prefix, std::string_view token, bool encode_target,
+void emit_rewritten_url(std::string& out, const AbsoluteUrl& abs, const ProxyHead& head,
                         char quote, std::string_view ws_before, std::string_view ws_after,
                         std::string_view fn_name) {
-  const std::string proxied = proxy_url(proxy_base, proxy_prefix, token, abs, encode_target);
+  std::string proxied;
+  proxied.reserve(head.prefix.size() + abs.scheme.size() + abs.host.size() + abs.path.size() + 16);
+  append_proxy_absolute(proxied, head, abs.serialize());
   out.append(fn_name);
   out.push_back('(');
   out.append(ws_before);
@@ -151,12 +152,28 @@ void emit_rewritten_url(std::string& out, const AbsoluteUrl& abs, std::string_vi
 }
 
 bool consume_url(std::string_view css, std::size_t& i, std::string& out, const DocumentBase& base,
-                 std::string_view proxy_base, std::string_view proxy_prefix,
-                 std::string_view token, bool encode_target) {
+                 const ProxyHead& head) {
   if (!at_url_fn(css, i)) return false;
   const std::size_t start = i;
   const std::string_view fn = css.substr(i, 3);
   std::size_t p = i + 4;
+  if (p < css.size() && css[p] != '"' && css[p] != '\'' &&
+      !is_html_ws(static_cast<unsigned char>(css[p]))) {
+    const std::size_t u0 = p;
+    while (p < css.size() && css[p] != ')' && css[p] != '\\' &&
+           !is_html_ws(static_cast<unsigned char>(css[p]))) {
+      ++p;
+    }
+    if (head.css_unquoted_safe && p < css.size() && css[p] == ')' &&
+        is_verbatim_http_url(css.substr(u0, p - u0))) {
+      out.append(css.data() + i, 4);
+      append_verbatim_proxy(out, head, css.substr(u0, p - u0));
+      out.push_back(')');
+      i = p + 1;
+      return true;
+    }
+    p = i + 4;
+  }
   const std::size_t ws1 = p;
   while (p < css.size() && is_html_ws(static_cast<unsigned char>(css[p]))) ++p;
   const std::string_view before = css.substr(ws1, p - ws1);
@@ -186,8 +203,7 @@ bool consume_url(std::string_view css, std::size_t& i, std::string& out, const D
   const std::string_view after = css.substr(ws2, (p - 1) - ws2);
 
   if (auto abs = resolve_reference(url, base)) {
-    emit_rewritten_url(out, *abs, proxy_base, proxy_prefix, token, encode_target, quote, before,
-                       after, fn);
+    emit_rewritten_url(out, *abs, head, quote, before, after, fn);
   } else {
     out.append(css.data() + start, p - start);
   }
@@ -196,9 +212,7 @@ bool consume_url(std::string_view css, std::size_t& i, std::string& out, const D
 }
 
 void consume_import_string(std::string_view css, std::size_t& i, std::string& out,
-                           const DocumentBase& base, std::string_view proxy_base,
-                           std::string_view proxy_prefix, std::string_view token,
-                           bool encode_target) {
+                           const DocumentBase& base, const ProxyHead& head) {
   const char quote = css[i];
   const std::size_t start = i;
   ++i;
@@ -208,8 +222,11 @@ void consume_import_string(std::string_view css, std::size_t& i, std::string& ou
     return;
   }
   if (auto abs = resolve_reference(url, base)) {
+    std::string proxied;
+    proxied.reserve(head.prefix.size() + url.size() + 16);
+    append_proxy_absolute(proxied, head, abs->serialize());
     out.push_back(quote);
-    out += css_escape_url(proxy_url(proxy_base, proxy_prefix, token, *abs, encode_target), quote);
+    out += css_escape_url(proxied, quote);
     out.push_back(quote);
   } else {
     out.append(css.data() + start, i - start);
@@ -218,9 +235,7 @@ void consume_import_string(std::string_view css, std::size_t& i, std::string& ou
 
 }  // namespace
 
-std::string rewrite_css(std::string_view css, const DocumentBase& base,
-                        std::string_view proxy_base, std::string_view proxy_prefix,
-                        std::string_view token, bool encode_target) {
+std::string rewrite_css(std::string_view css, const DocumentBase& base, const ProxyHead& head) {
   std::string out;
   out.reserve(css.size() + 32);
   bool want_import_string = false;
@@ -241,12 +256,12 @@ std::string rewrite_css(std::string_view css, const DocumentBase& base,
     }
     if (want_import_string && (css[i] == '"' || css[i] == '\'')) {
       want_import_string = false;
-      consume_import_string(css, i, out, base, proxy_base, proxy_prefix, token, encode_target);
+      consume_import_string(css, i, out, base, head);
       continue;
     }
     want_import_string = false;
     if ((css[i] == 'u' || css[i] == 'U') &&
-        consume_url(css, i, out, base, proxy_base, proxy_prefix, token, encode_target)) {
+        consume_url(css, i, out, base, head)) {
       continue;
     }
     if (css[i] == '@' && at_import(css, i)) {
@@ -263,6 +278,12 @@ std::string rewrite_css(std::string_view css, const DocumentBase& base,
     ++i;
   }
   return out;
+}
+
+std::string rewrite_css(std::string_view css, const DocumentBase& base,
+                        std::string_view proxy_base, std::string_view proxy_prefix,
+                        std::string_view token, bool encode_target) {
+  return rewrite_css(css, base, make_proxy_head(proxy_base, proxy_prefix, token, encode_target));
 }
 
 }  // namespace wormhole::wasm_rewriter

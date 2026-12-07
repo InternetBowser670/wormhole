@@ -11,6 +11,13 @@ import {
   formatHostHeader,
   parseResponseHead,
 } from "./http-client.js";
+import {
+  bindProtoWebSocket,
+  isProtoWasmReady,
+  wasmEncodeWsFrame,
+  wasmWsDecoderCreate,
+  wasmWsFeed,
+} from "./proto-wasm.js";
 import { WormholeByteLimitError, WormholeTlsStream } from "./tls.js";
 import { WormholeTransport } from "./tunnel.js";
 
@@ -264,6 +271,15 @@ export function encodeWebSocketFrame(opcode, payload = EMPTY_BYTES, options = {}
   const fin = options.fin !== false;
   const masked = options.masked !== false;
   const data = payload instanceof Uint8Array ? payload : toUint8(payload);
+  if (isProtoWasmReady()) {
+    const maskKey = masked
+      ? options.maskKey instanceof Uint8Array && options.maskKey.byteLength === 4
+        ? options.maskKey
+        : getCrypto().getRandomValues(new Uint8Array(4))
+      : null;
+    const encoded = wasmEncodeWsFrame(opcode, data, fin, masked, maskKey);
+    if (encoded) return encoded;
+  }
   const len = data.byteLength;
 
   let headerSize = 2;
@@ -328,6 +344,11 @@ export class WebSocketFrameDecoder {
     this._fragChunks = [];
     this._fragBytes = 0;
     this._failed = false;
+    this._wasmId = 0;
+    if (isProtoWasmReady()) {
+      this._wasmId = wasmWsDecoderCreate(this._maxMessageBytes);
+      if (this._wasmId) bindProtoWebSocket(this, this._wasmId);
+    }
   }
 
   _compact() {
@@ -342,6 +363,10 @@ export class WebSocketFrameDecoder {
   }
 
   feed(chunk) {
+    if (this._wasmId && isProtoWasmReady()) {
+      const events = wasmWsFeed(this._wasmId, toUint8(chunk));
+      if (events) return events;
+    }
     if (this._failed) return [];
     const bytes = toUint8(chunk);
     if (bytes.byteLength > 0) {

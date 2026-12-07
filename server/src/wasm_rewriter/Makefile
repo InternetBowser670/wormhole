@@ -8,9 +8,10 @@ EMFLAGS := -std=c++20 -O3 -flto -fno-exceptions -fno-rtti \
   --no-entry
 
 ifeq ($(OS),Windows_NT)
-  MV := cmd /c move /Y
-  RM := cmd /c del /Q
-  OUT_WIN := ..\..\..\web\rewriter-wasm.wasm
+  # msys bash turns \r in a backslash path into a carriage return, so copy with cp.
+  MV := cp -f
+  RM := rm -f
+  OUT_WIN := ../../../web/rewriter-wasm.wasm
 else
   MV := mv -f
   RM := rm -f
@@ -22,6 +23,7 @@ all: $(OUT)
 $(OUT): $(SRCS) ascii.hpp unicode_id.hpp url.hpp charset.hpp css.hpp js_rewriter.hpp html.hpp
 	$(EMCC) $(SRCS) $(EMFLAGS) -o rewriter-wasm.wasm
 	$(MV) rewriter-wasm.wasm $(OUT_WIN)
+	rm -f rewriter-wasm.wasm
 
 clean:
 	$(RM) $(OUT_WIN)

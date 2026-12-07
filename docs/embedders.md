@@ -254,7 +254,7 @@ Embedders can serve the iframe shell and proxied resources on their own domain w
 **Isolation guarantees:**
 - Once verified, `POST /v1/sessions` automatically emits `iframeUrl` under your custom proxy base (with `&enc=1` when target encoding is on). Keep calling `/v1/*` on Wormhole's primary API origin.
 - Every `/p/<token>/*` and `/frame/?token=<token>` request enforces `Host` / trusted `X-Forwarded-Host` against the session embedder's expected host (`403` on mismatch).
-- Custom domains serve only `/frame/*`, `/url.js`, `/backend.js`, `/p/*`, `/t/*`, and the v2 browser engine modules (`/rewriter.js`, `/js-rewriter.js`, `/js-runtime.js`, `/runtime-bundle.js`, `/tunnel.js`, `/ws-client.js`, `/x509.js`, `/ca-roots.pem`, `/tls.js`, `/cookie-jar.js`, `/http-client.js`, `/rewriter-wasm.*`, `/net-wasm.*`); `/dashboard*`, `/admin*`, `/auth/*`, `/v1/*`, and `/internal/*` stay strictly on Wormhole's primary origin (`403` on custom domains).
+- Custom domains serve only `/frame/*`, `/url.js`, `/backend.js`, `/p/*`, `/t/*`, and the v2 browser engine modules (`/rewriter.js`, `/js-rewriter.js`, `/js-runtime.js`, `/runtime-bundle.js`, `/tunnel.js`, `/ws-client.js`, `/x509.js`, `/ca-roots.pem`, `/tls.js`, `/cookie-jar.js`, `/http-client.js`, `/rewriter-wasm.*`, `/net-wasm.*`, `/proto-wasm.*`); `/dashboard*`, `/admin*`, `/auth/*`, `/v1/*`, and `/internal/*` stay strictly on Wormhole's primary origin (`403` on custom domains).
 
 ---
 

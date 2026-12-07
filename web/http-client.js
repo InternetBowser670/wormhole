@@ -4,6 +4,16 @@
 
 import { WormholeCookieJar } from "./cookie-jar.js";
 import { initNetWasm, isNetWasmReady, wasmInflate } from "./net-wasm.js";
+import {
+  isProtoWasmReady,
+  wasmChunkedBody,
+  wasmChunkedCreate,
+  wasmChunkedEof,
+  wasmChunkedError,
+  wasmChunkedFeed,
+  wasmChunkedFree,
+  wasmContentLengthStatus,
+} from "./proto-wasm.js";
 import { WormholeByteLimitError, WormholeTlsStream } from "./tls.js";
 
 const EMPTY_BYTES = new Uint8Array(0);
@@ -498,7 +508,65 @@ export function parseResponseHead(headBytes) {
   return { httpMinor, status, statusText, headers };
 }
 
+function unreadBytes(reader, bytes) {
+  if (!bytes || bytes.byteLength === 0) return;
+  reader._chunks.push(bytes);
+  reader._available += bytes.byteLength;
+}
+
+const CHUNK_ERROR_CODES = {
+  1: "INVALID_CHUNKED",
+  2: "HEADER_TOO_LARGE",
+  3: "BODY_TOO_LARGE",
+  4: "TRUNCATED_BODY",
+};
+
+function throwChunkedStatus(status) {
+  const code = CHUNK_ERROR_CODES[status.kind] || "INVALID_CHUNKED";
+  throw new WormholeHttpError(code, status.message || "Invalid chunked body.");
+}
+
+async function readChunkedBodyWasm(reader, maxBytes) {
+  const id = wasmChunkedCreate(maxBytes);
+  if (!id) return readChunkedBodyJs(reader, maxBytes);
+  try {
+    const take = (bytes) => {
+      const fed = wasmChunkedFeed(id, bytes);
+      if (!fed || fed.status < 0) throwChunkedStatus(wasmChunkedError(id));
+      if (fed.status === 1) {
+        if (fed.consumed < bytes.byteLength) unreadBytes(reader, bytes.subarray(fed.consumed));
+        return wasmChunkedBody(id);
+      }
+      return null;
+    };
+    if (reader._available > 0) {
+      const buffered = reader._consumeBytes(reader._available, false);
+      const body = take(buffered);
+      if (body) return body;
+    }
+    for (;;) {
+      const chunk = await reader._io.read();
+      if (chunk === null) {
+        await checkTunnelByteLimit(reader._raw);
+        const status = wasmChunkedEof(id);
+        if (status === 1) return wasmChunkedBody(id);
+        throwChunkedStatus(wasmChunkedError(id));
+      }
+      if (!chunk || chunk.byteLength === 0) continue;
+      const body = take(chunk);
+      if (body) return body;
+    }
+  } finally {
+    wasmChunkedFree(id);
+  }
+}
+
 async function readChunkedBody(reader, maxBytes) {
+  if (isProtoWasmReady()) return readChunkedBodyWasm(reader, maxBytes);
+  return readChunkedBodyJs(reader, maxBytes);
+}
+
+async function readChunkedBodyJs(reader, maxBytes) {
   const chunks = [];
   let total = 0;
 
@@ -1048,7 +1116,18 @@ export class WormholeHttpClient {
                 throw new WormholeHttpError("INVALID_CONTENT_LENGTH", "Invalid or conflicting Content-Length headers.");
               }
               const contentLength = Number(parsedLens[0]);
-              if (contentLength > maxBodyBytes) {
+              if (isProtoWasmReady()) {
+                const framed = wasmContentLengthStatus(contentLength, reader._available, maxBodyBytes);
+                if (framed === 1) {
+                  throw new WormholeHttpError(
+                    "BODY_TOO_LARGE",
+                    `Content-Length ${contentLength} exceeds ${maxBodyBytes} bytes.`,
+                  );
+                }
+                if (framed === 2) {
+                  throw new WormholeHttpError("INVALID_CONTENT_LENGTH", "Invalid or conflicting Content-Length headers.");
+                }
+              } else if (contentLength > maxBodyBytes) {
                 throw new WormholeHttpError("BODY_TOO_LARGE", `Content-Length ${contentLength} exceeds ${maxBodyBytes} bytes.`);
               }
               rawBody = await reader.readExact(contentLength);

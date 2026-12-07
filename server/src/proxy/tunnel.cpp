@@ -420,30 +420,22 @@ void WsFrameDecoder::feed(std::string_view chunk, std::vector<WsEvent>& out) {
     const std::size_t plen = static_cast<std::size_t>(payload_len);
     std::string payload;
     if (plen > 0) {
-      payload.reserve(plen);
-      const char* src = buf_.data() + data_off;
+      payload.resize(plen);
+      auto* dst = reinterpret_cast<unsigned char*>(payload.data());
+      const auto* src = reinterpret_cast<const unsigned char*>(buf_.data() + data_off);
       const std::uint8_t mask8[8] = {mask[0], mask[1], mask[2], mask[3],
                                      mask[0], mask[1], mask[2], mask[3]};
       std::uint64_t mask64 = 0;
       std::memcpy(&mask64, mask8, 8);
-      alignas(8) char tmp[4096];
-      std::size_t done = 0;
-      while (done < plen) {
-        const std::size_t chunk = std::min<std::size_t>(sizeof(tmp), plen - done);
-        std::size_t i = 0;
-        if (chunk >= 8) {
-          for (; i + 8 <= chunk; i += 8) {
-            std::uint64_t w = 0;
-            std::memcpy(&w, src + done + i, 8);
-            w ^= mask64;
-            std::memcpy(tmp + i, &w, 8);
-          }
-        }
-        for (; i < chunk; ++i) {
-          tmp[i] = static_cast<char>(static_cast<unsigned char>(src[done + i]) ^ mask[i & 3u]);
-        }
-        payload.append(tmp, chunk);
-        done += chunk;
+      std::size_t i = 0;
+      for (; i + 8 <= plen; i += 8) {
+        std::uint64_t w = 0;
+        std::memcpy(&w, src + i, 8);
+        w ^= mask64;
+        std::memcpy(dst + i, &w, 8);
+      }
+      for (; i < plen; ++i) {
+        dst[i] = static_cast<unsigned char>(src[i] ^ mask[i & 3u]);
       }
     }
     consumed += total_needed;
@@ -515,25 +507,40 @@ void WsFrameDecoder::feed(std::string_view chunk, std::vector<WsEvent>& out) {
   }
 }
 
+std::size_t write_unmasked_ws_header(char* dest, WsOpcode opcode, std::size_t payload_len, bool fin) {
+  dest[0] = static_cast<char>((fin ? 0x80u : 0x00u) | (static_cast<unsigned char>(opcode) & 0x0fu));
+  if (payload_len <= 125) {
+    dest[1] = static_cast<char>(payload_len);
+    return 2;
+  }
+  if (payload_len <= 65535) {
+    dest[1] = static_cast<char>(126);
+    dest[2] = static_cast<char>((payload_len >> 8) & 0xffu);
+    dest[3] = static_cast<char>(payload_len & 0xffu);
+    return 4;
+  }
+  dest[1] = static_cast<char>(127);
+  const std::uint64_t u64 = static_cast<std::uint64_t>(payload_len);
+  for (int i = 0; i < 8; ++i) {
+    dest[2 + i] = static_cast<char>((u64 >> ((7 - i) * 8)) & 0xffu);
+  }
+  return 10;
+}
+
+void append_ws_frame(std::string& out, WsOpcode opcode, std::string_view payload, bool fin) {
+  const std::size_t hdr = payload.size() <= 125 ? 2 : (payload.size() <= 65535 ? 4 : 10);
+  const std::size_t start = out.size();
+  out.resize(start + hdr + payload.size());
+  write_unmasked_ws_header(out.data() + start, opcode, payload.size(), fin);
+  if (!payload.empty()) {
+    std::memcpy(out.data() + start + hdr, payload.data(), payload.size());
+  }
+}
+
 std::string encode_ws_frame(WsOpcode opcode, std::string_view payload, bool fin) {
   std::string out;
   out.reserve(10 + payload.size());
-  out.push_back(static_cast<char>((fin ? 0x80u : 0x00u) | (static_cast<unsigned char>(opcode) & 0x0fu)));
-  const std::size_t len = payload.size();
-  if (len <= 125) {
-    out.push_back(static_cast<char>(len));
-  } else if (len <= 65535) {
-    out.push_back(static_cast<char>(126));
-    out.push_back(static_cast<char>((len >> 8) & 0xffu));
-    out.push_back(static_cast<char>(len & 0xffu));
-  } else {
-    out.push_back(static_cast<char>(127));
-    const std::uint64_t u64 = static_cast<std::uint64_t>(len);
-    for (int i = 7; i >= 0; --i) {
-      out.push_back(static_cast<char>((u64 >> (i * 8)) & 0xffu));
-    }
-  }
-  out.append(payload);
+  append_ws_frame(out, opcode, payload, fin);
   return out;
 }
 

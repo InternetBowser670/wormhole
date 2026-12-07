@@ -112,32 +112,44 @@ std::string format_attr_value(std::string_view value, char quote) {
 }
 
 bool is_plain_url_attr(std::string_view tag, std::string_view attr) {
-  if (attr == "href" || attr == "src" || attr == "action" || attr == "poster" || attr == "cite" ||
-      attr == "formaction" || attr == "background" || attr == "xlink:href") {
+  if (ascii_ieq(attr, "href") || ascii_ieq(attr, "src") || ascii_ieq(attr, "action") ||
+      ascii_ieq(attr, "poster") || ascii_ieq(attr, "cite") || ascii_ieq(attr, "formaction") ||
+      ascii_ieq(attr, "background") || ascii_ieq(attr, "xlink:href")) {
     return true;
   }
-  return attr == "data" && tag == "object";
+  return ascii_ieq(attr, "data") && ascii_ieq(tag, "object");
 }
 
-bool is_srcset_attr(std::string_view attr) { return attr == "srcset" || attr == "imagesrcset"; }
+bool is_srcset_attr(std::string_view attr) {
+  return ascii_ieq(attr, "srcset") || ascii_ieq(attr, "imagesrcset");
+}
 
 bool is_on_event_attr(std::string_view attr) {
-  if (attr.size() < 3 || attr[0] != 'o' || attr[1] != 'n') return false;
+  if (attr.size() < 3 || ascii_lower_char(static_cast<unsigned char>(attr[0])) != 'o' ||
+      ascii_lower_char(static_cast<unsigned char>(attr[1])) != 'n') {
+    return false;
+  }
   for (std::size_t i = 2; i < attr.size(); ++i) {
-    if (attr[i] < 'a' || attr[i] > 'z') return false;
+    const char c = ascii_lower_char(static_cast<unsigned char>(attr[i]));
+    if (c < 'a' || c > 'z') return false;
   }
   return true;
 }
 
+bool name_is(std::string_view name, std::string_view lit) { return ascii_ieq(name, lit); }
+
 bool is_void_element(std::string_view name) {
-  return name == "area" || name == "base" || name == "br" || name == "col" || name == "embed" ||
-         name == "hr" || name == "img" || name == "input" || name == "link" || name == "meta" ||
-         name == "param" || name == "source" || name == "track" || name == "wbr";
+  return name_is(name, "area") || name_is(name, "base") || name_is(name, "br") ||
+         name_is(name, "col") || name_is(name, "embed") || name_is(name, "hr") ||
+         name_is(name, "img") || name_is(name, "input") || name_is(name, "link") ||
+         name_is(name, "meta") || name_is(name, "param") || name_is(name, "source") ||
+         name_is(name, "track") || name_is(name, "wbr");
 }
 
 bool is_raw_text_element(std::string_view name) {
-  return name == "script" || name == "textarea" || name == "title" || name == "xmp" ||
-         name == "noembed" || name == "noframes" || name == "plaintext";
+  return name_is(name, "script") || name_is(name, "textarea") || name_is(name, "title") ||
+         name_is(name, "xmp") || name_is(name, "noembed") || name_is(name, "noframes") ||
+         name_is(name, "plaintext");
 }
 
 std::string normalize_script_type(std::string_view raw_type) {
@@ -189,43 +201,6 @@ bool is_trivial_javascript_url(std::string_view js_code) {
     while (i < t.size() && is_html_ws(static_cast<unsigned char>(t[i]))) ++i;
   }
   return i == t.size();
-}
-
-std::string rewrite_srcset(std::string_view input, const DocumentBase& base,
-                           std::string_view proxy_base, std::string_view proxy_prefix,
-                           std::string_view token, bool encode_target) {
-  std::string out;
-  out.reserve(input.size() * 2 + 8);
-  std::size_t i = 0;
-  const std::size_t n = input.size();
-  while (i < n) {
-    const std::size_t sep = i;
-    while (i < n && (is_html_ws(static_cast<unsigned char>(input[i])) || input[i] == ',')) ++i;
-    out.append(input.data() + sep, i - sep);
-    if (i >= n) break;
-
-    const std::size_t token_start = i;
-    while (i < n && !is_html_ws(static_cast<unsigned char>(input[i]))) ++i;
-    const std::size_t token_end = i;
-    std::size_t url_end = token_end;
-    while (url_end > token_start && input[url_end - 1] == ',') --url_end;
-    const bool ended_with_comma = (url_end != token_end);
-    const std::string_view raw_url = input.substr(token_start, url_end - token_start);
-    if (auto abs = resolve_reference(raw_url, base)) {
-      out += proxy_url(proxy_base, proxy_prefix, token, *abs, encode_target);
-    } else {
-      out.append(raw_url);
-    }
-
-    if (ended_with_comma) {
-      i = url_end;
-      continue;
-    }
-    const std::size_t desc_start = i;
-    while (i < n && input[i] != ',') ++i;
-    out.append(input.data() + desc_start, i - desc_start);
-  }
-  return out;
 }
 
 std::optional<std::string> rewrite_refresh_content(std::string_view content,
@@ -285,8 +260,7 @@ std::optional<std::string> rewrite_refresh_content(std::string_view content,
   return rebuilt;
 }
 
-struct Attr {
-  std::string name;
+struct AttrView {
   std::size_t space_begin = 0;
   std::size_t name_begin = 0;
   std::size_t name_end = 0;
@@ -297,15 +271,105 @@ struct Attr {
   std::size_t value_end = 0;
 };
 
-struct Tag {
+struct TagView {
   bool end_tag = false;
   bool self_closing = false;
-  std::string name;
+  std::size_t name_begin = 0;
+  std::size_t name_end = 0;
   std::size_t end = 0;
-  std::vector<Attr> attrs;
+  std::vector<AttrView> attrs;
 };
 
-bool parse_html_tag(std::string_view html, std::size_t i, Tag& tag) {
+std::string_view slice_between(std::string_view html, std::size_t begin, std::size_t end) {
+  return html.substr(begin, end - begin);
+}
+
+std::string_view tag_name_of(std::string_view html, const TagView& tag) {
+  return slice_between(html, tag.name_begin, tag.name_end);
+}
+
+std::string_view attr_name_of(std::string_view html, const AttrView& attr) {
+  return slice_between(html, attr.name_begin, attr.name_end);
+}
+
+bool value_needs_escape(std::string_view value, char quote) {
+  for (unsigned char c : value) {
+    if (c == '&' || c == '<') return true;
+    if (quote == '"' && c == '"') return true;
+    if (quote == '\'' && c == '\'') return true;
+  }
+  return false;
+}
+
+void append_escape_into(std::string& out, std::string_view value, char quote) {
+  for (unsigned char c : value) {
+    if (c == '&') out += "&amp;";
+    else if (c == '"' && quote == '"') out += "&quot;";
+    else if (c == '\'' && quote == '\'') out += "&#39;";
+    else if (c == '<') out += "&lt;";
+    else out.push_back(static_cast<char>(c));
+  }
+}
+
+void append_formatted_attr(std::string& out, std::string_view value, char quote) {
+  if (quote == 0 && needs_attr_quotes(value)) {
+    out.push_back('"');
+    if (value_needs_escape(value, '"')) append_escape_into(out, value, '"');
+    else out.append(value);
+    out.push_back('"');
+    return;
+  }
+  if (value_needs_escape(value, quote)) append_escape_into(out, value, quote);
+  else out.append(value);
+}
+
+bool append_proxied_attr(std::string& out, std::string_view decoded, char quote,
+                         const DocumentBase& base, const ProxyHead& head) {
+  if ((quote == '"' || quote == '\'') && head.attr_safe &&
+      append_verbatim_proxy(out, head, decoded)) {
+    return true;
+  }
+  std::string proxied;
+  if (!append_verbatim_proxy(proxied, head, decoded)) {
+    auto abs = resolve_reference(decoded, base);
+    if (!abs) return false;
+    const std::string serialized = abs->serialize();
+    proxied.reserve(head.prefix.size() + serialized.size());
+    append_proxy_absolute(proxied, head, serialized);
+  }
+  append_formatted_attr(out, proxied, quote);
+  return true;
+}
+
+bool append_srcset(std::string& out, std::string_view input, const DocumentBase& base,
+                   const ProxyHead& head) {
+  std::size_t i = 0;
+  const std::size_t n = input.size();
+  while (i < n) {
+    const std::size_t sep = i;
+    while (i < n && (is_html_ws(static_cast<unsigned char>(input[i])) || input[i] == ',')) ++i;
+    out.append(input.data() + sep, i - sep);
+    if (i >= n) break;
+    const std::size_t token_start = i;
+    while (i < n && !is_html_ws(static_cast<unsigned char>(input[i]))) ++i;
+    const std::size_t token_end = i;
+    std::size_t url_end = token_end;
+    while (url_end > token_start && input[url_end - 1] == ',') --url_end;
+    const bool ended_with_comma = (url_end != token_end);
+    const std::string_view raw_url = input.substr(token_start, url_end - token_start);
+    if (!append_proxied_attr(out, raw_url, '"', base, head)) out.append(raw_url);
+    if (ended_with_comma) {
+      i = url_end;
+      continue;
+    }
+    const std::size_t desc_start = i;
+    while (i < n && input[i] != ',') ++i;
+    out.append(input.data() + desc_start, i - desc_start);
+  }
+  return true;
+}
+
+bool parse_html_tag(std::string_view html, std::size_t i, TagView& tag) {
   const std::size_t n = html.size();
   if (i >= n || html[i] != '<') return false;
   std::size_t p = i + 1;
@@ -319,13 +383,13 @@ bool parse_html_tag(std::string_view html, std::size_t i, Tag& tag) {
     while (p < n && is_html_ws(static_cast<unsigned char>(html[p]))) ++p;
   }
   if (p >= n || !is_ascii_alpha(static_cast<unsigned char>(html[p]))) return false;
-  const std::size_t name_start = p;
+  tag.name_begin = p;
   while (p < n) {
     const unsigned char c = static_cast<unsigned char>(html[p]);
     if (is_ascii_alnum(c) || c == '-' || c == ':' || c == '_') ++p;
     else break;
   }
-  tag.name = ascii_lower(html.substr(name_start, p - name_start));
+  tag.name_end = p;
 
   while (p < n) {
     const std::size_t space_begin = p;
@@ -354,13 +418,10 @@ bool parse_html_tag(std::string_view html, std::size_t i, Tag& tag) {
       ++p;
       continue;
     }
-    const std::size_t name_end = p;
-    Attr attr;
-    attr.name = ascii_lower(html.substr(name_at, name_end - name_at));
+    AttrView attr;
     attr.space_begin = space_begin;
     attr.name_begin = name_at;
-    attr.name_end = name_end;
-
+    attr.name_end = p;
     while (p < n && is_html_ws(static_cast<unsigned char>(html[p]))) ++p;
     if (p < n && html[p] == '=') {
       ++p;
@@ -380,7 +441,7 @@ bool parse_html_tag(std::string_view html, std::size_t i, Tag& tag) {
       }
     }
     attr.attr_end = p;
-    tag.attrs.push_back(std::move(attr));
+    tag.attrs.push_back(attr);
   }
   tag.end = p;
   return true;
@@ -400,22 +461,17 @@ std::size_t find_html_end_tag(std::string_view html, std::size_t from, std::stri
   return std::string_view::npos;
 }
 
-struct Edit {
-  std::size_t begin = 0;
-  std::size_t end = 0;
-  std::string repl;
-};
-
-std::string build_attrs_json(std::string_view html, const std::vector<Attr>& attrs) {
+std::string build_attrs_json(std::string_view html, const std::vector<AttrView>& attrs) {
   std::string out = "{";
   bool first = true;
   for (const auto& a : attrs) {
     if (!first) out.push_back(',');
     first = false;
-    out += encode_json_string(a.name);
+    out += encode_json_string(ascii_lower(attr_name_of(html, a)));
     out.push_back(':');
     if (a.has_value) {
-      out += encode_json_string(decode_entities(html.substr(a.value_begin, a.value_end - a.value_begin)));
+      out += encode_json_string(
+          decode_entities(slice_between(html, a.value_begin, a.value_end)));
     } else {
       out += "\"\"";
     }
@@ -429,28 +485,82 @@ std::string build_attrs_json(std::string_view html, const std::vector<Attr>& att
 std::optional<std::string> rewrite_html(std::string_view html, const HtmlRewriteOptions& opts) {
   const DocumentBase document_base = parse_document_base(opts.document_url);
   DocumentBase current_base = document_base;
-  std::string current_base_str = document_base.valid ? document_base.url.serialize()
-                                                     : std::string(opts.document_url);
-
-  bool seen_base = false;
-  std::size_t head_insert_pos = std::string_view::npos;
-  std::size_t html_insert_pos = std::string_view::npos;
-  std::size_t doctype_insert_pos = std::string_view::npos;
-  std::vector<Edit> edits;
-
-  auto add_value_edit = [&](const Attr& attr, std::string formatted) {
-    const std::string_view raw = html.substr(attr.value_begin, attr.value_end - attr.value_begin);
-    if (formatted != raw) {
-      edits.push_back(Edit{attr.value_begin, attr.value_end, std::move(formatted)});
+  std::string current_base_str;
+  bool base_ready = false;
+  auto ensure_base_str = [&]() -> const std::string& {
+    if (!base_ready) {
+      current_base_str = current_base.valid ? current_base.url.serialize()
+                                            : std::string(opts.document_url);
+      base_ready = true;
     }
+    return current_base_str;
+  };
+
+  const ProxyHead head =
+      make_proxy_head(opts.proxy_base, opts.proxy_prefix, opts.token, opts.encode_target);
+
+  std::string out;
+  out.reserve(html.size() + html.size() / 2 + opts.bootstrap_html.size() + 32);
+  bool mutated = false;
+  std::size_t copy_from = 0;
+
+  auto flush_to = [&](std::size_t pos) {
+    if (pos > copy_from) out.append(html.data() + copy_from, pos - copy_from);
+    copy_from = pos;
+  };
+
+  struct Snap {
+    std::size_t out_size;
+    std::size_t copy_from;
+    bool mutated;
+  };
+  auto snap = [&]() { return Snap{out.size(), copy_from, mutated}; };
+  auto restore = [&](const Snap& s) {
+    out.resize(s.out_size);
+    copy_from = s.copy_from;
+    mutated = s.mutated;
+  };
+  auto try_replace = [&](std::size_t begin, std::size_t end, auto&& write) {
+    const Snap saved = snap();
+    flush_to(begin);
+    const std::size_t at = out.size();
+    if (!write() || slice_between(out, at, out.size()) == slice_between(html, begin, end)) {
+      restore(saved);
+      return false;
+    }
+    copy_from = end;
+    mutated = true;
+    return true;
+  };
+
+  bool boot_done = opts.bootstrap_html.empty();
+  int boot_rank = -1;
+  std::size_t boot_at = 0;
+  bool boot_at_set = false;
+  auto note_boot = [&](int rank, std::size_t source_pos) {
+    if (boot_done || rank <= boot_rank) return;
+    boot_rank = rank;
+    if (rank == 2) {
+      flush_to(source_pos);
+      out.append(opts.bootstrap_html);
+      mutated = true;
+      boot_done = true;
+      return;
+    }
+    if (!mutated && copy_from == 0) boot_at = source_pos;
+    else {
+      flush_to(source_pos);
+      boot_at = out.size();
+    }
+    boot_at_set = true;
   };
 
   auto invoke_script_hook = [&](std::string_view code, bool is_module, bool inline_event,
-                                const std::vector<Attr>& attrs) -> std::optional<std::string> {
+                                const std::vector<AttrView>& attrs) -> std::optional<std::string> {
     if (opts.builtin_js) {
       JsRewriteOptions jopts;
       jopts.runtime_name = opts.runtime_name;
-      jopts.base_url = current_base_str;
+      jopts.base_url = ensure_base_str();
       jopts.proxy_base = opts.proxy_base;
       jopts.proxy_prefix = opts.proxy_prefix;
       jopts.token = opts.token;
@@ -461,7 +571,7 @@ std::optional<std::string> rewrite_html(std::string_view html, const HtmlRewrite
     }
     if (opts.script_hook) {
       const std::string attrs_json = build_attrs_json(html, attrs);
-      return opts.script_hook(code, current_base_str, is_module, inline_event, attrs_json,
+      return opts.script_hook(code, ensure_base_str(), is_module, inline_event, attrs_json,
                               opts.hook_user);
     }
     return std::nullopt;
@@ -469,18 +579,17 @@ std::optional<std::string> rewrite_html(std::string_view html, const HtmlRewrite
 
   auto invoke_importmap_hook = [&](std::string_view body) -> std::optional<std::string> {
     if (opts.builtin_importmap) {
-      return rewrite_import_map(body, current_base_str, opts.proxy_base, opts.proxy_prefix,
+      return rewrite_import_map(body, ensure_base_str(), opts.proxy_base, opts.proxy_prefix,
                                 opts.token, opts.encode_target);
     }
-    if (opts.importmap_hook) {
-      return opts.importmap_hook(body, current_base_str, opts.hook_user);
-    }
+    if (opts.importmap_hook) return opts.importmap_hook(body, ensure_base_str(), opts.hook_user);
     return std::nullopt;
   };
 
   const std::size_t n = html.size();
   std::size_t i = 0;
-  Tag tag;
+  TagView tag;
+  bool seen_base = false;
 
   while (i < n) {
     if (html[i] != '<') {
@@ -501,10 +610,7 @@ std::optional<std::string> rewrite_html(std::string_view html, const HtmlRewrite
     if (i + 1 < n && (html[i + 1] == '!' || html[i + 1] == '?')) {
       const auto end = html.find('>', i + 2);
       const std::size_t next_pos = (end == std::string_view::npos) ? n : end + 1;
-      if (doctype_insert_pos == std::string_view::npos &&
-          starts_with_ci(html.substr(i), "<!doctype")) {
-        doctype_insert_pos = next_pos;
-      }
+      if (starts_with_ci(html.substr(i), "<!doctype")) note_boot(0, next_pos);
       i = next_pos;
       continue;
     }
@@ -513,141 +619,197 @@ std::optional<std::string> rewrite_html(std::string_view html, const HtmlRewrite
       ++i;
       continue;
     }
-    i = tag.end;
+    const std::size_t tag_end = tag.end;
+    i = tag_end;
     if (tag.end_tag) continue;
 
-    if (tag.name == "head" && head_insert_pos == std::string_view::npos) {
-      head_insert_pos = tag.end;
-    } else if (tag.name == "html" && html_insert_pos == std::string_view::npos) {
-      html_insert_pos = tag.end;
-    }
-
+    const std::string_view tname = tag_name_of(html, tag);
     bool is_refresh = false;
-    if (tag.name == "meta") {
+    if (name_is(tname, "meta")) {
       for (const auto& attr : tag.attrs) {
-        if (!attr.has_value) continue;
-        if (attr.name == "http-equiv") {
-          const std::string val =
-              ascii_lower(trim_ws(decode_entities(html.substr(attr.value_begin, attr.value_end - attr.value_begin))));
-          if (val == "refresh") {
-            is_refresh = true;
-          } else if (opts.js_enabled &&
-                     (val == "content-security-policy" ||
-                      val == "content-security-policy-report-only")) {
-            edits.push_back(Edit{attr.name_begin, attr.name_end, "data-wormhole-csp-disabled"});
-          }
-        } else if (opts.js_enabled && attr.name == "name") {
-          const std::string val =
-              ascii_lower(trim_ws(decode_entities(html.substr(attr.value_begin, attr.value_end - attr.value_begin))));
+        if (!attr.has_value || !name_is(attr_name_of(html, attr), "http-equiv")) continue;
+        const std::string val = ascii_lower(trim_ws(
+            decode_entities(slice_between(html, attr.value_begin, attr.value_end))));
+        if (val == "refresh") is_refresh = true;
+        else if (opts.js_enabled &&
+                 (val == "content-security-policy" ||
+                  val == "content-security-policy-report-only")) {
+          try_replace(attr.name_begin, attr.name_end, [&]() {
+            out.append("data-wormhole-csp-disabled");
+            return true;
+          });
+        }
+      }
+      if (opts.js_enabled) {
+        for (const auto& attr : tag.attrs) {
+          if (!attr.has_value || !name_is(attr_name_of(html, attr), "name")) continue;
+          const std::string val = ascii_lower(trim_ws(
+              decode_entities(slice_between(html, attr.value_begin, attr.value_end))));
           if (val == "referrer") {
-            edits.push_back(Edit{attr.name_begin, attr.name_end, "data-wormhole-referrer-disabled"});
+            try_replace(attr.name_begin, attr.name_end, [&]() {
+              out.append("data-wormhole-referrer-disabled");
+              return true;
+            });
           }
         }
       }
     }
 
     for (const auto& attr : tag.attrs) {
-      if (opts.js_enabled && (tag.name == "script" || tag.name == "link") &&
-          attr.name == "integrity") {
+      const std::string_view aname = attr_name_of(html, attr);
+      if (opts.js_enabled && (name_is(tname, "script") || name_is(tname, "link")) &&
+          name_is(aname, "integrity")) {
         const bool can_eat_space =
             attr.space_begin < attr.name_begin &&
             (attr.attr_end >= n || is_html_ws(static_cast<unsigned char>(html[attr.attr_end])) ||
              html[attr.attr_end] == '>' || html[attr.attr_end] == '/');
-        edits.push_back(Edit{can_eat_space ? attr.space_begin : attr.name_begin, attr.attr_end, ""});
+        const std::size_t begin = can_eat_space ? attr.space_begin : attr.name_begin;
+        try_replace(begin, attr.attr_end, [&]() { return true; });
         continue;
       }
       if (!attr.has_value) continue;
-      const std::string_view raw = html.substr(attr.value_begin, attr.value_end - attr.value_begin);
-      const bool is_base_href = (tag.name == "base" && attr.name == "href");
+      const std::string_view raw = slice_between(html, attr.value_begin, attr.value_end);
+      const bool is_base_href = name_is(tname, "base") && name_is(aname, "href");
       const DocumentBase& base_for = is_base_href ? document_base : current_base;
 
-      if (attr.name == "style") {
+      if (name_is(aname, "style")) {
         const std::string decoded = decode_entities(raw);
-        const std::string css = rewrite_css(decoded, base_for, opts.proxy_base, opts.proxy_prefix,
-                                            opts.token, opts.encode_target);
-        if (css != decoded) add_value_edit(attr, format_attr_value(css, attr.quote));
-      } else if (is_srcset_attr(attr.name)) {
-        const std::string decoded = decode_entities(raw);
-        const std::string rewritten = rewrite_srcset(
-            decoded, base_for, opts.proxy_base, opts.proxy_prefix, opts.token, opts.encode_target);
-        if (rewritten != decoded) add_value_edit(attr, format_attr_value(rewritten, attr.quote));
-      } else if (tag.name == "meta" && attr.name == "content" && is_refresh) {
+        const std::string css = rewrite_css(decoded, base_for, head);
+        if (css != decoded) {
+          try_replace(attr.value_begin, attr.value_end, [&]() {
+            append_formatted_attr(out, css, attr.quote);
+            return true;
+          });
+        }
+      } else if (is_srcset_attr(aname)) {
+        if (raw.find('&') == std::string_view::npos && head.attr_safe) {
+          const std::size_t saved_size = out.size();
+          const std::size_t saved_copy = copy_from;
+          const bool saved_mut = mutated;
+          flush_to(attr.value_begin);
+          const std::size_t at = out.size();
+          append_srcset(out, raw, base_for, head);
+          if (slice_between(out, at, out.size()) == raw) {
+            out.resize(saved_size);
+            copy_from = saved_copy;
+            mutated = saved_mut;
+          } else {
+            copy_from = attr.value_end;
+            mutated = true;
+          }
+        } else {
+          const std::string decoded = decode_entities(raw);
+          try_replace(attr.value_begin, attr.value_end, [&]() {
+            append_srcset(out, decoded, base_for, head);
+            return true;
+          });
+        }
+      } else if (name_is(tname, "meta") && name_is(aname, "content") && is_refresh) {
         const std::string decoded = decode_entities(raw);
         if (auto rebuilt = rewrite_refresh_content(decoded, base_for, opts.proxy_base,
                                                    opts.proxy_prefix, opts.token,
                                                    opts.encode_target)) {
-          if (*rebuilt != decoded) add_value_edit(attr, format_attr_value(*rebuilt, attr.quote));
+          if (*rebuilt != decoded) {
+            try_replace(attr.value_begin, attr.value_end, [&]() {
+              append_formatted_attr(out, *rebuilt, attr.quote);
+              return true;
+            });
+          }
         }
-      } else if (is_plain_url_attr(tag.name, attr.name)) {
-        const std::string decoded = decode_entities(raw);
+      } else if (is_plain_url_attr(tname, aname)) {
+        std::optional<std::string> decoded_keep;
+        std::string_view decoded = raw;
+        if (raw.find('&') != std::string_view::npos) {
+          decoded_keep = decode_entities(raw);
+          decoded = *decoded_keep;
+        }
         std::optional<std::string_view> js_code;
         if (opts.js_enabled) js_code = extract_javascript_url_code(decoded);
         if (js_code) {
           if (!is_trivial_javascript_url(*js_code)) {
             if (auto rewritten_js = invoke_script_hook(*js_code, false, true, tag.attrs)) {
               if (*rewritten_js != *js_code) {
-                add_value_edit(attr, format_attr_value("javascript:" + *rewritten_js, attr.quote));
+                const std::string formatted = format_attr_value("javascript:" + *rewritten_js, attr.quote);
+                try_replace(attr.value_begin, attr.value_end, [&]() {
+                  out.append(formatted);
+                  return true;
+                });
               }
             }
           }
+        } else if ((attr.quote == '"' || attr.quote == '\'') && head.attr_safe &&
+                   decoded.data() == raw.data() && is_verbatim_http_url(raw)) {
+          flush_to(attr.value_begin);
+          out.append(head.prefix);
+          if (head.encode_target) append_encode_target_url(out, raw);
+          else out.append(raw);
+          copy_from = attr.value_end;
+          mutated = true;
         } else {
-          if (auto resolved = resolve_reference(decoded, base_for)) {
-            const std::string proxied =
-                proxy_url(opts.proxy_base, opts.proxy_prefix, opts.token, *resolved,
-                          opts.encode_target);
-            add_value_edit(attr, format_attr_value(proxied, attr.quote));
-          }
+          try_replace(attr.value_begin, attr.value_end, [&]() {
+            return append_proxied_attr(out, decoded, attr.quote, base_for, head);
+          });
         }
-      } else if (opts.js_enabled && is_on_event_attr(attr.name)) {
+      } else if (opts.js_enabled && is_on_event_attr(aname)) {
         const std::string decoded = decode_entities(raw);
         if (!trim_ws(decoded).empty()) {
           if (auto rewritten_ev = invoke_script_hook(decoded, false, true, tag.attrs)) {
             if (*rewritten_ev != decoded) {
-              add_value_edit(attr, format_attr_value(*rewritten_ev, attr.quote));
+              const std::string formatted = format_attr_value(*rewritten_ev, attr.quote);
+              try_replace(attr.value_begin, attr.value_end, [&]() {
+                out.append(formatted);
+                return true;
+              });
             }
           }
         }
       }
     }
 
-    if (tag.name == "base" && !seen_base) {
+    if (name_is(tname, "head")) note_boot(2, tag_end);
+    else if (name_is(tname, "html")) note_boot(1, tag_end);
+
+    if (!seen_base && name_is(tname, "base")) {
       for (const auto& a : tag.attrs) {
-        if (a.name == "href" && a.has_value) {
-          seen_base = true;
+        if (name_is(attr_name_of(html, a), "href") && a.has_value) {
           const std::string decoded =
-              decode_entities(html.substr(a.value_begin, a.value_end - a.value_begin));
+              decode_entities(slice_between(html, a.value_begin, a.value_end));
+          seen_base = true;
           if (auto resolved = resolve_reference(decoded, document_base)) {
             resolved->has_fragment = false;
             resolved->fragment.clear();
             current_base.valid = true;
             current_base.url = *resolved;
             current_base_str = current_base.url.serialize();
+            base_ready = true;
           }
           break;
         }
       }
     }
 
-    const bool closed_empty = tag.self_closing && (opts.xml || is_void_element(tag.name));
-    if (closed_empty || is_void_element(tag.name)) continue;
-    if (tag.name != "style" && !is_raw_text_element(tag.name)) continue;
+    const bool closed_empty = tag.self_closing && (opts.xml || is_void_element(tname));
+    if (closed_empty || is_void_element(tname)) continue;
+    if (!name_is(tname, "style") && !is_raw_text_element(tname)) continue;
 
     const std::size_t content_begin = i;
-    const std::size_t end_at = find_html_end_tag(html, content_begin, tag.name);
+    const std::size_t end_at = find_html_end_tag(html, content_begin, tname);
     const std::size_t content_end = (end_at == std::string_view::npos) ? n : end_at;
-    const std::string_view body = html.substr(content_begin, content_end - content_begin);
+    const std::string_view body = slice_between(html, content_begin, content_end);
 
-    if (tag.name == "style") {
-      const std::string css = rewrite_css(body, current_base, opts.proxy_base, opts.proxy_prefix,
-                                          opts.token, opts.encode_target);
+    if (name_is(tname, "style")) {
+      const std::string css = rewrite_css(body, current_base, head);
       if (css != body) {
-        edits.push_back(Edit{content_begin, content_end, css});
+        flush_to(content_begin);
+        out.append(css);
+        copy_from = content_end;
+        mutated = true;
       }
-    } else if (tag.name == "script" && (opts.js_enabled || opts.importmap_enabled)) {
+    } else if (name_is(tname, "script") && (opts.js_enabled || opts.importmap_enabled)) {
       std::string raw_type;
       for (const auto& a : tag.attrs) {
-        if (a.name == "type" && a.has_value) {
-          raw_type = decode_entities(html.substr(a.value_begin, a.value_end - a.value_begin));
+        if (name_is(attr_name_of(html, a), "type") && a.has_value) {
+          raw_type = decode_entities(slice_between(html, a.value_begin, a.value_end));
           break;
         }
       }
@@ -655,7 +817,10 @@ std::optional<std::string> rewrite_html(std::string_view html, const HtmlRewrite
       if (script_type == "importmap") {
         if (auto rewritten_map = invoke_importmap_hook(body)) {
           if (*rewritten_map != body) {
-            edits.push_back(Edit{content_begin, content_end, std::move(*rewritten_map)});
+            flush_to(content_begin);
+            out.append(*rewritten_map);
+            copy_from = content_end;
+            mutated = true;
           }
         }
       } else if (opts.js_enabled && is_js_script_type(script_type)) {
@@ -663,7 +828,10 @@ std::optional<std::string> rewrite_html(std::string_view html, const HtmlRewrite
           if (auto rewritten_script =
                   invoke_script_hook(body, script_type == "module", false, tag.attrs)) {
             if (*rewritten_script != body) {
-              edits.push_back(Edit{content_begin, content_end, std::move(*rewritten_script)});
+              flush_to(content_begin);
+              out.append(*rewritten_script);
+              copy_from = content_end;
+              mutated = true;
             }
           }
         }
@@ -674,52 +842,25 @@ std::optional<std::string> rewrite_html(std::string_view html, const HtmlRewrite
       i = n;
       continue;
     }
-    Tag end_tag;
+    TagView end_tag;
     i = parse_html_tag(html, end_at, end_tag) ? end_tag.end : end_at;
   }
 
-  if (!opts.bootstrap_html.empty()) {
-    const std::size_t insert_pos =
-        (head_insert_pos != std::string_view::npos)
-            ? head_insert_pos
-            : (html_insert_pos != std::string_view::npos)
-                  ? html_insert_pos
-                  : (doctype_insert_pos != std::string_view::npos) ? doctype_insert_pos : 0;
-    edits.push_back(Edit{insert_pos, insert_pos, std::string(opts.bootstrap_html)});
-  }
-
-  if (edits.empty()) return std::nullopt;
-
-  // Single-pass ascending chunked reserve + memcpy output (fixes O(N*E) slice bug).
-  std::sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) {
-    if (a.begin != b.begin) return a.begin < b.begin;
-    return a.end < b.end;
-  });
-
-  std::size_t out_len = n;
-  std::size_t check_cursor = 0;
-  for (const auto& e : edits) {
-    if (e.begin < check_cursor || e.end < e.begin || e.end > n) continue;
-    out_len = out_len + e.repl.size() - (e.end - e.begin);
-    check_cursor = e.end;
-  }
-
-  std::string out;
-  out.reserve(out_len);
-  std::size_t cursor = 0;
-  for (const auto& e : edits) {
-    if (e.begin < cursor || e.end < e.begin || e.end > n) continue;
-    if (e.begin > cursor) {
-      out.append(html.data() + cursor, e.begin - cursor);
+  if (!opts.bootstrap_html.empty() && !boot_done) {
+    if (!boot_at_set) boot_at = 0;
+    if (!mutated) {
+      std::string result;
+      result.reserve(html.size() + opts.bootstrap_html.size());
+      result.append(html.data(), boot_at);
+      result.append(opts.bootstrap_html);
+      result.append(html.data() + boot_at, html.size() - boot_at);
+      return result;
     }
-    if (!e.repl.empty()) {
-      out.append(e.repl);
-    }
-    cursor = e.end;
+    out.insert(boot_at, opts.bootstrap_html);
+    mutated = true;
   }
-  if (cursor < n) {
-    out.append(html.data() + cursor, n - cursor);
-  }
+  if (!mutated) return std::nullopt;
+  flush_to(n);
   return out;
 }
 
