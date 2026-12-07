@@ -165,7 +165,8 @@ bool consume_url(std::string_view css, std::size_t& i, std::string& out, const D
       ++p;
     }
     if (head.css_unquoted_safe && p < css.size() && css[p] == ')' &&
-        is_verbatim_http_url(css.substr(u0, p - u0))) {
+        is_verbatim_http_url(css.substr(u0, p - u0)) &&
+        !targets_proxy_origin(head, css.substr(u0, p - u0))) {
       out.append(css.data() + i, 4);
       append_verbatim_proxy(out, head, css.substr(u0, p - u0));
       out.push_back(')');

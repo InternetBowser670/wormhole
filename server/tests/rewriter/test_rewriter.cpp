@@ -504,6 +504,15 @@ int main() {
     EXPECT_EQ(out.body, "<a href=\"" + proxy("https://example.com/dir/foo?x=1") + "#f\"></a>");
   }
 
+  // A second rewrite of an already proxied URL stays one hop, and the proxy's own origin is not tunneled.
+  {
+    const std::string once = proxy("https://cdn.example/a.png");
+    const auto nested = rewrite(doc("<img src=\"" + once + "\">"));
+    EXPECT_EQ(nested.body, "<img src=\"" + once + "\">");
+    const auto self = rewrite(doc("<img src=\"https://wormhole.test/logo.png\">"));
+    EXPECT_EQ(self.body, "<img src=\"https://wormhole.test/logo.png\">");
+  }
+
   // Custom-domain base (origin + neutral prefix) and encoded target-URL path segments.
   {
     using wormhole::rewriter::decode_proxy_target;

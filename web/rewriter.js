@@ -10,7 +10,7 @@ import {
   wasmRewriteHtml,
   wasmRewriteUrl,
 } from "./rewriter-wasm.js";
-import { encodeTargetUrl, V2_PROXY_PREFIX } from "./url.js";
+import { collapseProxyTarget, encodeTargetUrl, V2_PROXY_PREFIX } from "./url.js";
 
 const textEncoder = new TextEncoder();
 const textDecoderUtf8Fatal = new TextDecoder("utf-8", { fatal: true });
@@ -186,7 +186,9 @@ export function formatProxyUrl(
   if (cleanPrefix.length > 1) cleanPrefix = cleanPrefix.replace(/\/+$/, "");
   const cleanToken = encodeURIComponent(String(token ?? "").trim());
 
-  const abs = String(absoluteUrl ?? "");
+  const collapsed = collapseProxyTarget(cleanBase, absoluteUrl);
+  if (collapsed.self) return collapsed.url;
+  const abs = collapsed.url;
   const hashIdx = abs.indexOf("#");
   const bare = hashIdx === -1 ? abs : abs.slice(0, hashIdx);
   const fragment = hashIdx === -1 ? "" : abs.slice(hashIdx);

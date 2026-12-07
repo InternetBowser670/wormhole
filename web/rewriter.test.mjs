@@ -117,6 +117,17 @@ test("browser rewriter resolves relative, protocol-relative, dot-segment, and le
     '<a href="ftp://example.com/a">f</a>' +
     '<a href="ws://example.com/s">w</a>';
   assert.equal(rewriteHtml(unchanged, docUrl, { proxyBase, token }), unchanged);
+
+  const once = v2Proxy("https://cdn.example/a.png");
+  assert.equal(
+    rewriteHtml(`<img src="${once}">`, docUrl, { proxyBase, token }),
+    `<img src="${once}">`,
+  );
+  assert.equal(
+    rewriteHtml('<img src="https://wormhole.test/logo.png">', docUrl, { proxyBase, token }),
+    '<img src="https://wormhole.test/logo.png">',
+  );
+  assert.equal(formatProxyUrl(proxyBase, "/frame/v2", token, once), once);
   assert.equal(resolveReference("#id", docUrl), null);
   assert.equal(rewriteUrl("data:text/plain,hi", docUrl, { proxyBase, token }), "data:text/plain,hi");
 });

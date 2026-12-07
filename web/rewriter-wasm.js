@@ -585,6 +585,19 @@ export function wasmRewriteDocument(input, decodeBodyBytesFallback) {
   }
 
   const ct = String(input.contentType ?? "");
+  const mediaSemi = ct.indexOf(";");
+  const mediaType = (mediaSemi === -1 ? ct : ct.slice(0, mediaSemi)).trim().toLowerCase();
+  const rewriteable =
+    mediaType === "text/html" ||
+    mediaType === "application/xhtml+xml" ||
+    mediaType === "text/css" ||
+    ((mediaType === "application/javascript" ||
+      mediaType === "text/javascript" ||
+      mediaType === "application/x-javascript" ||
+      mediaType === "text/ecmascript" ||
+      mediaType === "application/ecmascript") &&
+      rewriteScript);
+  if (!rewriteable) return { passthrough: true };
   const cs = input.charset !== undefined && input.charset !== "" ? String(input.charset) : "";
   const docUrl = String(input.documentUrl ?? "");
   const proxyBase = String(input.proxyBase ?? "");

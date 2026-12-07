@@ -738,7 +738,8 @@ std::optional<std::string> rewrite_html(std::string_view html, const HtmlRewrite
             }
           }
         } else if ((attr.quote == '"' || attr.quote == '\'') && head.attr_safe &&
-                   decoded.data() == raw.data() && is_verbatim_http_url(raw)) {
+                   decoded.data() == raw.data() && is_verbatim_http_url(raw) &&
+                   !targets_proxy_origin(head, raw)) {
           flush_to(attr.value_begin);
           out.append(head.prefix);
           if (head.encode_target) append_encode_target_url(out, raw);

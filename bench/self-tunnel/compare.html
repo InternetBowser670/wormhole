@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  .wrap { font-family: var(--font-sans); color: var(--foreground); max-width: 680px; }
+  h2 { font-size: 15px; font-weight: 600; margin: 0 0 4px; }
+  p.note { margin: 0 0 16px; color: var(--muted); font-size: 13px; line-height: 1.4; }
+  .charts { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  .card { background: var(--card); color: var(--card-foreground); border-radius: var(--radius); padding: 16px; }
+  .card h3 { margin: 0 0 12px; font-size: 13px; font-weight: 600; }
+  .row { display: grid; grid-template-columns: 52px 1fr 64px; align-items: center; gap: 8px; margin: 8px 0; font-size: 13px; }
+  .label { color: var(--muted); }
+  .track { height: 22px; background: var(--secondary); border-radius: 6px; overflow: hidden; }
+  .bar { height: 100%; border-radius: 6px; }
+  .before { width: 100%; background: var(--chart-5); }
+  .after-zero { width: 0; }
+  .after-time { width: 25%; background: var(--chart-2); }
+  .val { text-align: right; font-variant-numeric: tabular-nums; font-family: var(--font-mono); font-size: 12px; }
+  .foot { margin-top: 12px; color: var(--muted); font-size: 12px; line-height: 1.4; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h2>Second rewrite of a 24-resource page</h2>
+  <p class="note">Measured on the real rewriter. Time is a 40ms-RTT model: each self-tunnel is its own WebSocket plus a TLS handshake back to the proxy, six at a time. A normal origin pays that handshake once.</p>
+  <div class="charts">
+    <div class="card">
+      <h3>Tunnels aimed at the proxy</h3>
+      <div class="row"><span class="label">Before</span><div class="track"><div class="bar before"></div></div><span class="val">24</span></div>
+      <div class="row"><span class="label">After</span><div class="track"><div class="bar after-zero"></div></div><span class="val">0</span></div>
+      <p class="foot">Counted from the rewritten href and src values.</p>
+    </div>
+    <div class="card">
+      <h3>Modeled load, 6-wide</h3>
+      <div class="row"><span class="label">Before</span><div class="track"><div class="bar before"></div></div><span class="val">800 ms</span></div>
+      <div class="row"><span class="label">After</span><div class="track"><div class="bar after-time"></div></div><span class="val">200 ms</span></div>
+      <p class="foot">800 ms is four waves of self-tunnels. 200 ms is one handshake to the real site.</p>
+    </div>
+  </div>
+</div>
+</body>
+</html>

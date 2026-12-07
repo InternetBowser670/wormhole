@@ -348,6 +348,16 @@ test("buildTunnelUrl and normalizeTunnelTarget support cleartext, encoded, IPv6,
   assert.deepEqual(normalizeTunnelTarget("example.com:70000"), { ok: false, reason: "invalid-target" });
   assert.deepEqual(buildTunnelUrl("", token, "example.com:443"), { ok: false, reason: "missing-origin" });
   assert.deepEqual(buildTunnelUrl(origin, "", "example.com:443"), { ok: false, reason: "missing-token" });
+  assert.deepEqual(
+    buildTunnelUrl("https://wormhole-api.internetbowser.com", token, "https://wormhole-api.internetbowser.com/frame/"),
+    { ok: false, reason: "self-target" },
+  );
+  assert.deepEqual(
+    buildTunnelUrl("https://wormhole-api.internetbowser.com", token, "wormhole-api.internetbowser.com:8443", {
+      encodeTarget: true,
+    }),
+    { ok: false, reason: "self-target" },
+  );
 });
 
 test("parseTransportMode defaults to v2 and allows explicit v1 opt-out", () => {

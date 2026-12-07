@@ -2963,6 +2963,18 @@ export function installWormholeRuntime(global, config = {}) {
       }
       const parsedUrl = parseTargetWsUrl(url);
       const validatedProtocols = validateWsProtocols(protocols);
+      let selfProxySocket = false;
+      const proxyOriginForWs = getProxyOriginSafe();
+      if (proxyOriginForWs && OrigWebSocket) {
+        try {
+          const asHttp = new URL(parsedUrl.href);
+          if (asHttp.protocol === "wss:") asHttp.protocol = "https:";
+          else if (asHttp.protocol === "ws:") asHttp.protocol = "http:";
+          selfProxySocket = asHttp.origin === new URL(proxyOriginForWs).origin;
+        } catch {
+          selfProxySocket = false;
+        }
+      }
 
       this._parsedUrl = parsedUrl;
       this._offeredProtocols = validatedProtocols;
@@ -3028,6 +3040,14 @@ export function installWormholeRuntime(global, config = {}) {
 
       (async () => {
         try {
+          if (selfProxySocket) {
+            const inner =
+              validatedProtocols.length > 0
+                ? new OrigWebSocket(parsedUrl.href, validatedProtocols)
+                : new OrigWebSocket(parsedUrl.href);
+            this._attachInner(inner);
+            return;
+          }
           if (typeof config.webSocketConnect === "function") {
             const inner = await config.webSocketConnect({
               url: parsedUrl.href,

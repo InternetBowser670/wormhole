@@ -175,6 +175,16 @@ export class WormholeTunnelStream {
       err.reason = built.reason;
       throw err;
     }
+    try {
+      const proxyHost = new URL(proxyBase).hostname.toLowerCase();
+      if (proxyHost && built.host === proxyHost) {
+        const err = new Error("Refusing to tunnel to the proxy origin.");
+        err.reason = "self-target";
+        throw err;
+      }
+    } catch (err) {
+      if (err && err.reason === "self-target") throw err;
+    }
     const ws = subprotocol ? new WebSocketImpl(built.url, subprotocol) : new WebSocketImpl(built.url);
     return new WormholeTunnelStream(ws, built);
   }

@@ -593,6 +593,106 @@ std::optional<std::string> decode_target_url(std::string_view encoded) {
   return out;
 }
 
+namespace {
+
+std::optional<std::string> decode_nested_target(std::string_view raw_target) {
+  if (raw_target.size() >= 2 && raw_target[0] == 'e' && raw_target[1] == '/') {
+    std::string_view rest = raw_target.substr(2);
+    const auto hash = rest.find('#');
+    std::string fragment;
+    if (hash != std::string_view::npos) {
+      fragment.assign(rest.substr(hash));
+      rest = rest.substr(0, hash);
+    }
+    std::string_view extra_query;
+    bool has_extra_query = false;
+    const auto qpos = rest.find('?');
+    if (qpos != std::string_view::npos) {
+      has_extra_query = true;
+      extra_query = rest.substr(qpos + 1);
+      rest = rest.substr(0, qpos);
+    }
+    auto decoded = decode_target_url(rest);
+    if (!decoded) return std::nullopt;
+    if (has_extra_query) {
+      const auto decoded_hash = decoded->find('#');
+      if (decoded_hash != std::string::npos) decoded->resize(decoded_hash);
+      decoded->push_back(decoded->find('?') == std::string::npos ? '?' : '&');
+      decoded->append(extra_query);
+    }
+    if (decoded->find('#') == std::string::npos) decoded->append(fragment);
+    return decoded;
+  }
+  std::string out(raw_target);
+  if (out.size() > 7 && out.compare(0, 6, "https:") == 0 && out[6] == '/' && out[7] != '/') {
+    out.insert(7, 1, '/');
+  } else if (out.size() > 6 && out.compare(0, 5, "http:") == 0 && out[5] == '/' && out[6] != '/') {
+    out.insert(6, 1, '/');
+  }
+  return out;
+}
+
+bool starts_with_proxy_origin(std::string_view url, std::string_view origin) {
+  if (origin.empty() || url.size() < origin.size()) return false;
+  for (std::size_t i = 0; i < origin.size(); ++i) {
+    unsigned char c = static_cast<unsigned char>(url[i]);
+    if (c >= 'A' && c <= 'Z') c = static_cast<unsigned char>(c - 'A' + 'a');
+    if (c != static_cast<unsigned char>(origin[i])) return false;
+  }
+  if (url.size() == origin.size()) return true;
+  const char next = url[origin.size()];
+  if (next == '/' || next == '?' || next == '#') return true;
+  if (next != ':') return false;
+  std::size_t i = origin.size() + 1;
+  int port = 0;
+  if (i >= url.size() || url[i] < '0' || url[i] > '9') return false;
+  while (i < url.size() && url[i] >= '0' && url[i] <= '9') {
+    port = port * 10 + (url[i] - '0');
+    if (port > 65535) return false;
+    ++i;
+  }
+  const bool https = origin.size() >= 5 && origin.compare(0, 5, "https") == 0;
+  if (port != (https ? 443 : 80)) return false;
+  if (i == url.size()) return true;
+  const char boundary = url[i];
+  return boundary == '/' || boundary == '?' || boundary == '#';
+}
+
+std::string collapse_proxy_target(const ProxyHead& head, std::string_view absolute) {
+  std::string current(absolute);
+  if (head.route.empty()) return current;
+  for (int depth = 0; depth < 8; ++depth) {
+    if (!starts_with_proxy_origin(current, head.origin)) break;
+    const auto hash = current.find('#');
+    const std::string fragment = hash == std::string::npos ? std::string() : current.substr(hash);
+    const std::string_view body = hash == std::string::npos
+                                       ? std::string_view(current)
+                                       : std::string_view(current).substr(0, hash);
+    const DocumentBase doc = parse_document_base(body);
+    if (!doc.valid) break;
+    const std::string serialized = doc.url.serialize_without_fragment();
+    if (serialized.size() < head.route.size() ||
+        serialized.compare(0, head.route.size(), head.route) != 0) {
+      break;
+    }
+    std::string_view rest(serialized.data() + head.route.size(),
+                          serialized.size() - head.route.size());
+    const auto slash = rest.find('/');
+    if (slash == std::string_view::npos || slash == 0) break;
+    rest.remove_prefix(slash + 1);
+    if (rest.size() >= 6 && rest.compare(0, 6, "popup/") == 0) rest.remove_prefix(6);
+    if (rest.empty()) break;
+    auto decoded = decode_nested_target(rest);
+    if (!decoded || decoded->empty()) break;
+    if (decoded->find('#') == std::string::npos) decoded->append(fragment);
+    if (*decoded == current) break;
+    current = std::move(*decoded);
+  }
+  return current;
+}
+
+}  // namespace
+
 ProxyHead make_proxy_head(std::string_view proxy_base, std::string_view proxy_prefix,
                           std::string_view token, bool encode_target) {
   proxy_base = trim_ws(proxy_base);
@@ -604,6 +704,20 @@ ProxyHead make_proxy_head(std::string_view proxy_base, std::string_view proxy_pr
 
   ProxyHead head;
   head.encode_target = encode_target;
+  const DocumentBase base_doc = parse_document_base(proxy_base);
+  if (base_doc.valid) {
+    head.origin = base_doc.url.scheme + "://" + base_doc.url.host;
+    if (!base_doc.url.port.empty()) {
+      head.origin.push_back(':');
+      head.origin += base_doc.url.port;
+    }
+    std::string base_path = base_doc.url.path;
+    if (base_path == "/") base_path.clear();
+    head.route = head.origin + base_path;
+    if (proxy_prefix.front() != '/') head.route.push_back('/');
+    head.route.append(proxy_prefix);
+    if (head.route.empty() || head.route.back() != '/') head.route.push_back('/');
+  }
   head.prefix.reserve(proxy_base.size() + proxy_prefix.size() + enc_token.size() + 8);
   head.prefix.append(proxy_base);
   if (proxy_prefix.front() != '/') head.prefix.push_back('/');
@@ -625,12 +739,25 @@ ProxyHead make_proxy_head(std::string_view proxy_base, std::string_view proxy_pr
   return head;
 }
 
+bool targets_proxy_origin(const ProxyHead& head, std::string_view url) {
+  return starts_with_proxy_origin(url, head.origin);
+}
+
 void append_proxy_absolute(std::string& out, const ProxyHead& head, std::string_view absolute_url) {
-  const auto hash = absolute_url.find('#');
-  const std::string_view bare =
-      hash == std::string_view::npos ? absolute_url : absolute_url.substr(0, hash);
+  std::string collapsed_storage;
+  std::string_view absolute = absolute_url;
+  if (targets_proxy_origin(head, absolute_url)) {
+    collapsed_storage = collapse_proxy_target(head, absolute_url);
+    if (targets_proxy_origin(head, collapsed_storage)) {
+      out.append(collapsed_storage);
+      return;
+    }
+    absolute = collapsed_storage;
+  }
+  const auto hash = absolute.find('#');
+  const std::string_view bare = hash == std::string_view::npos ? absolute : absolute.substr(0, hash);
   const std::string_view fragment =
-      hash == std::string_view::npos ? std::string_view{} : absolute_url.substr(hash);
+      hash == std::string_view::npos ? std::string_view{} : absolute.substr(hash);
   out.append(head.prefix);
   if (head.encode_target) append_encode_target_url(out, bare);
   else out.append(bare);
@@ -678,7 +805,7 @@ bool is_verbatim_http_url(std::string_view raw) {
 }
 
 bool append_verbatim_proxy(std::string& out, const ProxyHead& head, std::string_view raw) {
-  if (!is_verbatim_http_url(raw)) return false;
+  if (!is_verbatim_http_url(raw) || targets_proxy_origin(head, raw)) return false;
   out.append(head.prefix);
   if (head.encode_target) append_encode_target_url(out, raw);
   else out.append(raw);

@@ -1338,6 +1338,18 @@ TunnelGrant Service::authorize_tunnel(const Request& request) {
     return deny_tunnel(400, "BAD_TARGET", "The tunnel target must be a valid host:port.");
   }
 
+  const std::string dest_bare = bare_hostname(parsed_host);
+  const auto self_host = [&](std::string_view origin_or_host) {
+    if (origin_or_host.empty() || dest_bare.empty()) return false;
+    const std::string host = origin_or_host.find("://") == std::string_view::npos
+                                 ? bare_hostname(origin_or_host)
+                                 : bare_hostname(origin_host(origin_or_host));
+    return !host.empty() && host == dest_bare;
+  };
+  if (self_host(effective_origin) || self_host(request.dashboard_origin) || self_host(expected_host)) {
+    return deny_tunnel(403, "ADDRESS_REFUSED", "address refused");
+  }
+
   const bool is_allowed = tunnel_target_allowed(settings_, parsed_host, parsed_port);
   const bool operator_upstream = is_allowed && !settings_.fixture_upstream.empty();
 

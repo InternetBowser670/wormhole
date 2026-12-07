@@ -1209,6 +1209,21 @@ test("HTTPS fetches to one origin share a single HTTP/2 connection", async () =>
     const again = await client.fetch(`https://fixture.local:${port}/again`);
     assert.equal(again.text(), "/again");
     assert.equal(sessions, 1);
+    const streamed = await client.fetch(`https://fixture.local:${port}/streamed`, { stream: true });
+    assert.equal(streamed.streamed, true);
+    assert.equal(streamed.status, 200);
+    const reader = streamed.body.getReader();
+    const parts = [];
+    for (;;) {
+      const next = await reader.read();
+      if (next.done) break;
+      parts.push(next.value);
+    }
+    const streamedText = new TextDecoder().decode(
+      parts.length === 1 ? parts[0] : Buffer.concat(parts.map((p) => Buffer.from(p))),
+    );
+    assert.equal(streamedText, "/streamed");
+    assert.equal(sessions, 1);
   } finally {
     await client.close();
     await new Promise((resolve) => server.close(resolve));

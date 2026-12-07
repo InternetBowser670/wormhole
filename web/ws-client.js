@@ -35,6 +35,7 @@ const OPCODE_PING = 0x9;
 const OPCODE_PONG = 0xa;
 
 const EMPTY_BYTES = new Uint8Array(0);
+const sharedWebSocketTlsSessions = new Map();
 const textEncoder = new TextEncoder();
 const textDecoderUtf8Fatal = new TextDecoder("utf-8", { fatal: true });
 const TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -984,6 +985,7 @@ export class WormholeWebSocket {
               : true;
 
         tlsStream = new WormholeTlsStream(rawStream, {
+          sessionCache: this._options.sessionCache || sharedWebSocketTlsSessions,
           ...(this._options.tlsOptions || {}),
           host,
           port,

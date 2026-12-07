@@ -451,6 +451,15 @@ export class BufferedStreamReader {
     return chunks.length === 1 ? chunks[0] : concatBytes(...chunks);
   }
 
+  async readAvailable(maxBytes) {
+    if (this._available === 0) {
+      const more = await this._fill();
+      if (!more || this._available === 0) return null;
+    }
+    const n = Math.min(this._available, maxBytes > 0 ? maxBytes : this._available);
+    return this._consumeBytes(n, true);
+  }
+
   async readToEof(maxBytes) {
     const chunks = [];
     let total = 0;
@@ -560,6 +569,82 @@ async function readChunkedBodyWasm(reader, maxBytes) {
   } finally {
     wasmChunkedFree(id);
   }
+}
+
+async function readOneChunk(reader, state, maxBytes) {
+  if (state.done) return null;
+  let sizeLineBytes = reader.tryReadUntilSync(CRLF, 8192);
+  if (sizeLineBytes === undefined) sizeLineBytes = await reader.readUntil(CRLF, 8192);
+  if (sizeLineBytes === null) {
+    throw new WormholeHttpError("INVALID_CHUNKED", "Unexpected EOF reading chunk size.");
+  }
+  const sizeLine = textDecoderLatin1.decode(sizeLineBytes).trim();
+  const semi = sizeLine.indexOf(";");
+  const hexPart = (semi === -1 ? sizeLine : sizeLine.slice(0, semi)).trim();
+  if (!/^[0-9a-fA-F]+$/.test(hexPart)) {
+    throw new WormholeHttpError("INVALID_CHUNKED", `Invalid chunk size: "${sizeLine}".`);
+  }
+  const chunkSize = parseInt(hexPart, 16);
+  if (!Number.isSafeInteger(chunkSize) || chunkSize < 0) {
+    throw new WormholeHttpError("INVALID_CHUNKED", "Chunk size overflow.");
+  }
+  if (chunkSize === 0) {
+    for (;;) {
+      let trailerLine = reader.tryReadUntilSync(CRLF, 8192);
+      if (trailerLine === undefined) trailerLine = await reader.readUntil(CRLF, 8192);
+      if (trailerLine === null || trailerLine.byteLength === 0) break;
+    }
+    state.done = true;
+    return null;
+  }
+  if (state.total + chunkSize > maxBytes) {
+    throw new WormholeHttpError("BODY_TOO_LARGE", `Chunked HTTP response exceeded ${maxBytes} bytes.`);
+  }
+  let data = reader.tryReadExactSync(chunkSize);
+  if (data === undefined) data = await reader.readExact(chunkSize);
+  let term = reader.tryReadExactSync(2);
+  if (term === undefined) term = await reader.readExact(2);
+  if (term[0] !== 13 || term[1] !== 10) {
+    throw new WormholeHttpError("INVALID_CHUNKED", "Missing CRLF after chunk payload.");
+  }
+  state.total += chunkSize;
+  return data;
+}
+
+function encodingTokens(contentEncodingHeader) {
+  if (!contentEncodingHeader) return [];
+  return String(contentEncodingHeader)
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s && s !== "identity");
+}
+
+function canStreamDecode(contentEncodingHeader) {
+  const encs = encodingTokens(contentEncodingHeader);
+  return encs.length === 0 || (encs.length === 1 && (encs[0] === "gzip" || encs[0] === "x-gzip" || encs[0] === "deflate"));
+}
+
+function decodeByteStream(rawStream, contentEncodingHeader, maxBytes) {
+  const encs = encodingTokens(contentEncodingHeader);
+  let current = rawStream;
+  if (encs.length === 1 && typeof DecompressionStream === "function") {
+    current = rawStream.pipeThrough(new DecompressionStream(encs[0] === "deflate" ? "deflate" : "gzip"));
+  }
+  let total = 0;
+  return current.pipeThrough(
+    new TransformStream({
+      transform(chunk, controller) {
+        total += chunk.byteLength;
+        if (total > maxBytes) {
+          controller.error(
+            new WormholeHttpError("BODY_TOO_LARGE", `Decompressed response exceeded ${maxBytes} bytes.`),
+          );
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+    }),
+  );
 }
 
 async function readChunkedBody(reader, maxBytes) {
@@ -1137,7 +1222,7 @@ export class WormholeHttpClient {
     }
   }
 
-  async _exchangeOnH2(session, parsedUrl, { method, headersList, bodyBytes, maxBodyBytes, useCookies }) {
+  async _exchangeOnH2(session, parsedUrl, { method, headersList, bodyBytes, maxBodyBytes, useCookies, stream }) {
     const cookieHeader = useCookies ? this.cookieJar.getCookieHeader(parsedUrl, { nowMs: this._now() }) : "";
     const upperMethod = String(method || "GET").toUpperCase();
     const hasHeader = (name) => headersList.some(([k]) => k.toLowerCase() === name);
@@ -1168,13 +1253,83 @@ export class WormholeHttpClient {
       h2Headers.push(["content-length", String(bodyBytes ? bodyBytes.byteLength : 0)]);
     }
     const body = bodyBytes && bodyBytes.byteLength > 0 ? bodyBytes : null;
+    const h2Path = (parsedUrl.pathname || "/") + (parsedUrl.search || "");
+    if (stream) {
+      const opened = await session.request({
+        method: upperMethod,
+        scheme: parsedUrl.protocol.replace(":", ""),
+        authority: formatHostHeader(parsedUrl),
+        path: h2Path,
+        headers: h2Headers,
+        body,
+        maxBodyBytes,
+        stream: true,
+      });
+      const headers = new WormholeHeaders(opened.headers.filter(([name]) => !name.startsWith(":")));
+      if (useCookies) {
+        const setCookies = headers.getSetCookie();
+        if (setCookies.length > 0) this.cookieJar.setCookies(parsedUrl, setCookies, this._now());
+      }
+      const contentEncoding = headers.get("content-encoding");
+      if (!canStreamDecode(contentEncoding)) {
+        const reader = opened.body.getReader();
+        const parts = [];
+        let rawLen = 0;
+        for (;;) {
+          const next = await reader.read();
+          if (next.done) break;
+          rawLen += next.value.byteLength;
+          if (rawLen > maxBodyBytes) {
+            throw new WormholeHttpError("BODY_TOO_LARGE", `HTTP response body exceeded ${maxBodyBytes} bytes.`);
+          }
+          parts.push(next.value);
+        }
+        const rawBody = parts.length === 0 ? EMPTY_BYTES : parts.length === 1 ? parts[0] : concatBytes(...parts);
+        const decoded = upperMethod === "HEAD" ? rawBody : await decodeContentEncoding(rawBody, contentEncoding, maxBodyBytes);
+        return {
+          streamed: false,
+          status: opened.status,
+          statusText: "",
+          headers,
+          body: decoded,
+          rawBody,
+          tls: {
+            version: session.io.version || null,
+            cipherSuite: session.io.cipherSuite || null,
+            alpnProtocol: "h2",
+            peerCertificate: session.io.peerCertificate || null,
+          },
+          bytesSent: 0,
+          bytesReceived: rawBody.byteLength,
+          framed: true,
+        };
+      }
+      const decodedBody = decodeByteStream(opened.body, contentEncoding, maxBodyBytes);
+      return {
+        streamed: true,
+        status: opened.status,
+        statusText: "",
+        headers,
+        body: decodedBody,
+        rawBody: EMPTY_BYTES,
+        tls: {
+          version: session.io.version || null,
+          cipherSuite: session.io.cipherSuite || null,
+          alpnProtocol: "h2",
+          peerCertificate: session.io.peerCertificate || null,
+        },
+        bytesSent: 0,
+        bytesReceived: 0,
+        framed: true,
+      };
+    }
     let result;
     try {
       result = await session.request({
         method: upperMethod,
         scheme: parsedUrl.protocol.replace(":", ""),
         authority: formatHostHeader(parsedUrl),
-        path: (parsedUrl.pathname || "/") + (parsedUrl.search || ""),
+        path: h2Path,
         headers: h2Headers,
         body,
         maxBodyBytes,
@@ -1211,7 +1366,7 @@ export class WormholeHttpClient {
     };
   }
 
-  async _executeSingleHop(parsedUrl, { method, headersList, bodyBytes, maxBodyBytes, tlsOptions, useCookies, keepAlive }) {
+  async _executeSingleHop(parsedUrl, { method, headersList, bodyBytes, maxBodyBytes, tlsOptions, useCookies, keepAlive, stream }) {
     const isHttps = parsedUrl.protocol === "https:";
     const host = parsedUrl.hostname.startsWith("[") && parsedUrl.hostname.endsWith("]")
       ? parsedUrl.hostname.slice(1, -1)
@@ -1249,6 +1404,7 @@ export class WormholeHttpClient {
       let tlsStream = null;
       let keepConn = false;
       let h1Slot = false;
+      let handedOff = false;
       if (allowH2) {
         const acquired = await this._acquireHttps(
           poolKey,
@@ -1266,6 +1422,7 @@ export class WormholeHttpClient {
               bodyBytes,
               maxBodyBytes,
               useCookies,
+              stream,
             });
           } catch (err) {
             if (attempt === 0 && !(err instanceof WormholeByteLimitError)) {
@@ -1356,6 +1513,110 @@ export class WormholeHttpClient {
         }
 
         const upperMethod = String(method || "GET").toUpperCase();
+        const contentEncodingEarly = parsedHead.headers.get("content-encoding");
+        const emptyStatus =
+          upperMethod === "HEAD" ||
+          parsedHead.status === 204 ||
+          parsedHead.status === 304 ||
+          (parsedHead.status >= 100 && parsedHead.status < 200);
+        if (stream && !emptyStatus && canStreamDecode(contentEncodingEarly)) {
+          const teValues = parsedHead.headers.getAll("transfer-encoding");
+          const teTokens = teValues
+            .flatMap((v) => v.split(","))
+            .map((s) => s.trim().toLowerCase())
+            .filter(Boolean);
+          const isChunked = teTokens.length > 0 && teTokens[teTokens.length - 1] === "chunked";
+          let contentLength = null;
+          if (!isChunked) {
+            const clValues = parsedHead.headers.getAll("content-length");
+            if (clValues.length > 0) {
+              const parsedLens = clValues.flatMap((v) => v.split(",")).map((s) => s.trim()).filter(Boolean);
+              if (new Set(parsedLens).size !== 1 || !/^\d+$/.test(parsedLens[0])) {
+                throw new WormholeHttpError("INVALID_CONTENT_LENGTH", "Invalid or conflicting Content-Length headers.");
+              }
+              contentLength = Number(parsedLens[0]);
+              if (contentLength > maxBodyBytes) {
+                throw new WormholeHttpError("BODY_TOO_LARGE", `Content-Length ${contentLength} exceeds ${maxBodyBytes} bytes.`);
+              }
+            }
+          }
+          handedOff = true;
+          const chunkState = { total: 0, done: false };
+          let finished = false;
+          const finish = (err) => {
+            if (finished) return;
+            finished = true;
+            if (!err && keepAlive && poolKey && (isChunked || contentLength !== null) && reader._available === 0 &&
+                responseAllowsKeepAlive(parsedHead) && rawStream.state === "open" &&
+                (!tlsStream || (tlsStream.state === "open" && !tlsStream._eof))) {
+              this._releasePooled(poolKey, { rawStream, tlsStream, lastUsedAt: 0, expiresAt: 0 });
+            } else {
+              closeStreamPair(tlsStream, rawStream).catch(() => {});
+            }
+            if (h1Slot && poolKey) this._releaseH1(poolKey);
+          };
+          const rawBodyStream = new ReadableStream({
+            async pull(controller) {
+              try {
+                let chunk = null;
+                if (isChunked) {
+                  chunk = await readOneChunk(reader, chunkState, maxBodyBytes);
+                } else if (contentLength !== null) {
+                  const remaining = contentLength - chunkState.total;
+                  if (remaining > 0) {
+                    chunk = await reader.readExact(Math.min(16384, remaining));
+                    chunkState.total += chunk.byteLength;
+                  }
+                } else {
+                  chunk = await reader.readAvailable(16384);
+                  if (chunk) {
+                    chunkState.total += chunk.byteLength;
+                    if (chunkState.total > maxBodyBytes) {
+                      throw new WormholeHttpError("BODY_TOO_LARGE", `HTTP response body exceeded ${maxBodyBytes} bytes.`);
+                    }
+                  }
+                }
+                if (!chunk || chunk.byteLength === 0) {
+                  controller.close();
+                  finish();
+                  return;
+                }
+                controller.enqueue(chunk);
+                const ended = isChunked
+                  ? chunkState.done
+                  : contentLength !== null && chunkState.total >= contentLength;
+                if (ended) {
+                  controller.close();
+                  finish();
+                }
+              } catch (err) {
+                finish(err);
+                controller.error(err);
+              }
+            },
+            cancel() {
+              finish(new Error("cancelled"));
+            },
+          });
+          return {
+            streamed: true,
+            status: parsedHead.status,
+            statusText: parsedHead.statusText,
+            headers: parsedHead.headers,
+            body: decodeByteStream(rawBodyStream, contentEncodingEarly, maxBodyBytes),
+            rawBody: EMPTY_BYTES,
+            tls: tlsStream
+              ? {
+                  version: tlsStream.version,
+                  cipherSuite: tlsStream.cipherSuite,
+                  alpnProtocol: tlsStream.alpnProtocol,
+                  peerCertificate: tlsStream.peerCertificate,
+                }
+              : null,
+            bytesSent: Math.max(0, (rawStream.bytesSent || 0) - startSent),
+            bytesReceived: Math.max(0, (rawStream.bytesReceived || 0) - startReceived),
+          };
+        }
         let rawBody;
         let framedBody = true;
         if (
@@ -1460,11 +1721,11 @@ export class WormholeHttpClient {
         }
         throw err;
       } finally {
-        if (h1Slot && poolKey) {
+        if (!handedOff && h1Slot && poolKey) {
           this._releaseH1(poolKey);
           h1Slot = false;
         }
-        if (!keepConn) {
+        if (!handedOff && !keepConn) {
           await closeStreamPair(tlsStream, rawStream);
         }
       }
@@ -1514,6 +1775,7 @@ export class WormholeHttpClient {
         tlsOptions,
         useCookies,
         keepAlive,
+        stream: options.stream === true,
       });
       totalSent += hop.bytesSent;
       totalReceived += hop.bytesReceived;
@@ -1531,6 +1793,9 @@ export class WormholeHttpClient {
           throw new WormholeHttpError("REDIRECT_DISALLOWED", `Redirect (${hop.status}) blocked by redirect: "error".`);
         }
         if (redirectMode === "follow") {
+          if (hop.streamed && hop.body && typeof hop.body.cancel === "function") {
+            await hop.body.cancel().catch(() => {});
+          }
           if (hops >= maxRedirects) {
             throw new WormholeHttpError("TOO_MANY_REDIRECTS", `Exceeded maximum redirect count (${maxRedirects}).`);
           }
@@ -1585,6 +1850,7 @@ export class WormholeHttpClient {
         headers: hop.headers,
         body: hop.body,
         rawBody: hop.rawBody,
+        streamed: hop.streamed === true,
         redirected: redirectChain.length > 1,
         redirectChain,
         tls: hop.tls,

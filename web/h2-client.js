@@ -491,7 +491,7 @@ export class WormholeH2Session {
     this._readLoop();
   }
 
-  request({ method, scheme, authority, path, headers, body, maxBodyBytes }) {
+  request({ method, scheme, authority, path, headers, body, maxBodyBytes, stream = false }) {
     if (!this.open || !this.accepting) {
       return Promise.reject(new WormholeH2Error("HTTP/2 session is closed."));
     }
@@ -507,7 +507,7 @@ export class WormholeH2Session {
       reject = rej;
     });
     const payload = body && body.byteLength ? body : null;
-    const stream = {
+    const h2stream = {
       id,
       resolve,
       reject,
@@ -515,11 +515,32 @@ export class WormholeH2Session {
       bodyParts: [],
       bodyLen: 0,
       headersDone: false,
+      headersResolved: false,
+      bodyDone: false,
+      mode: stream ? "stream" : "buffer",
+      pending: [],
+      controller: null,
       sendWindow: this._peerInitWindow,
       maxBodyBytes: maxBodyBytes > 0 ? maxBodyBytes : 16 * 1024 * 1024,
       settled: false,
     };
-    this._streams.set(id, stream);
+    if (stream) {
+      h2stream.readable = new ReadableStream({
+        start: (controller) => {
+          h2stream.controller = controller;
+          for (const chunk of h2stream.pending) controller.enqueue(chunk);
+          h2stream.pending = [];
+          if (h2stream.bodyDone) {
+            try {
+              controller.close();
+            } catch {
+              // Already closed.
+            }
+          }
+        },
+      });
+    }
+    this._streams.set(id, h2stream);
     this._active += 1;
     this._clearIdle();
     const list = [
@@ -551,7 +572,7 @@ export class WormholeH2Session {
     const block = this._encoder.encode(list);
     this._sendHeaderBlock(id, block, !payload);
     if (payload) {
-      this._writeBody(stream, payload).catch((err) => this._reject(stream, err));
+      this._writeBody(h2stream, payload).catch((err) => this._reject(h2stream, err));
     }
     return promise;
   }
@@ -677,8 +698,48 @@ export class WormholeH2Session {
     stream.settled = true;
     this._streams.delete(stream.id);
     this._active = Math.max(0, this._active - 1);
-    stream.reject(err instanceof Error ? err : new WormholeH2Error(String(err)));
+    const error = err instanceof Error ? err : new WormholeH2Error(String(err));
+    if (stream.headersResolved) {
+      if (stream.controller && !stream.bodyDone) {
+        try {
+          stream.controller.error(error);
+        } catch {
+          // The reader is already gone.
+        }
+      }
+    } else {
+      stream.reject(error);
+    }
     this._armIdle();
+  }
+
+  _resolveStreamHeaders(stream) {
+    if (!stream || stream.headersResolved) return;
+    stream.headersResolved = true;
+    stream.resolve({
+      status: streamStatus(stream.headers),
+      headers: stream.headers,
+      body: stream.readable,
+      streamed: true,
+    });
+  }
+
+  _finishStreamBody(stream) {
+    if (!stream || stream.bodyDone) return;
+    stream.bodyDone = true;
+    if (stream.controller) {
+      try {
+        stream.controller.close();
+      } catch {
+        // Already closed.
+      }
+    }
+    if (!stream.settled) {
+      stream.settled = true;
+      this._streams.delete(stream.id);
+      this._active = Math.max(0, this._active - 1);
+      this._armIdle();
+    }
   }
 
   _resolve(stream, status, headers) {
@@ -823,9 +884,20 @@ export class WormholeH2Session {
         this._reject(stream, new WormholeH2Error("HTTP/2 response body exceeds the cap."));
         return;
       }
-      stream.bodyParts.push(data.slice());
+      const copy = data.slice();
+      if (stream.mode === "stream") {
+        if (stream.controller) stream.controller.enqueue(copy);
+        else stream.pending.push(copy);
+      } else {
+        stream.bodyParts.push(copy);
+      }
     }
     if ((flags & FLAG_END_STREAM) !== 0) {
+      if (stream.mode === "stream") {
+        this._finishStreamBody(stream);
+        this._resolveStreamHeaders(stream);
+        return;
+      }
       const status = streamStatus(stream.headers);
       this._resolve(stream, status, stream.headers);
     }
@@ -857,10 +929,17 @@ export class WormholeH2Session {
     if (!stream.headersDone) {
       stream.headers = decoded;
       stream.headersDone = true;
-      if ((flags & FLAG_END_STREAM) !== 0) {
-        this._resolve(stream, streamStatus(decoded), decoded);
+      if (stream.mode === "stream" && (flags & FLAG_END_STREAM) === 0) {
+        this._resolveStreamHeaders(stream);
       }
-      return;
+    }
+    if ((flags & FLAG_END_STREAM) !== 0) {
+      if (stream.mode === "stream") {
+        this._finishStreamBody(stream);
+        this._resolveStreamHeaders(stream);
+        return;
+      }
+      this._resolve(stream, streamStatus(stream.headers), stream.headers);
     }
   }
 

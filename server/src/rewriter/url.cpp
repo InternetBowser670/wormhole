@@ -557,6 +557,60 @@ std::string format_proxy_url(std::string_view public_base, std::string_view prox
   return out;
 }
 
+namespace {
+
+bool same_document_origin(const AbsoluteUrl& a, const AbsoluteUrl& b) {
+  return a.scheme == b.scheme && a.host == b.host && a.port == b.port;
+}
+
+std::string proxy_route_prefix(const AbsoluteUrl& base, std::string_view proxy_prefix) {
+  std::string prefix(proxy_prefix.empty() ? std::string_view{"/p"} : proxy_prefix);
+  if (prefix.empty() || prefix.front() != '/') prefix.insert(prefix.begin(), '/');
+  while (prefix.size() > 1 && prefix.back() == '/') prefix.pop_back();
+  std::string route = base.scheme + "://" + base.host;
+  if (!base.port.empty()) {
+    route.push_back(':');
+    route += base.port;
+  }
+  if (!base.path.empty() && base.path != "/") {
+    route += base.path;
+    if (route.back() == '/') route.pop_back();
+  }
+  route += prefix;
+  route.push_back('/');
+  return route;
+}
+
+std::string collapse_proxy_target(std::string_view public_base, std::string_view proxy_prefix,
+                                  std::string absolute) {
+  const DocumentBase base_doc = parse_document_base(public_base);
+  if (!base_doc.valid) return absolute;
+  const std::string route = proxy_route_prefix(base_doc.url, proxy_prefix);
+  for (int depth = 0; depth < 8; ++depth) {
+    const auto hash = absolute.find('#');
+    const std::string fragment = hash == std::string::npos ? std::string() : absolute.substr(hash);
+    const std::string_view body =
+        hash == std::string::npos ? std::string_view(absolute) : std::string_view(absolute).substr(0, hash);
+    const DocumentBase doc = parse_document_base(body);
+    if (!doc.valid || !same_document_origin(base_doc.url, doc.url)) break;
+    const std::string serialized = doc.url.serialize_without_fragment();
+    if (serialized.size() < route.size() || serialized.compare(0, route.size(), route) != 0) break;
+    std::string_view rest(serialized.data() + route.size(), serialized.size() - route.size());
+    const auto slash = rest.find('/');
+    if (slash == std::string_view::npos || slash == 0) break;
+    rest.remove_prefix(slash + 1);
+    if (rest.size() >= 6 && rest.compare(0, 6, "popup/") == 0) rest.remove_prefix(6);
+    if (rest.empty()) break;
+    auto decoded = decode_proxy_target(rest);
+    if (!decoded || decoded->empty() || *decoded == absolute) break;
+    if (decoded->find('#') == std::string::npos) decoded->append(fragment);
+    absolute = std::move(*decoded);
+  }
+  return absolute;
+}
+
+}  // namespace
+
 std::string proxy_url(std::string_view origin, std::string_view token, const AbsoluteUrl& url,
                       std::string_view proxy_prefix, bool encode_target) {
   const std::string target = url.serialize_without_fragment();
@@ -565,6 +619,13 @@ std::string proxy_url(std::string_view origin, std::string_view token, const Abs
     full.push_back('#');
     full.append(url.fragment);
   }
+  full = collapse_proxy_target(origin, proxy_prefix, std::move(full));
+  const DocumentBase base_doc = parse_document_base(origin);
+  const auto hash = full.find('#');
+  const std::string_view body =
+      hash == std::string::npos ? std::string_view(full) : std::string_view(full).substr(0, hash);
+  const DocumentBase got = parse_document_base(body);
+  if (base_doc.valid && got.valid && same_document_origin(base_doc.url, got.url)) return full;
   return format_proxy_url(origin, proxy_prefix, token, full, encode_target);
 }
 

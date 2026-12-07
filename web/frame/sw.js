@@ -6,7 +6,7 @@
 import { parseSetCookieHeader, WormholeCookieJar } from "../cookie-jar.js";
 import { WormholeHttpClient, WormholeHttpError } from "../http-client.js";
 import { rewriteImportMap, rewriteJs } from "../js-rewriter.js";
-import { formatProxyUrl, rewriteDocument } from "../rewriter.js";
+import { formatProxyUrl, rewriteDocument, rewriteHtml } from "../rewriter.js";
 import {
   initRewriterWasm,
   markBuiltinImportMapRewriter,
@@ -15,7 +15,7 @@ import {
 import { buildClassicRuntimeBundle, RUNTIME_MODULE_ORDER } from "../runtime-bundle.js";
 import { WormholeByteLimitError, WormholeTlsError } from "../tls.js";
 import { WormholeTransport } from "../tunnel.js";
-import { parseV2ProxyUrl, V2_PROXY_PREFIX } from "../url.js";
+import { collapseProxyTarget, parseV2ProxyUrl, V2_PROXY_PREFIX } from "../url.js";
 import { initDefaultTrustedCerts } from "../x509.js";
 
 const textEncoder = new TextEncoder();
@@ -269,6 +269,48 @@ function buildWorkerBootstrap(proxyBase, configPayload, jsText) {
   }
   const runtimeUrl = JSON.stringify(`${cleanBase}/frame/v2-runtime.js`);
   return `self.__wormholeConfig=${safeJson};importScripts(${runtimeUrl});\n`;
+}
+
+function baseMediaType(contentType) {
+  const raw = String(contentType || "");
+  const semi = raw.indexOf(";");
+  return (semi === -1 ? raw : raw.slice(0, semi)).trim().toLowerCase();
+}
+
+function htmlCharset(contentType) {
+  const match = /charset\s*=\s*"?([^";\s]+)"?/i.exec(String(contentType || ""));
+  return match ? match[1].trim().toLowerCase() : "utf-8";
+}
+
+function rewriteHtmlStream(byteStream, documentUrl, rewriteOptions) {
+  const decoder = new TextDecoder("utf-8");
+  const encoder = new TextEncoder();
+  let pending = "";
+  let flushedHead = false;
+  return byteStream.pipeThrough(
+    new TransformStream({
+      async transform(chunk, controller) {
+        pending += decoder.decode(chunk, { stream: true });
+        if (flushedHead) return;
+        const idx = pending.toLowerCase().indexOf("</head>");
+        if (idx === -1) return;
+        const cut = idx + "</head>".length;
+        const head = pending.slice(0, cut);
+        pending = pending.slice(cut);
+        const rewritten = rewriteHtml(head, documentUrl, rewriteOptions);
+        controller.enqueue(encoder.encode(rewritten));
+        flushedHead = true;
+      },
+      flush(controller) {
+        pending += decoder.decode();
+        if (!pending && flushedHead) return;
+        const rewritten = flushedHead
+          ? rewriteHtml(pending, documentUrl, { ...rewriteOptions, bootstrapHtml: "" })
+          : rewriteHtml(pending, documentUrl, rewriteOptions);
+        if (rewritten) controller.enqueue(encoder.encode(rewritten));
+      },
+    }),
+  );
 }
 
 function isJsMediaType(mediaType) {
@@ -600,14 +642,25 @@ export function createV2Runtime(defaultConfig = {}) {
             ? existing.acceptLanguage
             : buildAcceptLanguageFromNavigator();
 
-    const httpClient = new WormholeHttpClient({
-      transport,
-      cookieJar,
-      trustedCerts,
-      rejectUnauthorized,
-      now,
-      ...(browserUserAgent !== undefined ? { userAgent: browserUserAgent } : {}),
-    });
+    const sameClient =
+      transport === (existing && existing.transport) &&
+      existing.httpClient &&
+      existing.trustedCerts === trustedCerts &&
+      existing.rejectUnauthorized === rejectUnauthorized &&
+      existing.userAgent === browserUserAgent;
+    if (!sameClient && existing && existing.httpClient && typeof existing.httpClient.close === "function") {
+      existing.httpClient.close().catch(() => {});
+    }
+    const httpClient = sameClient
+      ? existing.httpClient
+      : new WormholeHttpClient({
+          transport,
+          cookieJar,
+          trustedCerts,
+          rejectUnauthorized,
+          now,
+          ...(browserUserAgent !== undefined ? { userAgent: browserUserAgent } : {}),
+        });
 
     const maxConcurrentFetches =
       Number.isInteger(config.maxConcurrentFetches) && config.maxConcurrentFetches > 0
@@ -678,8 +731,15 @@ export function createV2Runtime(defaultConfig = {}) {
     });
   }
 
+  async function warmup() {
+    const jobs = [initRewriterWasm(), initDefaultTrustedCerts()];
+    const base = String(defaultConfig.proxyBase || "").replace(/\/+$/, "");
+    if (base) jobs.push(loadRuntimeBundle(base).catch(() => {}));
+    await Promise.all(jobs);
+  }
+
   async function handleRequest(request, navInfo) {
-    await initRewriterWasm();
+    const wasmPromise = initRewriterWasm();
     let reqUrlObj = null;
     try {
       reqUrlObj = new URL(request.url);
@@ -727,6 +787,9 @@ export function createV2Runtime(defaultConfig = {}) {
       return makeErrorResponse(401, "Missing v2 browse session.");
     }
 
+    const collapsedTarget = collapseProxyTarget(parsed.proxyBase, parsed.targetWithoutFragment);
+    const targetUrl = collapsedTarget.url;
+
     const nav = navInfo && typeof navInfo === "object" ? navInfo : {};
     const replacesClientId = typeof nav.replacesClientId === "string" ? nav.replacesClientId : "";
     const resultingClientId = typeof nav.resultingClientId === "string" ? nav.resultingClientId : "";
@@ -771,7 +834,7 @@ export function createV2Runtime(defaultConfig = {}) {
           try {
             const proxyOrigin = new URL(parsed.proxyBase).origin;
             if (rawOrigin === proxyOrigin) {
-              reqHeaders.push(["Origin", new URL(parsed.targetWithoutFragment).origin]);
+              reqHeaders.push(["Origin", new URL(targetUrl).origin]);
             }
           } catch {
             // Ignore invalid proxyBase/target URL.
@@ -786,7 +849,7 @@ export function createV2Runtime(defaultConfig = {}) {
           }
         } else if (request.mode === "same-origin") {
           try {
-            reqHeaders.push(["Origin", new URL(parsed.targetWithoutFragment).origin]);
+            reqHeaders.push(["Origin", new URL(targetUrl).origin]);
           } catch {
             // Ignore invalid target URL.
           }
@@ -795,7 +858,7 @@ export function createV2Runtime(defaultConfig = {}) {
 
       const rawSecFetchSite = request.headers.get("sec-fetch-site");
       if (refParsed.ok) {
-        const sfs = computeSecFetchSite(refParsed.targetWithoutFragment, parsed.targetWithoutFragment);
+        const sfs = computeSecFetchSite(refParsed.targetWithoutFragment, targetUrl);
         if (sfs) reqHeaders.push(["sec-fetch-site", sfs]);
       } else if (rawSecFetchSite === "none" || request.mode === "navigate") {
         reqHeaders.push(["sec-fetch-site", "none"]);
@@ -858,14 +921,25 @@ export function createV2Runtime(defaultConfig = {}) {
       }
     }
 
+    if (collapsedTarget.self) {
+      try {
+        const init = { method, redirect: "manual", credentials: "omit" };
+        if (reqBody) init.body = reqBody;
+        return await fetch(targetUrl, init);
+      } catch (err) {
+        return makeErrorResponse(502, err && err.message ? err.message : "Proxy origin request failed.");
+      }
+    }
+
     let upstream;
     try {
       upstream = await withSessionFetchSlot(session, () =>
-        session.httpClient.fetch(parsed.targetWithoutFragment, {
+        session.httpClient.fetch(targetUrl, {
           method,
           headers: reqHeaders,
           body: reqBody,
           redirect: "manual",
+          stream: true,
           trustedCerts: session.trustedCerts,
           rejectUnauthorized: session.rejectUnauthorized,
         }),
@@ -889,7 +963,7 @@ export function createV2Runtime(defaultConfig = {}) {
         : [];
     if (setCookies.length > 0) {
       persistSession(session);
-      broadcastCookieSync(parsed.proxyBase, parsed.token, parsed.targetWithoutFragment, setCookies);
+      broadcastCookieSync(parsed.proxyBase, parsed.token, targetUrl, setCookies);
     }
 
     const encodeTarget = session.encodeTarget || parsed.encodeTarget;
@@ -901,12 +975,21 @@ export function createV2Runtime(defaultConfig = {}) {
       outHeaders.append(name, value);
     }
 
+    if (
+      upstream.streamed &&
+      upstream.body &&
+      typeof upstream.body.cancel === "function" &&
+      (REDIRECT_STATUSES.has(upstream.status) || method === "HEAD" || NULL_BODY_STATUSES.has(upstream.status))
+    ) {
+      upstream.body.cancel().catch(() => {});
+    }
+
     if (REDIRECT_STATUSES.has(upstream.status)) {
       const rawLocation = upstream.headers.get("location");
       if (rawLocation) {
         let nextUrl;
         try {
-          nextUrl = new URL(rawLocation, parsed.targetWithoutFragment);
+          nextUrl = new URL(rawLocation, targetUrl);
         } catch {
           return makeErrorResponse(502, "Upstream returned an invalid redirect Location.");
         }
@@ -947,16 +1030,16 @@ export function createV2Runtime(defaultConfig = {}) {
     if (session.enableJsRewriting) {
       const cookies =
         typeof session.cookieJar.getCookieHeader === "function"
-          ? session.cookieJar.getCookieHeader(parsed.targetWithoutFragment, { includeHttpOnly: false })
+          ? session.cookieJar.getCookieHeader(targetUrl, { includeHttpOnly: false })
           : typeof session.cookieJar.getCookieString === "function"
-            ? session.cookieJar.getCookieString(parsed.targetWithoutFragment, { includeHttpOnly: false })
+            ? session.cookieJar.getCookieString(targetUrl, { includeHttpOnly: false })
             : "";
       configPayload = {
         proxyBase: parsed.proxyBase,
         proxyPrefix: V2_PROXY_PREFIX,
         token: parsed.token,
         encodeTarget,
-        documentUrl: parsed.targetWithoutFragment,
+        documentUrl: targetUrl,
         cookies,
       };
       if (session.bridge) {
@@ -968,13 +1051,78 @@ export function createV2Runtime(defaultConfig = {}) {
       bootstrapHtml = buildHtmlBootstrap(parsed.proxyBase, configPayload);
     }
 
+    if (upstream.streamed && upstream.body && typeof upstream.body.getReader === "function") {
+      {
+        const mediaType = baseMediaType(contentType);
+        const rewritable =
+          mediaType === "text/html" ||
+          mediaType === "application/xhtml+xml" ||
+          mediaType === "text/css" ||
+          isJsMediaType(mediaType);
+        if (!rewritable) {
+          return new Response(upstream.body, {
+            status: upstream.status,
+            statusText: upstream.statusText || "",
+            headers: outHeaders,
+          });
+        }
+        await wasmPromise;
+        const charset = htmlCharset(contentType);
+        const utf8Html = (mediaType === "text/html" || mediaType === "application/xhtml+xml") &&
+          (charset === "utf-8" || charset === "utf8" || charset === "unicode-1-1-utf-8");
+        if (utf8Html) {
+          return new Response(
+            rewriteHtmlStream(upstream.body, targetUrl, {
+              proxyBase: parsed.proxyBase,
+              proxyPrefix: V2_PROXY_PREFIX,
+              token: parsed.token,
+              encodeTarget,
+              bootstrapHtml,
+              rewriteScript: session.rewriteScript,
+              rewriteImportMap: session.rewriteImportMap,
+            }),
+            {
+              status: upstream.status,
+              statusText: upstream.statusText || "",
+              headers: outHeaders,
+            },
+          );
+        }
+        const reader = upstream.body.getReader();
+        const parts = [];
+        for (;;) {
+          const next = await reader.read();
+          if (next.done) break;
+          parts.push(next.value);
+        }
+        let len = 0;
+        for (const part of parts) len += part.byteLength;
+        const buffered = new Uint8Array(len);
+        let off = 0;
+        for (const part of parts) {
+          buffered.set(part, off);
+          off += part.byteLength;
+        }
+        upstream = { ...upstream, body: buffered, streamed: false };
+      }
+    }
+
+    if (upstream.streamed) {
+      return new Response(null, {
+        status: upstream.status,
+        statusText: upstream.statusText || "",
+        headers: outHeaders,
+      });
+    }
+
+    await wasmPromise;
     const rewritten = rewriteDocument({
       body: upstream.body,
       contentType,
       token: parsed.token,
       proxyBase: parsed.proxyBase,
       proxyPrefix: V2_PROXY_PREFIX,
-      documentUrl: parsed.targetWithoutFragment,
+      documentUrl: targetUrl,
       encodeTarget,
       rewriteScript: session.rewriteScript,
       rewriteImportMap: session.rewriteImportMap,
@@ -1088,6 +1236,7 @@ export function createV2Runtime(defaultConfig = {}) {
     restoreSession,
     handleRequest,
     handleMessage,
+    warmup,
     closeAll,
   };
 }
@@ -1105,7 +1254,8 @@ if (isServiceWorker) {
       : "";
   const runtime = createV2Runtime({ proxyBase: scopeBase });
 
-  self.addEventListener("install", () => {
+  self.addEventListener("install", (event) => {
+    event.waitUntil(runtime.warmup());
     self.skipWaiting();
   });
 
@@ -1164,13 +1314,11 @@ if (isServiceWorker) {
       return;
     }
     event.respondWith(
-      initRewriterWasm().then(() =>
-        runtime.handleRequest(event.request, {
-          clientId: event.clientId || "",
-          resultingClientId: event.resultingClientId || "",
-          replacesClientId: event.replacesClientId || "",
-        }).then((res) => res || fetch(event.request)),
-      ),
+      runtime.handleRequest(event.request, {
+        clientId: event.clientId || "",
+        resultingClientId: event.resultingClientId || "",
+        replacesClientId: event.replacesClientId || "",
+      }).then((res) => res || fetch(event.request)),
     );
   });
 }

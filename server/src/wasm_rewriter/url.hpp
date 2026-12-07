@@ -38,6 +38,10 @@ std::optional<std::string> decode_target_url(std::string_view encoded);
 // Precomputed proxy prefix shared across every URL in one document rewrite.
 struct ProxyHead {
   std::string prefix;
+  // "https://host" or "https://host:port", lowercase, default port omitted.
+  std::string origin;
+  // origin + base path + proxy prefix + "/", used to unwrap nested proxy URLs.
+  std::string route;
   bool encode_target = false;
   // True when prefix characters need no HTML attribute escaping.
   bool attr_safe = true;
@@ -49,6 +53,9 @@ ProxyHead make_proxy_head(std::string_view proxy_base, std::string_view proxy_pr
                           std::string_view token, bool encode_target);
 
 void append_proxy_absolute(std::string& out, const ProxyHead& head, std::string_view absolute_url);
+
+// True when url's origin is this proxy. Nested proxy URLs and same-origin assets match.
+bool targets_proxy_origin(const ProxyHead& head, std::string_view url);
 
 // True when http(s) parse + serialize reproduces raw exactly (no query, fragment,
 // percent-encoding, userinfo, or port). Callers can prefix it without the URL parser.

@@ -254,6 +254,39 @@ export function parseV2ProxyUrl(rawProxyUrl, expectedProxyBase = "") {
   };
 }
 
+// Unwrap nested /frame/v2 URLs. `self` means the final URL is the proxy origin
+// and must be fetched directly instead of opened as another tunnel.
+export function collapseProxyTarget(proxyBase, absoluteUrl) {
+  const cleanBase = String(proxyBase ?? "").trim().replace(/\/+$/, "");
+  const raw = String(absoluteUrl ?? "");
+  let origin = "";
+  try {
+    origin = new URL(cleanBase).origin;
+  } catch {
+    return { url: raw, self: false };
+  }
+  let current = raw;
+  for (let depth = 0; depth < 8; depth += 1) {
+    let parsed;
+    try {
+      parsed = new URL(current);
+    } catch {
+      break;
+    }
+    if (parsed.origin !== origin) break;
+    const inner = parseV2ProxyUrl(parsed.href, cleanBase);
+    if (!inner.ok) break;
+    current = inner.target;
+  }
+  let self = false;
+  try {
+    self = new URL(current).origin === origin;
+  } catch {
+    self = false;
+  }
+  return { url: current, self };
+}
+
 export function normalizeTunnelTarget(rawTarget) {
   if (rawTarget && typeof rawTarget === "object") {
     const rawHost = typeof rawTarget.host === "string" ? rawTarget.host.trim() : "";
@@ -370,6 +403,15 @@ export function buildTunnelUrl(frameOrigin, token, rawTarget, options = {}) {
   const norm = normalizeTunnelTarget(rawTarget);
   if (!norm.ok) {
     return norm;
+  }
+
+  try {
+    const proxyHost = new URL(origin).hostname.toLowerCase();
+    if (proxyHost && norm.host === proxyHost) {
+      return { ok: false, reason: "self-target" };
+    }
+  } catch {
+    return { ok: false, reason: "missing-origin" };
   }
 
   const encodeTarget = Boolean(options && options.encodeTarget);

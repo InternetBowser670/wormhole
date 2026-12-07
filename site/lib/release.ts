@@ -14,6 +14,25 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.1.1",
+    date: "2026-12-07",
+    displayDate: "7 December 2026",
+    summary:
+      "Browsing no longer opens a tunnel whose destination is Wormhole itself. A second rewrite of a proxied page stays on the real site, and the server refuses a self-dial before it connects.",
+    notes: [
+      {
+        id: "v2-1-1-self-tunnel",
+        title: "Stop tunneling to the proxy origin",
+        body: "Rewriting an already proxied URL unwrapped it only once, so the next pass targeted wormhole-api and opened wss://…/t/<token>/<proxy-host>:443. Each of those sockets dialed the public proxy again and ran a second TLS handshake back into the same process. Nested /frame/v2 URLs now collapse to the original site, same-origin proxy URLs are fetched directly, WebSockets to the proxy host use the browser socket, and authorize_tunnel returns 403 address refused for the public origin, the dashboard origin, and the session custom-domain host without dialing.",
+      },
+      {
+        id: "v2-1-1-stream-and-reuse",
+        title: "Stream the document and keep the TLS session",
+        body: "HTML is rewritten and flushed at </head> so stylesheets and scripts start while the rest of the body is still arriving. Images and other non-rewritten bodies are streamed through without a copy into the WASM rewriter. The Service Worker compiles the rewriter and the runtime bundle during install, and the upstream fetch no longer waits for that compile. Repeat visits reuse the HTTP client, its HTTP/2 session, and its TLS tickets, and page WebSockets resume TLS against a shared session cache.",
+      },
+    ],
+  },
+  {
     version: "2.1.0",
     date: "2026-12-07",
     displayDate: "7 December 2026",
