@@ -529,6 +529,10 @@ function createMockServiceWorkerBridge(runtime) {
   const registrations = [];
   const worker = {
     postMessage(msg, ports = []) {
+      if (msg && msg.type === "wormhole:v2-mux-open" && ports && ports[0] && typeof runtime.attachMuxPort === "function") {
+        runtime.attachMuxPort(msg, ports[0]);
+        return;
+      }
       const reply = runtime.handleMessage(msg);
       if (reply && ports && ports[0]) {
         ports[0].postMessage(reply);
@@ -931,12 +935,12 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     assert.equal(rtResp1.headers.get("content-type"), "text/javascript; charset=utf-8");
     const rtBody1 = await rtResp1.text();
     assert.ok(rtBody1.includes("WormholeLocation"));
-    assert.equal(runtimeFetchCount, 4);
+    assert.equal(runtimeFetchCount, 5);
 
     const rtResp2 = await runtime.handleRequest(new Request(`${proxyBase}/frame/v2-runtime.js`));
     assert.equal(rtResp2.status, 200);
     assert.equal(await rtResp2.text(), rtBody1);
-    assert.equal(runtimeFetchCount, 4);
+    assert.equal(runtimeFetchCount, 5);
 
     // Worker script request prepends synchronous worker runtime bootstrap
     const workerResp = await runtime.handleRequest({
@@ -1070,7 +1074,7 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
 
     // Close free-demo tunnel and verify free_demo_quotas recorded bytes and 1 request
     freeSwRuntime.closeAll(1000, "done");
-    await new Promise((r) => setTimeout(r, 80));
+    await new Promise((r) => setTimeout(r, 400));
     const dbQuotaCheck = new DatabaseSync(dbPath, { readOnly: true });
     try {
       const q = dbQuotaCheck.prepare("SELECT bytes_used, requests_used FROM free_demo_quotas WHERE embedder_id = 'emb_tiny'").get();

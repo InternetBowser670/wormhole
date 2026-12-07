@@ -424,3 +424,19 @@ export function buildTunnelUrl(frameOrigin, token, rawTarget, options = {}) {
     hostPort: norm.hostPort,
   };
 }
+
+export function buildMuxUrl(frameOrigin, token) {
+  const origin = (typeof frameOrigin === "string" ? frameOrigin.trim() : "").replace(/\/+$/, "");
+  if (!origin) return { ok: false, reason: "missing-origin" };
+  let wsBase;
+  if (/^https:\/\//i.test(origin)) wsBase = "wss://" + origin.slice(8);
+  else if (/^http:\/\//i.test(origin)) wsBase = "ws://" + origin.slice(7);
+  else if (/^wss?:\/\//i.test(origin)) wsBase = origin;
+  else return { ok: false, reason: "missing-origin" };
+  const cleanToken = typeof token === "string" ? token.trim() : "";
+  if (!cleanToken) return { ok: false, reason: "missing-token" };
+  return {
+    ok: true,
+    url: wsBase + "/t/" + encodeURIComponent(cleanToken) + "/mux",
+  };
+}

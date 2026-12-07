@@ -154,6 +154,10 @@ struct TunnelGrant {
   int connect_port = 0;
   std::vector<guard::Address> resolved_addresses;
   bool operator_upstream = false;
+  bool unrestricted = false;
+  std::string effective_origin;
+  std::string dashboard_origin;
+  std::string expected_host;
   TunnelSlot slot;
 };
 
@@ -167,6 +171,13 @@ class Service {
   // pre-connect budget, SSRF address guard (pinning validated public IPs), and per-session
   // in-flight stream cap without reading or terminating target TLS.
   TunnelGrant authorize_tunnel(const Request& request);
+
+  // Authenticates one multiplexed socket at GET /t/<token>/mux. A session that is already
+  // out of bytes fails here with 403. Per-target dialing happens in authorize_mux_stream.
+  TunnelGrant authorize_mux(const Request& request);
+
+  // Runs the per-stream address guard, budget re-check, and in-flight slot for one OPEN.
+  TunnelGrant authorize_mux_stream(const TunnelGrant& session, std::string host, int port);
 
   // Atomically debits upstream + downstream tunneled ciphertext bytes in the shared ledger
   // and reports whether the session remains funded (false => close stream cleanly).

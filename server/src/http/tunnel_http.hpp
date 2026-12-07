@@ -25,4 +25,8 @@ void serve_tunnel_connection(std::intptr_t client_fd, Incoming incoming, std::st
                              std::string public_origin, std::string primary_host,
                              std::atomic<int>& active_tunnels, std::atomic<bool>& stop_flag);
 
+// Relays many raw TCP streams on one already-accepted client socket. Does not close client_fd.
+void serve_mux_connection(std::intptr_t client_fd, proxy::Request request, std::string initial_client_bytes,
+                          proxy::Service& service, EgressPool* egress, std::atomic<bool>& stop_flag);
+
 }  // namespace wormhole::http

@@ -14,4 +14,5 @@ test("WormholeFrame renders an iframe for the session URL", () => {
   assert.match(html, /src="\.\.\/frame\/index\.html\?token=demo"/);
   assert.match(html, /title="Browse"/);
   assert.doesNotMatch(html, /scrolling="no"/);
+  assert.doesNotMatch(html, /rewriter-wasm|<script|WebSocket/);
 });

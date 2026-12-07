@@ -5,6 +5,9 @@
 #include "http_wire.hpp"
 #include "tunnel_http.hpp"
 #include "upstream.hpp"
+#include "version.hpp"
+
+#include <openssl/evp.h>
 
 #include "proxy/custom_domain.hpp"
 #include "proxy/forwarded.hpp"
@@ -1212,6 +1215,59 @@ HttpResponse make_simple_response(int status, std::string content_type, proxy::H
   return res;
 }
 
+bool engine_wasm_path(std::string_view path) {
+  return path == "/rewriter-wasm.wasm" || path == "/net-wasm.wasm" || path == "/proto-wasm.wasm";
+}
+
+std::string strong_etag(std::string_view bytes) {
+  unsigned char dig[32];
+  unsigned int len = 0;
+  if (EVP_Digest(bytes.data(), bytes.size(), dig, &len, EVP_sha256(), nullptr) != 1 || len != 32) return {};
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string hex(64, '0');
+  for (unsigned i = 0; i < 32; ++i) {
+    hex[i * 2] = kHex[dig[i] >> 4];
+    hex[i * 2 + 1] = kHex[dig[i] & 0x0f];
+  }
+  return "\"" + hex + "\"";
+}
+
+HttpResponse make_static_response(StaticHit file, proxy::Headers extra, bool head);
+
+HttpResponse finish_static(std::string_view path, StaticHit file, const Incoming& incoming, bool head) {
+  const std::string& bytes = file.shared_body ? *file.shared_body : file.body;
+  if (file.status == 200 && (path == "/frame/sw.js" || path.ends_with("/frame/sw.js"))) {
+    const std::string token = "{{WORMHOLE_VERSION}}";
+    const auto pos = bytes.find(token);
+    if (pos != std::string::npos) {
+      std::string replaced = bytes;
+      const std::string ver(server_version());
+      for (std::size_t at = replaced.find(token); at != std::string::npos; at = replaced.find(token, at + ver.size())) {
+        replaced.replace(at, token.size(), ver);
+      }
+      file.body = std::move(replaced);
+      file.shared_body.reset();
+    }
+  }
+  proxy::Headers extra;
+  if (file.status == 200 && engine_wasm_path(path)) {
+    const std::string& body = file.shared_body ? *file.shared_body : file.body;
+    const std::string etag = strong_etag(body);
+    if (!etag.empty()) {
+      extra.emplace_back("ETag", etag);
+      extra.emplace_back("Cache-Control", "no-cache");
+      const std::string inm = header_value(incoming.headers, "if-none-match");
+      if (!inm.empty() && inm == etag) {
+        file.body.clear();
+        file.shared_body.reset();
+        file.status = 304;
+      }
+    }
+  }
+  if (!file.location.empty()) extra.emplace_back("Location", std::move(file.location));
+  return make_static_response(std::move(file), std::move(extra), head);
+}
+
 HttpResponse make_static_response(StaticHit file, proxy::Headers extra, bool head) {
   HttpResponse res;
   res.status = file.status;
@@ -1230,6 +1286,7 @@ bool is_custom_domain_static_path(std::string_view path) {
          path == "/ws-client.js" ||
          path == "/x509.js" || path == "/ca-roots.pem" || path == "/tls.js" || path == "/cookie-jar.js" || path == "/http-client.js" || path == "/h2-client.js" ||
          path == "/rewriter-wasm.js" || path == "/rewriter-wasm.wasm" ||
+         path == "/mux.js" ||
          path == "/net-wasm.js" || path == "/net-wasm.wasm" ||
          path == "/proto-wasm.js" || path == "/proto-wasm.wasm";
 }
@@ -1338,7 +1395,7 @@ std::optional<HttpResponse> try_fast_path(const Incoming& incoming, const Server
     }
     if (is_custom_domain_static_path(path)) {
       if (auto cached = res.static_cache.try_get_cached(path)) {
-        return make_static_response(std::move(*cached), {}, head);
+        return finish_static(path, std::move(*cached), incoming, head);
       }
     }
     return std::nullopt;
@@ -1366,7 +1423,7 @@ std::optional<HttpResponse> try_fast_path(const Incoming& incoming, const Server
     return std::nullopt;
   }
   if (auto cached = res.static_cache.try_get_cached(path)) {
-    return make_static_response(std::move(*cached), {}, head);
+    return finish_static(path, std::move(*cached), incoming, head);
   }
   return std::nullopt;
 }
@@ -1478,7 +1535,7 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
         return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
       }
       StaticHit file = res.static_cache.serve(path, query);
-      return make_static_response(std::move(file), {}, head);
+      return finish_static(path, std::move(file), incoming, head);
     }
     if (path == "/backend.js") {
       if (!read_method) {
@@ -1671,9 +1728,7 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
                                 "export const backendOrigin = " + js_quote(origin) + ";\n", head);
   }
   StaticHit file = res.static_cache.serve(path, query);
-  proxy::Headers extra;
-  if (!file.location.empty()) extra.emplace_back("Location", std::move(file.location));
-  return make_static_response(std::move(file), std::move(extra), head);
+  return finish_static(path, std::move(file), incoming, head);
 }
 
 class WorkerPool {

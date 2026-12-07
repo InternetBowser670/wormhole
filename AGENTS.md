@@ -237,6 +237,16 @@ Implement browser-side proxied `ws://` and `wss://` WebSocket support in plain b
   - In `web/frame/sw.js`, handle `wormhole:v2-ws-handshake-init` in `handleMessage` and reply via `MessageChannel` port in the SW `message` listener.
   - Expose `WormholeWebSocket` in `web/frame/frame.js` and allowlist `/ws-client.js` in `is_custom_domain_static_path` in `server/src/http/main.cpp`.
 
+## Engine cache and multiplexed tunnel (2.2.0)
+
+Cache Wormhole's engine files in the service worker and carry every v2 upstream connection for one browse token on one WebSocket.
+
+- Service worker cache name `wormhole-engine-<version>` uses the `GET /status` version baked into `/frame/sw.js` when the process serves it (`{{WORMHOLE_VERSION}}`). `rewriter-wasm.wasm`, `net-wasm.wasm`, `proto-wasm.wasm`, and `/frame/v2-runtime.js` are answered from that cache, including a custom-domain prefix. Paths under `/frame/v2/<token>/` stay upstream fetches. Activating a new version deletes other `wormhole-engine-*` caches.
+- The C++ static handler sends a SHA-256 ETag and `Cache-Control: no-cache` for those three wasm files, and `304` when `If-None-Match` matches. Target-site HTML, CSS, and JS stay uncached.
+- `<WormholeFrame>` keeps `sessionUrl` and `title` only. The iframe document loads the frame that owns the cache.
+- `GET /t/<token>/mux` with `Sec-WebSocket-Protocol: wormhole-tunnel-mux-v1` is the shared socket. The socket-free record codec lives in `server/src/proxy/tunnel.*`. `proxy::Service::authorize_mux` checks the session before the upgrade and returns 403 when the session is already out of bytes. `authorize_mux_stream` runs the address guard, budget check, and in-flight slot for each open, then `server/src/http/tunnel_mux.cpp` dials. Records are one binary WebSocket frame: type, big-endian u32 stream id, payload. Types are open, open-ok, open-err, data, window, close, and reset. Each direction has a 256 KiB credit window and data frames are at most 64 KiB. Only data bytes are metered. One stream's reset, including byte-limit code 1008, leaves the socket up. The socket closes after 60 seconds with no streams.
+- `web/mux.js` is the browser session. The service worker's `WormholeTransport` uses it for fetches. A page or dedicated worker opens its stream with `wormhole:v2-mux-open` on a `MessageChannel`. A shared worker, a test, or any run without a service worker still uses `/t/<token>/<host:port>` and `/t/<token>/e/<base64url>`. Custom domains allow `/mux.js`. v1 `/p/` and the dashboard and API stay ordinary HTTP.
+
 ## Meter
 
 Bill two integers, measured on the upstream exchange, before rewrite:

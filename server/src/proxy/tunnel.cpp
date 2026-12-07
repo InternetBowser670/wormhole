@@ -256,6 +256,18 @@ bool parse_tunnel_request_target(std::string_view request_target, std::string& t
   return percent_decode_strict(raw_dest, host_port_out) && !host_port_out.empty();
 }
 
+bool parse_mux_request_target(std::string_view request_target, std::string& token_out) {
+  token_out.clear();
+  if (request_target.rfind("/t/", 0) != 0) return false;
+  const auto q = request_target.find('?');
+  const std::string_view path =
+      q == std::string_view::npos ? request_target : request_target.substr(0, q);
+  const std::string_view rest = path.substr(3);
+  const auto slash = rest.find('/');
+  if (slash == std::string_view::npos || slash == 0 || rest.substr(slash + 1) != "mux") return false;
+  return percent_decode_strict(rest.substr(0, slash), token_out) && !token_out.empty();
+}
+
 bool parse_tunnel_host_port(std::string_view spec, std::string& host_out, int& port_out) {
   host_out.clear();
   port_out = 0;
@@ -317,7 +329,8 @@ std::string compute_websocket_accept(std::string_view sec_websocket_key) {
   return base64_encode(digest.data(), digest.size());
 }
 
-bool validate_websocket_upgrade(const Headers& headers, std::string& accept_out, std::string& protocol_out) {
+bool validate_websocket_upgrade(const Headers& headers, std::string& accept_out, std::string& protocol_out,
+                                std::string_view required_protocol) {
   accept_out.clear();
   protocol_out.clear();
   bool has_upgrade_ws = false;
@@ -325,6 +338,7 @@ bool validate_websocket_upgrade(const Headers& headers, std::string& accept_out,
   bool has_version_13 = false;
   std::string ws_key;
   bool wants_tunnel_proto = false;
+  bool wants_required = required_protocol.empty();
 
   for (const auto& h : headers) {
     if (ascii_iequal(h.first, "upgrade")) {
@@ -336,15 +350,20 @@ bool validate_websocket_upgrade(const Headers& headers, std::string& accept_out,
     } else if (ascii_iequal(h.first, "sec-websocket-key")) {
       ws_key = std::string(trim_ows(h.second));
     } else if (ascii_iequal(h.first, "sec-websocket-protocol")) {
-      if (header_has_token(h.second, k_tunnel_subprotocol)) wants_tunnel_proto = true;
+      if (!required_protocol.empty()) {
+        if (header_has_token(h.second, required_protocol)) wants_required = true;
+      } else if (header_has_token(h.second, k_tunnel_subprotocol)) {
+        wants_tunnel_proto = true;
+      }
     }
   }
 
-  if (!has_upgrade_ws || !has_conn_upgrade || !has_version_13 || !is_valid_ws_key(ws_key)) {
+  if (!has_upgrade_ws || !has_conn_upgrade || !has_version_13 || !is_valid_ws_key(ws_key) || !wants_required) {
     return false;
   }
   accept_out = compute_websocket_accept(ws_key);
-  if (wants_tunnel_proto) protocol_out = std::string(k_tunnel_subprotocol);
+  if (!required_protocol.empty()) protocol_out = std::string(required_protocol);
+  else if (wants_tunnel_proto) protocol_out = std::string(k_tunnel_subprotocol);
   return true;
 }
 
@@ -542,6 +561,142 @@ std::string encode_ws_frame(WsOpcode opcode, std::string_view payload, bool fin)
   out.reserve(10 + payload.size());
   append_ws_frame(out, opcode, payload, fin);
   return out;
+}
+
+namespace {
+
+void append_be16(std::string& out, std::uint16_t v) {
+  out.push_back(static_cast<char>((v >> 8) & 0xffu));
+  out.push_back(static_cast<char>(v & 0xffu));
+}
+
+void append_be32(std::string& out, std::uint32_t v) {
+  out.push_back(static_cast<char>((v >> 24) & 0xffu));
+  out.push_back(static_cast<char>((v >> 16) & 0xffu));
+  out.push_back(static_cast<char>((v >> 8) & 0xffu));
+  out.push_back(static_cast<char>(v & 0xffu));
+}
+
+bool read_be16(std::string_view bytes, std::size_t off, std::uint16_t& out) {
+  if (off + 2 > bytes.size()) return false;
+  out = static_cast<std::uint16_t>((static_cast<unsigned char>(bytes[off]) << 8) |
+                                   static_cast<unsigned char>(bytes[off + 1]));
+  return true;
+}
+
+bool read_be32(std::string_view bytes, std::size_t off, std::uint32_t& out) {
+  if (off + 4 > bytes.size()) return false;
+  out = (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[off])) << 24) |
+        (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[off + 1])) << 16) |
+        (static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[off + 2])) << 8) |
+        static_cast<std::uint32_t>(static_cast<unsigned char>(bytes[off + 3]));
+  return true;
+}
+
+bool mux_host_ok(std::string_view host) {
+  if (host.empty() || host.size() > k_mux_max_host) return false;
+  for (char ch : host) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (c <= 0x20 || c == 0x7f || c == '\\' || c == '/' || c == '?' || c == '#' || c == '@') return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+std::string encode_mux_record(MuxType type, std::uint32_t stream_id, std::string_view payload) {
+  std::string out;
+  out.reserve(5 + payload.size());
+  out.push_back(static_cast<char>(static_cast<unsigned char>(type)));
+  append_be32(out, stream_id);
+  out.append(payload);
+  return out;
+}
+
+bool decode_mux_record(std::string_view bytes, MuxRecord& out) {
+  out = MuxRecord{};
+  if (bytes.size() < 5) return false;
+  const unsigned char type = static_cast<unsigned char>(bytes[0]);
+  switch (type) {
+    case 1: out.type = MuxType::Open; break;
+    case 2: out.type = MuxType::OpenOk; break;
+    case 3: out.type = MuxType::OpenErr; break;
+    case 4: out.type = MuxType::Data; break;
+    case 5: out.type = MuxType::Window; break;
+    case 6: out.type = MuxType::Close; break;
+    case 7: out.type = MuxType::Reset; break;
+    default: return false;
+  }
+  if (!read_be32(bytes, 1, out.stream_id)) return false;
+  out.payload.assign(bytes.substr(5));
+  return true;
+}
+
+std::string encode_mux_open(std::uint32_t stream_id, int port, std::string_view host) {
+  std::string payload;
+  payload.reserve(4 + host.size());
+  append_be16(payload, static_cast<std::uint16_t>(port));
+  append_be16(payload, static_cast<std::uint16_t>(host.size()));
+  payload.append(host);
+  return encode_mux_record(MuxType::Open, stream_id, payload);
+}
+
+bool parse_mux_open_payload(std::string_view payload, std::string& host_out, int& port_out) {
+  host_out.clear();
+  port_out = 0;
+  std::uint16_t port = 0;
+  std::uint16_t host_len = 0;
+  if (!read_be16(payload, 0, port) || !read_be16(payload, 2, host_len)) return false;
+  if (port == 0 || host_len == 0 || payload.size() != static_cast<std::size_t>(4 + host_len)) return false;
+  const std::string_view host = payload.substr(4, host_len);
+  if (!mux_host_ok(host)) return false;
+  host_out.assign(host);
+  for (char& ch : host_out) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    if (c >= 'A' && c <= 'Z') ch = static_cast<char>(c - 'A' + 'a');
+  }
+  port_out = port;
+  return true;
+}
+
+std::string encode_mux_open_err(std::uint32_t stream_id, int http_status, std::string_view reason) {
+  if (reason.size() > 180) reason = reason.substr(0, 180);
+  std::string payload;
+  append_be16(payload, static_cast<std::uint16_t>(http_status));
+  payload.append(reason);
+  return encode_mux_record(MuxType::OpenErr, stream_id, payload);
+}
+
+bool parse_mux_open_err(std::string_view payload, int& http_status_out, std::string& reason_out) {
+  std::uint16_t status = 0;
+  if (!read_be16(payload, 0, status)) return false;
+  http_status_out = status;
+  reason_out.assign(payload.substr(2));
+  return true;
+}
+
+std::string encode_mux_window(std::uint32_t stream_id, std::uint32_t credit) {
+  std::string payload;
+  append_be32(payload, credit);
+  return encode_mux_record(MuxType::Window, stream_id, payload);
+}
+
+bool parse_mux_window(std::string_view payload, std::uint32_t& credit_out) {
+  return payload.size() == 4 && read_be32(payload, 0, credit_out);
+}
+
+std::string encode_mux_reset(std::uint32_t stream_id, std::uint16_t code, std::string_view reason) {
+  if (reason.size() > 180) reason = reason.substr(0, 180);
+  std::string payload;
+  append_be16(payload, code);
+  payload.append(reason);
+  return encode_mux_record(MuxType::Reset, stream_id, payload);
+}
+
+bool parse_mux_reset(std::string_view payload, std::uint16_t& code_out, std::string& reason_out) {
+  if (!read_be16(payload, 0, code_out)) return false;
+  reason_out.assign(payload.substr(2));
+  return true;
 }
 
 std::string encode_ws_close(std::uint16_t code, std::string_view reason) {

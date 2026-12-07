@@ -27,7 +27,7 @@ endif
 
 vpath %.cpp . ../auth ../proxy ../guard ../jar ../store ../meter ../rewriter ../session ../x402
 
-NAMES := main api_http dashboard_http domain_verify x402_facilitator tunnel_http version config upstream h2 inflate egress oauth_http auth proxy forwarded custom_domain tunnel guard jar db meter charset css html rewriter url session x402
+NAMES := main api_http dashboard_http domain_verify x402_facilitator tunnel_http tunnel_mux version config upstream h2 inflate egress oauth_http auth proxy forwarded custom_domain tunnel guard jar db meter charset css html rewriter url session x402
 OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(NAMES)))
 DEPS := $(OBJS:.o=.d)
 RELEASE_FILE := ../../../site/lib/release.ts

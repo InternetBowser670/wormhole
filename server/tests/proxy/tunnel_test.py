@@ -757,6 +757,99 @@ def test_egress_ip_dial(binary):
     print("tunnel_egress_dial ok")
 
 
+def encode_mux(type_byte, stream_id, payload=b""):
+    return bytes([type_byte]) + struct.pack("!I", stream_id) + payload
+
+
+def encode_open(stream_id, host, port_num):
+    raw = host.encode("utf-8")
+    return encode_mux(1, stream_id, struct.pack("!HH", port_num, len(raw)) + raw)
+
+
+def test_mux_and_engine_cache(binary):
+    with tempfile.TemporaryDirectory() as tmp:
+        cert_path, key_path = generate_self_signed_cert(tmp, "fixture.local")
+        fixture = LocalTlsFixture(cert_path, key_path)
+        db_path = os.path.join(tmp, "wormhole.sqlite")
+        proc, host, port = start_server(
+            binary,
+            base_args(
+                db_path,
+                [
+                    "--allow",
+                    "https://fixture.local/page",
+                    "--session",
+                    "muxtok,u_mux,e_mux,200000",
+                    "--session",
+                    "muxzero,u_zero,e_zero,0",
+                    "--fixture-upstream",
+                    f"http://127.0.0.1:{fixture.port}",
+                ],
+            ),
+        )
+        try:
+            c = http.client.HTTPConnection(host, port, timeout=5)
+            c.request("GET", "/rewriter-wasm.wasm")
+            wasm = c.getresponse()
+            wasm_body = wasm.read()
+            etag = wasm.getheader("ETag")
+            cache_control = wasm.getheader("Cache-Control")
+            c.close()
+            expect(wasm.status == 200 and len(wasm_body) > 1000, f"wasm status {wasm.status}")
+            expect(cache_control == "no-cache", f"wasm cache control {cache_control}")
+            expect(etag and etag.startswith('"') and len(etag) > 8, f"wasm etag {etag}")
+            c = http.client.HTTPConnection(host, port, timeout=5)
+            c.request("GET", "/rewriter-wasm.wasm", headers={"If-None-Match": etag})
+            again = c.getresponse()
+            again.read()
+            c.close()
+            expect(again.status == 304, f"expected 304, got {again.status}")
+
+            c = http.client.HTTPConnection(host, port, timeout=5)
+            c.request("GET", "/frame/sw.js")
+            sw = c.getresponse()
+            sw_body = sw.read().decode("utf-8", errors="replace")
+            c.close()
+            expect("{{WORMHOLE_VERSION}}" not in sw_body, "service worker still has the version placeholder")
+            expect('ENGINE_CACHE_VERSION = "2.2.0"' in sw_body, "service worker cache is not version 2.2.0")
+
+            denied = RawWsClient(host, port, "/t/muxzero/mux", subprotocol="wormhole-tunnel-mux-v1")
+            expect(denied.status == 403, f"empty balance mux upgrade got {denied.status} {denied.body!r}")
+
+            ws = RawWsClient(host, port, "/t/muxtok/mux", subprotocol="wormhole-tunnel-mux-v1")
+            expect(ws.status == 101, f"mux upgrade got {ws.status} {ws.body!r}")
+            expect(ws.headers.get("sec-websocket-protocol") == "wormhole-tunnel-mux-v1", ws.headers)
+            ws.send_binary(encode_open(1, "fixture.local", 443))
+            ws.send_binary(encode_open(2, "10.0.0.1", 443))
+            ws.send_binary(encode_open(3, "fixture.local", 443))
+            seen = {}
+            deadline = time.time() + 5
+            while len(seen) < 3 and time.time() < deadline:
+                frame = ws.recv_binary()
+                expect(frame is not None and len(frame) >= 5, "mux reply missing")
+                stream_id = struct.unpack("!I", frame[1:5])[0]
+                seen[stream_id] = frame
+            expect(seen[1][0] == 2, f"stream 1 open-ok missing: {seen.get(1)!r}")
+            expect(seen[2][0] == 3, f"stream 2 should be open-err: {seen.get(2)!r}")
+            err_status = struct.unpack("!H", seen[2][5:7])[0]
+            expect(err_status == 403, f"refused stream status {err_status}")
+            expect(seen[3][0] == 2, f"stream 3 should still open after the refusal: {seen.get(3)!r}")
+            deadline = time.time() + 1
+            while time.time() < deadline:
+                with fixture.lock:
+                    if fixture.accepted_count >= 2:
+                        break
+                time.sleep(0.02)
+            with fixture.lock:
+                expect(fixture.accepted_count == 2, f"expected two dials, got {fixture.accepted_count}")
+            ws.send_close(1000, "done")
+            ws.close()
+        finally:
+            stop_process(proc)
+            fixture.close()
+    print("tunnel_mux_and_engine_cache ok")
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: tunnel_test.py <wormhole-binary>", file=sys.stderr)
@@ -767,6 +860,7 @@ def main():
     test_ssrf_inflight_and_v1_coexistence(binary)
     test_v1_coexistence_and_sessions_api(binary)
     test_egress_ip_dial(binary)
+    test_mux_and_engine_cache(binary)
     print("tunnel_test.py: PASS")
 
 

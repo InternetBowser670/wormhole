@@ -167,6 +167,45 @@ int main() {
            "encode_ws_close format");
   }
 
+  {
+    std::string tok;
+    expect(parse_mux_request_target("/t/abc/mux", tok) && tok == "abc", "mux path");
+    expect(parse_mux_request_target("/t/abc/mux?x=1", tok) && tok == "abc", "mux path ignores query");
+    expect(!parse_mux_request_target("/t/abc/example.com:443", tok), "host path is not mux");
+    const std::string open = encode_mux_open(7, 443, "Example.COM");
+    MuxRecord rec;
+    expect(decode_mux_record(open, rec) && rec.type == MuxType::Open && rec.stream_id == 7, "decode open");
+    std::string host;
+    int port = 0;
+    expect(parse_mux_open_payload(rec.payload, host, port) && host == "example.com" && port == 443, "open host lowered");
+    expect(!parse_mux_open_payload(std::string("\x00\x00\x00\x01X", 5), host, port), "truncated open rejected");
+    const std::string err = encode_mux_open_err(3, 403, "byte limit");
+    expect(decode_mux_record(err, rec) && rec.type == MuxType::OpenErr && rec.stream_id == 3, "decode open err");
+    int status = 0;
+    std::string reason;
+    expect(parse_mux_open_err(rec.payload, status, reason) && status == 403 && reason == "byte limit", "open err fields");
+    std::uint32_t credit = 0;
+    const std::string window = encode_mux_window(9, 1024);
+    expect(decode_mux_record(window, rec) && parse_mux_window(rec.payload, credit) && credit == 1024, "window credit");
+    std::uint16_t code = 0;
+    const std::string reset = encode_mux_reset(4, 1008, "byte limit");
+    expect(decode_mux_record(reset, rec) && parse_mux_reset(rec.payload, code, reason) && code == 1008 &&
+               reason == "byte limit",
+           "reset code");
+    expect(!decode_mux_record(std::string("\x01\x00", 2), rec), "short record rejected");
+    Headers mux_hdrs = {
+        {"Upgrade", "websocket"},
+        {"Connection", "Upgrade"},
+        {"Sec-WebSocket-Version", "13"},
+        {"Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ=="},
+        {"Sec-WebSocket-Protocol", "wormhole-tunnel-mux-v1"},
+    };
+    std::string accept, proto;
+    expect(validate_websocket_upgrade(mux_hdrs, accept, proto, k_mux_subprotocol) && proto == k_mux_subprotocol,
+           "mux subprotocol required");
+    expect(validate_websocket_upgrade(mux_hdrs, accept, proto) && proto.empty(), "mux token is not echoed as v2");
+  }
+
   if (g_failed != 0) {
     std::cerr << g_failed << " tunnel_test checks failed\n";
     return 1;

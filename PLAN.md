@@ -244,6 +244,12 @@ flowchart TB
 - **Live bidirectional metering**: bills total upstream and downstream ciphertext bytes atomically against both end-user and embedder balances in `server/src/store/`, capping upstream reads to remaining budget and closing the stream with WebSocket Close `1008` (`byte limit`) when balances reach `0`.
 - **Browser client transport seam** (`web/tunnel.js`, `web/url.js`, `web/frame/frame.js`): exposes `WormholeTunnelStream`, `WormholeTransport`, and the `postMessage` bridge (`wormhole:tunnel-*`) behind `<WormholeFrame sessionUrl>`. Props stay unchanged. v1 HTTP fetch and rewrite keeps working beside v2.
 
+### Engine cache and multiplexed tunnel (2.2.0)
+
+The service worker caches `rewriter-wasm.wasm`, `net-wasm.wasm`, `proto-wasm.wasm`, and `/frame/v2-runtime.js` under `wormhole-engine-<version>`, where `<version>` is the same string `GET /status` returns. Redirects inside that version do not transfer those bodies again. The server sends a strong ETag and `Cache-Control: no-cache` on the wasm files. A new service worker deletes older `wormhole-engine-*` caches. Target-site responses stay uncached. `<WormholeFrame sessionUrl title>` does not fetch those files itself.
+
+v2 traffic for one browse token shares `GET /t/<token>/mux` (`Sec-WebSocket-Protocol: wormhole-tunnel-mux-v1`), including under a verified custom-domain prefix. Each existing upstream TCP connection is one stream: one HTTP/2 session per origin, each pooled HTTP/1.1 connection, and each proxied WebSocket. The client assigns stream ids from 1. An open carries the port and a UTF-8 host of at most 300 bytes, and the client waits for open-ok before sending data. Each direction starts with 256 KiB of credit. Data frames are at most 64 KiB. Only data bytes are metered. A bad open, a failed dial, or a reset affects that stream. Byte limit is code 1008 on the stream, and bytes already transferred stay billed. A session that is already out of bytes fails the upgrade with 403. The socket closes after 60 seconds with no streams. The next open connects again and does not replay. Dedicated workers use the service worker's socket. Shared workers and any run without a service worker use `/t/<token>/<host:port>` or `/t/<token>/e/<base64url>`, which stay available. v1 `/p/` stays ordinary HTTP.
+
 </details>
 
 ### v2 Browser-Side TLS, HTTP/1.1 Client, and Cookie Jar (shipped in 1.8.0)

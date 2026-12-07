@@ -282,6 +282,15 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
   auth_req.request_host = std::move(incoming.request_host);
   auth_req.primary_host = incoming.has_forwarded_host ? incoming.effective_host : primary_host;
 
+  {
+    std::string mux_token;
+    if (proxy::parse_mux_request_target(auth_req.target, mux_token)) {
+      serve_mux_connection(client_fd_raw, std::move(auth_req), std::move(initial_client_bytes), service, egress,
+                           stop_flag);
+      return;
+    }
+  }
+
   proxy::TunnelGrant grant = service.authorize_tunnel(auth_req);
   if (!grant.ok) {
     proxy::Headers extra;

@@ -14,6 +14,25 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.2.0",
+    date: "2026-12-07",
+    displayDate: "7 December 2026",
+    summary:
+      "The service worker keeps one WebSocket per browse token and caches the rewriter, network, and protobuf WebAssembly modules plus the v2 runtime so a redirect does not download them again.",
+    notes: [
+      {
+        id: "v2-2-0-engine-cache",
+        title: "Cache engine files for the service worker version",
+        body: "rewriter-wasm.wasm, net-wasm.wasm, proto-wasm.wasm, and /frame/v2-runtime.js are stored in a service-worker cache named with the same version as GET /status. A redirect in that version does not transfer those bodies again. The wasm responses carry a strong ETag and Cache-Control: no-cache, so a request that misses the service worker is a 304 when the bytes are unchanged. Activating a new version deletes the previous engine cache. Pages from the target site stay uncached. <WormholeFrame> still only takes sessionUrl and title.",
+      },
+      {
+        id: "v2-2-0-mux",
+        title: "Multiplex v2 tunnels on one WebSocket",
+        body: "Each browse token opens GET /t/<token>/mux with subprotocol wormhole-tunnel-mux-v1. HTTP/2 sessions, pooled HTTP/1.1 connections, and proxied WebSockets are raw TCP streams on that socket, with a 256 KiB credit window in each direction. A refused open, a failed dial, or a byte-limit reset stays on that stream. Dedicated workers join the same socket through the service worker. Shared workers and runs without a service worker keep a direct /t/<token>/<host:port> socket. The shared socket closes after 60 seconds with no streams. v1 /p/ and the dashboard and API stay ordinary HTTP.",
+      },
+    ],
+  },
+  {
     version: "2.1.1",
     date: "2026-12-07",
     displayDate: "7 December 2026",

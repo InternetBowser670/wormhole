@@ -2957,6 +2957,185 @@ export function installWormholeRuntime(global, config = {}) {
       }
     }
 
+    function isSharedWorkerRealm() {
+      return typeof SharedWorkerGlobalScope !== "undefined" && g instanceof SharedWorkerGlobalScope;
+    }
+
+    function createMuxBridgeTransport(ctrl, postFn) {
+      return {
+        mux: true,
+        openStream({ host, port }) {
+          if (!OrigMessageChannel) return Promise.reject(new Error("MessageChannel is unavailable."));
+          const ch = new OrigMessageChannel();
+          const pagePort = ch.port1;
+          let credit = 0;
+          const pending = [];
+          const waiters = [];
+          let waiterHead = 0;
+          const queue = [];
+          let queueHead = 0;
+          let closed = null;
+          let opened = false;
+          let rejectReady;
+          let resolveReady;
+          const ready = new Promise((resolve, reject) => {
+            resolveReady = resolve;
+            rejectReady = reject;
+          });
+          let resolveClosed;
+          const closedPromise = new Promise((resolve) => {
+            resolveClosed = resolve;
+          });
+          const stream = {
+            host,
+            port,
+            state: "connecting",
+            bytesSent: 0,
+            bytesReceived: 0,
+            _closedInfo: null,
+            ready,
+            closed: closedPromise,
+            send(data) {
+              if (stream.state === "closed") throw new Error("Cannot send on a closed mux bridge.");
+              const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+              pending.push(bytes);
+              flush();
+              return bytes.byteLength;
+            },
+            read() {
+              if (queueHead < queue.length) {
+                const chunk = queue[queueHead];
+                queue[queueHead] = undefined;
+                queueHead += 1;
+                return Promise.resolve(chunk);
+              }
+              if (closed) return Promise.resolve(null);
+              return new Promise((resolve) => waiters.push(resolve));
+            },
+            onData() {
+              return () => {};
+            },
+            onClose(listener) {
+              if (closed) {
+                try {
+                  listener(closed);
+                } catch {
+                  // Isolate listener errors.
+                }
+              }
+              stream._closeListener = listener;
+              return () => {
+                if (stream._closeListener === listener) stream._closeListener = null;
+              };
+            },
+            onError() {
+              return () => {};
+            },
+            close(code = 1000, reason = "") {
+              if (stream.state === "closed") return;
+              stream.state = "closing";
+              try {
+                pagePort.postMessage({ type: "close", code, reason });
+              } catch {
+                // Port already closed.
+              }
+              finish(code, reason);
+            },
+          };
+          function flush() {
+            while (pending.length > 0 && credit > 0) {
+              let chunk = pending[0];
+              if (chunk.byteLength > credit) {
+                pending[0] = chunk.subarray(credit);
+                chunk = chunk.subarray(0, credit);
+              } else {
+                pending.shift();
+              }
+              credit -= chunk.byteLength;
+              stream.bytesSent += chunk.byteLength;
+              const copy = chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength ? chunk : chunk.slice();
+              pagePort.postMessage({ type: "send", data: copy.buffer }, [copy.buffer]);
+            }
+          }
+          function finish(code, reason) {
+            if (closed) return;
+            stream.state = "closed";
+            closed = {
+              code: typeof code === "number" ? code : 1006,
+              reason: typeof reason === "string" ? reason : "",
+              byteLimitExceeded: code === 1008,
+              bytesSent: stream.bytesSent,
+              bytesReceived: stream.bytesReceived,
+            };
+            stream._closedInfo = closed;
+            while (waiterHead < waiters.length) {
+              const waiter = waiters[waiterHead];
+              waiterHead += 1;
+              waiter(null);
+            }
+            if (!opened) rejectReady(new Error(closed.reason || "mux bridge closed"));
+            if (typeof stream._closeListener === "function") {
+              try {
+                stream._closeListener(closed);
+              } catch {
+                // Isolate listener errors.
+              }
+            }
+            resolveClosed(closed);
+          }
+          pagePort.onmessage = (event) => {
+            const msg = event && event.data;
+            if (!msg || typeof msg !== "object") return;
+            if (msg.type === "opened") {
+              opened = true;
+              stream.state = "open";
+              stream.host = msg.host || host;
+              stream.port = msg.port || port;
+              credit = 256 * 1024;
+              resolveReady(stream);
+              flush();
+            } else if (msg.type === "data" && msg.data) {
+              const chunk = new Uint8Array(msg.data);
+              stream.bytesReceived += chunk.byteLength;
+              if (waiterHead < waiters.length) {
+                const waiter = waiters[waiterHead];
+                waiterHead += 1;
+                waiter(chunk);
+              } else {
+                queue.push(chunk);
+              }
+            } else if (msg.type === "window") {
+              const room = 256 * 1024 - credit;
+              const add = Number(msg.credit) || 0;
+              if (room > 0 && add > 0) credit += Math.min(room, add);
+              flush();
+            } else if (msg.type === "closed" || msg.type === "error") {
+              const code = msg.code === 1008 || msg.byteLimitExceeded ? 1008 : msg.code || 1006;
+              finish(code, msg.reason || msg.message || "");
+            }
+          };
+          if (typeof pagePort.start === "function") pagePort.start();
+          try {
+            postFn.call(
+              ctrl,
+              {
+                type: "wormhole:v2-mux-open",
+                proxyBase: runtime.proxyBase,
+                token: runtime.token,
+                encodeTarget: runtime.encodeTarget,
+                host,
+                port,
+              },
+              [ch.port2],
+            );
+          } catch (err) {
+            finish(1006, err && err.message ? err.message : "mux bridge failed");
+          }
+          return ready;
+        },
+      };
+    }
+
     const WrappedWebSocket = function WebSocket(url, protocols) {
       if (!(this instanceof WrappedWebSocket)) {
         throw new TypeError("Failed to construct 'WebSocket': Please use the 'new' operator.");
@@ -3109,6 +3288,10 @@ export function installWormholeRuntime(global, config = {}) {
                   ? g.navigator.userAgent
                   : undefined;
 
+          const swCtrl = isSharedWorkerRealm() ? null : getSwController();
+          const postFn =
+            swCtrl && (origSwPostMessage || (typeof swCtrl.postMessage === "function" ? swCtrl.postMessage : null));
+          const bridgeTransport = swCtrl && postFn ? createMuxBridgeTransport(swCtrl, postFn) : null;
           const inner = new WsClientClass(parsedUrl.href, validatedProtocols, {
             proxyBase: runtime.proxyBase,
             token: runtime.token,
@@ -3117,7 +3300,7 @@ export function installWormholeRuntime(global, config = {}) {
                 ? Boolean(swInit.encodeTarget)
                 : runtime.encodeTarget,
             WebSocketImpl: OrigWebSocket,
-            transport: config.transport,
+            transport: bridgeTransport || config.transport,
             cookieJar: config.cookieJar,
             origin: runtime.location.origin,
             cookieHeader,

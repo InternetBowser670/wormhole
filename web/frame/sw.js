@@ -20,6 +20,35 @@ import { initDefaultTrustedCerts } from "../x509.js";
 
 const textEncoder = new TextEncoder();
 const RUNTIME_NAME = "__wh$";
+export const ENGINE_CACHE_VERSION = "{{WORMHOLE_VERSION}}";
+export const ENGINE_CACHE_NAME = `wormhole-engine-${ENGINE_CACHE_VERSION}`;
+const ENGINE_FILL_HEADER = "x-wormhole-engine-fill";
+
+export function isEngineAssetPath(pathname) {
+  const path = String(pathname || "");
+  if (path.includes("/frame/v2/")) return false;
+  return (
+    path.endsWith("/rewriter-wasm.wasm") ||
+    path.endsWith("/net-wasm.wasm") ||
+    path.endsWith("/proto-wasm.wasm") ||
+    path.endsWith("/frame/v2-runtime.js")
+  );
+}
+
+async function sha256Etag(bytes) {
+  const data = typeof bytes === "string" ? textEncoder.encode(bytes) : bytes;
+  if (!globalThis.crypto || !crypto.subtle || typeof crypto.subtle.digest !== "function") {
+    let h = 2166136261;
+    for (let i = 0; i < data.length; i += 1) {
+      h ^= data[i];
+      h = Math.imul(h, 16777619);
+    }
+    return `"fnv-${(h >>> 0).toString(16)}-${data.length}"`;
+  }
+  const dig = await crypto.subtle.digest("SHA-256", data);
+  const hex = Array.from(new Uint8Array(dig), (b) => b.toString(16).padStart(2, "0")).join("");
+  return `"${hex}"`;
+}
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const NULL_BODY_STATUSES = new Set([100, 101, 102, 103, 204, 205, 304]);
@@ -619,6 +648,7 @@ export function createV2Runtime(defaultConfig = {}) {
             token,
             encodeTarget,
             mode: "v2",
+            mux: config.mux !== undefined ? Boolean(config.mux) : defaultConfig.mux !== false,
             WebSocketImpl,
           });
 
@@ -731,10 +761,95 @@ export function createV2Runtime(defaultConfig = {}) {
     });
   }
 
+  async function engineCache() {
+    if (typeof caches === "undefined" || !caches || typeof caches.open !== "function") return null;
+    return caches.open(ENGINE_CACHE_NAME);
+  }
+
+  async function purgeEngineCaches() {
+    if (typeof caches === "undefined" || !caches || typeof caches.keys !== "function") return;
+    const keys = await caches.keys();
+    await Promise.all(
+      keys
+        .filter((key) => key.startsWith("wormhole-engine-") && key !== ENGINE_CACHE_NAME)
+        .map((key) => caches.delete(key)),
+    );
+  }
+
+  async function cacheEngineResponse(url, response) {
+    const cache = await engineCache();
+    if (!cache || !response || !response.ok) return;
+    try {
+      await cache.put(url, response.clone());
+    } catch {
+      // Cache API can reject opaque or used bodies.
+    }
+  }
+
+  async function serveEngineAsset(request) {
+    let reqUrl;
+    try {
+      reqUrl = new URL(request.url);
+    } catch {
+      return makeErrorResponse(400, "Invalid engine asset URL.");
+    }
+    const method = String(request.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") return makeErrorResponse(405, "Method not allowed.");
+    const assetUrl = reqUrl.origin + reqUrl.pathname;
+    const cache = await engineCache();
+    if (cache) {
+      const hit = await cache.match(assetUrl);
+      if (hit) {
+        const etag = hit.headers.get("etag");
+        const inm = request.headers && request.headers.get("if-none-match");
+        if (etag && inm === etag) {
+          return new Response(null, {
+            status: 304,
+            headers: { ETag: etag, "Cache-Control": "no-cache" },
+          });
+        }
+        return hit.clone();
+      }
+    }
+    if (reqUrl.pathname.endsWith("/frame/v2-runtime.js")) {
+      const inferredBase = reqUrl.origin + reqUrl.pathname.slice(0, -"/frame/v2-runtime.js".length);
+      const fetchBase = String(defaultConfig.proxyBase || "").replace(/\/+$/, "") || inferredBase;
+      const bundleText = await loadRuntimeBundle(fetchBase);
+      const etag = await sha256Etag(bundleText);
+      const headers = {
+        "Content-Type": "text/javascript; charset=utf-8",
+        ETag: etag,
+        "Cache-Control": "no-cache",
+      };
+      const stored = new Response(bundleText, { status: 200, headers });
+      await cacheEngineResponse(assetUrl, stored);
+      if (method === "HEAD") return new Response(null, { status: 200, headers });
+      return new Response(bundleText, { status: 200, headers });
+    }
+    const fillHeaders = new Headers();
+    fillHeaders.set(ENGINE_FILL_HEADER, "1");
+    const fetchFn = defaultConfig.fetchImpl || fetch;
+    const net = await fetchFn(assetUrl, { headers: fillHeaders });
+    if (net && net.ok) await cacheEngineResponse(assetUrl, net);
+    return net;
+  }
+
   async function warmup() {
-    const jobs = [initRewriterWasm(), initDefaultTrustedCerts()];
+    const jobs = [initRewriterWasm(), initDefaultTrustedCerts(), purgeEngineCaches()];
     const base = String(defaultConfig.proxyBase || "").replace(/\/+$/, "");
-    if (base) jobs.push(loadRuntimeBundle(base).catch(() => {}));
+    if (base) {
+      jobs.push(loadRuntimeBundle(base).catch(() => {}));
+      const fetchFn = defaultConfig.fetchImpl || (typeof fetch === "function" ? fetch : null);
+      if (fetchFn) {
+        for (const name of ["/rewriter-wasm.wasm", "/net-wasm.wasm", "/proto-wasm.wasm"]) {
+          jobs.push(
+            fetchFn(base + name, { headers: { [ENGINE_FILL_HEADER]: "1" } })
+              .then((resp) => cacheEngineResponse(base + name, resp))
+              .catch(() => {}),
+          );
+        }
+      }
+    }
     await Promise.all(jobs);
   }
 
@@ -746,25 +861,11 @@ export function createV2Runtime(defaultConfig = {}) {
     } catch {
       reqUrlObj = null;
     }
-    if (reqUrlObj && reqUrlObj.pathname.endsWith("/frame/v2-runtime.js")) {
-      const reqMethod = String(request.method || "GET").toUpperCase();
-      if (reqMethod !== "GET" && reqMethod !== "HEAD") {
-        return makeErrorResponse(405, "Method not allowed.");
-      }
-      const inferredBase =
-        reqUrlObj.origin + reqUrlObj.pathname.slice(0, -"/frame/v2-runtime.js".length);
-      const fetchBase = String(defaultConfig.proxyBase || "").replace(/\/+$/, "") || inferredBase;
+    if (reqUrlObj && isEngineAssetPath(reqUrlObj.pathname)) {
       try {
-        const bundleText = await loadRuntimeBundle(fetchBase);
-        return new Response(reqMethod === "HEAD" ? null : bundleText, {
-          status: 200,
-          headers: {
-            "Content-Type": "text/javascript; charset=utf-8",
-            "Cache-Control": "no-store",
-          },
-        });
+        return await serveEngineAsset(request);
       } catch (err) {
-        return makeErrorResponse(502, err && err.message ? err.message : "Failed to build v2 runtime bundle.");
+        return makeErrorResponse(502, err && err.message ? err.message : "Failed to load a Wormhole engine file.");
       }
     }
 
@@ -1216,11 +1317,125 @@ export function createV2Runtime(defaultConfig = {}) {
         userAgent: session.userAgent,
       };
     }
+    if (data.type === "wormhole:v2-mux-open") {
+      return null;
+    }
     if (data.type === "wormhole:v2-close") {
       closeAll(1000, "client-close");
       return { type: "wormhole:v2-closed", ok: true };
     }
     return null;
+  }
+
+  async function attachMuxPort(data, port) {
+    if (!port || typeof port.postMessage !== "function") return;
+    const proxyBase = data.proxyBase || defaultConfig.proxyBase || "";
+    const token = data.token;
+    const host = typeof data.host === "string" ? data.host : "";
+    const portNum = Number(data.port);
+    const fail = (message, code = 1006) => {
+      try {
+        port.postMessage({ type: "error", message, code });
+      } catch {
+        // Port already closed.
+      }
+    };
+    if (!proxyBase || !token || !host || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+      fail("Missing mux stream target.");
+      return;
+    }
+    const session = await restoreSession(proxyBase, token, Boolean(data.encodeTarget));
+    if (!session || !session.transport) {
+      fail("Missing v2 browse session.");
+      return;
+    }
+    let stream;
+    try {
+      stream = await session.transport.openStream({ host, port: portNum });
+    } catch (err) {
+      const code = err && err.code === 1008 ? 1008 : 1006;
+      fail(err && err.message ? err.message : "Could not open mux stream.", code);
+      return;
+    }
+    let credit = 256 * 1024;
+    const pending = [];
+    const flushToStream = () => {
+      while (pending.length > 0 && credit > 0) {
+        let chunk = pending[0];
+        if (chunk.byteLength > credit) {
+          pending[0] = chunk.subarray(credit);
+          chunk = chunk.subarray(0, credit);
+        } else {
+          pending.shift();
+        }
+        credit -= chunk.byteLength;
+        try {
+          stream.send(chunk);
+        } catch (err) {
+          fail(err && err.message ? err.message : "Mux send failed.");
+          return;
+        }
+      }
+    };
+    port.onmessage = (event) => {
+      const msg = event && event.data;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "send" && msg.data) {
+        const bytes = msg.data instanceof Uint8Array ? msg.data : new Uint8Array(msg.data);
+        pending.push(bytes);
+        flushToStream();
+      } else if (msg.type === "close") {
+        try {
+          stream.close(typeof msg.code === "number" ? msg.code : 1000, msg.reason || "");
+        } catch {
+          // Stream already closed.
+        }
+      } else if (msg.type === "window") {
+        const room = 256 * 1024 - credit;
+        const add = Number(msg.credit) || 0;
+        if (room > 0 && add > 0) credit += Math.min(room, add);
+        flushToStream();
+      }
+    };
+    stream.onCredit = (added) => {
+      credit = Math.min(256 * 1024, credit + added);
+      flushToStream();
+      try {
+        port.postMessage({ type: "window", credit: added });
+      } catch {
+        // Port closed.
+      }
+    };
+    stream.onData((chunk) => {
+      const copy = chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength ? chunk : chunk.slice();
+      try {
+        port.postMessage({ type: "data", data: copy.buffer }, [copy.buffer]);
+      } catch {
+        try {
+          port.postMessage({ type: "data", data: chunk.slice().buffer });
+        } catch {
+          // Port closed.
+        }
+      }
+    });
+    stream.onClose((info) => {
+      try {
+        port.postMessage({
+          type: "closed",
+          code: info && info.code,
+          reason: info && info.reason,
+          byteLimitExceeded: Boolean(info && info.byteLimitExceeded),
+        });
+      } catch {
+        // Port closed.
+      }
+    });
+    try {
+      port.postMessage({ type: "opened", host: stream.host, port: stream.port });
+      if (typeof port.start === "function") port.start();
+    } catch {
+      fail("Could not start mux port.");
+    }
   }
 
   function closeAll(code = 1000, reason = "sw-shutdown") {
@@ -1236,7 +1451,9 @@ export function createV2Runtime(defaultConfig = {}) {
     restoreSession,
     handleRequest,
     handleMessage,
+    attachMuxPort,
     warmup,
+    purgeEngineCaches,
     closeAll,
   };
 }
@@ -1260,12 +1477,18 @@ if (isServiceWorker) {
   });
 
   self.addEventListener("activate", (event) => {
-    event.waitUntil(self.clients.claim());
+    event.waitUntil(Promise.all([self.clients.claim(), runtime.purgeEngineCaches()]));
   });
 
   self.addEventListener("message", (event) => {
     const data = event && event.data;
     if (!data || typeof data !== "object") return;
+    if (data.type === "wormhole:v2-mux-open" && event.ports && event.ports[0]) {
+      const port = event.ports[0];
+      const job = runtime.attachMuxPort(data, port);
+      if (typeof event.waitUntil === "function") event.waitUntil(job);
+      return;
+    }
     const replyOrHandle = () => {
       const reply = runtime.handleMessage(data);
       if (
@@ -1310,7 +1533,10 @@ if (isServiceWorker) {
     } catch {
       return;
     }
-    if (!pathname.endsWith("/frame/v2-runtime.js") && !pathname.includes(V2_PROXY_PREFIX + "/")) {
+    if (event.request.headers && event.request.headers.get("x-wormhole-engine-fill") === "1") {
+      return;
+    }
+    if (!isEngineAssetPath(pathname) && !pathname.includes(V2_PROXY_PREFIX + "/")) {
       return;
     }
     event.respondWith(

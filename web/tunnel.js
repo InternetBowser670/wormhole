@@ -1,4 +1,5 @@
-import { buildSessionProxyUrl, buildTunnelUrl } from "./url.js";
+import { WormholeMuxSession } from "./mux.js";
+import { buildMuxUrl, buildSessionProxyUrl, buildTunnelUrl, normalizeTunnelTarget } from "./url.js";
 
 export const TUNNEL_SUBPROTOCOL = "wormhole-tunnel-v2";
 
@@ -312,13 +313,15 @@ export class WormholeTunnelStream {
 }
 
 export class WormholeTransport {
-  constructor({ proxyBase, token, encodeTarget = false, mode = "v1", WebSocketImpl } = {}) {
+  constructor({ proxyBase, token, encodeTarget = false, mode = "v1", mux = false, WebSocketImpl } = {}) {
     this.proxyBase = (typeof proxyBase === "string" ? proxyBase.trim() : "").replace(/\/+$/, "");
     this.token = typeof token === "string" ? token.trim() : "";
     this.encodeTarget = Boolean(encodeTarget);
     this.mode = mode === "v2" ? "v2" : "v1";
+    this.mux = Boolean(mux);
     this._WebSocketImpl = WebSocketImpl;
     this._streams = new Set();
+    this._muxSession = null;
   }
 
   buildHttpUrl(targetUrl) {
@@ -338,6 +341,44 @@ export class WormholeTransport {
       typeof targetOrOptions === "string"
         ? { target: targetOrOptions }
         : targetOrOptions || {};
+    if (this.mux) {
+      const dest = opts.target !== undefined && opts.target !== null ? opts.target : { host: opts.host, port: opts.port };
+      const norm = normalizeTunnelTarget(dest);
+      if (!norm.ok) {
+        const err = new Error(`Invalid tunnel target: ${norm.reason}`);
+        err.reason = norm.reason;
+        throw err;
+      }
+      try {
+        const proxyHost = new URL(this.proxyBase).hostname.toLowerCase();
+        if (proxyHost && norm.host === proxyHost) {
+          const err = new Error("Refusing to tunnel to the proxy origin.");
+          err.reason = "self-target";
+          throw err;
+        }
+      } catch (err) {
+        if (err && err.reason === "self-target") throw err;
+      }
+      if (!this._muxSession) {
+        const built = buildMuxUrl(this.proxyBase, this.token);
+        if (!built.ok) {
+          const err = new Error(`Invalid mux url: ${built.reason}`);
+          err.reason = built.reason;
+          throw err;
+        }
+        this._muxSession = new WormholeMuxSession({
+          url: built.url,
+          WebSocketImpl: opts.WebSocketImpl || this._WebSocketImpl,
+        });
+      }
+      const stream = this._muxSession.openStream({ host: norm.host, port: norm.port });
+      this._streams.add(stream);
+      stream.onClose(() => {
+        this._streams.delete(stream);
+      });
+      await stream.ready;
+      return stream;
+    }
     const stream = WormholeTunnelStream.connect({
       proxyBase: this.proxyBase,
       token: this.token,
