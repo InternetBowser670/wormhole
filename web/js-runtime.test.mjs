@@ -1235,7 +1235,9 @@ test("window.origin, window.frameElement, ancestorOrigins, and about:blank child
 
   assert.equal(childEnv.win.origin, "https://www.google.com");
   assert.equal(childEnv.win.frameElement, childRealFrameEl);
-  assert.equal(childRt.checkTop(outerHost), topEnv.win);
+  const resolvedTop = childRt.checkTop(outerHost);
+  assert.equal(resolvedTop.__wormholeRuntime, topRt);
+  assert.equal(resolvedTop, childRt.checkParent(topEnv.win));
   assert.equal(childRt.location.ancestorOrigins.length, 1);
   assert.equal(childRt.location.ancestorOrigins[0], "https://www.google.com");
   assert.equal(childRt.location.ancestorOrigins.item(0), "https://www.google.com");
@@ -1561,4 +1563,116 @@ test("cross-origin iframe virtualization: frameElement isolation, contentDocumen
     },
   });
   assert.equal(anchorEnv.win.document.cookie.includes("rc_bad"), false);
+});
+
+test("cross-window postMessage preserves sender realm and MessageEvent.source identity across parent, top, and iframe.contentWindow", () => {
+  const outerHost = {
+    location: { href: "https://outer.host.test/" },
+    postMessage() {},
+  };
+  outerHost.self = outerHost;
+  outerHost.window = outerHost;
+  outerHost.top = outerHost;
+  outerHost.parent = outerHost;
+
+  const dispatched = [];
+  class TopWin {
+    postMessage(msg, targetOrigin, transfer) {
+      dispatched.push({ calledOnRealm: "top-native", receiver: this, msg, targetOrigin, transfer });
+    }
+  }
+  class ChildWin {
+    postMessage(msg, targetOrigin, transfer) {
+      dispatched.push({ calledOnRealm: "child-native", receiver: this, msg, targetOrigin, transfer });
+    }
+  }
+
+  class TopMessageEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      this.data = init.data;
+      this._origin = init.origin || "";
+      this._source = init.source ?? null;
+    }
+    get origin() {
+      return this._origin;
+    }
+    get source() {
+      return this._source;
+    }
+  }
+  class ChildMessageEvent extends TopMessageEvent {}
+
+  const topEnv = createMockDomEnvironment({
+    parent: outerHost,
+    top: outerHost,
+    realLocHref: proxyUrl("https://www.google.com/sorry/index"),
+  });
+  Object.setPrototypeOf(topEnv.win, TopWin.prototype);
+  topEnv.win.Window = TopWin;
+  topEnv.win.MessageEvent = TopMessageEvent;
+
+  const topRt = installWormholeRuntime(topEnv.win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://www.google.com/sorry/index",
+    rewriteJs: mockRewriteJs,
+  });
+
+  const childEnv = createMockDomEnvironment({
+    parent: topEnv.win,
+    top: outerHost,
+    realLocHref: proxyUrl("https://www.google.com/recaptcha/enterprise/anchor"),
+  });
+  Object.setPrototypeOf(childEnv.win, ChildWin.prototype);
+  childEnv.win.Window = ChildWin;
+  childEnv.win.MessageEvent = ChildMessageEvent;
+
+  const childRt = installWormholeRuntime(childEnv.win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://www.google.com/recaptcha/enterprise/anchor",
+    rewriteJs: mockRewriteJs,
+  });
+
+  // Child calls parent["postMessage"](...) (Closure compiled style) -> must invoke ChildWin.prototype native origPostMessage!
+  const wrappedParent = childRt.checkParent(childEnv.win.parent);
+  assert.equal(wrappedParent, childRt.checkTop(outerHost));
+  assert.equal(wrappedParent.window, wrappedParent);
+  wrappedParent["postMessage"]("recaptcha-setup", "https://www.google.com", ["port2"]);
+
+  assert.equal(dispatched.length, 1);
+  assert.equal(dispatched[0].calledOnRealm, "child-native");
+  assert.equal(dispatched[0].receiver, topEnv.win);
+  assert.equal(dispatched[0].targetOrigin, PROXY_BASE);
+  assert.deepEqual(dispatched[0].transfer, ["port2"]);
+
+  // Top reads iframe.contentWindow and checks MessageEvent.source === iframe.contentWindow
+  const anchorIframe = new topEnv.win.HTMLIFrameElement();
+  anchorIframe._cw = childEnv.win;
+  anchorIframe._cd = childEnv.win.document;
+  const cwProxy = anchorIframe.contentWindow;
+  const evFromChild = new topEnv.win.MessageEvent("message", {
+    data: "recaptcha-setup",
+    origin: PROXY_BASE,
+    source: childEnv.win,
+  });
+  assert.equal(evFromChild.source, cwProxy);
+  assert.equal(evFromChild.origin, "https://www.google.com");
+
+  // Top calls iframe.contentWindow.postMessage(...) -> must invoke TopWin.prototype native origPostMessage!
+  cwProxy["postMessage"]("challenge-ack", "https://www.google.com");
+  assert.equal(dispatched.length, 2);
+  assert.equal(dispatched[1].calledOnRealm, "top-native");
+  assert.equal(dispatched[1].receiver, childEnv.win);
+  assert.equal(dispatched[1].targetOrigin, PROXY_BASE);
+
+  // Child checks MessageEvent.source === window.parent (and checkParent)
+  const evFromTop = new childEnv.win.MessageEvent("message", {
+    data: "challenge-ack",
+    origin: PROXY_BASE,
+    source: topEnv.win,
+  });
+  assert.equal(evFromTop.source, wrappedParent);
+  assert.equal(evFromTop.origin, "https://www.google.com");
 });

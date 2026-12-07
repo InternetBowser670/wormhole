@@ -1205,6 +1205,8 @@ export function createWormholeRuntime(rawConfig = {}) {
     return (target.href += val);
   }
 
+  let wrapCrossWindowFn = (w) => w;
+
   function wrapLoc(obj) {
     if (obj === null || obj === undefined || (typeof obj !== "object" && typeof obj !== "function")) {
       return obj;
@@ -1215,6 +1217,12 @@ export function createWormholeRuntime(rawConfig = {}) {
     const rt = getRuntimeForWindow(obj);
     if (!rt && !isWindowLike(obj)) {
       return obj;
+    }
+    if (obj !== globalObj && isWindowLike(obj)) {
+      const wrapped = wrapCrossWindowFn(obj);
+      if (wrapped !== obj) {
+        return wrapped;
+      }
     }
     return new Proxy(obj, {
       get(target, prop) {
@@ -1276,9 +1284,9 @@ export function createWormholeRuntime(rawConfig = {}) {
   function checkTop(val) {
     const candidate = arguments.length === 0 ? globalObj.top : val;
     if (candidate === globalObj.top || arguments.length === 0) {
-      return resolveSandboxedTop(candidate);
+      return wrapCrossWindowFn(resolveSandboxedTop(candidate));
     }
-    return isProxiedWormholeWindow(candidate) ? candidate : globalObj;
+    return wrapCrossWindowFn(isProxiedWormholeWindow(candidate) ? candidate : globalObj);
   }
 
   function getTop(obj) {
@@ -1299,7 +1307,7 @@ export function createWormholeRuntime(rawConfig = {}) {
 
   function checkParent(val) {
     const candidate = arguments.length === 0 ? globalObj.parent : val;
-    if (isProxiedWormholeWindow(candidate)) return candidate;
+    if (isProxiedWormholeWindow(candidate)) return wrapCrossWindowFn(candidate);
     return globalObj;
   }
 
@@ -1503,6 +1511,10 @@ export function createWormholeRuntime(rawConfig = {}) {
     _rewriteAttrUrlOrJs: rewriteAttrUrlOrJs,
     _getRuntimeForWindow: getRuntimeForWindow,
     _isProxiedWormholeWindow: isProxiedWormholeWindow,
+    _isWindowLike: isWindowLike,
+    _setCrossWindowWrapper(fn) {
+      if (typeof fn === "function") wrapCrossWindowFn = fn;
+    },
   };
 
   return runtime;
@@ -1684,6 +1696,224 @@ export function installWormholeRuntime(global, config = {}) {
   defineNonEnumerable(g, runtime.runtimeName, runtime);
   defineNonEnumerable(g, "__wormholeRuntime", runtime);
   defineNonEnumerable(g, INSTALLED_MARK, true);
+
+  function isInternalWormholeMessage(data) {
+    return (
+      data &&
+      typeof data === "object" &&
+      typeof data.type === "string" &&
+      data.type.startsWith("wormhole:")
+    );
+  }
+
+  function getProxyOriginSafe() {
+    if (runtime.proxyBase) {
+      try {
+        return new URL(runtime.proxyBase).origin;
+      } catch {
+        // Ignore.
+      }
+    }
+    if (runtime.realLoc && typeof runtime.realLoc.origin === "string" && runtime.realLoc.origin !== "null") {
+      return runtime.realLoc.origin;
+    }
+    return "";
+  }
+
+  const winPostTarget =
+    g.Window && g.Window.prototype && typeof g.Window.prototype.postMessage === "function"
+      ? g.Window.prototype
+      : typeof g.postMessage === "function"
+        ? g
+        : null;
+  const origPostMessage =
+    winPostTarget && typeof winPostTarget.postMessage === "function"
+      ? winPostTarget.postMessage
+      : null;
+
+  const CROSS_WINDOW_TARGET = Symbol.for("wormhole.crossWindowTarget");
+  const crossWindowCache = new WeakMap();
+  const wrappedToRawWindow = new WeakMap();
+
+  function unwrapCrossWindow(win) {
+    if (!win || (typeof win !== "object" && typeof win !== "function")) return win;
+    const localRaw = wrappedToRawWindow.get(win);
+    if (localRaw) return localRaw;
+    try {
+      if (win[CROSS_WINDOW_TARGET]) return win[CROSS_WINDOW_TARGET];
+    } catch {
+      // Ignore cross-origin / proxy access errors.
+    }
+    return win;
+  }
+
+  function resolveTargetOriginForPostMessage(spec, receiverWin) {
+    if (spec === "*") return { action: "pass", targetOrigin: "*" };
+    const rawReceiver = unwrapCrossWindow(receiverWin);
+    let receiverTargetOrigin = null;
+    try {
+      const recvRt = rawReceiver === g ? runtime : runtime._getRuntimeForWindow(rawReceiver);
+      if (recvRt && recvRt.location) {
+        receiverTargetOrigin = recvRt.location.origin;
+      } else if (rawReceiver && rawReceiver.location && rawReceiver.location.href) {
+        const parsed = parseV2ProxyUrl(rawReceiver.location.href, runtime.proxyBase);
+        if (parsed && parsed.ok && parsed.target) {
+          receiverTargetOrigin = new URL(parsed.target).origin;
+        }
+      }
+    } catch {
+      receiverTargetOrigin = null;
+    }
+    const proxyOrigin = getProxyOriginSafe();
+    if (spec === "/") {
+      if (receiverTargetOrigin && receiverTargetOrigin !== runtime.location.origin) {
+        return { action: "drop" };
+      }
+      return { action: "pass", targetOrigin: proxyOrigin || "/" };
+    }
+    let wantOrigin = null;
+    try {
+      wantOrigin = new URL(spec).origin;
+    } catch {
+      return { action: "pass", targetOrigin: spec };
+    }
+    if (!wantOrigin || wantOrigin === "null") {
+      return { action: "pass", targetOrigin: spec };
+    }
+    if (receiverTargetOrigin) {
+      if (wantOrigin !== receiverTargetOrigin) {
+        return { action: "drop" };
+      }
+      return { action: "pass", targetOrigin: proxyOrigin || spec };
+    }
+    return { action: "pass", targetOrigin: spec };
+  }
+
+  function invokePostMessageFromCurrentRealm(targetWin, argList) {
+    if (!origPostMessage) return undefined;
+    const rawTarget = unwrapCrossWindow(targetWin);
+    const message = argList[0];
+    const targetOriginOrOptions = argList.length >= 2 ? argList[1] : undefined;
+    if (isInternalWormholeMessage(message)) {
+      return origPostMessage.apply(rawTarget, argList);
+    }
+    let nextTargetOrigin = targetOriginOrOptions;
+    if (typeof targetOriginOrOptions === "string") {
+      const resolved = resolveTargetOriginForPostMessage(targetOriginOrOptions, rawTarget);
+      if (resolved.action === "drop") {
+        return undefined;
+      }
+      nextTargetOrigin = resolved.targetOrigin;
+    } else if (
+      targetOriginOrOptions &&
+      typeof targetOriginOrOptions === "object" &&
+      typeof targetOriginOrOptions.targetOrigin === "string"
+    ) {
+      const resolved = resolveTargetOriginForPostMessage(
+        targetOriginOrOptions.targetOrigin,
+        rawTarget,
+      );
+      if (resolved.action === "drop") {
+        return undefined;
+      }
+      nextTargetOrigin = {
+        ...targetOriginOrOptions,
+        targetOrigin: resolved.targetOrigin,
+      };
+    }
+    if (argList.length >= 3) {
+      return origPostMessage.call(rawTarget, message, nextTargetOrigin, argList[2]);
+    }
+    if (argList.length === 2) {
+      return origPostMessage.call(rawTarget, message, nextTargetOrigin);
+    }
+    return origPostMessage.apply(rawTarget, argList);
+  }
+
+  function wrapCrossWindow(win) {
+    if (!win || (typeof win !== "object" && typeof win !== "function")) return win;
+    const target = unwrapCrossWindow(win);
+    if (target === g) return g;
+    if (!runtime._isProxiedWormholeWindow(target)) return target;
+    let hasPostMessage = false;
+    try {
+      hasPostMessage = typeof target.postMessage === "function";
+    } catch {
+      hasPostMessage = false;
+    }
+    if (!hasPostMessage) {
+      return target;
+    }
+    const existingProxy = crossWindowCache.get(target);
+    if (existingProxy) return existingProxy;
+
+    let cachedProxy = null;
+    const crossPostMessage = origPostMessage
+      ? function postMessage() {
+          const explicitTarget =
+            this &&
+            this !== cachedProxy &&
+            (this === g || wrappedToRawWindow.has(this) || runtime._isProxiedWormholeWindow(this))
+              ? this
+              : target;
+          return invokePostMessageFromCurrentRealm(explicitTarget, arguments);
+        }
+      : null;
+
+    cachedProxy = new Proxy(target, {
+      get(t, prop) {
+        if (prop === CROSS_WINDOW_TARGET) {
+          return t;
+        }
+        if (prop === "location") {
+          return runtime.getLoc(t);
+        }
+        if (prop === "top") {
+          return wrapCrossWindow(runtime.checkTop(Reflect.get(t, "top", t)));
+        }
+        if (prop === "parent") {
+          return wrapCrossWindow(runtime.checkParent(Reflect.get(t, "parent", t)));
+        }
+        if (prop === "opener") {
+          return wrapCrossWindow(runtime.checkParent(Reflect.get(t, "opener", t)));
+        }
+        if (prop === "window" || prop === "self" || prop === "frames") {
+          return cachedProxy;
+        }
+        if (prop === "postMessage" && crossPostMessage) {
+          return crossPostMessage;
+        }
+        const value = Reflect.get(t, prop, t);
+        if (value && typeof value === "object") {
+          if (value === t) return cachedProxy;
+          if (typeof prop === "string" && /^\d+$/.test(prop) && runtime._isProxiedWormholeWindow(value)) {
+            return wrapCrossWindow(value);
+          }
+        }
+        if (
+          typeof value === "function" &&
+          prop !== "eval" &&
+          !Object.prototype.hasOwnProperty.call(value, "prototype") &&
+          Object.keys(value).length === 0
+        ) {
+          return value.bind(t);
+        }
+        return value;
+      },
+      set(t, prop, value) {
+        if (prop === "location") {
+          runtime.setLoc(t, value);
+          return true;
+        }
+        return Reflect.set(t, prop, value, t);
+      },
+    });
+    crossWindowCache.set(target, cachedProxy);
+    wrappedToRawWindow.set(cachedProxy, target);
+    return cachedProxy;
+  }
+
+  runtime._setCrossWindowWrapper(wrapCrossWindow);
 
   const OrigWebSocket = typeof g.WebSocket === "function" ? g.WebSocket : null;
   const OrigMessageChannel =
@@ -1907,6 +2137,19 @@ export function installWormholeRuntime(global, config = {}) {
         },
       }),
     );
+
+    if (docProto) {
+      const origDvDesc = getPropDescriptor(docProto, "defaultView");
+      if (origDvDesc && origDvDesc.desc && typeof origDvDesc.desc.get === "function") {
+        const origDvGet = origDvDesc.desc.get;
+        patchProperty([docProto], "defaultView", () => ({
+          get() {
+            const dv = origDvGet.call(this);
+            return dv ? wrapCrossWindow(dv) : dv;
+          },
+        }));
+      }
+    }
 
     // document.write & document.writeln
     for (const methodName of ["write", "writeln"]) {
@@ -3091,112 +3334,12 @@ export function installWormholeRuntime(global, config = {}) {
     }
   }
 
-  // --- 9. postMessage & MessageEvent.prototype.origin ---
-  function isInternalWormholeMessage(data) {
-    return (
-      data &&
-      typeof data === "object" &&
-      typeof data.type === "string" &&
-      data.type.startsWith("wormhole:")
-    );
-  }
-
-  function getProxyOriginSafe() {
-    if (runtime.proxyBase) {
-      try {
-        return new URL(runtime.proxyBase).origin;
-      } catch {
-        // Ignore.
-      }
-    }
-    if (runtime.realLoc && typeof runtime.realLoc.origin === "string" && runtime.realLoc.origin !== "null") {
-      return runtime.realLoc.origin;
-    }
-    return "";
-  }
-
-  const winPostTarget =
-    g.Window && g.Window.prototype && typeof g.Window.prototype.postMessage === "function"
-      ? g.Window.prototype
-      : typeof g.postMessage === "function"
-        ? g
-        : null;
-  if (winPostTarget && typeof winPostTarget.postMessage === "function") {
-    const origPostMessage = winPostTarget.postMessage;
-    const resolveTargetOriginForPostMessage = (spec, receiverWin) => {
-      if (spec === "*") return { action: "pass", targetOrigin: "*" };
-      let receiverTargetOrigin = null;
-      try {
-        const recvRt = receiverWin === g ? runtime : runtime._getRuntimeForWindow(receiverWin);
-        if (recvRt && recvRt.location) {
-          receiverTargetOrigin = recvRt.location.origin;
-        } else if (receiverWin && receiverWin.location && receiverWin.location.href) {
-          const parsed = parseV2ProxyUrl(receiverWin.location.href, runtime.proxyBase);
-          if (parsed && parsed.ok && parsed.target) {
-            receiverTargetOrigin = new URL(parsed.target).origin;
-          }
-        }
-      } catch {
-        receiverTargetOrigin = null;
-      }
-      const proxyOrigin = getProxyOriginSafe();
-      if (spec === "/") {
-        if (receiverTargetOrigin && receiverTargetOrigin !== runtime.location.origin) {
-          return { action: "drop" };
-        }
-        return { action: "pass", targetOrigin: proxyOrigin || "/" };
-      }
-      let wantOrigin = null;
-      try {
-        wantOrigin = new URL(spec).origin;
-      } catch {
-        return { action: "pass", targetOrigin: spec };
-      }
-      if (!wantOrigin || wantOrigin === "null") {
-        return { action: "pass", targetOrigin: spec };
-      }
-      if (receiverTargetOrigin) {
-        if (wantOrigin !== receiverTargetOrigin) {
-          return { action: "drop" };
-        }
-        return { action: "pass", targetOrigin: proxyOrigin || spec };
-      }
-      return { action: "pass", targetOrigin: spec };
-    };
+  // --- 9. postMessage & MessageEvent.prototype.origin / source ---
+  if (winPostTarget && origPostMessage) {
     try {
       Object.defineProperty(winPostTarget, "postMessage", {
-        value(message, targetOriginOrOptions, transfer) {
-          if (isInternalWormholeMessage(message)) {
-            return origPostMessage.apply(this, arguments);
-          }
-          let nextTargetOrigin = targetOriginOrOptions;
-          if (typeof targetOriginOrOptions === "string") {
-            const resolved = resolveTargetOriginForPostMessage(targetOriginOrOptions, this);
-            if (resolved.action === "drop") {
-              return;
-            }
-            nextTargetOrigin = resolved.targetOrigin;
-          } else if (
-            targetOriginOrOptions &&
-            typeof targetOriginOrOptions === "object" &&
-            typeof targetOriginOrOptions.targetOrigin === "string"
-          ) {
-            const resolved = resolveTargetOriginForPostMessage(
-              targetOriginOrOptions.targetOrigin,
-              this,
-            );
-            if (resolved.action === "drop") {
-              return;
-            }
-            nextTargetOrigin = {
-              ...targetOriginOrOptions,
-              targetOrigin: resolved.targetOrigin,
-            };
-          }
-          if (arguments.length >= 3) {
-            return origPostMessage.call(this, message, nextTargetOrigin, transfer);
-          }
-          return origPostMessage.call(this, message, nextTargetOrigin);
+        value() {
+          return invokePostMessageFromCurrentRealm(this === undefined ? g : this, arguments);
         },
         writable: true,
         enumerable: true,
@@ -3208,6 +3351,24 @@ export function installWormholeRuntime(global, config = {}) {
   }
 
   if (typeof g.MessageEvent === "function" && g.MessageEvent.prototype) {
+    const origSourceDesc = getPropDescriptor(g.MessageEvent.prototype, "source");
+    if (origSourceDesc && origSourceDesc.desc && typeof origSourceDesc.desc.get === "function") {
+      const origSourceGet = origSourceDesc.desc.get;
+      patchProperty([g.MessageEvent.prototype], "source", () => ({
+        get() {
+          const rawSource = origSourceGet.call(this);
+          if (!rawSource || (typeof rawSource !== "object" && typeof rawSource !== "function")) {
+            return rawSource;
+          }
+          if (rawSource === g) return g;
+          if (runtime._isProxiedWormholeWindow(rawSource)) {
+            return wrapCrossWindow(rawSource);
+          }
+          return rawSource;
+        },
+      }));
+    }
+
     const origOriginDesc = getPropDescriptor(g.MessageEvent.prototype, "origin");
     if (origOriginDesc && origOriginDesc.desc && typeof origOriginDesc.desc.get === "function") {
       const origGet = origOriginDesc.desc.get;
@@ -3770,7 +3931,7 @@ export function installWormholeRuntime(global, config = {}) {
     if (origCwDesc && origCwDesc.desc && typeof origCwDesc.desc.get === "function") {
       patchProperty([iframeProto], "contentWindow", () => ({
         get() {
-          return ensureBlankIframeRuntime(this);
+          return wrapCrossWindow(ensureBlankIframeRuntime(this));
         },
       }));
     }
