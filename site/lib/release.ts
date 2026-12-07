@@ -37,12 +37,22 @@ export const releases: readonly Release[] = [
     date: "2026-12-07",
     displayDate: "7 December 2026",
     summary:
-      "The homepage opens the product story into shorter blocks, with scroll-driven motion that stays still when reduced motion is requested.",
+      "The v2 tunnel relay frames bytes in place, and the browser runs cookie, HTTP, and WebSocket scans plus a faster document rewriter in WebAssembly.",
     notes: [
       {
-        id: "v2-0-2-homepage-motion",
-        title: "Spaced homepage with scroll-driven motion",
-        body: "The homepage hero, feature cards, session steps, pricing rows, embed band, and fixture demo use shorter copy and more space between ideas. Rings, the hero grid, the headline, card borders, and step markers keep moving, with a Pause motion control. Motion stays off when reduced motion is requested.",
+        id: "v2-0-2-tunnel-relay",
+        title: "Faster v2 byte-tunnel relay",
+        body: "The /t/<token>/... relay wraps downstream bytes with an unmasked WebSocket header in place, fills the backpressure window up to 1 MiB, unmasks client frames in one pass, and batches ledger updates to 8 MiB or 250 ms. Close codes, SSRF pinning, and payload-only metering stay the same. On the locked 8 MiB loopback bench the median rose from 807 MiB/s to 3147 MiB/s.",
+      },
+      {
+        id: "v2-0-2-proto-wasm",
+        title: "Cookie, chunked HTTP, and WebSocket framing in WebAssembly",
+        body: "web/proto-wasm.wasm (server/src/wasm_proto/) parses Set-Cookie headers, selects Cookie headers, decodes chunked bodies, and encodes and decodes RFC 6455 frames. web/cookie-jar.js, web/http-client.js, and web/ws-client.js call it when the module is ready and keep the JavaScript path as the fallback. Custom domains serve /proto-wasm.js and /proto-wasm.wasm.",
+      },
+      {
+        id: "v2-0-2-rewriter-wasm",
+        title: "Faster v2 HTML and script rewriting",
+        body: "The document rewriter writes one output buffer, prefixes canonical http and https URLs in place, and fast-scans simple location, top, and parent scripts. Scripts with calls, braces, modules, or an assignment to location still use the full parser. On the locked 256 KiB HTML bench, 50 production rewriteHtml calls fell from a median of 106.3 ms to 16.5 ms.",
       },
     ],
   },

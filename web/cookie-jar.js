@@ -1,6 +1,20 @@
 // Browser-side RFC 6265 cookie jar for Wormhole v2 requests.
 // Keeps target site cookies strictly inside the visitor's browser rather than on Wormhole's server.
 
+import {
+  bindProtoJar,
+  isProtoWasmReady,
+  wasmJarClear,
+  wasmJarConsumeDirty,
+  wasmJarCreate,
+  wasmJarDump,
+  wasmJarHeader,
+  wasmJarLoad,
+  wasmJarMatch,
+  wasmJarSetMany,
+  wasmJarSize,
+} from "./proto-wasm.js";
+
 function isIpv4(host) {
   if (!/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return false;
   return host.split(".").every((p) => Number(p) <= 255);
@@ -210,10 +224,32 @@ export class WormholeCookieJar {
     this._cookies = new Map();
     this._byDomain = new Map();
     this._minExpiresAt = Infinity;
+    this._wasmId = 0;
+    if (isProtoWasmReady()) {
+      this._wasmId = wasmJarCreate(this._maxCookies);
+      if (this._wasmId) bindProtoJar(this, this._wasmId);
+    }
 
     if (this._storage) {
       this._loadFromStorage();
     }
+  }
+
+  _useWasm() {
+    return this._wasmId > 0 && isProtoWasmReady();
+  }
+
+  _wasmRequest(requestUrl) {
+    const url = parseUrlInput(requestUrl);
+    return {
+      host: canonicalHost(url.hostname),
+      path: url.pathname || "/",
+      secure: isSecureScheme(url.protocol),
+    };
+  }
+
+  _saveWasmIfDirty() {
+    if (wasmJarConsumeDirty(this._wasmId)) this._saveToStorage();
   }
 
   _addToDomainBucket(key, cookie) {
@@ -325,6 +361,10 @@ export class WormholeCookieJar {
   }
 
   setCookie(requestUrl, setCookieHeader, nowMs = this._now()) {
+    if (this._useWasm()) {
+      const accepted = this._setCookiesWasm(requestUrl, [setCookieHeader], nowMs);
+      return accepted > 0;
+    }
     const res = this._setCookieInternal(requestUrl, setCookieHeader, nowMs);
     if (res.dirty) {
       this._saveToStorage();
@@ -333,6 +373,7 @@ export class WormholeCookieJar {
   }
 
   setCookies(requestUrl, headers, nowMs = this._now()) {
+    if (this._useWasm()) return this._setCookiesWasm(requestUrl, headers, nowMs);
     if (!Array.isArray(headers)) return 0;
     let count = 0;
     let dirty = false;
@@ -347,7 +388,23 @@ export class WormholeCookieJar {
     return count;
   }
 
+  _setCookiesWasm(requestUrl, headers, nowMs) {
+    if (!Array.isArray(headers)) return 0;
+    const req = this._wasmRequest(requestUrl);
+    const accepted = wasmJarSetMany(this._wasmId, req.host, req.path, req.secure, headers, nowMs);
+    this._saveWasmIfDirty();
+    return accepted < 0 ? 0 : accepted;
+  }
+
   getCookies(requestUrl, options = {}) {
+    if (this._useWasm()) {
+      const nowMs = options.nowMs !== undefined ? options.nowMs : this._now();
+      const includeHttpOnly = options.includeHttpOnly !== false;
+      const req = this._wasmRequest(requestUrl);
+      const matched = wasmJarMatch(this._wasmId, req.host, req.path, req.secure, nowMs, includeHttpOnly);
+      this._saveWasmIfDirty();
+      return matched || [];
+    }
     const nowMs = options.nowMs !== undefined ? options.nowMs : this._now();
     const includeHttpOnly = options.includeHttpOnly !== false;
     this._pruneExpired(nowMs);
@@ -403,12 +460,25 @@ export class WormholeCookieJar {
   }
 
   getCookieHeader(requestUrl, options = {}) {
+    if (this._useWasm()) {
+      const nowMs = options.nowMs !== undefined ? options.nowMs : this._now();
+      const includeHttpOnly = options.includeHttpOnly !== false;
+      const req = this._wasmRequest(requestUrl);
+      const header = wasmJarHeader(this._wasmId, req.host, req.path, req.secure, nowMs, includeHttpOnly);
+      this._saveWasmIfDirty();
+      return header || "";
+    }
     const cookies = this.getCookies(requestUrl, options);
     if (cookies.length === 0) return "";
     return cookies.map((c) => `${c.name}=${c.value}`).join("; ");
   }
 
   clear() {
+    if (this._useWasm()) {
+      wasmJarClear(this._wasmId);
+      this._saveToStorage();
+      return;
+    }
     this._cookies.clear();
     this._byDomain.clear();
     this._minExpiresAt = Infinity;
@@ -416,10 +486,12 @@ export class WormholeCookieJar {
   }
 
   get size() {
+    if (this._useWasm()) return wasmJarSize(this._wasmId);
     return this._cookies.size;
   }
 
   toJSON() {
+    if (this._useWasm()) return wasmJarDump(this._wasmId, this._now()) || [];
     const nowMs = this._now();
     const out = [];
     for (const c of this._cookies.values()) {
@@ -442,6 +514,37 @@ export class WormholeCookieJar {
 
   fromJSON(entries) {
     if (!Array.isArray(entries)) return;
+    if (this._useWasm()) {
+      const nowMs = this._now();
+      wasmJarClear(this._wasmId);
+      for (const item of entries) {
+        if (!item || typeof item.name !== "string" || typeof item.domain !== "string") continue;
+        if (item.expiresAt !== null && item.expiresAt !== undefined && item.expiresAt <= nowMs) continue;
+        const name = item.name;
+        const domain = canonicalHost(item.domain);
+        const path = typeof item.path === "string" && item.path.startsWith("/") ? item.path : "/";
+        if (!name || !domain) continue;
+        let flags = 0;
+        if (item.hostOnly) flags |= 1;
+        if (item.secure) flags |= 2;
+        if (item.httpOnly) flags |= 4;
+        const hasExpiry = typeof item.expiresAt === "number";
+        if (hasExpiry) flags |= 8;
+        wasmJarLoad(
+          this._wasmId,
+          name,
+          String(item.value ?? ""),
+          domain,
+          path,
+          item.sameSite || "Lax",
+          flags,
+          hasExpiry ? item.expiresAt : 0,
+          typeof item.creationTime === "number" ? item.creationTime : nowMs,
+        );
+      }
+      wasmJarConsumeDirty(this._wasmId);
+      return;
+    }
     const nowMs = this._now();
     this._cookies.clear();
     this._byDomain.clear();

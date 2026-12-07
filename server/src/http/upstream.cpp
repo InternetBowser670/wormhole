@@ -2177,6 +2177,9 @@ class RawTcpTunnelStream final : public RawTunnelStream {
       set_blocking(sock_, false);
       const int one = 1;
       setsockopt(sock_, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&one), sizeof one);
+      const int bufsz = 4 * 1024 * 1024;
+      setsockopt(sock_, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&bufsz), sizeof bufsz);
+      setsockopt(sock_, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&bufsz), sizeof bufsz);
     }
   }
 
