@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { Suspense } from "react";
 import { cookies } from "next/headers";
 import { AbuseReportForm } from "@/components/abuse-report-form";
 import { LegalDocument } from "@/components/legal-document";
@@ -21,7 +22,7 @@ function isErrorCode(value: string | undefined): value is AbuseErrorCode {
   return typeof value === "string" && value in ABUSE_ERROR_MESSAGES;
 }
 
-export default async function AbusePage({
+async function AbuseReport({
   searchParams,
 }: {
   searchParams: Promise<{ error?: string }>;
@@ -30,11 +31,20 @@ export default async function AbusePage({
   const error = isErrorCode(rawError) ? rawError : undefined;
   const jar = await cookies();
   const draft = decodeAbuseFields(jar.get(ABUSE_DRAFT_COOKIE)?.value);
+  return <AbuseReportForm error={error} draft={draft} />;
+}
 
+export default function AbusePage({
+  searchParams,
+}: {
+  searchParams: Promise<{ error?: string }>;
+}) {
   return (
     <div className="container">
       <LegalDocument doc={abuseDocument} extraToc={[{ id: "report", title: "Send a report" }]}>
-        <AbuseReportForm error={error} draft={draft} />
+        <Suspense fallback={<AbuseReportForm />}>
+          <AbuseReport searchParams={searchParams} />
+        </Suspense>
       </LegalDocument>
     </div>
   );
