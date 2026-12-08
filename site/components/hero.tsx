@@ -1,14 +1,10 @@
 import Link from "next/link";
-import { MotionToggle } from "@/components/motion-toggle";
 
 export function Hero() {
   return (
     <section className="hero" aria-labelledby="hero-title">
       <div className="hero-copy">
-        <div className="hero-kicker">
-          <p className="eyebrow">Hosted web proxy · C++20</p>
-          <MotionToggle />
-        </div>
+        <p className="eyebrow">Hosted web proxy · C++20</p>
         <h1 id="hero-title">
           Wormhole, a hosted web proxy.
           <span className="hero-title-line">Inside an iframe.</span>
@@ -17,6 +13,20 @@ export function Hero() {
           The visitor’s browser opens TLS to the target. Wormhole relays the
           encrypted bytes, and meters them.
         </p>
+        <div className="actions">
+          <Link className="button primary" href="#demo">
+            Open the demo
+          </Link>
+          <Link className="button" href="/docs">
+            Read API docs
+          </Link>
+          <Link className="button" href="/cli">
+            Wormhole CLI
+          </Link>
+          <Link className="button" href="/sdk">
+            React SDK
+          </Link>
+        </div>
         <dl className="hero-facts">
           <div>
             <dt>Tunnel</dt>
@@ -47,20 +57,6 @@ export function Hero() {
             <a href="https://github.com/InternetBowser670">InternetBowser670</a>
             ).
           </p>
-        </div>
-        <div className="actions">
-          <Link className="button primary" href="#demo">
-            Open the demo
-          </Link>
-          <Link className="button" href="/docs">
-            Read API docs
-          </Link>
-          <Link className="button" href="/cli">
-            Wormhole CLI
-          </Link>
-          <Link className="button" href="/sdk">
-            React SDK
-          </Link>
         </div>
       </div>
 

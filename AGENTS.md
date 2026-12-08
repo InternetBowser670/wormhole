@@ -61,6 +61,9 @@ site/content/docs/      Source Markdown docs, code examples, and AI agent prompt
 site/app/admin/         Restricted live admin dashboard on the main Next.js site.
 site/app/demo/          Account-gated Free-Tier Browser Demo on the main Next.js site.
 site/app/status/        Live API reachability and version status page on the Next.js site.
+site/app/terms/         Hosted-service terms.
+site/app/privacy/       Hosted-service privacy policy.
+site/app/abuse/         Abuse and privacy report process. A report is filed by email.
 ```
 
 The rewriter, meter, guard, jar, and x402 codec are libraries with no listening socket. The HTTP process is the only place that binds a port. Tests of those libraries call the functions. Tests of the proxy start the server binary.

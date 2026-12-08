@@ -18,6 +18,10 @@ const STATIC_PAGES = new Set([
   "/status",
   "/changelog",
   "/admin",
+  "/terms",
+  "/privacy",
+  "/abuse",
+  "/abuse/ready",
 ]);
 
 const KNOWN_DOC_SLUGS = new Set(DOC_SLUGS);

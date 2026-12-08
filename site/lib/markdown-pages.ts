@@ -5,6 +5,7 @@ import { DEFAULT_DEMO_LIMITS, formatBytes } from "@/lib/demo";
 import { DOCS_NAV, getDocPage } from "@/lib/docs";
 import { EMBED_SNIPPET, releases, VERSION } from "@/lib/release";
 import { checkApiStatus } from "@/lib/status";
+import { abuseDocument, legalDocumentMarkdown, privacyDocument, termsDocument } from "@/lib/legal";
 import { GITHUB_ORG_URL, GITHUB_REPO_URL } from "@/lib/structured-data";
 
 export type RenderedMarkdownPage = {
@@ -34,6 +35,9 @@ export function buildNotFoundMarkdown(requestedPath: string): string {
     `- [API Catalog (RFC 9727)](${SITE_ORIGIN}/.well-known/api-catalog) — Machine-readable API linkset`,
     `- [Sitemap](${SITE_ORIGIN}/sitemap.xml) — XML index of public pages`,
     `- [API Status](${SITE_ORIGIN}/status) — Live reachability and version of the C++20 proxy server`,
+    `- [Terms](${SITE_ORIGIN}/terms) — Hosted-service terms`,
+    `- [Privacy](${SITE_ORIGIN}/privacy) — Hosted-service privacy policy`,
+    `- [Report abuse](${SITE_ORIGIN}/abuse) — How to report harmful use and how a session is stopped`,
     "",
   ].join("\n");
 }
@@ -103,6 +107,9 @@ function buildHomepageMarkdown(): string {
     `- [Demo](${SITE_ORIGIN}/demo) — Built-in fixture demo and account-gated Free-Tier Browser Demo`,
     `- [Status](${SITE_ORIGIN}/status) — Live reachability, latency, and version of the C++20 API server`,
     `- [Changelog](${SITE_ORIGIN}/changelog) — Release history from v0.1.0 to v${VERSION}`,
+    `- [Terms](${SITE_ORIGIN}/terms) — Rules for the hosted service`,
+    `- [Privacy](${SITE_ORIGIN}/privacy) — What the hosted service stores`,
+    `- [Report abuse](${SITE_ORIGIN}/abuse) — File a report and how a session is stopped`,
     `- [GitHub Organization (InternetBowser670)](${GITHUB_ORG_URL})`,
     `- [GitHub Repository](${GITHUB_REPO_URL})`,
     "",
@@ -391,6 +398,45 @@ export async function renderPageMarkdown(
     return {
       status: 200,
       markdown: await buildStatusMarkdown(),
+      cacheControl: "no-store",
+    };
+  }
+
+  if (pathname === "/terms") {
+    return {
+      status: 200,
+      markdown: legalDocumentMarkdown(termsDocument),
+      cacheControl: "public, max-age=300",
+    };
+  }
+
+  if (pathname === "/privacy") {
+    return {
+      status: 200,
+      markdown: legalDocumentMarkdown(privacyDocument),
+      cacheControl: "public, max-age=300",
+    };
+  }
+
+  if (pathname === "/abuse") {
+    return {
+      status: 200,
+      markdown: legalDocumentMarkdown(abuseDocument),
+      cacheControl: "public, max-age=300",
+    };
+  }
+
+  if (pathname === "/abuse/ready") {
+    return {
+      status: 200,
+      markdown: [
+        "# Email this report",
+        "",
+        "Open this page in a browser to send the prepared report. The report is filed when the mailbox receives the email.",
+        "",
+        `- [Report abuse](${SITE_ORIGIN}/abuse)`,
+        "",
+      ].join("\n"),
       cacheControl: "no-store",
     };
   }

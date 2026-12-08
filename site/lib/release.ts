@@ -14,6 +14,20 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.2.1",
+    date: "2026-12-07",
+    displayDate: "7 December 2026",
+    summary:
+      "The hosted site publishes terms, a privacy policy, and an abuse process. A report is filed by email, and a session is stopped from the admin ledger.",
+    notes: [
+      {
+        id: "v2-2-1-policies",
+        title: "Terms, privacy, and abuse reports",
+        body: "wormhole.internetbowser.com now publishes /terms, /privacy, and /abuse. The report form prepares an email to internetbowser670@gmail.com. The report is filed when that mailbox receives it. Stopping a session revokes admin and unlimited when those exemptions apply, sets the embedder balance to 0, and sets the end user's remaining bytes to 0.",
+      },
+    ],
+  },
+  {
     version: "2.2.0",
     date: "2026-12-07",
     displayDate: "7 December 2026",

@@ -156,6 +156,21 @@ export function FixtureDemo({
         </div>
       </div>
 
+      {embeddedOnDemoPage ? null : (
+        <aside className="fixture-upgrade" aria-labelledby="fixture-upgrade-title">
+          <p className="eyebrow">Free account · no credit card</p>
+          <h3 id="fixture-upgrade-title">This fixture is not the full demo.</h3>
+          <p>
+            The frame below only loads one built-in page. Create an account and
+            you get a much more detailed demo, free: DuckDuckGo and Google
+            search, multiple tabs, and a real address bar. No credit card.
+          </p>
+          <Link className="button primary" href="/demo">
+            Create a free account
+          </Link>
+        </aside>
+      )}
+
       <output className="result" id="result" htmlFor="open-fixture">
         {message}
       </output>
@@ -229,18 +244,6 @@ export function FixtureDemo({
         </div>
       </div>
 
-      {embeddedOnDemoPage ? null : (
-        <div className="demo-callout">
-          <p className="aside">
-            <strong>Have an embed account?</strong> Open the Free-Tier Browser
-            Demo (DuckDuckGo &amp; Google search, multi-tab, address bar, strict
-            free-tier limits).
-          </p>
-          <Link className="button compact" href="/demo">
-            Open /demo
-          </Link>
-        </div>
-      )}
     </section>
   );
 }

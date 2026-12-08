@@ -17,6 +17,11 @@ export function SiteFooter() {
           <a href={LICENSE_URL}>PolyForm Strict 1.0.0</a>. Noncommercial use is
           allowed. Copies, changes, and forks are not.
         </p>
+        <nav className="footer-links" aria-label="Legal">
+          <Link href="/terms">Terms</Link>
+          <Link href="/privacy">Privacy</Link>
+          <Link href="/abuse">Report abuse</Link>
+        </nav>
         <nav className="footer-links" aria-label="Developer resources">
           <Link href="/docs">Wormhole API Docs</Link>
           <Link href="/docs/api">HTTP API Reference</Link>

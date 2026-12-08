@@ -139,7 +139,7 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
   });
 
   test("1. Raw SSR HTML serves meaningful JS-free content and valid heading hierarchy on homepage and inner pages", async () => {
-    const routes = ["/", "/dashboard", "/demo", "/docs", "/docs/custom-domains", "/cli", "/sdk", "/changelog"];
+    const routes = ["/", "/dashboard", "/demo", "/docs", "/docs/custom-domains", "/cli", "/sdk", "/changelog", "/terms", "/privacy", "/abuse"];
 
     for (const route of routes) {
       const res = await fetch(`${baseUrl}${route}`, {
@@ -355,7 +355,7 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.match(starRes.headers.get("content-type") ?? "", /^text\/html\b/i);
 
     // Inner pages also negotiate Markdown cleanly
-    for (const route of ["/docs", "/docs/api", "/docs/custom-domains", "/cli", "/sdk", "/dashboard", "/demo", "/changelog"]) {
+    for (const route of ["/docs", "/docs/api", "/docs/custom-domains", "/cli", "/sdk", "/dashboard", "/demo", "/changelog", "/terms", "/privacy", "/abuse"]) {
       const res = await fetch(`${baseUrl}${route}`, {
         headers: { Accept: "text/markdown" },
       });
