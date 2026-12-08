@@ -791,6 +791,8 @@
     display: flex;
     flex-direction: column;
     gap: 0.95rem;
+    align-self: center;
+    align-self: safe center;
     min-inline-size: 0;
     padding-top: 4.5rem;
   }
@@ -3981,8 +3983,13 @@ html[data-theme-vt="active"]::view-transition-new(root) {
   }
 
   @keyframes aperture-bob {
+    0%,
+    100% {
+      translate: 0 0.28rem;
+    }
+
     50% {
-      translate: 0 -1.15rem;
+      translate: 0 -0.28rem;
     }
   }
 
@@ -4072,6 +4079,7 @@ html[data-theme-vt="active"]::view-transition-new(root) {
   }
 
   .aperture {
+    translate: 0;
     animation: aperture-bob 5.5s ease-in-out infinite;
   }
 
