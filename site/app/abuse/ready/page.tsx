@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { Suspense } from "react";
 import { cookies } from "next/headers";
 import { SITE_ORIGIN } from "@/lib/api-error";
 import { ABUSE_DRAFT_COOKIE, abuseMailto, decodeAbuseDraft, type AbuseDraft } from "@/lib/abuse-report";
@@ -48,34 +49,54 @@ export const metadata: Metadata = {
   robots: { index: false, follow: false },
 };
 
-export default async function AbuseReadyPage() {
+async function SavedReport() {
   const jar = await cookies();
   const draft = decodeAbuseDraft(jar.get(ABUSE_DRAFT_COOKIE)?.value);
 
   return (
-    <div className="container">
-      <article className="stack legal-doc">
-        <header className="page-head">
-          <p className="eyebrow">Hosted service</p>
-          <h1>Email this report</h1>
-          {draft ? (
-            <p className="lede">
-              The report is filed when {draft.to} receives this message. It stays
-              on this page for 15 minutes.
-            </p>
-          ) : (
-            <p className="lede">
-              There is no report waiting. Prepare one from the report form.
-            </p>
-          )}
-        </header>
+    <>
+      <header className="page-head">
+        <p className="eyebrow">Hosted service</p>
+        <h1>Email this report</h1>
         {draft ? (
-          <ReadyReport draft={draft} />
+          <p className="lede">
+            The report is filed when {draft.to} receives this message. It stays
+            on this page for 15 minutes.
+          </p>
         ) : (
-          <p>
-            <Link href="/abuse#report">Return to the report form</Link>
+          <p className="lede">
+            There is no report waiting. Prepare one from the report form.
           </p>
         )}
+      </header>
+      {draft ? (
+        <ReadyReport draft={draft} />
+      ) : (
+        <p>
+          <Link href="/abuse#report">Return to the report form</Link>
+        </p>
+      )}
+    </>
+  );
+}
+
+export default function AbuseReadyPage() {
+  return (
+    <div className="container">
+      <article className="stack legal-doc">
+        <Suspense
+          fallback={
+            <header className="page-head">
+              <p className="eyebrow">Hosted service</p>
+              <h1>Email this report</h1>
+              <p className="lede" aria-busy="true">
+                Opening the saved report.
+              </p>
+            </header>
+          }
+        >
+          <SavedReport />
+        </Suspense>
       </article>
     </div>
   );

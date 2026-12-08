@@ -806,12 +806,24 @@ def test_mux_and_engine_cache(binary):
             expect(again.status == 304, f"expected 304, got {again.status}")
 
             c = http.client.HTTPConnection(host, port, timeout=5)
+            c.request("GET", "/status")
+            status = c.getresponse()
+            status_body = status.read().decode("utf-8", errors="replace")
+            c.close()
+            expect(status.status == 200, f"/status {status.status} {status_body!r}")
+            version = json.loads(status_body).get("version")
+            expect(isinstance(version, str) and version, f"/status version {status_body!r}")
+
+            c = http.client.HTTPConnection(host, port, timeout=5)
             c.request("GET", "/frame/sw.js")
             sw = c.getresponse()
             sw_body = sw.read().decode("utf-8", errors="replace")
             c.close()
             expect("{{WORMHOLE_VERSION}}" not in sw_body, "service worker still has the version placeholder")
-            expect('ENGINE_CACHE_VERSION = "2.2.0"' in sw_body, "service worker cache is not version 2.2.0")
+            expect(
+                f'ENGINE_CACHE_VERSION = "{version}"' in sw_body,
+                f"service worker cache is not version {version}",
+            )
 
             denied = RawWsClient(host, port, "/t/muxzero/mux", subprotocol="wormhole-tunnel-mux-v1")
             expect(denied.status == 403, f"empty balance mux upgrade got {denied.status} {denied.body!r}")
