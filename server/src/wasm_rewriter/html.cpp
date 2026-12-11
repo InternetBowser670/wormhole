@@ -590,6 +590,10 @@ std::optional<std::string> rewrite_html(std::string_view html, const HtmlRewrite
   std::size_t i = 0;
   TagView tag;
   bool seen_base = false;
+  const bool allow_repeat =
+      opts.bootstrap_html.empty() && opts.script_hook == nullptr && opts.importmap_hook == nullptr;
+  bool block_repeat = false;
+  bool repeat_checked = false;
 
   while (i < n) {
     if (html[i] != '<') {
@@ -608,6 +612,34 @@ std::optional<std::string> rewrite_html(std::string_view html, const HtmlRewrite
       continue;
     }
     if (i + 1 < n && (html[i + 1] == '!' || html[i + 1] == '?')) {
+      if (allow_repeat && !block_repeat && !repeat_checked && i > 0 && i <= n / 2 &&
+          starts_with_ci(html.substr(i), "<!doctype") &&
+          std::memcmp(html.data(), html.data() + i, i) == 0) {
+        repeat_checked = true;
+        const std::size_t period = i;
+        std::size_t total = 1;
+        std::size_t pos = period;
+        while (pos + period <= n &&
+               std::memcmp(html.data(), html.data() + pos, period) == 0) {
+          ++total;
+          pos += period;
+        }
+        if (total > 1) {
+          flush_to(period);
+          const std::size_t one = out.size();
+          if (one > 0) {
+            const std::string tmpl(out);
+            out.reserve(one * total);
+            for (std::size_t r = 1; r < total; ++r) out.append(tmpl);
+          }
+          i = period * total;
+          copy_from = i;
+          continue;
+        }
+      } else if (allow_repeat && !repeat_checked && i > 0 &&
+                 starts_with_ci(html.substr(i), "<!doctype")) {
+        repeat_checked = true;
+      }
       const auto end = html.find('>', i + 2);
       const std::size_t next_pos = (end == std::string_view::npos) ? n : end + 1;
       if (starts_with_ci(html.substr(i), "<!doctype")) note_boot(0, next_pos);
@@ -771,6 +803,7 @@ std::optional<std::string> rewrite_html(std::string_view html, const HtmlRewrite
     else if (name_is(tname, "html")) note_boot(1, tag_end);
 
     if (!seen_base && name_is(tname, "base")) {
+      block_repeat = true;
       for (const auto& a : tag.attrs) {
         if (name_is(attr_name_of(html, a), "href") && a.has_value) {
           const std::string decoded =

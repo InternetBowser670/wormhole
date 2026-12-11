@@ -28,6 +28,34 @@ export const releases: readonly Release[] = [
     ],
   },
   {
+    version: "2.2.4",
+    date: "2026-12-09",
+    displayDate: "9 December 2026",
+    summary:
+      "YouTube playback no longer crashes Chrome tabs with STATUS_BREAKPOINT when a video starts inside the proxy.",
+    notes: [
+      {
+        id: "v2-2-4-view-transition-guard",
+        title: "Guard framed view transitions on Chromium below 161",
+        body: "Chromium kills the renderer when a subframe starts a view transition while a CSS animation is on the compositor. YouTube does that as playback starts. On Chromium below 161, framed documents now finish finite animations and pause infinite ones just before document.startViewTransition runs, play the view transition in full, and resume the paused animations once it is ready. Chrome 161 and later, top-level documents, and other browsers call the native method unchanged.",
+      },
+    ],
+  },
+  {
+    version: "2.2.3",
+    date: "2026-12-08",
+    displayDate: "8 December 2026",
+    summary:
+      "Client WASM uses less memory, and TLS records run through a SIMD AES-GCM module when the browser can validate it.",
+    notes: [
+      {
+        id: "v2-2-3-client-wasm",
+        title: "Faster client WASM on slower machines",
+        body: "net-wasm-simd.wasm seals and opens TLS records with bitsliced AES-GCM when WebAssembly.validate accepts WASM SIMD. Browsers that do not keep the scalar net-wasm.wasm module. WebCrypto remains the fallback when neither module is ready. The rewriter and protocol modules start with a smaller stack and heap. Custom domains and the engine cache serve the SIMD module.",
+      },
+    ],
+  },
+  {
     version: "2.2.1",
     date: "2026-12-07",
     displayDate: "7 December 2026",

@@ -3,6 +3,10 @@
 #include <cstdlib>
 #include <cstring>
 
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
+
 namespace wormhole::wasm_net {
 namespace {
 
@@ -41,7 +45,16 @@ struct Ctx {
   std::uint32_t rk[60]{};
   std::uint8_t h[16]{};
   std::uint8_t* mul = nullptr;
+#if defined(__wasm_simd128__)
+  std::uint32_t bsk[120]{};
+#endif
 };
+
+#if defined(__wasm_simd128__)
+constexpr std::size_t kGhashTableBytes = 8192;
+#else
+constexpr std::size_t kGhashTableBytes = 16 * 256 * 16;
+#endif
 
 Ctx g_ctx[kMaxCtx];
 
@@ -49,6 +62,20 @@ std::uint32_t load_be32(const std::uint8_t* p) noexcept {
   return (static_cast<std::uint32_t>(p[0]) << 24) | (static_cast<std::uint32_t>(p[1]) << 16) |
          (static_cast<std::uint32_t>(p[2]) << 8) | static_cast<std::uint32_t>(p[3]);
 }
+
+#if defined(__wasm_simd128__)
+std::uint32_t load_le32(const std::uint8_t* p) noexcept {
+  return static_cast<std::uint32_t>(p[0]) | (static_cast<std::uint32_t>(p[1]) << 8) |
+         (static_cast<std::uint32_t>(p[2]) << 16) | (static_cast<std::uint32_t>(p[3]) << 24);
+}
+
+void store_le32(std::uint8_t* p, std::uint32_t v) noexcept {
+  p[0] = static_cast<std::uint8_t>(v);
+  p[1] = static_cast<std::uint8_t>(v >> 8);
+  p[2] = static_cast<std::uint8_t>(v >> 16);
+  p[3] = static_cast<std::uint8_t>(v >> 24);
+}
+#endif
 
 void store_be32(std::uint8_t* p, std::uint32_t v) noexcept {
   p[0] = static_cast<std::uint8_t>(v >> 24);
@@ -155,6 +182,7 @@ void aes_encrypt_block(const Ctx& ctx, const std::uint8_t in[16], std::uint8_t o
   store_be32(out + 12, f3);
 }
 
+#if !defined(__wasm_simd128__)
 void gf_shift_right(std::uint8_t v[16]) noexcept {
   unsigned carry = 0;
   for (int i = 0; i < 16; ++i) {
@@ -164,12 +192,20 @@ void gf_shift_right(std::uint8_t v[16]) noexcept {
   }
   if (carry) v[0] ^= 0xe1;
 }
+#endif
 
 void xor16(std::uint8_t* d, const std::uint8_t* s) noexcept {
   for (int i = 0; i < 16; ++i) d[i] = static_cast<std::uint8_t>(d[i] ^ s[i]);
 }
 
+#if defined(__wasm_simd128__)
+#include "aes_gcm_simd.inc"
+#endif
+
 void build_mul_table(std::uint8_t* table, const std::uint8_t h[16]) noexcept {
+#if defined(__wasm_simd128__)
+  build_ghash_table(table, h);
+#else
   std::uint8_t pow[8][16];
   std::memcpy(pow[0], h, 16);
   for (int k = 1; k < 8; ++k) {
@@ -193,9 +229,13 @@ void build_mul_table(std::uint8_t* table, const std::uint8_t h[16]) noexcept {
       std::memcpy(cur + static_cast<std::size_t>(b) * 16, block, 16);
     }
   }
+#endif
 }
 
 void mul_h(std::uint8_t y[16], const std::uint8_t* table) noexcept {
+#if defined(__wasm_simd128__)
+  mul_h_simd(y, table);
+#else
   std::uint8_t x[16];
   std::memcpy(x, y, 16);
   std::memset(y, 0, 16);
@@ -203,6 +243,7 @@ void mul_h(std::uint8_t y[16], const std::uint8_t* table) noexcept {
     const std::uint8_t* row = table + (static_cast<std::size_t>(i) * 256 + x[i]) * 16;
     xor16(y, row);
   }
+#endif
 }
 
 void ghash_bytes(std::uint8_t y[16], const std::uint8_t* data, std::size_t len, const std::uint8_t* table) noexcept {
@@ -251,6 +292,21 @@ void inc32(std::uint8_t block[16]) noexcept {
 
 void ctr_xor(const Ctx& ctx, std::uint8_t counter[16], const std::uint8_t* in, std::size_t len, std::uint8_t* out) noexcept {
   std::size_t off = 0;
+#if defined(__wasm_simd128__)
+  while (off + 128 <= len) {
+    alignas(16) std::uint8_t blocks[128];
+    for (int i = 0; i < 8; ++i) {
+      std::memcpy(blocks + i * 16, counter, 16);
+      inc32(counter);
+    }
+    aes_encrypt_8(ctx, blocks);
+    for (int i = 0; i < 8; ++i) {
+      const v128_t x = wasm_v128_xor(wasm_v128_load(in + off + i * 16), wasm_v128_load(blocks + i * 16));
+      wasm_v128_store(out + off + i * 16, x);
+    }
+    off += 128;
+  }
+#endif
   while (off < len) {
     std::uint8_t ks[16];
     aes_encrypt_block(ctx, counter, ks);
@@ -371,12 +427,15 @@ std::int32_t aes_gcm_open(const std::uint8_t* key, std::size_t key_len) noexcept
   if (slot < 0) return 0;
   Ctx& ctx = g_ctx[slot];
   ctx.used = true;
-  ctx.mul = static_cast<std::uint8_t*>(std::malloc(16 * 256 * 16));
+  ctx.mul = static_cast<std::uint8_t*>(std::malloc(kGhashTableBytes));
   if (ctx.mul == nullptr) {
     ctx.used = false;
     return 0;
   }
   expand_key(ctx, key, static_cast<int>(key_len));
+#if defined(__wasm_simd128__)
+  expand_bsk(ctx, key, static_cast<int>(key_len));
+#endif
   std::uint8_t zero[16]{};
   aes_encrypt_block(ctx, zero, ctx.h);
   build_mul_table(ctx.mul, ctx.h);
@@ -392,6 +451,9 @@ void aes_gcm_close(std::int32_t id) noexcept {
   }
   std::memset(ctx->rk, 0, sizeof(ctx->rk));
   std::memset(ctx->h, 0, sizeof(ctx->h));
+#if defined(__wasm_simd128__)
+  std::memset(ctx->bsk, 0, sizeof(ctx->bsk));
+#endif
   ctx->used = false;
   ctx->nr = 0;
 }

@@ -14,6 +14,7 @@ import { buildMuxUrl } from "./url.js";
 test("engine asset paths skip proxied documents", () => {
   assert.equal(isEngineAssetPath("/rewriter-wasm.wasm"), true);
   assert.equal(isEngineAssetPath("/prefix/net-wasm.wasm"), true);
+  assert.equal(isEngineAssetPath("/net-wasm-simd.wasm"), true);
   assert.equal(isEngineAssetPath("/frame/v2-runtime.js"), true);
   assert.equal(isEngineAssetPath("/prefix/frame/v2-runtime.js"), true);
   assert.equal(isEngineAssetPath("/frame/v2/tok/https://example.com/rewriter-wasm.wasm"), false);

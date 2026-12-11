@@ -9,7 +9,15 @@ const EMPTY = new Uint8Array(0);
 let enabled = true;
 let wasmExports = null;
 let wasmU8 = null;
+let memView = null;
 let initPromise = null;
+let scratchPtr = 0;
+let scratchCap = 0;
+let ioSlot = 0;
+const wsLimit = new Map();
+const WS_DEFAULT_MAX = 16 * 1024 * 1024;
+const chunkPool = [];
+const chunkCaps = new Map();
 
 const jarRegistry =
   typeof FinalizationRegistry === "function"
@@ -25,6 +33,7 @@ const jarRegistry =
 const wsRegistry =
   typeof FinalizationRegistry === "function"
     ? new FinalizationRegistry((id) => {
+        wsLimit.delete(id);
         try {
           if (wasmExports) wasmExports.wh_ws_decoder_free(id);
         } catch {
@@ -36,7 +45,39 @@ const wsRegistry =
 function refresh() {
   if (!wasmExports) return;
   const buf = wasmExports.memory.buffer;
-  if (!wasmU8 || wasmU8.buffer !== buf) wasmU8 = new Uint8Array(buf);
+  if (!wasmU8 || wasmU8.buffer !== buf) {
+    wasmU8 = new Uint8Array(buf);
+    memView = new DataView(buf);
+  }
+}
+
+function readU32(ptr) {
+  refresh();
+  return memView.getUint32(ptr, true);
+}
+
+function writeU32(ptr, value) {
+  refresh();
+  memView.setUint32(ptr, value, true);
+}
+
+function scratch(n) {
+  const need = n >>> 0 || 1;
+  if (scratchCap < need) {
+    if (scratchPtr) wasmExports.wh_free(scratchPtr);
+    let cap = scratchCap > 0 ? scratchCap : 4096;
+    if (cap < need) {
+      while (cap < need) cap *= 2;
+    }
+    scratchPtr = alloc(cap) >>> 0;
+    scratchCap = scratchPtr ? cap : 0;
+  }
+  return scratchPtr;
+}
+
+function outSlot() {
+  if (!ioSlot) ioSlot = alloc(16) >>> 0;
+  return ioSlot;
 }
 
 function bindInstance(instance) {
@@ -154,11 +195,8 @@ function alloc(n) {
 }
 
 function readPtrLen(slot) {
-  refresh();
-  const u32 = new Uint32Array(wasmExports.memory.buffer);
-  const base = slot >> 2;
-  const ptr = u32[base];
-  const len = u32[base + 1];
+  const ptr = readU32(slot);
+  const len = readU32(slot + 4);
   let bytes = EMPTY;
   if (ptr && len) {
     refresh();
@@ -244,15 +282,12 @@ function withTexts(host, path, extra, fn) {
   const pathBytes = copyText(path || "/");
   const extraBytes = extra || EMPTY;
   const total = hostBytes.byteLength + pathBytes.byteLength + extraBytes.byteLength;
-  const ptr = alloc(total || 1);
+  const ptr = scratch(total || 1);
+  refresh();
   if (hostBytes.byteLength) wasmU8.set(hostBytes, ptr);
   if (pathBytes.byteLength) wasmU8.set(pathBytes, ptr + hostBytes.byteLength);
   if (extraBytes.byteLength) wasmU8.set(extraBytes, ptr + hostBytes.byteLength + pathBytes.byteLength);
-  try {
-    return fn(ptr, hostBytes.byteLength, ptr + hostBytes.byteLength, pathBytes.byteLength, ptr + hostBytes.byteLength + pathBytes.byteLength, extraBytes.byteLength);
-  } finally {
-    wasmExports.wh_free(ptr);
-  }
+  return fn(ptr, hostBytes.byteLength, ptr + hostBytes.byteLength, pathBytes.byteLength, ptr + hostBytes.byteLength + pathBytes.byteLength, extraBytes.byteLength);
 }
 
 export function bindProtoJar(jar, id) {
@@ -268,11 +303,59 @@ export function wasmJarClear(id) {
   if (wasmExports && id) wasmExports.wh_jar_clear(id);
 }
 
+function asciiText(text) {
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) > 127) return false;
+  }
+  return true;
+}
+
 export function wasmJarSetMany(id, host, path, secure, headers, nowMs) {
   if (!wasmExports || !id) return -1;
-  const blob = headerBlob(headers);
-  return withTexts(host, path, blob, (hostPtr, hostLen, pathPtr, pathLen, blobPtr, blobLen) =>
-    wasmExports.wh_jar_set_many(id, hostPtr, hostLen, pathPtr, pathLen, secure ? 1 : 0, blobPtr, blobLen, nowMs),
+  host = host || "";
+  path = path || "/";
+  const list = [];
+  let chars = 0;
+  let ascii = asciiText(host) && asciiText(path);
+  for (const header of headers) {
+    if (typeof header !== "string") continue;
+    list.push(header);
+    if (!ascii) continue;
+    chars += header.length;
+    if (!asciiText(header)) ascii = false;
+  }
+  if (!ascii) {
+    const blob = headerBlob(headers);
+    return withTexts(host, path, blob, (hostPtr, hostLen, pathPtr, pathLen, blobPtr, blobLen) =>
+      wasmExports.wh_jar_set_many(id, hostPtr, hostLen, pathPtr, pathLen, secure ? 1 : 0, blobPtr, blobLen, nowMs),
+    );
+  }
+  const blobLen = 4 + list.length * 4 + chars;
+  const ptr = scratch(host.length + path.length + blobLen || 1);
+  refresh();
+  if (host.length) writeAscii(wasmU8, ptr, host);
+  const pathPtr = ptr + host.length;
+  if (path.length) writeAscii(wasmU8, pathPtr, path);
+  let offset = pathPtr + path.length;
+  writeU32(offset, list.length);
+  offset += 4;
+  for (let h = 0; h < list.length; h += 1) {
+    const header = list[h];
+    writeU32(offset, header.length);
+    offset += 4;
+    writeAscii(wasmU8, offset, header);
+    offset += header.length;
+  }
+  return wasmExports.wh_jar_set_many(
+    id,
+    ptr,
+    host.length,
+    pathPtr,
+    path.length,
+    secure ? 1 : 0,
+    pathPtr + path.length,
+    blobLen,
+    nowMs,
   );
 }
 
@@ -283,27 +366,23 @@ export function wasmJarConsumeDirty(id) {
 
 export function wasmJarHeader(id, host, path, secure, nowMs, includeHttpOnly) {
   if (!wasmExports || !id) return null;
-  const slot = alloc(8);
-  try {
-    const rc = withTexts(host, path, null, (hostPtr, hostLen, pathPtr, pathLen) =>
-      wasmExports.wh_jar_header(
-        id,
-        hostPtr,
-        hostLen,
-        pathPtr,
-        pathLen,
-        secure ? 1 : 0,
-        nowMs,
-        includeHttpOnly ? 1 : 0,
-        slot,
-        slot + 4,
-      ),
-    );
-    if (rc < 0) return null;
-    return decodeText(readPtrLen(slot));
-  } finally {
-    wasmExports.wh_free(slot);
-  }
+  const slot = outSlot();
+  const rc = withTexts(host, path, null, (hostPtr, hostLen, pathPtr, pathLen) =>
+    wasmExports.wh_jar_header(
+      id,
+      hostPtr,
+      hostLen,
+      pathPtr,
+      pathLen,
+      secure ? 1 : 0,
+      nowMs,
+      includeHttpOnly ? 1 : 0,
+      slot,
+      slot + 4,
+    ),
+  );
+  if (rc < 0) return null;
+  return decodeText(readPtrLen(slot));
 }
 
 function decodeCookieRecords(bytes, includeCreated) {
@@ -360,39 +439,31 @@ function readRecordBlob(slot, includeCreated) {
 
 export function wasmJarMatch(id, host, path, secure, nowMs, includeHttpOnly) {
   if (!wasmExports || !id) return null;
-  const slot = alloc(8);
-  try {
-    const rc = withTexts(host, path, null, (hostPtr, hostLen, pathPtr, pathLen) =>
-      wasmExports.wh_jar_match(
-        id,
-        hostPtr,
-        hostLen,
-        pathPtr,
-        pathLen,
-        secure ? 1 : 0,
-        nowMs,
-        includeHttpOnly ? 1 : 0,
-        slot,
-        slot + 4,
-      ),
-    );
-    if (rc < 0) return null;
-    return readRecordBlob(slot, false);
-  } finally {
-    wasmExports.wh_free(slot);
-  }
+  const slot = outSlot();
+  const rc = withTexts(host, path, null, (hostPtr, hostLen, pathPtr, pathLen) =>
+    wasmExports.wh_jar_match(
+      id,
+      hostPtr,
+      hostLen,
+      pathPtr,
+      pathLen,
+      secure ? 1 : 0,
+      nowMs,
+      includeHttpOnly ? 1 : 0,
+      slot,
+      slot + 4,
+    ),
+  );
+  if (rc < 0) return null;
+  return readRecordBlob(slot, false);
 }
 
 export function wasmJarDump(id, nowMs) {
   if (!wasmExports || !id) return null;
-  const slot = alloc(8);
-  try {
-    const rc = wasmExports.wh_jar_dump(id, nowMs, slot, slot + 4);
-    if (rc < 0) return null;
-    return readRecordBlob(slot, true);
-  } finally {
-    wasmExports.wh_free(slot);
-  }
+  const slot = outSlot();
+  const rc = wasmExports.wh_jar_dump(id, nowMs, slot, slot + 4);
+  if (rc < 0) return null;
+  return readRecordBlob(slot, true);
 }
 
 export function wasmJarSize(id) {
@@ -405,7 +476,8 @@ export function wasmJarLoad(id, name, value, domain, path, sameSite, flags, expi
   const parts = [name, value, domain, path, sameSite || "Lax"].map((part) => copyText(String(part)));
   let total = 0;
   for (const part of parts) total += part.byteLength;
-  const ptr = alloc(total || 1);
+  const ptr = scratch(total || 1);
+  refresh();
   let offset = 0;
   const starts = [];
   for (const part of parts) {
@@ -413,52 +485,66 @@ export function wasmJarLoad(id, name, value, domain, path, sameSite, flags, expi
     if (part.byteLength) wasmU8.set(part, ptr + offset);
     offset += part.byteLength;
   }
-  try {
-    wasmExports.wh_jar_load(
-      id,
-      starts[0],
-      parts[0].byteLength,
-      starts[1],
-      parts[1].byteLength,
-      starts[2],
-      parts[2].byteLength,
-      starts[3],
-      parts[3].byteLength,
-      starts[4],
-      parts[4].byteLength,
-      flags >>> 0,
-      expiresAt,
-      creationTime,
-    );
-  } finally {
-    wasmExports.wh_free(ptr);
-  }
+  wasmExports.wh_jar_load(
+    id,
+    starts[0],
+    parts[0].byteLength,
+    starts[1],
+    parts[1].byteLength,
+    starts[2],
+    parts[2].byteLength,
+    starts[3],
+    parts[3].byteLength,
+    starts[4],
+    parts[4].byteLength,
+    flags >>> 0,
+    expiresAt,
+    creationTime,
+  );
 }
 
 export function wasmChunkedCreate(maxBytes) {
   if (!wasmExports) return 0;
-  return wasmExports.wh_chunked_create(maxBytes >>> 0) | 0;
+  const cap = maxBytes >>> 0;
+  for (let i = chunkPool.length - 1; i >= 0; i -= 1) {
+    if (chunkPool[i].cap !== cap) continue;
+    const id = chunkPool[i].id;
+    chunkPool.splice(i, 1);
+    wasmExports.wh_chunked_reset(id);
+    return id;
+  }
+  const id = wasmExports.wh_chunked_create(cap) | 0;
+  if (id) chunkCaps.set(id, cap);
+  return id;
 }
 
 export function wasmChunkedFree(id) {
-  if (wasmExports && id) wasmExports.wh_chunked_free(id);
+  if (!wasmExports || !id) return;
+  const cap = chunkCaps.get(id);
+  if (cap === undefined) return;
+  for (let i = 0; i < chunkPool.length; i += 1) {
+    if (chunkPool[i].id === id) return;
+  }
+  if (chunkPool.length >= 2) {
+    chunkCaps.delete(id);
+    wasmExports.wh_chunked_free(id);
+    return;
+  }
+  wasmExports.wh_chunked_reset(id);
+  chunkPool.push({ id, cap });
 }
 
 export function wasmChunkedFeed(id, bytes) {
   if (!wasmExports || !id) return null;
   const len = bytes ? bytes.byteLength : 0;
-  const ptr = alloc(len || 1);
-  if (len) wasmU8.set(bytes, ptr);
-  const slot = alloc(4);
-  try {
-    const status = wasmExports.wh_chunked_feed(id, ptr, len, slot) | 0;
+  const ptr = scratch(len || 1);
+  if (len) {
     refresh();
-    const consumed = new Uint32Array(wasmExports.memory.buffer)[slot >> 2] >>> 0;
-    return { status, consumed };
-  } finally {
-    wasmExports.wh_free(ptr);
-    wasmExports.wh_free(slot);
+    wasmU8.set(bytes, ptr);
   }
+  const slot = outSlot();
+  const status = wasmExports.wh_chunked_feed(id, ptr, len, slot) | 0;
+  return { status, consumed: readU32(slot) >>> 0 };
 }
 
 export function wasmChunkedEof(id) {
@@ -468,38 +554,31 @@ export function wasmChunkedEof(id) {
 
 export function wasmChunkedBody(id) {
   if (!wasmExports || !id) return EMPTY;
-  const slot = alloc(8);
-  try {
-    wasmExports.wh_chunked_body(id, slot, slot + 4);
-    return readPtrLen(slot);
-  } finally {
-    wasmExports.wh_free(slot);
-  }
+  const slot = outSlot();
+  wasmExports.wh_chunked_body(id, slot, slot + 4);
+  const ptr = readU32(slot);
+  const len = readU32(slot + 4);
+  if (!ptr || !len) return EMPTY;
+  refresh();
+  return wasmU8.slice(ptr, ptr + len);
 }
 
 export function wasmChunkedError(id) {
   if (!wasmExports || !id) return { kind: 0, message: "" };
-  const slot = alloc(12);
-  try {
-    wasmExports.wh_chunked_err(id, slot, slot + 4, slot + 8);
+  const slot = outSlot();
+  wasmExports.wh_chunked_err(id, slot, slot + 4, slot + 8);
+  const ptr = readU32(slot);
+  const len = readU32(slot + 4);
+  const kind = memView.getInt32(slot + 8, true) | 0;
+  let message = "";
+  if (ptr && len) {
     refresh();
-    const u32 = new Uint32Array(wasmExports.memory.buffer);
-    const base = slot >> 2;
-    const ptr = u32[base];
-    const len = u32[base + 1];
-    const kind = u32[base + 2] | 0;
-    let message = "";
-    if (ptr && len) {
-      refresh();
-      message = textDecoder.decode(wasmU8.subarray(ptr, ptr + len));
-      wasmExports.wh_free(ptr);
-    } else if (ptr) {
-      wasmExports.wh_free(ptr);
-    }
-    return { kind, message };
-  } finally {
-    wasmExports.wh_free(slot);
+    message = textDecoder.decode(wasmU8.subarray(ptr, ptr + len));
+    wasmExports.wh_free(ptr);
+  } else if (ptr) {
+    wasmExports.wh_free(ptr);
   }
+  return { kind, message };
 }
 
 export function wasmContentLengthStatus(length, available, maxBytes) {
@@ -513,7 +592,10 @@ export function bindProtoWebSocket(decoder, id) {
 
 export function wasmWsDecoderCreate(maxMessage) {
   if (!wasmExports) return 0;
-  return wasmExports.wh_ws_decoder_create(maxMessage >>> 0) | 0;
+  const requested = maxMessage >>> 0;
+  const id = wasmExports.wh_ws_decoder_create(requested) | 0;
+  if (id) wsLimit.set(id, requested === 0 ? WS_DEFAULT_MAX : requested);
+  return id;
 }
 
 export function wasmWsFail(id) {
@@ -529,21 +611,52 @@ const WS_KIND = {
   6: "error",
 };
 
+function tryPlainBinaryFrames(id, bytes) {
+  if (!wasmExports.wh_ws_decoder_plain(id)) return null;
+  const max = wsLimit.get(id) || WS_DEFAULT_MAX;
+  if (!bytes || bytes.byteLength === 0) return [];
+  const len = bytes.byteLength;
+  let off = 0;
+  const events = [];
+  while (off + 2 <= len) {
+    const b0 = bytes[off];
+    const b1 = bytes[off + 1];
+    if ((b0 & 0x80) === 0 || (b0 & 0x70) !== 0) return null;
+    if ((b0 & 0x0f) !== 2 || (b1 & 0x80) !== 0) return null;
+    let header = 2;
+    let plen = b1 & 0x7f;
+    if (plen === 126) {
+      if (off + 4 > len) return null;
+      plen = (bytes[off + 2] << 8) | bytes[off + 3];
+      header = 4;
+    } else if (plen === 127) {
+      return null;
+    }
+    if (plen > max) return null;
+    const next = off + header + plen;
+    if (next > len) return null;
+    events.push({ kind: "binary", data: plen ? bytes.subarray(off + header, next) : EMPTY });
+    off = next;
+  }
+  if (off !== len) return null;
+  return events;
+}
+
 export function wasmWsFeed(id, bytes) {
   if (!wasmExports || !id) return null;
+  const plain = tryPlainBinaryFrames(id, bytes);
+  if (plain) return plain;
   const len = bytes ? bytes.byteLength : 0;
-  const ptr = alloc(len || 1);
-  if (len) wasmU8.set(bytes, ptr);
-  const slot = alloc(8);
-  try {
-    const rc = wasmExports.wh_ws_feed(id, ptr, len, slot, slot + 4) | 0;
-    if (rc < 0) return null;
-    const blob = readPtrLen(slot);
-    return decodeWsEvents(id, blob, bytes);
-  } finally {
-    wasmExports.wh_free(ptr);
-    wasmExports.wh_free(slot);
+  const ptr = scratch(len || 1);
+  if (len) {
+    refresh();
+    wasmU8.set(bytes, ptr);
   }
+  const slot = outSlot();
+  const rc = wasmExports.wh_ws_feed(id, ptr, len, slot, slot + 4) | 0;
+  if (rc < 0) return null;
+  const blob = readPtrLen(slot);
+  return decodeWsEvents(id, blob, bytes);
 }
 
 function decodeWsEvents(id, blob, source) {
@@ -611,25 +724,21 @@ export function wasmEncodeWsFrame(opcode, data, fin, masked, maskKey) {
   if (!wasmExports) return null;
   const len = data ? data.byteLength : 0;
   const maskLen = masked ? 4 : 0;
-  const ptr = alloc(len + maskLen || 1);
+  const ptr = scratch(len + maskLen || 1);
+  refresh();
   if (len) wasmU8.set(data, ptr);
   if (maskLen && maskKey) wasmU8.set(maskKey, ptr + len);
-  const slot = alloc(8);
-  try {
-    const rc = wasmExports.wh_ws_encode(
-      opcode >>> 0,
-      ptr,
-      len,
-      fin ? 1 : 0,
-      masked ? 1 : 0,
-      maskLen ? ptr + len : 0,
-      slot,
-      slot + 4,
-    );
-    if (rc < 0) return null;
-    return readPtrLen(slot);
-  } finally {
-    wasmExports.wh_free(ptr);
-    wasmExports.wh_free(slot);
-  }
+  const slot = outSlot();
+  const rc = wasmExports.wh_ws_encode(
+    opcode >>> 0,
+    ptr,
+    len,
+    fin ? 1 : 0,
+    masked ? 1 : 0,
+    maskLen ? ptr + len : 0,
+    slot,
+    slot + 4,
+  );
+  if (rc < 0) return null;
+  return readPtrLen(slot);
 }

@@ -3304,11 +3304,9 @@ SimpleJs try_fast_simple_js(std::string_view src, const JsRewriteOptions& opts) 
   const std::string_view rt =
       opts.runtime_name.empty() ? std::string_view("__wh$") : opts.runtime_name;
   std::string out;
-  out.reserve(src.size() + src.size() / 4 + 32);
-  std::string expr;
-  std::string scratch;
-  expr.reserve(96);
-  scratch.reserve(96);
+  out.reserve(src.size() + src.size() / 2 + 64);
+  char expr_buf[512];
+  std::size_t expr_len = 0;
   const std::size_t n = src.size();
   std::size_t i = 0;
   bool mutated = false;
@@ -3329,16 +3327,37 @@ SimpleJs try_fast_simple_js(std::string_view src, const JsRewriteOptions& opts) 
     id = src.substr(start, i - start);
     return true;
   };
-  auto wrap_call = [&](std::string_view inner, std::string_view helper) {
-    scratch.clear();
-    scratch.append(rt);
-    scratch.push_back('.');
-    scratch.append(helper);
-    scratch.push_back('(');
-    scratch.append(inner);
-    scratch.push_back(')');
-    expr.swap(scratch);
+  auto expr_append = [&](std::string_view s) -> bool {
+    if (expr_len + s.size() > sizeof(expr_buf)) return false;
+    if (!s.empty()) std::memcpy(expr_buf + expr_len, s.data(), s.size());
+    expr_len += s.size();
+    return true;
+  };
+  auto expr_push = [&](char c) -> bool {
+    if (expr_len >= sizeof(expr_buf)) return false;
+    expr_buf[expr_len++] = c;
+    return true;
+  };
+  auto wrap_call = [&](std::string_view inner, std::string_view helper) -> bool {
+    const std::size_t need = rt.size() + helper.size() + inner.size() + 3;
+    if (need > sizeof(expr_buf)) return false;
+    char tmp[512];
+    std::size_t at = 0;
+    std::memcpy(tmp + at, rt.data(), rt.size());
+    at += rt.size();
+    tmp[at++] = '.';
+    std::memcpy(tmp + at, helper.data(), helper.size());
+    at += helper.size();
+    tmp[at++] = '(';
+    if (!inner.empty()) {
+      std::memcpy(tmp + at, inner.data(), inner.size());
+      at += inner.size();
+    }
+    tmp[at++] = ')';
+    std::memcpy(expr_buf, tmp, at);
+    expr_len = at;
     mutated = true;
+    return true;
   };
 
   auto parse_expr = [&]() -> bool {
@@ -3387,27 +3406,75 @@ SimpleJs try_fast_simple_js(std::string_view src, const JsRewriteOptions& opts) 
     if (assign && nprops == 0 && trap_kind_of(base) != 0) return false;
     if (assign && nprops > 0 && props[nprops - 1].trap != 0) return false;
 
-    expr.clear();
+    expr_len = 0;
     const char base_trap = trap_kind_of(base);
-    if (base_trap != 0) wrap_call(base, check_helper(base_trap));
-    else expr.append(base);
+    if (base_trap != 0) {
+      if (!wrap_call(base, check_helper(base_trap))) return false;
+    } else if (!expr_append(base)) {
+      return false;
+    }
     for (int p = 0; p < nprops; ++p) {
-      if (props[p].trap != 0) wrap_call(expr, get_helper(props[p].trap));
-      else {
-        expr.push_back('.');
-        expr.append(props[p].name);
+      if (props[p].trap != 0) {
+        if (!wrap_call(std::string_view(expr_buf, expr_len), get_helper(props[p].trap))) return false;
+      } else if (!expr_push('.') || !expr_append(props[p].name)) {
+        return false;
       }
     }
-    out.append(expr);
+    out.append(expr_buf, expr_len);
     return true;
   };
 
+  bool have_prev = false;
+  bool repeat_open = true;
+  std::uint32_t prev_in_off = 0;
+  std::uint32_t prev_in_len = 0;
+  std::uint32_t prev_out_off = 0;
+  std::uint32_t prev_out_len = 0;
+
+  auto note_stmt = [&](std::size_t in_off, std::size_t out_off) {
+    if (!repeat_open || i < in_off || out.size() < out_off) return;
+    const auto in_len = static_cast<std::uint32_t>(i - in_off);
+    const auto out_len = static_cast<std::uint32_t>(out.size() - out_off);
+    if (in_len == 0 || out_len == 0) return;
+    if (!have_prev) {
+      prev_in_off = static_cast<std::uint32_t>(in_off);
+      prev_in_len = in_len;
+      prev_out_off = static_cast<std::uint32_t>(out_off);
+      prev_out_len = out_len;
+      have_prev = true;
+      return;
+    }
+    repeat_open = false;
+    if (in_len != prev_in_len || out_len != prev_out_len) return;
+    if (std::memcmp(src.data() + prev_in_off, src.data() + in_off, in_len) != 0) return;
+    if (std::memcmp(out.data() + prev_out_off, out.data() + out_off, out_len) != 0) return;
+    std::size_t reps = 0;
+    std::size_t j = prev_in_off;
+    while (j + in_len <= n && std::memcmp(src.data() + prev_in_off, src.data() + j, in_len) == 0) {
+      ++reps;
+      j += in_len;
+    }
+    if (reps < 2) return;
+    out.resize(static_cast<std::size_t>(prev_out_off) + reps * out_len);
+    char* dst = out.data() + prev_out_off;
+    std::size_t filled = 1;
+    while (filled < reps) {
+      const std::size_t chunk = filled < reps - filled ? filled : reps - filled;
+      std::memcpy(dst + filled * out_len, dst, chunk * out_len);
+      filled += chunk;
+    }
+    i = j;
+  };
+
   while (i < n) {
+    const std::size_t in_off = i;
+    const std::size_t out_off = out.size();
     copy_spaces();
     if (i >= n) break;
     if (src[i] == ';') {
       out.push_back(';');
       ++i;
+      note_stmt(in_off, out_off);
       continue;
     }
     if (i + 3 <= n && src[i] == 'v' && src[i + 1] == 'a' && src[i + 2] == 'r' &&
@@ -3428,6 +3495,7 @@ SimpleJs try_fast_simple_js(std::string_view src, const JsRewriteOptions& opts) 
       if (i < n && src[i] == ';') {
         out.push_back(';');
         ++i;
+        note_stmt(in_off, out_off);
         continue;
       }
       if (i >= n) break;
@@ -3444,6 +3512,7 @@ SimpleJs try_fast_simple_js(std::string_view src, const JsRewriteOptions& opts) 
     if (i < n && src[i] == ';') {
       out.push_back(';');
       ++i;
+      note_stmt(in_off, out_off);
       continue;
     }
     if (i < n) return result;

@@ -271,6 +271,7 @@ struct Jar {
   std::vector<char> arena;
   std::vector<Cookie> cookies;
   std::vector<Hit> index;
+  std::vector<std::int32_t> slots;
   std::vector<std::uint32_t> scratch;
 
   explicit Jar(std::uint32_t max_in) : max_cookies(max_in == 0 ? 3000 : max_in) { arena.reserve(8192); }
@@ -301,23 +302,43 @@ struct Jar {
     }
   }
 
+  void slot_put(std::uint32_t hash, std::uint32_t cookie_index) {
+    const auto mask = static_cast<std::uint32_t>(slots.size() - 1);
+    std::uint32_t slot = hash & mask;
+    while (slots[slot] != 0) slot = (slot + 1) & mask;
+    slots[slot] = static_cast<std::int32_t>(cookie_index) + 1;
+  }
+
   void reindex() {
     index.clear();
     index.reserve(cookies.size());
-    for (std::uint32_t i = 0; i < cookies.size(); ++i) index.push_back(Hit{cookies[i].hash, i});
+    std::size_t cap = 8;
+    const std::size_t need = cookies.size() * 2 + 1;
+    while (cap < need) cap <<= 1;
+    slots.assign(cap, 0);
+    for (std::uint32_t i = 0; i < cookies.size(); ++i) {
+      index.push_back(Hit{cookies[i].hash, i});
+      slot_put(cookies[i].hash, i);
+    }
   }
 
   int find_key(bool host_only, sv domain, sv path, sv name, std::uint32_t hash) const {
-    for (const Hit& hit : index) {
-      if (hit.hash != hash) continue;
-      const Cookie& c = cookies[hit.index];
-      const bool c_host = (c.flags & kHostOnly) != 0;
-      if (c_host != host_only) continue;
-      if (c.name_len != name.size() || c.domain_len != domain.size() || c.path_len != path.size()) continue;
-      if (!eq_sv(view(c.name_off, c.name_len), name)) continue;
-      if (!eq_sv(view(c.domain_off, c.domain_len), domain)) continue;
-      if (!eq_sv(view(c.path_off, c.path_len), path)) continue;
-      return static_cast<int>(hit.index);
+    if (slots.empty()) return -1;
+    const auto mask = static_cast<std::uint32_t>(slots.size() - 1);
+    std::uint32_t slot = hash & mask;
+    for (std::size_t n = 0; n < slots.size(); ++n) {
+      const std::int32_t id = slots[slot];
+      if (id == 0) return -1;
+      const Cookie& c = cookies[static_cast<std::size_t>(id - 1)];
+      if (c.hash == hash) {
+        const bool c_host = (c.flags & kHostOnly) != 0;
+        if (c_host == host_only && c.name_len == name.size() && c.domain_len == domain.size() && c.path_len == path.size() &&
+            eq_sv(view(c.name_off, c.name_len), name) && eq_sv(view(c.domain_off, c.domain_len), domain) &&
+            eq_sv(view(c.path_off, c.path_len), path)) {
+          return id - 1;
+        }
+      }
+      slot = (slot + 1) & mask;
     }
     return -1;
   }
@@ -417,6 +438,8 @@ struct Jar {
       cookie.order = keep_identity ? order : ++seq;
       index.push_back(Hit{hash, static_cast<std::uint32_t>(cookies.size())});
       cookies.push_back(cookie);
+      if (slots.size() < cookies.size() * 2) reindex();
+      else slot_put(hash, static_cast<std::uint32_t>(cookies.size() - 1));
     }
     dirty = 1;
     return 1;
@@ -547,6 +570,7 @@ void jar_clear(Jar* jar) {
   jar->cookies.clear();
   jar->arena.clear();
   jar->index.clear();
+  jar->slots.clear();
   jar->dirty = 1;
 }
 

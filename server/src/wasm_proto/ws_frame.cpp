@@ -154,6 +154,11 @@ void ws_decoder_fail(WsDecoder* dec) {
   if (dec) dec->failed = true;
 }
 
+int ws_decoder_plain(const WsDecoder* dec) {
+  if (!dec || dec->failed || dec->frag_opcode != 0 || !dec->pending.empty()) return 0;
+  return 1;
+}
+
 int ws_feed(WsDecoder* dec, const std::uint8_t* data, std::uint32_t len, std::uint8_t** out_ptr, std::uint32_t* out_len) {
   if (!out_ptr || !out_len) return -1;
   *out_ptr = nullptr;

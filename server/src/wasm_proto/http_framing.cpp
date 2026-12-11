@@ -5,7 +5,6 @@
 #include <cstring>
 #include <string>
 #include <string_view>
-#include <vector>
 
 namespace wormhole::wasm_proto {
 namespace {
@@ -26,6 +25,46 @@ std::string_view trim_bytes(std::string_view s) {
   return s;
 }
 
+struct ByteBuf {
+  std::uint8_t* data = nullptr;
+  std::uint32_t size = 0;
+  std::uint32_t cap = 0;
+
+  ByteBuf() = default;
+  ByteBuf(const ByteBuf&) = delete;
+  ByteBuf& operator=(const ByteBuf&) = delete;
+  ~ByteBuf() { std::free(data); }
+
+  void reserve(std::uint32_t n) {
+    if (n <= cap) return;
+    auto* p = static_cast<std::uint8_t*>(std::realloc(data, n));
+    if (!p) return;
+    data = p;
+    cap = n;
+  }
+
+  void append(const std::uint8_t* p, std::uint32_t n) {
+    if (!n) return;
+    const std::uint64_t need64 = static_cast<std::uint64_t>(size) + n;
+    if (need64 > 0xffffffffu) return;
+    const auto need = static_cast<std::uint32_t>(need64);
+    if (need > cap) {
+      std::uint64_t ncap = cap ? cap : 256u;
+      while (ncap < need) {
+        if (ncap > 0x7fffffffu) {
+          ncap = need;
+          break;
+        }
+        ncap *= 2u;
+      }
+      reserve(static_cast<std::uint32_t>(ncap));
+      if (cap < need) return;
+    }
+    std::memcpy(data + size, p, n);
+    size = need;
+  }
+};
+
 void append_latin1_utf8(std::string& out, std::string_view s) {
   for (unsigned char c : s) {
     if (c < 0x80) {
@@ -45,7 +84,7 @@ struct Chunked {
   std::uint64_t data_left = 0;
   State state = kSize;
   std::string line;
-  std::vector<std::uint8_t> out;
+  ByteBuf out;
   int err_kind = 0;
   std::string err;
   bool body_taken = false;
@@ -108,8 +147,52 @@ struct Chunked {
     return true;
   }
 
+  std::uint32_t take_simple(const std::uint8_t* data, std::uint32_t len, std::uint32_t i) {
+    while (state == kSize && i < len) {
+      std::uint32_t j = i;
+      std::uint64_t value = 0;
+      bool any = false;
+      while (j < len) {
+        const unsigned char c = data[j];
+        unsigned digit;
+        if (c >= '0' && c <= '9') digit = static_cast<unsigned>(c - '0');
+        else if (c >= 'a' && c <= 'f') digit = static_cast<unsigned>(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') digit = static_cast<unsigned>(c - 'A' + 10);
+        else break;
+        if ((j - i) >= kLineLimit || value > (kMaxSafe >> 4)) return i;
+        value = value * 16u + digit;
+        if (value > kMaxSafe) return i;
+        any = true;
+        ++j;
+      }
+      if (!any || j + 1 >= len || data[j] != '\r' || data[j + 1] != '\n') return i;
+      if (value == 0 || value > max_bytes || total > static_cast<std::uint64_t>(max_bytes) - value) return i;
+      const auto take = static_cast<std::uint32_t>(value);
+      const std::uint32_t payload_at = j + 2;
+      if (payload_at > len || len - payload_at < 2 || take > len - payload_at - 2) return i;
+      const std::uint32_t cr = payload_at + take;
+      if (data[cr] != '\r' || data[cr + 1] != '\n') return i;
+      out.append(data + payload_at, take);
+      total += take;
+      i = cr + 2;
+    }
+    return i;
+  }
+
+  void reset() {
+    total = 0;
+    data_left = 0;
+    state = kSize;
+    line.clear();
+    out.size = 0;
+    err_kind = 0;
+    err.clear();
+    body_taken = false;
+  }
+
   std::uint32_t feed(const std::uint8_t* data, std::uint32_t len, bool eof) {
     std::uint32_t i = 0;
+    if (data && len && state == kSize && line.empty()) i = take_simple(data, len, 0);
     while (state != kDone && state != kErr) {
       if (state == kSize || state == kTrailer) {
         std::uint32_t crlf = i;
@@ -177,9 +260,7 @@ struct Chunked {
         }
         std::uint32_t take = len - i;
         if (static_cast<std::uint64_t>(take) > data_left) take = static_cast<std::uint32_t>(data_left);
-        const std::size_t old = out.size();
-        out.resize(old + take);
-        std::memcpy(out.data() + old, data + i, take);
+        out.append(data + i, take);
         i += take;
         data_left -= take;
         total += take;
@@ -211,6 +292,10 @@ struct Chunked {
 Chunked* chunked_create(std::uint32_t max_bytes) { return new Chunked(max_bytes); }
 
 void chunked_free(Chunked* dec) { delete dec; }
+
+void chunked_reset(Chunked* dec) {
+  if (dec) dec->reset();
+}
 
 int chunked_feed(Chunked* dec, const std::uint8_t* data, std::uint32_t len, std::uint32_t* consumed) {
   if (!dec || !consumed) return -1;
@@ -244,12 +329,9 @@ void chunked_body(Chunked* dec, std::uint8_t** out_ptr, std::uint32_t* out_len) 
   *out_len = 0;
   if (!dec || dec->state != kDone || dec->body_taken) return;
   dec->body_taken = true;
-  const auto n = static_cast<std::uint32_t>(dec->out.size());
-  if (n == 0) return;
-  auto* p = static_cast<std::uint8_t*>(std::malloc(n));
-  if (!p) return;
-  std::memcpy(p, dec->out.data(), n);
-  *out_ptr = p;
+  const auto n = dec->out.size;
+  if (n == 0 || !dec->out.data) return;
+  *out_ptr = dec->out.data;
   *out_len = n;
 }
 

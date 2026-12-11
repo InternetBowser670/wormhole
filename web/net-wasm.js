@@ -1,9 +1,15 @@
-// Synchronous Node + async Browser/SW loader and bindings for net-wasm.wasm.
+// Synchronous Node + async Browser/SW loader and bindings for net-wasm.
+// Uses net-wasm-simd.wasm when WebAssembly.validate accepts it, otherwise net-wasm.wasm.
 // Provides X25519, SHA-256/384, HMAC, HKDF, TLS 1.2 PRF, and RFC 1951/1952 inflate/gunzip.
 
 const textEncoder = new TextEncoder();
 
-const SCRATCH_SIZE = 16384;
+const SCRATCH_SIZE = 65536;
+
+const SIMD_PROBE = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x04, 0x01, 0x60, 0x00, 0x00, 0x03, 0x02, 0x01, 0x00, 0x0a,
+  0x17, 0x01, 0x15, 0x00, 0xfd, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x1a, 0x0b,
+]);
 
 let wasmExports = null;
 let wasmU8 = null;
@@ -49,6 +55,22 @@ function makeImports() {
   };
 }
 
+function engineHasSimd() {
+  try {
+    return WebAssembly.validate(SIMD_PROBE);
+  } catch {
+    return false;
+  }
+}
+
+function scalarWasmUrl() {
+  return new URL("./net-wasm.wasm", import.meta.url);
+}
+
+function simdWasmUrl() {
+  return new URL("./net-wasm-simd.wasm", import.meta.url);
+}
+
 function tryLoadSyncNode() {
   try {
     if (
@@ -61,7 +83,16 @@ function tryLoadSyncNode() {
     }
     const fs = process.getBuiltinModule("fs");
     if (!fs || typeof fs.readFileSync !== "function") return false;
-    const wasmBytes = fs.readFileSync(new URL("./net-wasm.wasm", import.meta.url));
+    let wasmBytes = null;
+    if (engineHasSimd()) {
+      try {
+        const simdBytes = fs.readFileSync(simdWasmUrl());
+        if (WebAssembly.validate(simdBytes)) wasmBytes = simdBytes;
+      } catch {
+        wasmBytes = null;
+      }
+    }
+    if (!wasmBytes) wasmBytes = fs.readFileSync(scalarWasmUrl());
     const mod = new WebAssembly.Module(wasmBytes);
     const instance = new WebAssembly.Instance(mod, makeImports());
     return bindInstance(instance);
@@ -92,20 +123,33 @@ export async function initNetWasm(source) {
       if (typeof fetch !== "function") {
         return false;
       }
-      const url = source || new URL("./net-wasm.wasm", import.meta.url);
-      const resp = await fetch(url);
-      if (!resp || !resp.ok) return false;
-      if (typeof WebAssembly.instantiateStreaming === "function") {
-        try {
-          const res = await WebAssembly.instantiateStreaming(resp.clone(), imports);
-          return bindInstance(res.instance);
-        } catch {
-          // Fall back to arrayBuffer instantiate when Content-Type isn't application/wasm.
+      const loadUrl = async (url) => {
+        const resp = await fetch(url);
+        if (!resp || !resp.ok) return false;
+        if (typeof WebAssembly.instantiateStreaming === "function") {
+          try {
+            const res = await WebAssembly.instantiateStreaming(resp.clone(), imports);
+            return bindInstance(res.instance);
+          } catch {
+            // Fall back to arrayBuffer instantiate when Content-Type isn't application/wasm.
+          }
         }
+        const buf = await resp.arrayBuffer();
+        if (!WebAssembly.validate(buf)) return false;
+        const res = await WebAssembly.instantiate(buf, imports);
+        return bindInstance(res.instance);
+      };
+      if (source === undefined) {
+        if (engineHasSimd()) {
+          try {
+            if (await loadUrl(simdWasmUrl())) return true;
+          } catch {
+            wasmExports = null;
+          }
+        }
+        return loadUrl(scalarWasmUrl());
       }
-      const buf = await resp.arrayBuffer();
-      const res = await WebAssembly.instantiate(buf, imports);
-      return bindInstance(res.instance);
+      return loadUrl(source);
     } catch {
       return false;
     }

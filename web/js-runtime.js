@@ -1652,6 +1652,73 @@ function defineNonEnumerable(obj, key, value) {
   }
 }
 
+// First Chromium milestone without the framed view-transition compositor crash.
+const VIEW_TRANSITION_FIX_MAJOR = 161;
+
+function chromiumMajor(g) {
+  try {
+    const nav = g.navigator;
+    if (!nav) return 0;
+    const brands = nav.userAgentData && nav.userAgentData.brands;
+    if (Array.isArray(brands)) {
+      for (const b of brands) {
+        if (b && /^(chromium|google chrome|microsoft edge)$/i.test(String(b.brand))) {
+          const v = parseInt(b.version, 10);
+          if (v > 0) return v;
+        }
+      }
+    }
+    const m = /\bChrome\/(\d+)/.exec(String(nav.userAgent || ""));
+    return m ? parseInt(m[1], 10) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function shouldGuardViewTransitions(g) {
+  const major = chromiumMajor(g);
+  return major > 0 && major < VIEW_TRANSITION_FIX_MAJOR;
+}
+
+// Finishes finite animations (CSS transitions land on their end value) and pauses infinite
+// ones. The returned function resumes the paused ones and is safe to call repeatedly.
+function settleAnimationsForViewTransition(doc) {
+  const paused = [];
+  try {
+    const list = typeof doc.getAnimations === "function" ? doc.getAnimations() : [];
+    for (const anim of list) {
+      try {
+        if (!anim || (anim.playState !== "running" && anim.playState !== "pending")) continue;
+        const timing = anim.effect && anim.effect.getComputedTiming
+          ? anim.effect.getComputedTiming()
+          : null;
+        if (timing && Number.isFinite(timing.endTime)) {
+          anim.finish();
+        } else {
+          anim.pause();
+          paused.push(anim);
+        }
+      } catch {
+        // Ignore animations that reject finish/pause.
+      }
+    }
+  } catch {
+    // Ignore.
+  }
+  let resumed = false;
+  return function resume() {
+    if (resumed) return;
+    resumed = true;
+    for (const anim of paused) {
+      try {
+        anim.play();
+      } catch {
+        // Ignore.
+      }
+    }
+  };
+}
+
 function getPropDescriptor(obj, prop) {
   let cur = obj;
   while (cur) {
@@ -1807,6 +1874,14 @@ export function installWormholeRuntime(global, config = {}) {
       existing._cookieStore.seed(config.cookies, existing.targetUrl);
     }
     return existing;
+  }
+
+  // Real framing, read before `top` / `parent` are virtualized below.
+  let rawFramed = false;
+  try {
+    rawFramed = !!g.top && g.top !== g;
+  } catch {
+    rawFramed = true; // A cross-origin `top` throws, which also means framed.
   }
 
   const runtime = createWormholeRuntime({ ...config, global: g });
@@ -2497,6 +2572,53 @@ export function installWormholeRuntime(global, config = {}) {
           return runtime.unwrapUrl(origGet.call(this), { stripFragment: true });
         },
       }));
+    }
+  }
+
+  // --- 3b. Chromium view-transition crash mitigation (framed documents, Chrome < 161) ---
+  // A subframe `startViewTransition()` while a CSS animation is on the compositor trips a
+  // compositor CHECK and kills the renderer (STATUS_BREAKPOINT, e.g. YouTube playback).
+  // The transition itself still runs in full. Only conflicting animations are settled or
+  // paused around it, and the wrapper is absent on fixed or non-Chromium browsers.
+  if (rawFramed && g.document && shouldGuardViewTransitions(g)) {
+    const vtDesc = getPropDescriptor(g.document, "startViewTransition");
+    const origStartVt = vtDesc && vtDesc.desc && vtDesc.desc.value;
+    if (typeof origStartVt === "function") {
+      try {
+        Object.defineProperty(vtDesc.owner, "startViewTransition", {
+          value: function startViewTransition() {
+            const resume = settleAnimationsForViewTransition(this);
+            let transition;
+            try {
+              transition = origStartVt.apply(this, arguments);
+            } catch (err) {
+              resume();
+              throw err;
+            }
+            if (transition && typeof transition === "object") {
+              const done = () => resume();
+              try {
+                if (transition.ready && typeof transition.ready.then === "function") {
+                  transition.ready.then(done, done);
+                }
+                if (transition.finished && typeof transition.finished.then === "function") {
+                  transition.finished.then(done, done);
+                }
+              } catch {
+                resume();
+              }
+            } else {
+              resume();
+            }
+            return transition;
+          },
+          writable: true,
+          enumerable: vtDesc.desc.enumerable !== false,
+          configurable: true,
+        });
+      } catch {
+        // Ignore non-configurable.
+      }
     }
   }
 

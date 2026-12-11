@@ -1216,7 +1216,8 @@ HttpResponse make_simple_response(int status, std::string content_type, proxy::H
 }
 
 bool engine_wasm_path(std::string_view path) {
-  return path == "/rewriter-wasm.wasm" || path == "/net-wasm.wasm" || path == "/proto-wasm.wasm";
+  return path == "/rewriter-wasm.wasm" || path == "/net-wasm.wasm" || path == "/net-wasm-simd.wasm" ||
+         path == "/proto-wasm.wasm";
 }
 
 std::string strong_etag(std::string_view bytes) {
@@ -1287,7 +1288,7 @@ bool is_custom_domain_static_path(std::string_view path) {
          path == "/x509.js" || path == "/ca-roots.pem" || path == "/tls.js" || path == "/cookie-jar.js" || path == "/http-client.js" || path == "/h2-client.js" ||
          path == "/rewriter-wasm.js" || path == "/rewriter-wasm.wasm" ||
          path == "/mux.js" ||
-         path == "/net-wasm.js" || path == "/net-wasm.wasm" ||
+         path == "/net-wasm.js" || path == "/net-wasm.wasm" || path == "/net-wasm-simd.wasm" ||
          path == "/proto-wasm.js" || path == "/proto-wasm.wasm";
 }
 

@@ -1806,3 +1806,108 @@ test("cross-window postMessage preserves sender realm and MessageEvent.source id
   assert.equal(evFromTop.source, wrappedParent);
   assert.equal(evFromTop.origin, "https://www.google.com");
 });
+
+function makeAnimation(playState, endTime, log, name) {
+  return {
+    playState,
+    effect: { getComputedTiming: () => ({ endTime }) },
+    finish() {
+      log.push(`finish:${name}`);
+    },
+    pause() {
+      log.push(`pause:${name}`);
+      this.playState = "paused";
+    },
+    play() {
+      log.push(`play:${name}`);
+      this.playState = "running";
+    },
+  };
+}
+
+function installViewTransitionEnv({ framed, userAgent }) {
+  const outerHost = { location: { href: `${PROXY_BASE}/frame/?token=${TOKEN}`, pathname: "/frame/" } };
+  const env = createMockDomEnvironment(framed ? { parent: outerHost, top: outerHost } : {});
+  const log = [];
+  const anims = [
+    makeAnimation("running", 200, log, "transition"),
+    makeAnimation("running", Infinity, log, "spinner"),
+    makeAnimation("finished", 100, log, "done"),
+  ];
+  let resolveReady;
+  let resolveFinished;
+  const vt = {
+    ready: new Promise((r) => {
+      resolveReady = r;
+    }),
+    finished: new Promise((r) => {
+      resolveFinished = r;
+    }),
+  };
+  env.win.document.getAnimations = () => anims;
+  env.win.document.startViewTransition = function startViewTransition(cb) {
+    log.push("start");
+    this.lastCb = cb;
+    return vt;
+  };
+  Object.defineProperty(env.win.navigator, "userAgent", { value: userAgent, configurable: true });
+  installWormholeRuntime(env.win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://www.youtube.com/watch?v=x",
+    rewriteJs: mockRewriteJs,
+  });
+  return { env, log, vt, resolveReady, resolveFinished };
+}
+
+const CHROME_160 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/160.0.0.0 Safari/537.36";
+const CHROME_161 = CHROME_160.replace("160", "161");
+
+test("framed documents on Chrome < 161 settle animations around view transitions and still play them", async () => {
+  const t = installViewTransitionEnv({ framed: true, userAgent: CHROME_160 });
+  const cb = () => {};
+  const result = t.env.win.document.startViewTransition(cb);
+  assert.equal(result, t.vt);
+  assert.equal(t.env.win.document.lastCb, cb);
+  assert.deepEqual(t.log, ["finish:transition", "pause:spinner", "start"]);
+  t.resolveReady();
+  await result.ready;
+  await Promise.resolve();
+  assert.deepEqual(t.log, ["finish:transition", "pause:spinner", "start", "play:spinner"]);
+  t.resolveFinished();
+  await result.finished;
+  await Promise.resolve();
+  assert.equal(t.log.filter((e) => e === "play:spinner").length, 1);
+});
+
+test("view transition guard resumes animations when startViewTransition throws", () => {
+  // The wrapper delegates to whatever native method was installed first; rebuild with a throwing one.
+  const outerHost = { location: { href: `${PROXY_BASE}/frame/?token=${TOKEN}`, pathname: "/frame/" } };
+  const env = createMockDomEnvironment({ parent: outerHost, top: outerHost });
+  const log = [];
+  env.win.document.getAnimations = () => [makeAnimation("running", Infinity, log, "spinner")];
+  env.win.document.startViewTransition = () => {
+    throw new TypeError("boom");
+  };
+  Object.defineProperty(env.win.navigator, "userAgent", { value: CHROME_160, configurable: true });
+  installWormholeRuntime(env.win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://www.youtube.com/watch?v=x",
+    rewriteJs: mockRewriteJs,
+  });
+  assert.throws(() => env.win.document.startViewTransition(), /boom/);
+  assert.deepEqual(log, ["pause:spinner", "play:spinner"]);
+});
+
+test("view transitions stay native on Chrome 161+, top-level documents, and unknown browsers", () => {
+  for (const [framed, userAgent] of [
+    [true, CHROME_161],
+    [false, CHROME_160],
+    [true, "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0"],
+  ]) {
+    const t = installViewTransitionEnv({ framed, userAgent });
+    t.env.win.document.startViewTransition(() => {});
+    assert.deepEqual(t.log, ["start"], `${framed} ${userAgent}`);
+  }
+});

@@ -30,6 +30,7 @@ export function isEngineAssetPath(pathname) {
   return (
     path.endsWith("/rewriter-wasm.wasm") ||
     path.endsWith("/net-wasm.wasm") ||
+    path.endsWith("/net-wasm-simd.wasm") ||
     path.endsWith("/proto-wasm.wasm") ||
     path.endsWith("/frame/v2-runtime.js")
   );
@@ -841,7 +842,7 @@ export function createV2Runtime(defaultConfig = {}) {
       jobs.push(loadRuntimeBundle(base).catch(() => {}));
       const fetchFn = defaultConfig.fetchImpl || (typeof fetch === "function" ? fetch : null);
       if (fetchFn) {
-        for (const name of ["/rewriter-wasm.wasm", "/net-wasm.wasm", "/proto-wasm.wasm"]) {
+        for (const name of ["/rewriter-wasm.wasm", "/net-wasm.wasm", "/net-wasm-simd.wasm", "/proto-wasm.wasm"]) {
           jobs.push(
             fetchFn(base + name, { headers: { [ENGINE_FILL_HEADER]: "1" } })
               .then((resp) => cacheEngineResponse(base + name, resp))

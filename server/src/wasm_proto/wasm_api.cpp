@@ -173,6 +173,8 @@ std::int32_t wh_chunked_create(std::uint32_t max_bytes) {
 
 void wh_chunked_free(std::int32_t id) { wormhole::wasm_proto::chunked_free(g_chunked.take(id)); }
 
+void wh_chunked_reset(std::int32_t id) { wormhole::wasm_proto::chunked_reset(g_chunked.get(id)); }
+
 std::int32_t wh_chunked_feed(std::int32_t id, const std::uint8_t* data, std::uint32_t len, std::uint32_t* consumed) {
   return wormhole::wasm_proto::chunked_feed(g_chunked.get(id), data, len, consumed);
 }
@@ -210,6 +212,10 @@ std::int32_t wh_ws_decoder_create(std::uint32_t max_message) {
 void wh_ws_decoder_free(std::int32_t id) { wormhole::wasm_proto::ws_decoder_free(g_ws.take(id)); }
 
 void wh_ws_decoder_fail(std::int32_t id) { wormhole::wasm_proto::ws_decoder_fail(g_ws.get(id)); }
+
+std::int32_t wh_ws_decoder_plain(std::int32_t id) {
+  return wormhole::wasm_proto::ws_decoder_plain(g_ws.get(id));
+}
 
 std::int32_t wh_ws_feed(std::int32_t id, const std::uint8_t* data, std::uint32_t len, std::uint32_t* out_ptr, std::uint32_t* out_len) {
   if (!out_ptr || !out_len) return -1;
