@@ -823,6 +823,45 @@ test("synchronous document.cookie enforces RFC 6265 subset and syncs updates to 
   assert.equal(swMessages.at(-1).cookie, "seed=; Max-Age=0; Path=/");
 });
 
+test("service-worker cookie sync supersedes the seeded snapshot (rotated CSRF cookie never duplicates)", () => {
+  const { win } = createMockDomEnvironment();
+  const rt = installWormholeRuntime(win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://app.example.com/home",
+    cookies: "ct0=stale; lang=en",
+  });
+  assert.equal(win.document.cookie, "ct0=stale; lang=en");
+
+  // The upstream rotates ct0 with a Domain attribute; the page must see exactly one ct0.
+  rt._cookieStore.set("ct0=fresh; Max-Age=21600; Domain=.app.example.com; Path=/; Secure", "https://app.example.com/i/api/graphql", {
+    allowHttpOnly: false,
+  });
+  assert.equal(win.document.cookie, "lang=en; ct0=fresh");
+  assert.equal((win.document.cookie.match(/ct0=/g) || []).length, 1);
+
+  // A second rotation replaces the first in place.
+  rt._cookieStore.set("ct0=fresher; Max-Age=21600; Domain=.app.example.com; Path=/; Secure", "https://app.example.com/i/api/graphql", {
+    allowHttpOnly: false,
+  });
+  assert.equal(win.document.cookie, "lang=en; ct0=fresher");
+
+  // Deleting a seeded cookie via Max-Age=0 also removes the placeholder.
+  rt._cookieStore.set("lang=; Max-Age=0; Path=/", "https://app.example.com/", { allowHttpOnly: false });
+  assert.equal(win.document.cookie, "ct0=fresher");
+
+  // A cookie on a different path is a distinct cookie and does not supersede the seed.
+  const { win: win2 } = createMockDomEnvironment();
+  const rt2 = installWormholeRuntime(win2, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://app.example.com/app/home",
+    cookies: "k=seed",
+  });
+  rt2._cookieStore.set("k=scoped; Path=/app", "https://app.example.com/app/home", { allowHttpOnly: false });
+  assert.equal(win2.document.cookie, "k=scoped; k=seed");
+});
+
 test("document, network, history, postMessage, eval/Function, DOM, and storage hooks work end-to-end", async () => {
   const {
     win,

@@ -259,6 +259,19 @@ function createMemoryCookieStore(getTargetUrl, nowFn) {
     }
   }
 
+  // A bare `name=value` seed (the service worker's Cookie-header snapshot) carries no
+  // Domain/Path attributes, so it is stored as a host-only, path "/" placeholder marked
+  // `seeded`. The placeholder is superseded by any real cookie of the same name (see
+  // supersedeSeeded) so a refreshed cookie (e.g. X's rotating ct0 CSRF token) never
+  // coexists with its stale seed in document.cookie.
+  function supersedeSeeded(name, domain, hostOnly, path) {
+    for (const [k, c] of cookies.entries()) {
+      if (!c.seeded || c.name !== name || c.path !== path) continue;
+      const covers = hostOnly ? c.domain === domain : domainMatches(c.domain, domain);
+      if (covers) cookies.delete(k);
+    }
+  }
+
   function seedFromCookieString(cookieString, urlStr) {
     if (!cookieString || typeof cookieString !== "string") return;
     let parsedUrl;
@@ -287,9 +300,16 @@ function createMemoryCookieStore(getTargetUrl, nowFn) {
         expiresAt: null,
         secure: false,
         httpOnly: false,
+        seeded: true,
         creationTime: nowMs,
         _order: ++seq,
       };
+      // A fresh snapshot of the same name replaces any earlier snapshot or synced copy
+      // that applies to this host at path "/", instead of living beside it.
+      for (const [k, c] of cookies.entries()) {
+        if (c.name !== name || c.path !== "/") continue;
+        if (c.hostOnly ? c.domain === host : domainMatches(host, c.domain)) cookies.delete(k);
+      }
       cookies.set(keyFor(entry), entry);
     }
   }
@@ -425,6 +445,7 @@ function createMemoryCookieStore(getTargetUrl, nowFn) {
       _order: ++seq,
     };
     const key = keyFor(entry);
+    supersedeSeeded(name, domain, hostOnly, path);
     if (expiresAt !== null && expiresAt <= nowMs) {
       cookies.delete(key);
       return true;
@@ -1475,6 +1496,16 @@ export function createWormholeRuntime(rawConfig = {}) {
 
   if (swContainer && typeof swContainer.addEventListener === "function") {
     try {
+      // Messages posted by the service worker are queued until DOMContentLoaded unless the
+      // page opts in. Cookie syncs (rotated CSRF cookies such as X's ct0) must apply before
+      // the app's first API calls, which can fire earlier than DOMContentLoaded.
+      if (typeof swContainer.startMessages === "function") {
+        try {
+          swContainer.startMessages();
+        } catch {
+          // Ignore containers that reject startMessages().
+        }
+      }
       swContainer.addEventListener("message", (event) => {
         const data = event && event.data;
         if (!data || typeof data !== "object" || data.type !== "wormhole:v2-cookie-sync") {

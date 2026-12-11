@@ -328,6 +328,7 @@ Proxied pages and Workers open `ws://` and `wss://` through the encrypted tunnel
 - The handshake is HTTP/1.1 `Upgrade: websocket` with `Sec-WebSocket-Key`, `Sec-WebSocket-Accept`, `Origin`, `Sec-WebSocket-Protocol`, and `Cookie`. A `101` `Set-Cookie` is saved in `WormholeCookieJar`. `wss://` uses SNI, ALPN `http/1.1`, and X.509 verification. Targets are `/t/<token>/<host:port>` and `/t/<token>/e/<base64url>`.
 - Client frames are masked. Server frames are not. Text, binary, continuation, ping, pong, and close are framed. UTF-8 failure is close `1007`. A protocol error is close `1002`. Budget exhaustion is close `1008`.
 - `web/js-runtime.js` resolves relative, `http`, `https`, `ws`, and `wss` URLs against the virtual document base and checks fragments and subprotocols. When a Service Worker controls the page, `wormhole:v2-ws-handshake-init` supplies `HttpOnly` cookies and the session TLS and user-agent config. `101` `Set-Cookie` syncs back with `wormhole:v2-cookie-set`. `MessageEvent.origin` stays the target WebSocket origin. `web/frame/frame.js` exposes `WormholeWebSocket`.
+- The page's synchronous cookie store is seeded with the Service Worker jar's non-`HttpOnly` `Cookie` snapshot, a host-only `/` placeholder per name. A later synced or script-set cookie of the same name replaces that placeholder (it never sits beside it), so a rotated cookie such as X's `ct0` CSRF token is the only `ct0` in `document.cookie`. The runtime also calls `navigator.serviceWorker.startMessages()` so syncs apply before `DOMContentLoaded`.
 
 </details>
 

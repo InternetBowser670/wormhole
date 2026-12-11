@@ -14,6 +14,20 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.2.5",
+    date: "2026-12-11",
+    displayDate: "11 December 2026",
+    summary:
+      "X and other sites with rotating CSRF cookies load their first feed without \"Something went wrong\" or a manual reload.",
+    notes: [
+      {
+        id: "v2-2-5-csrf-cookie-sync",
+        title: "Rotated cookies replace the page's seeded copy",
+        body: "The page's document.cookie is seeded from the Service Worker jar as a host-only snapshot. When the site then rotated a cookie with a Domain attribute, such as X's ct0 CSRF token, the runtime kept both copies and document.cookie listed the stale one first. The site echoed that stale value in x-csrf-token while the jar sent the new cookie upstream, so X answered error 353 until the page was reloaded. A synced or script-set cookie now replaces the seeded copy of the same name. The runtime also calls navigator.serviceWorker.startMessages(), so cookie syncs apply before DOMContentLoaded instead of waiting for it.",
+      },
+    ],
+  },
+  {
     version: "2.2.1",
     date: "2026-12-07",
     displayDate: "7 December 2026",
