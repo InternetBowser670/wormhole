@@ -14,6 +14,20 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.2.6",
+    date: "2026-12-11",
+    displayDate: "11 December 2026",
+    summary:
+      "The rewriter module shipped with the 2.2.3 speedups now matches its source, so slower laptops start pages with a smaller memory footprint.",
+    notes: [
+      {
+        id: "v2-2-6-rewriter-wasm-rebuild",
+        title: "Rebuild web/rewriter-wasm.wasm from the committed source",
+        body: "The checked-in rewriter module predated the final JavaScript rewrite fast-path edits. It is rebuilt with a 512 KiB stack and a 1 MiB initial heap, so it reserves about 1.6 MiB at start instead of 18.1 MiB. Rewrite output is byte-identical to 2.2.2 on the HTML, JavaScript, and unique-page bench fixtures, and unique pages rewrite at the same speed as before (about 0.29 ms per 256 KiB page).",
+      },
+    ],
+  },
+  {
     version: "2.2.5",
     date: "2026-12-11",
     displayDate: "11 December 2026",
