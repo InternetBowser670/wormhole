@@ -14,6 +14,19 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.2.13",
+    date: "2026-12-12",
+    displayDate: "12 December 2026",
+    summary: "Framed view transitions pause and resume running animations.",
+    notes: [
+      {
+        id: "v2-2-13-framed-view-transition-safety",
+        title: "Preserve animation progress during capture",
+        body: "The runtime temporarily pauses running animations around native view-transition capture in framed documents. The mitigation applies wherever the API is available and no longer uses a Chrome version cutoff.",
+      },
+    ],
+  },
+  {
     version: "2.2.12",
     date: "2026-12-11",
     displayDate: "11 December 2026",

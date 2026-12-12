@@ -1926,17 +1926,17 @@ function installViewTransitionEnv({ framed, userAgent }) {
 const CHROME_160 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/160.0.0.0 Safari/537.36";
 const CHROME_161 = CHROME_160.replace("160", "161");
 
-test("framed documents on Chrome < 161 settle animations around view transitions and still play them", async () => {
-  const t = installViewTransitionEnv({ framed: true, userAgent: CHROME_160 });
+test("framed documents pause and resume running animations even on Chrome 161", async () => {
+  const t = installViewTransitionEnv({ framed: true, userAgent: CHROME_161 });
   const cb = () => {};
   const result = t.env.win.document.startViewTransition(cb);
   assert.equal(result, t.vt);
   assert.equal(t.env.win.document.lastCb, cb);
-  assert.deepEqual(t.log, ["finish:transition", "pause:spinner", "start"]);
+  assert.deepEqual(t.log, ["pause:transition", "pause:spinner", "start"]);
   t.resolveReady();
   await result.ready;
   await Promise.resolve();
-  assert.deepEqual(t.log, ["finish:transition", "pause:spinner", "start", "play:spinner"]);
+  assert.deepEqual(t.log, ["pause:transition", "pause:spinner", "start", "play:transition", "play:spinner"]);
   t.resolveFinished();
   await result.finished;
   await Promise.resolve();
@@ -1963,12 +1963,8 @@ test("view transition guard resumes animations when startViewTransition throws",
   assert.deepEqual(log, ["pause:spinner", "play:spinner"]);
 });
 
-test("view transitions stay native on Chrome 161+, top-level documents, and unknown browsers", () => {
-  for (const [framed, userAgent] of [
-    [true, CHROME_161],
-    [false, CHROME_160],
-    [true, "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130.0"],
-  ]) {
+test("view transitions stay native in top-level documents", () => {
+  for (const [framed, userAgent] of [[false, CHROME_160], [false, CHROME_161]]) {
     const t = installViewTransitionEnv({ framed, userAgent });
     t.env.win.document.startViewTransition(() => {});
     assert.deepEqual(t.log, ["start"], `${framed} ${userAgent}`);

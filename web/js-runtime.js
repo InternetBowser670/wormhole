@@ -1686,54 +1686,18 @@ function defineNonEnumerable(obj, key, value) {
   }
 }
 
-// First Chromium milestone without the framed view-transition compositor crash.
-const VIEW_TRANSITION_FIX_MAJOR = 161;
-
-function chromiumMajor(g) {
-  try {
-    const nav = g.navigator;
-    if (!nav) return 0;
-    const brands = nav.userAgentData && nav.userAgentData.brands;
-    if (Array.isArray(brands)) {
-      for (const b of brands) {
-        if (b && /^(chromium|google chrome|microsoft edge)$/i.test(String(b.brand))) {
-          const v = parseInt(b.version, 10);
-          if (v > 0) return v;
-        }
-      }
-    }
-    const m = /\bChrome\/(\d+)/.exec(String(nav.userAgent || ""));
-    return m ? parseInt(m[1], 10) : 0;
-  } catch {
-    return 0;
-  }
-}
-
-function shouldGuardViewTransitions(g) {
-  const major = chromiumMajor(g);
-  return major > 0 && major < VIEW_TRANSITION_FIX_MAJOR;
-}
-
-// Finishes finite animations (CSS transitions land on their end value) and pauses infinite
-// ones. The returned function resumes the paused ones and is safe to call repeatedly.
-function settleAnimationsForViewTransition(doc) {
+// Hold running animations during view-transition capture without forcing them to finish.
+function pauseAnimationsForViewTransition(doc) {
   const paused = [];
   try {
     const list = typeof doc.getAnimations === "function" ? doc.getAnimations() : [];
     for (const anim of list) {
       try {
-        if (!anim || (anim.playState !== "running" && anim.playState !== "pending")) continue;
-        const timing = anim.effect && anim.effect.getComputedTiming
-          ? anim.effect.getComputedTiming()
-          : null;
-        if (timing && Number.isFinite(timing.endTime)) {
-          anim.finish();
-        } else {
-          anim.pause();
-          paused.push(anim);
-        }
+        if (anim?.playState !== "running") continue;
+        anim.pause();
+        paused.push(anim);
       } catch {
-        // Ignore animations that reject finish/pause.
+        // Ignore animations that cannot be paused.
       }
     }
   } catch {
@@ -1745,7 +1709,7 @@ function settleAnimationsForViewTransition(doc) {
     resumed = true;
     for (const anim of paused) {
       try {
-        anim.play();
+        if (anim.playState === "paused") anim.play();
       } catch {
         // Ignore.
       }
@@ -2609,19 +2573,17 @@ export function installWormholeRuntime(global, config = {}) {
     }
   }
 
-  // --- 3b. Chromium view-transition crash mitigation (framed documents, Chrome < 161) ---
-  // A subframe `startViewTransition()` while a CSS animation is on the compositor trips a
-  // compositor CHECK and kills the renderer (STATUS_BREAKPOINT, e.g. YouTube playback).
-  // The transition itself still runs in full. Only conflicting animations are settled or
-  // paused around it, and the wrapper is absent on fixed or non-Chromium browsers.
-  if (rawFramed && g.document && shouldGuardViewTransitions(g)) {
+  // --- 3b. Framed view-transition crash mitigation ---
+  // Mitigate a suspected interaction between compositor animations and framed capture.
+  // Use the native API when present, independent of the reported browser version.
+  if (rawFramed && g.document) {
     const vtDesc = getPropDescriptor(g.document, "startViewTransition");
     const origStartVt = vtDesc && vtDesc.desc && vtDesc.desc.value;
     if (typeof origStartVt === "function") {
       try {
         Object.defineProperty(vtDesc.owner, "startViewTransition", {
           value: function startViewTransition() {
-            const resume = settleAnimationsForViewTransition(this);
+            const resume = pauseAnimationsForViewTransition(this);
             let transition;
             try {
               transition = origStartVt.apply(this, arguments);
