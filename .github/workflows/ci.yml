@@ -11,7 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install the C++ toolchain
-        run: sudo apt-get update && sudo apt-get install -y g++ make libsqlite3-dev libssl-dev libpq-dev postgresql python3
+        run: sudo apt-get update && sudo apt-get install -y g++ make libsqlite3-dev libssl-dev libpq-dev zlib1g-dev postgresql python3
       - name: Test the libraries
         run: |
           make -C server/src/rewriter test
@@ -50,6 +50,8 @@ jobs:
           cache-dependency-path: site/package-lock.json
       - name: Install site dependencies
         run: npm ci
+      - name: Check the prebuilt proxy runtime
+        run: node ../scripts/build-runtime.mjs --check
       - name: Lint site
         run: npm run lint
       - name: Test demo tab history

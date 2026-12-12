@@ -89,8 +89,25 @@ test("mux records round-trip and two streams share one socket", async () => {
   reply(encodeMuxRecord(4, 1, new Uint8Array([9, 8])));
   assert.deepEqual(await a.read(), new Uint8Array([9, 8]));
 
+  // Fill the credit window, leave a split chunk queued, then drain a backlog.
+  a.send(new Uint8Array(256 * 1024).fill(42));
+  for (let i = 0; i < 200; i++) a.send(Uint8Array.of(i));
+  const first = sockets[0].sent.length;
+  reply(encodeMuxRecord(5, 1, Uint8Array.of(0, 0, 1, 0)));
+  const sent = sockets[0].sent.slice(first).flatMap(buf => [...decodeMuxRecord(buf).payload]);
+  assert.deepEqual(sent, [42, 42, 42, 42, ...Array.from({ length: 200 }, (_, i) => i)]);
+  assert.equal(a._out.length, 0);
+  for (let i = 0; i < 200; i++) reply(encodeMuxRecord(4, 1, Uint8Array.of(i)));
+  for (let i = 0; i < 200; i++) assert.deepEqual(await a.read(), Uint8Array.of(i));
+  assert.equal(a._readQueue.length, 0);
+  const reads = Array.from({ length: 200 }, () => a.read());
+  for (let i = 0; i < 200; i++) reply(encodeMuxRecord(4, 1, Uint8Array.of(i)));
+  for (let i = 0; i < 200; i++) assert.deepEqual(await reads[i], Uint8Array.of(i));
+  assert.equal(a._readWaiters.length, 0);
+  a.send(new Uint8Array(1024));
   reply(encodeMuxRecord(7, 1, Uint8Array.of(0x03, 0xf0, ..."byte limit".split("").map((c) => c.charCodeAt(0)))));
   const closed = await a.closed;
+  assert.equal(a._out.length, 0);
   assert.equal(closed.code, 1008);
   assert.equal(closed.byteLimitExceeded, true);
   assert.equal(sockets[0].readyState, 1);

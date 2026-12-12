@@ -1,11 +1,5 @@
 import { backendOrigin } from "../backend.js";
-import { WormholeCookieJar } from "../cookie-jar.js";
-import { WormholeHttpClient } from "../http-client.js";
-import { initNetWasm } from "../net-wasm.js";
-import { attachTunnelBridge, WormholeTransport } from "../tunnel.js";
 import { buildSessionProxyUrl, buildV2ProxyUrl, proxyCall } from "../url.js";
-import { connectWebSocket, WormholeWebSocket } from "../ws-client.js";
-import { initDefaultTrustedCerts } from "../x509.js";
 
 export function parseFrameParams(search) {
   const params = new URLSearchParams(search || "");
@@ -96,12 +90,14 @@ function sendSwInit(worker, payload) {
     const channel = new MessageChannel();
     const timer = setTimeout(() => {
       channel.port1.onmessage = null;
+      channel.port1.close?.();
       resolve({ ok: true, timedOut: true });
     }, 2000);
     if (typeof timer.unref === "function") timer.unref();
     channel.port1.onmessage = (event) => {
       clearTimeout(timer);
       channel.port1.onmessage = null;
+      channel.port1.close?.();
       resolve(event && event.data ? event.data : { ok: true });
     };
     worker.postMessage(payload, [channel.port2]);
@@ -161,7 +157,7 @@ export async function ensureV2ServiceWorker({
   const swUrl = `${cleanBase}/frame/sw.js`;
   const scope = `${cleanBase}/frame/`;
 
-  const registration = await serviceWorkerContainer.register(swUrl, {
+  let registration = await serviceWorkerContainer.register(swUrl, {
     type: "module",
     scope,
   });
@@ -177,27 +173,8 @@ export async function ensureV2ServiceWorker({
       controller ||
       (activeReg && (activeReg.active || activeReg.waiting || activeReg.installing)) ||
       null;
-    if (targetWorker) {
-      const initPayload = {
-        type: "wormhole:v2-init",
-        proxyBase: cleanBase,
-        token,
-        encodeTarget: Boolean(encodeTarget),
-        trustedCerts,
-        rejectUnauthorized: rejectUnauthorized !== false,
-      };
-      if (enableJsRewriting !== undefined) {
-        initPayload.enableJsRewriting = Boolean(enableJsRewriting);
-      }
-      if (bridge !== undefined) {
-        initPayload.bridge = Boolean(bridge);
-      }
-      if (typeof bridgeOrigin === "string" && bridgeOrigin) {
-        initPayload.bridgeOrigin = bridgeOrigin;
-      }
-      await sendSwInit(targetWorker, initPayload);
-    }
-    return { registration: activeReg, worker: targetWorker };
+    if (!targetWorker) return { registration: activeReg, worker: null };
+    registration = activeReg;
   }
 
   const initPayload = {
@@ -296,27 +273,8 @@ export function initFrame(options = {}) {
       ? options.enableJsRewriting
       : v2Config.enableJsRewriting;
 
-  const transport = new WormholeTransport({
-    proxyBase,
-    token,
-    encodeTarget,
-    mode: transportMode,
-  });
-  const cookieJar = new WormholeCookieJar();
-  const httpClient = new WormholeHttpClient({
-    transport,
-    cookieJar,
-    trustedCerts,
-    rejectUnauthorized,
-    keepAlive: true,
-  });
-
   let swReadyPromise = null;
   if (transportMode === "v2") {
-    initNetWasm().catch(() => {});
-    if ((trustedCerts === null || trustedCerts === undefined) && rejectUnauthorized !== false) {
-      initDefaultTrustedCerts().catch(() => {});
-    }
     if (swContainer && typeof swContainer.register === "function") {
       swReadyPromise = ensureV2ServiceWorker({
         proxyBase,
@@ -338,158 +296,67 @@ export function initFrame(options = {}) {
     swReadyPromise.catch(() => {});
   }
 
+  const buildUrl = (targetUrl, mode = transportMode) =>
+    buildFrameNavigationUrl({ proxyBase, token, targetUrl, transportMode: mode, encodeTarget });
+  const clients = clientModule?.createFrameClients(win, {
+    proxyBase, token, encodeTarget, transportMode, trustedCerts, rejectUnauthorized,
+  });
   if (win) {
-    win.wormholeTransport = transport;
-    win.wormholeCookieJar = cookieJar;
-    win.wormholeHttpClient = httpClient;
-    win.WormholeWebSocket = WormholeWebSocket;
-    win.wormholeConnectWebSocket = (targetUrl, protocols, wsOpts = {}) =>
-      connectWebSocket(targetUrl, protocols, {
-        transport,
-        cookieJar,
-        trustedCerts,
-        rejectUnauthorized,
-        ...wsOpts,
-      });
     win.wormholeV2 = {
       mode: transportMode,
       ensureServiceWorker: () => swReadyPromise,
-      buildNavigationUrl: (targetUrl) =>
-        buildFrameNavigationUrl({ proxyBase, token, targetUrl, transportMode, encodeTarget }),
+      buildNavigationUrl: (targetUrl) => buildUrl(targetUrl),
     };
-    const detachBridge = attachTunnelBridge(win, transport);
-    if (typeof win.addEventListener === "function") {
-      win.addEventListener("pagehide", () => {
-        detachBridge();
-        httpClient.close().catch(() => {});
-        transport.closeAll(1000, "pagehide");
-      });
-    }
   }
   const form = doc.querySelector("#browse-form");
   const input = doc.querySelector("#target-url");
 
-  if (input && initialUrl) {
-    input.value = initialUrl;
-    const precheck = buildFrameNavigationUrl({
-      proxyBase,
-      token,
-      targetUrl: initialUrl,
-      transportMode,
-      encodeTarget,
-    });
-    if (!precheck.ok) {
-      result.textContent = formatSessionError(precheck.reason);
-    } else {
-      result.textContent = "";
+  async function navigate(call, replace) {
+    let navUrl = call.url;
+    if (transportMode === "v2") {
+      try {
+        await swReadyPromise;
+      } catch (err) {
+        const fallback = !explicitV2 && buildUrl(call.target, "v1");
+        if (!fallback?.ok) {
+          if (result) result.textContent = err?.message || "Service Worker is required for v2 tunnel browsing.";
+          return;
+        }
+        navUrl = fallback.url;
+      }
     }
+    if (replace && bridge && win?.parent && win.parent !== win) {
+      try {
+        win.parent.postMessage(
+          { type: "wormhole:loading", url: call.target, title: "", docId: null },
+          bridgeOrigin || "*",
+        );
+      } catch {
+        // Ignore cross-origin parent notification error.
+      }
+    }
+    if (!replace && result) result.textContent = "";
+    if (replace && typeof loc.replace === "function") loc.replace(navUrl);
+    else loc.assign(navUrl);
   }
 
   let autoNavPromise = null;
-  if (autoNav && initialUrl) {
-    const autoCall = buildFrameNavigationUrl({
-      proxyBase,
-      token,
-      targetUrl: initialUrl,
-      transportMode,
-      encodeTarget,
-    });
-    if (!autoCall.ok) {
-      if (result) result.textContent = formatSessionError(autoCall.reason);
-    } else {
-      if (result) result.textContent = "Connecting…";
-      autoNavPromise = (async () => {
-        let navUrl = autoCall.url;
-        if (transportMode === "v2") {
-          try {
-            await swReadyPromise;
-          } catch (err) {
-            if (!explicitV2) {
-              const v1Fallback = buildFrameNavigationUrl({
-                proxyBase,
-                token,
-                targetUrl: initialUrl,
-                transportMode: "v1",
-                encodeTarget,
-              });
-              if (v1Fallback.ok) {
-                navUrl = v1Fallback.url;
-              } else {
-                if (result) {
-                  result.textContent =
-                    err && err.message ? err.message : "Service Worker is required for v2 tunnel browsing.";
-                }
-                return;
-              }
-            } else {
-              if (result) {
-                result.textContent =
-                  err && err.message ? err.message : "Service Worker is required for v2 tunnel browsing.";
-              }
-              return;
-            }
-          }
-        }
-        if (bridge && win && win.parent && win.parent !== win) {
-          try {
-            win.parent.postMessage(
-              { type: "wormhole:loading", url: autoCall.target, title: "", docId: null },
-              bridgeOrigin || "*",
-            );
-          } catch {
-            // Ignore cross-origin parent notification error.
-          }
-        }
-        if (typeof loc.replace === "function") {
-          loc.replace(navUrl);
-        } else {
-          loc.assign(navUrl);
-        }
-      })();
-    }
+  if (initialUrl) {
+    if (input) input.value = initialUrl;
+    const call = buildUrl(initialUrl);
+    if (result) result.textContent = call.ok ? (autoNav ? "Connecting…" : "") : formatSessionError(call.reason);
+    if (call.ok && autoNav) autoNavPromise = navigate(call, true);
   }
 
   if (form && input) {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const call = buildFrameNavigationUrl({
-        proxyBase,
-        token,
-        targetUrl: input.value,
-        transportMode,
-        encodeTarget,
-      });
+      const call = buildUrl(input.value);
       if (!call.ok) {
-        result.textContent = formatSessionError(call.reason);
+        if (result) result.textContent = formatSessionError(call.reason);
         return;
       }
-      if (transportMode === "v2") {
-        try {
-          await swReadyPromise;
-        } catch (err) {
-          if (!explicitV2) {
-            const v1Fallback = buildFrameNavigationUrl({
-              proxyBase,
-              token,
-              targetUrl: input.value,
-              transportMode: "v1",
-              encodeTarget,
-            });
-            if (v1Fallback.ok) {
-              result.textContent = "";
-              loc.assign(v1Fallback.url);
-              return;
-            }
-          }
-          result.textContent =
-            err && err.message
-              ? err.message
-              : "Service Worker is required for v2 tunnel browsing.";
-          return;
-        }
-      }
-      result.textContent = "";
-      loc.assign(call.url);
+      await navigate(call, false);
     });
   }
 
@@ -501,14 +368,17 @@ export function initFrame(options = {}) {
     encodeTarget,
     autoNav,
     bridge,
-    transport,
-    cookieJar,
-    httpClient,
+    ...clients,
     swReadyPromise,
     autoNavPromise,
   };
 }
 
-if (typeof document !== "undefined" && typeof location !== "undefined") {
-  initFrame();
-}
+// The fixture and an immediately replaced document only need navigation.
+// Keep synchronous initFrame() and the client API for interactive/programmatic callers.
+const inFrame = typeof document !== "undefined" && typeof location !== "undefined";
+const params = inFrame ? parseFrameParams(location.search) : null;
+const clientModule = params && (!params.isLiveSession || (params.autoNav && params.initialUrl))
+  ? null
+  : await import("./clients.js");
+if (inFrame) initFrame();

@@ -776,6 +776,52 @@ test("runtime helper traps match js-rewriter contract for location, top, parent,
   assert.ok(rt.rewriteEval("location.href = '/x'").includes("__wh$.setLocHref('/x')"));
 });
 
+test("plain text and styles skip base lookup, relative URLs follow the live document base", () => {
+  let scans = 0;
+  let base = null;
+  const realLoc = { href: proxyUrl(DOC_URL) };
+  class Node {
+    get baseURI() { return base ? proxyUrl(base.href) : realLoc.href; }
+  }
+  const document = new Node();
+  document.querySelector = () => { scans++; return base; };
+  const rt = createWormholeRuntime({
+    proxyBase: PROXY_BASE, token: TOKEN, documentUrl: DOC_URL, realLoc, global: { Node, document },
+  });
+  assert.equal(rt.rewriteUrl("./x"), proxyUrl("https://app.example.com:8443/dir/x"));
+  assert.equal(scans, 0);
+  base = { href: "https://cdn.example/one/" };
+  assert.equal(rt.rewriteCss("padding: 2px"), "padding: 2px");
+  assert.equal(rt.rewriteHtml("a &amp; b"), "a &amp; b");
+  assert.equal(scans, 0);
+  assert.equal(rt.rewriteUrl("x"), proxyUrl("https://cdn.example/one/x"));
+  base.href = "https://cdn.example/two/";
+  assert.ok(rt.rewriteCss("background:URL(x)").includes(proxyUrl("https://cdn.example/two/x")));
+  assert.ok(rt.rewriteHtml('<img src="x">').includes(proxyUrl("https://cdn.example/two/x")));
+  assert.ok(rt.rewriteHtml("", { bootstrap: true }).includes("v2-runtime.js"));
+  base = null;
+  assert.equal(rt.rewriteUrl("x"), proxyUrl("https://app.example.com:8443/dir/x"));
+  assert.equal(rt.unwrapUrl(proxyUrl(DOC_URL).replace("/frame/", "/fr\tame/")), DOC_URL);
+});
+
+test("cached cookie reads track navigation, re-seeding and the exact expiry boundary", () => {
+  let now = 1000;
+  const rt = createWormholeRuntime({
+    proxyBase: PROXY_BASE, token: TOKEN, documentUrl: DOC_URL, now: () => now,
+  });
+  rt.setCookieString("scope=dir; Path=/dir; Max-Age=1");
+  assert.equal(rt.getCookieString(), "scope=dir");
+  assert.equal(rt.getCookieString(), "scope=dir");
+  rt._updateTargetUrl("https://app.example.com:8443/other");
+  assert.equal(rt.getCookieString(), "");
+  rt._updateTargetUrl(DOC_URL);
+  assert.equal(rt.getCookieString(), "scope=dir");
+  rt._cookieStore.seed("global=fresh", DOC_URL);
+  assert.equal(rt.getCookieString(), "scope=dir; global=fresh");
+  now = 2000;
+  assert.equal(rt.getCookieString(), "global=fresh");
+});
+
 test("synchronous document.cookie enforces RFC 6265 subset and syncs updates to SW", () => {
   let nowMs = 1_700_000_000_000;
   const cookieSyncEvents = [];
@@ -1178,6 +1224,11 @@ test("buildClassicRuntimeBundle links real web/ modules and executes in node:vm"
   const { win, navCalls, swMessages } = createMockDomEnvironment();
   delete win.Function;
   delete win.eval;
+  const wasmRequests = [];
+  win.fetch = async url => {
+    wasmRequests.push(String(url));
+    return new Response(null, { status: 503 });
+  };
   Object.assign(win, {
     URL: globalThis.URL,
     TextEncoder: globalThis.TextEncoder,
@@ -1194,7 +1245,11 @@ test("buildClassicRuntimeBundle links real web/ modules and executes in node:vm"
   win.globalThis = win;
   const ctx = vm.createContext(win);
 
-  const linkedModules = vm.runInContext(bundleCode, ctx);
+  const shipped = fs.readFileSync(path.join(__dirname, "frame/v2-runtime.js"), "utf8");
+  assert.ok(shipped.length < bundleCode.length);
+  const sourceModules = vm.runInNewContext(bundleCode, { TextEncoder, TextDecoder, URL });
+  assert.equal(typeof sourceModules["js-runtime.js"].installWormholeRuntime, "function");
+  const linkedModules = vm.runInContext(shipped, ctx);
   assert.ok(linkedModules["url.js"].buildV2ProxyUrl);
   assert.ok(linkedModules["rewriter.js"].rewriteHtml);
   assert.ok(linkedModules["js-rewriter.js"].rewriteJs);
@@ -1202,6 +1257,13 @@ test("buildClassicRuntimeBundle links real web/ modules and executes in node:vm"
 
   assert.ok(ctx.__wh$);
   assert.equal(ctx.__wh$.location.href, DOC_URL);
+  assert.equal(ctx.__wh$.rewriteUrl("./small-link"), proxyUrl("https://app.example.com:8443/dir/small-link"));
+  assert.deepEqual(wasmRequests, []);
+  assert.equal(
+    ctx.__wh$.rewriteCss("a{background:url(./img.png)}"),
+    `a{background:url(${proxyUrl("https://app.example.com:8443/dir/img.png")})}`,
+  );
+  assert.deepEqual(wasmRequests, [PROXY_BASE + "/rewriter-wasm.wasm"]);
   assert.equal(ctx.document.cookie, "vm_cookie=ok");
   ctx.document.cookie = "from_vm=1; Path=/";
   assert.equal(swMessages.length, 1);
@@ -1224,6 +1286,7 @@ test("buildClassicRuntimeBundle links real web/ modules and executes in node:vm"
   assert.equal(gfn().next().value, "/from-vm");
 
   assert.equal(vm.runInContext("eval('location.pathname')", ctx), "/from-vm");
+  assert.equal(wasmRequests.length, 1);
 });
 
 test("buildClassicRuntimeBundle handles ESM syntax edge cases (ASI, multiline, re-exports, regex/templates)", () => {

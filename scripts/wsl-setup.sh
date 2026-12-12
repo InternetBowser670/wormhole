@@ -46,6 +46,7 @@ if [ "$SKIP_APT" -eq 0 ]; then
     libsqlite3-dev \
     libssl-dev \
     libpq-dev \
+    zlib1g-dev \
     postgresql \
     sqlite3 \
     python3 \

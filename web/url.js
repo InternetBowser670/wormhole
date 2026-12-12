@@ -1,5 +1,3 @@
-import { wasmDecodeTargetUrl, wasmEncodeTargetUrl } from "./rewriter-wasm.js";
-
 const FIXTURE_TARGET = "https://fixture.local/page";
 const SCHEME_PREFIX = /^([a-zA-Z][a-zA-Z0-9+.-]*):/;
 const HOST_PORT_PREFIX = /^(?:(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+|localhost):\d{1,5}(?:[/?#]|$)/i;
@@ -26,12 +24,18 @@ export function proxyCall(backendOrigin, token) {
   return buildProxyUrl(origin, token, FIXTURE_TARGET);
 }
 
+// Keep the navigation shell independent of the WASM rewriter. Modern engines
+// can encode/decode URL-safe bytes directly, without a binary string copy.
+const targetEncoder = new TextEncoder();
+const targetDecoder = new TextDecoder("utf-8", { fatal: true });
+
 export function encodeTargetUrl(targetUrl) {
   const str = String(targetUrl || "");
   if (!str) return "";
-  const wasmOut = wasmEncodeTargetUrl(str);
-  if (wasmOut !== null) return wasmOut;
-  const bytes = new TextEncoder().encode(str);
+  const bytes = targetEncoder.encode(str);
+  if (typeof bytes.toBase64 === "function") {
+    return bytes.toBase64({ alphabet: "base64url", omitPadding: true });
+  }
   let binary = "";
   for (let i = 0; i < bytes.length; i += 1) {
     binary += String.fromCharCode(bytes[i]);
@@ -41,22 +45,25 @@ export function encodeTargetUrl(targetUrl) {
 
 export function decodeTargetUrl(encoded) {
   if (typeof encoded !== "string" || !encoded) return null;
-  const wasmOut = wasmDecodeTargetUrl(encoded);
-  if (wasmOut !== undefined) return wasmOut;
   if (!/^[A-Za-z0-9_-]+$/.test(encoded)) {
     return null;
   }
-  if (encoded.length % 4 === 1) {
-    return null;
-  }
-  const padded = encoded.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (encoded.length % 4)) % 4);
+  const remainder = encoded.length % 4;
+  // Require zero unused bits, as the server's unpadded decoder does.
+  if (remainder === 1 ||
+      (remainder === 2 && !/[AQgw]$/.test(encoded)) ||
+      (remainder === 3 && !/[AEIMQUYcgkosw048]$/.test(encoded))) return null;
   try {
+    if (typeof Uint8Array.fromBase64 === "function") {
+      return targetDecoder.decode(Uint8Array.fromBase64(encoded, { alphabet: "base64url" }));
+    }
+    const padded = encoded.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (encoded.length % 4)) % 4);
     const binary = atob(padded);
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i += 1) {
       bytes[i] = binary.charCodeAt(i);
     }
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return targetDecoder.decode(bytes);
   } catch {
     return null;
   }
@@ -266,25 +273,19 @@ export function collapseProxyTarget(proxyBase, absoluteUrl) {
     return { url: raw, self: false };
   }
   let current = raw;
-  for (let depth = 0; depth < 8; depth += 1) {
+  for (let depth = 0; ; depth += 1) {
     let parsed;
     try {
       parsed = new URL(current);
     } catch {
-      break;
+      return { url: current, self: false };
     }
-    if (parsed.origin !== origin) break;
-    const inner = parseV2ProxyUrl(parsed.href, cleanBase);
-    if (!inner.ok) break;
+    if (parsed.origin !== origin) return { url: current, self: false };
+    if (depth === 8) return { url: current, self: true };
+    const inner = parseV2ProxyUrl(parsed, cleanBase);
+    if (!inner.ok) return { url: current, self: true };
     current = inner.target;
   }
-  let self = false;
-  try {
-    self = new URL(current).origin === origin;
-  } catch {
-    self = false;
-  }
-  return { url: current, self };
 }
 
 export function normalizeTunnelTarget(rawTarget) {

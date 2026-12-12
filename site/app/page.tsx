@@ -11,6 +11,7 @@ import {
   buildWebApiJsonLd,
   HOMEPAGE_KEYWORDS,
 } from "@/lib/structured-data";
+import styles from "./page.module.css";
 
 export const metadata: Metadata = {
   title: {
@@ -29,7 +30,7 @@ export default function HomePage() {
   const webApiJsonLd = buildWebApiJsonLd();
 
   return (
-    <div className="home-flow">
+    <div className={styles.home}>
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{ __html: JSON.stringify(softwareJsonLd) }}
@@ -38,13 +39,9 @@ export default function HomePage() {
         type="application/ld+json"
         dangerouslySetInnerHTML={{ __html: JSON.stringify(webApiJsonLd) }}
       />
-      <div className="hero-band">
-        <div className="container">
-          <Hero />
-        </div>
-      </div>
+      <Hero />
 
-      <div className="container home-body">
+      <div className="home-body">
         <HomeHighlights />
         <HowTabs />
         <LimitsAccordion />

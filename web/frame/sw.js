@@ -12,7 +12,8 @@ import {
   markBuiltinImportMapRewriter,
   markBuiltinJsRewriter,
 } from "../rewriter-wasm.js";
-import { buildClassicRuntimeBundle, RUNTIME_MODULE_ORDER } from "../runtime-bundle.js";
+import { initNetWasm } from "../net-wasm.js";
+import { initProtoWasm } from "../proto-wasm.js";
 import { WormholeByteLimitError, WormholeTlsError } from "../tls.js";
 import { WormholeTransport } from "../tunnel.js";
 import { collapseProxyTarget, parseV2ProxyUrl, V2_PROXY_PREFIX } from "../url.js";
@@ -34,21 +35,6 @@ export function isEngineAssetPath(pathname) {
     path.endsWith("/proto-wasm.wasm") ||
     path.endsWith("/frame/v2-runtime.js")
   );
-}
-
-async function sha256Etag(bytes) {
-  const data = typeof bytes === "string" ? textEncoder.encode(bytes) : bytes;
-  if (!globalThis.crypto || !crypto.subtle || typeof crypto.subtle.digest !== "function") {
-    let h = 2166136261;
-    for (let i = 0; i < data.length; i += 1) {
-      h ^= data[i];
-      h = Math.imul(h, 16777619);
-    }
-    return `"fnv-${(h >>> 0).toString(16)}-${data.length}"`;
-  }
-  const dig = await crypto.subtle.digest("SHA-256", data);
-  const hex = Array.from(new Uint8Array(dig), (b) => b.toString(16).padStart(2, "0")).join("");
-  return `"${hex}"`;
 }
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
@@ -319,12 +305,14 @@ function rewriteHtmlStream(byteStream, documentUrl, rewriteOptions) {
   let flushedHead = false;
   return byteStream.pipeThrough(
     new TransformStream({
-      async transform(chunk, controller) {
+      transform(chunk, controller) {
+        const start = Math.max(0, pending.length - ("</head>".length - 1));
         pending += decoder.decode(chunk, { stream: true });
         if (flushedHead) return;
-        const idx = pending.toLowerCase().indexOf("</head>");
+        // Only rescan the overlap where a closing tag could straddle two chunks.
+        const idx = pending.slice(start).search(/<\/head>/i);
         if (idx === -1) return;
-        const cut = idx + "</head>".length;
+        const cut = start + idx + "</head>".length;
         const head = pending.slice(0, cut);
         pending = pending.slice(cut);
         const rewritten = rewriteHtml(head, documentUrl, rewriteOptions);
@@ -362,8 +350,7 @@ export function createV2Runtime(defaultConfig = {}) {
       : defaultConfig.persistState === false
         ? null
         : createIndexedDbSessionStore();
-  let cachedRuntimeBundle = null;
-  let runtimeBundlePromise = null;
+  let memoryRuntime = null;
   const popupClients = new Set();
 
   function persistSession(entry) {
@@ -501,60 +488,6 @@ export function createV2Runtime(defaultConfig = {}) {
           }
         })
         .catch(() => {});
-    }
-  }
-
-  async function loadRuntimeBundle(baseForFetch) {
-    if (cachedRuntimeBundle !== null) {
-      return cachedRuntimeBundle;
-    }
-    if (runtimeBundlePromise) {
-      return runtimeBundlePromise;
-    }
-    runtimeBundlePromise = (async () => {
-      const provided =
-        typeof defaultConfig.runtimeBundleSources === "function"
-          ? await defaultConfig.runtimeBundleSources()
-          : defaultConfig.runtimeBundleSources;
-      const sources = {};
-      const fetchFn = defaultConfig.fetchImpl || (typeof fetch === "function" ? fetch : null);
-      const cleanFetchBase = String(baseForFetch || defaultConfig.proxyBase || "").replace(/\/+$/, "");
-
-      const fetchTasks = [];
-      for (const fileName of RUNTIME_MODULE_ORDER) {
-        if (provided && typeof provided[fileName] === "string") {
-          sources[fileName] = provided[fileName];
-          continue;
-        }
-        if (provided instanceof Map && typeof provided.get(fileName) === "string") {
-          sources[fileName] = provided.get(fileName);
-          continue;
-        }
-        if (!fetchFn || !cleanFetchBase) {
-          throw new Error(`Missing runtime bundle source for ${fileName}`);
-        }
-        fetchTasks.push(
-          fetchFn(`${cleanFetchBase}/${fileName}`).then(async (resp) => {
-            if (!resp || !resp.ok) {
-              throw new Error(`Failed to load ${fileName} (${resp ? resp.status : "no response"})`);
-            }
-            sources[fileName] = await resp.text();
-          }),
-        );
-      }
-      if (fetchTasks.length > 0) {
-        await Promise.all(fetchTasks);
-      }
-      const bundled = buildClassicRuntimeBundle(sources);
-      cachedRuntimeBundle = bundled;
-      return bundled;
-    })();
-
-    try {
-      return await runtimeBundlePromise;
-    } catch (err) {
-      runtimeBundlePromise = null;
-      throw err;
     }
   }
 
@@ -762,9 +695,18 @@ export function createV2Runtime(defaultConfig = {}) {
     });
   }
 
-  async function engineCache() {
-    if (typeof caches === "undefined" || !caches || typeof caches.open !== "function") return null;
-    return caches.open(ENGINE_CACHE_NAME);
+  let engineCachePromise;
+  function engineCache() {
+    if (typeof caches === "undefined" || !caches || typeof caches.open !== "function") {
+      return Promise.resolve(null);
+    }
+    if (!engineCachePromise) {
+      engineCachePromise = caches.open(ENGINE_CACHE_NAME).catch(() => {
+        engineCachePromise = undefined;
+        return null;
+      });
+    }
+    return engineCachePromise;
   }
 
   async function purgeEngineCaches() {
@@ -777,85 +719,58 @@ export function createV2Runtime(defaultConfig = {}) {
     );
   }
 
-  async function cacheEngineResponse(url, response) {
-    const cache = await engineCache();
-    if (!cache || !response || !response.ok) return;
-    try {
-      await cache.put(url, response.clone());
-    } catch {
-      // Cache API can reject opaque or used bodies.
-    }
-  }
-
-  async function serveEngineAsset(request) {
-    let reqUrl;
-    try {
-      reqUrl = new URL(request.url);
-    } catch {
-      return makeErrorResponse(400, "Invalid engine asset URL.");
-    }
-    const method = String(request.method || "GET").toUpperCase();
-    if (method !== "GET" && method !== "HEAD") return makeErrorResponse(405, "Method not allowed.");
-    const assetUrl = reqUrl.origin + reqUrl.pathname;
+  // A worker's own fetches bypass its fetch handler. Use the same cache for
+  // instantiation and for the engine assets requested by controlled documents.
+  async function fetchEngineAsset(url) {
+    const key = String(url);
     const cache = await engineCache();
     if (cache) {
-      const hit = await cache.match(assetUrl);
-      if (hit) {
-        const etag = hit.headers.get("etag");
-        const inm = request.headers && request.headers.get("if-none-match");
-        if (etag && inm === etag) {
-          return new Response(null, {
-            status: 304,
-            headers: { ETag: etag, "Cache-Control": "no-cache" },
-          });
-        }
-        return hit.clone();
+      const hit = await cache.match(key).catch(() => null);
+      if (hit) return hit;
+    }
+    if (memoryRuntime?.key === key) {
+      return new Response(memoryRuntime.bytes, { headers: memoryRuntime.headers });
+    }
+    const fetchFn = defaultConfig.fetchImpl || fetch;
+    const response = await fetchFn(key, { headers: { [ENGINE_FILL_HEADER]: "1" } });
+    if (!response.ok) return response;
+    if (cache) {
+      try {
+        await cache.put(key, response.clone());
+        return response;
+      } catch {
+        // Storage may be blocked or out of quota. Keep the classic runtime usable.
       }
     }
-    if (reqUrl.pathname.endsWith("/frame/v2-runtime.js")) {
-      const inferredBase = reqUrl.origin + reqUrl.pathname.slice(0, -"/frame/v2-runtime.js".length);
-      const fetchBase = String(defaultConfig.proxyBase || "").replace(/\/+$/, "") || inferredBase;
-      const bundleText = await loadRuntimeBundle(fetchBase);
-      const etag = await sha256Etag(bundleText);
-      const headers = {
-        "Content-Type": "text/javascript; charset=utf-8",
-        ETag: etag,
-        "Cache-Control": "no-cache",
-      };
-      const stored = new Response(bundleText, { status: 200, headers });
-      await cacheEngineResponse(assetUrl, stored);
-      if (method === "HEAD") return new Response(null, { status: 200, headers });
-      return new Response(bundleText, { status: 200, headers });
+    if (key.endsWith("/frame/v2-runtime.js")) {
+      const bytes = await response.arrayBuffer();
+      memoryRuntime = { key, bytes, headers: response.headers };
+      return new Response(bytes, { headers: response.headers });
     }
-    const fillHeaders = new Headers();
-    fillHeaders.set(ENGINE_FILL_HEADER, "1");
-    const fetchFn = defaultConfig.fetchImpl || fetch;
-    const net = await fetchFn(assetUrl, { headers: fillHeaders });
-    if (net && net.ok) await cacheEngineResponse(assetUrl, net);
-    return net;
+    return response;
+  }
+
+  async function serveEngineAsset(request, url) {
+    const method = String(request.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") return makeErrorResponse(405, "Method not allowed.");
+    const response = await fetchEngineAsset(url.origin + url.pathname);
+    const etag = response.headers.get("etag");
+    if (etag && request.headers?.get("if-none-match") === etag) {
+      return new Response(null, { status: 304, headers: { ETag: etag, "Cache-Control": "no-cache" } });
+    }
+    if (method === "HEAD") return new Response(null, response);
+    return response;
   }
 
   async function warmup() {
-    const jobs = [initRewriterWasm(), initDefaultTrustedCerts(), purgeEngineCaches()];
-    const base = String(defaultConfig.proxyBase || "").replace(/\/+$/, "");
-    if (base) {
-      jobs.push(loadRuntimeBundle(base).catch(() => {}));
-      const fetchFn = defaultConfig.fetchImpl || (typeof fetch === "function" ? fetch : null);
-      if (fetchFn) {
-        for (const name of ["/rewriter-wasm.wasm", "/net-wasm.wasm", "/net-wasm-simd.wasm", "/proto-wasm.wasm"]) {
-          jobs.push(
-            fetchFn(base + name, { headers: { [ENGINE_FILL_HEADER]: "1" } })
-              .then((resp) => cacheEngineResponse(base + name, resp))
-              .catch(() => {}),
-          );
-        }
-      }
-    }
-    await Promise.all(jobs);
+    await Promise.all([
+      initRewriterWasm(undefined, fetchEngineAsset),
+      initNetWasm(undefined, fetchEngineAsset),
+      initProtoWasm(undefined, fetchEngineAsset),
+    ]);
   }
 
   async function handleRequest(request, navInfo) {
-    const wasmPromise = initRewriterWasm();
     let reqUrlObj = null;
     try {
       reqUrlObj = new URL(request.url);
@@ -864,26 +779,22 @@ export function createV2Runtime(defaultConfig = {}) {
     }
     if (reqUrlObj && isEngineAssetPath(reqUrlObj.pathname)) {
       try {
-        return await serveEngineAsset(request);
+        return await serveEngineAsset(request, reqUrlObj);
       } catch (err) {
         return makeErrorResponse(502, err && err.message ? err.message : "Failed to load a Wormhole engine file.");
       }
     }
 
-    const parsed = parseV2ProxyUrl(request.url, defaultConfig.proxyBase || "");
+    const parsed = parseV2ProxyUrl(reqUrlObj || request.url, defaultConfig.proxyBase || "");
     if (!parsed.ok) {
-      let pathname = "";
-      try {
-        pathname = new URL(request.url).pathname;
-      } catch {
-        pathname = "";
-      }
+      const pathname = reqUrlObj?.pathname || "";
       if (pathname.includes(V2_PROXY_PREFIX + "/")) {
         return makeErrorResponse(400, "Invalid v2 proxy request URL.");
       }
       return null;
     }
 
+    const wasmPromise = initRewriterWasm(undefined, fetchEngineAsset);
     const session = await restoreSession(parsed.proxyBase, parsed.token, parsed.encodeTarget);
     if (!session) {
       return makeErrorResponse(401, "Missing v2 browse session.");
@@ -1033,6 +944,11 @@ export function createV2Runtime(defaultConfig = {}) {
       }
     }
 
+    // Overlap root loading with the first TLS connection. The verifier
+    // awaits the same promise before it accepts the certificate chain.
+    if (targetUrl.startsWith("https:") && session.trustedCerts == null && session.rejectUnauthorized) {
+      initDefaultTrustedCerts().catch(() => {});
+    }
     let upstream;
     try {
       upstream = await withSessionFetchSlot(session, () =>
@@ -1127,9 +1043,11 @@ export function createV2Runtime(defaultConfig = {}) {
     const dest = request && typeof request.destination === "string" ? request.destination : "";
     const isWorkerRequest = dest === "worker" || dest === "sharedworker";
 
+    const mediaType = baseMediaType(contentType);
+    const isHtml = mediaType === "text/html" || mediaType === "application/xhtml+xml";
     let configPayload = null;
     let bootstrapHtml = "";
-    if (session.enableJsRewriting) {
+    if (session.enableJsRewriting && (isHtml || (isWorkerRequest && isJsMediaType(mediaType)))) {
       const cookies =
         typeof session.cookieJar.getCookieHeader === "function"
           ? session.cookieJar.getCookieHeader(targetUrl, { includeHttpOnly: false })
@@ -1150,17 +1068,19 @@ export function createV2Runtime(defaultConfig = {}) {
           configPayload.bridgeOrigin = session.bridgeOrigin;
         }
       }
-      bootstrapHtml = buildHtmlBootstrap(parsed.proxyBase, configPayload);
+      if (isHtml) {
+        bootstrapHtml = buildHtmlBootstrap(parsed.proxyBase, configPayload);
+        // Start the blocking runtime lookup alongside HTML parsing. Keep the
+        // synchronous script tag so target scripts always see installed hooks.
+        if (requestMode === "navigate") {
+          outHeaders.append("Link", `<${parsed.proxyBase}/frame/v2-runtime.js>; rel=preload; as=script`);
+        }
+      }
     }
 
     if (upstream.streamed && upstream.body && typeof upstream.body.getReader === "function") {
       {
-        const mediaType = baseMediaType(contentType);
-        const rewritable =
-          mediaType === "text/html" ||
-          mediaType === "application/xhtml+xml" ||
-          mediaType === "text/css" ||
-          isJsMediaType(mediaType);
+        const rewritable = isHtml || mediaType === "text/css" || isJsMediaType(mediaType);
         if (!rewritable) {
           return new Response(upstream.body, {
             status: upstream.status,
@@ -1170,7 +1090,7 @@ export function createV2Runtime(defaultConfig = {}) {
         }
         await wasmPromise;
         const charset = htmlCharset(contentType);
-        const utf8Html = (mediaType === "text/html" || mediaType === "application/xhtml+xml") &&
+        const utf8Html = isHtml &&
           (charset === "utf-8" || charset === "utf8" || charset === "unicode-1-1-utf-8");
         if (utf8Html) {
           return new Response(
@@ -1340,6 +1260,7 @@ export function createV2Runtime(defaultConfig = {}) {
       } catch {
         // Port already closed.
       }
+      port.close?.();
     };
     if (!proxyBase || !token || !host || !Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
       fail("Missing mux stream target.");
@@ -1430,6 +1351,9 @@ export function createV2Runtime(defaultConfig = {}) {
       } catch {
         // Port closed.
       }
+      pending.length = 0;
+      port.onmessage = null;
+      port.close?.();
     });
     try {
       port.postMessage({ type: "opened", host: stream.host, port: stream.port });
@@ -1465,15 +1389,18 @@ const isServiceWorker =
   typeof self.clients !== "undefined";
 
 if (isServiceWorker) {
-  initDefaultTrustedCerts().catch(() => {});
   const scopeBase =
     self.registration && typeof self.registration.scope === "string"
       ? self.registration.scope.replace(/\/frame\/?$/, "").replace(/\/+$/, "")
       : "";
   const runtime = createV2Runtime({ proxyBase: scopeBase });
+  const ready = runtime.warmup();
 
   self.addEventListener("install", (event) => {
-    event.waitUntil(runtime.warmup());
+    event.waitUntil(Promise.all([
+      ready,
+      runtime.handleRequest(new Request(scopeBase + "/frame/v2-runtime.js")),
+    ]));
     self.skipWaiting();
   });
 

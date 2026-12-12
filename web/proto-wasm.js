@@ -149,7 +149,7 @@ export function setProtoWasmEnabled(on) {
   enabled = Boolean(on);
 }
 
-export async function initProtoWasm(source) {
+export async function initProtoWasm(source, fetchAsset = globalThis.fetch) {
   if (wasmExports !== null) return true;
   if (initPromise && source === undefined) return initPromise;
 
@@ -160,9 +160,9 @@ export async function initProtoWasm(source) {
         const res = await WebAssembly.instantiate(source, imports);
         return bindInstance(res.instance || res);
       }
-      if (typeof fetch !== "function") return false;
+      if (typeof fetchAsset !== "function") return false;
       const url = source || new URL("./proto-wasm.wasm", import.meta.url);
-      const resp = await fetch(url);
+      const resp = await fetchAsset(url);
       if (!resp || !resp.ok) return false;
       if (typeof WebAssembly.instantiateStreaming === "function") {
         try {
@@ -184,7 +184,7 @@ export async function initProtoWasm(source) {
   return runner;
 }
 
-if (wasmExports === null && typeof fetch === "function") {
+if (wasmExports === null && typeof fetch === "function" && typeof ServiceWorkerGlobalScope === "undefined") {
   initProtoWasm().catch(() => {});
 }
 

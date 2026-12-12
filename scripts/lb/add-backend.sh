@@ -23,7 +23,7 @@ SSH=(ssh -o StrictHostKeyChecking=accept-new ${KEY:+-i "$KEY"} "$TARGET")
 set -euo pipefail
 ORIGIN=$1; REF=$2; CIDR=$3; EXTRA=$4; DBURL=$5
 export DEBIAN_FRONTEND=noninteractive
-apt-get update -qq && apt-get install -y -qq g++ make libsqlite3-dev libssl-dev libpq-dev git iptables
+apt-get update -qq && apt-get install -y -qq g++ make libsqlite3-dev libssl-dev libpq-dev zlib1g-dev git iptables
 if [ -d /opt/wormhole/.git ]; then git -C /opt/wormhole fetch -q origin && git -C /opt/wormhole checkout -q "$REF" && git -C /opt/wormhole pull -q --ff-only origin "$REF"
 else git clone -q --branch "$REF" https://github.com/InternetBowser670/wormhole /opt/wormhole; fi
 make -C /opt/wormhole/server/src/http

@@ -2,6 +2,7 @@
 Boots the compiled wormhole binary against a real local TLS fixture server."""
 
 import base64
+import gzip
 import hashlib
 import http.client
 import json
@@ -804,6 +805,31 @@ def test_mux_and_engine_cache(binary):
             again.read()
             c.close()
             expect(again.status == 304, f"expected 304, got {again.status}")
+
+            # Cached engine files negotiate a representation and retain distinct validators.
+            c = http.client.HTTPConnection(host, port, timeout=5)
+            c.request("GET", "/rewriter-wasm.wasm", headers={"Accept-Encoding": "br, gzip;q=0.8"})
+            compressed = c.getresponse()
+            compressed_body = compressed.read()
+            gzip_etag = compressed.getheader("ETag")
+            expect(compressed.status == 200 and compressed.getheader("Content-Encoding") == "gzip", "missing gzip")
+            expect(compressed.getheader("Vary") == "Accept-Encoding", "gzip must vary by encoding")
+            expect(gzip_etag and gzip_etag != etag, "identity and gzip must have different ETags")
+            expect(len(compressed_body) < len(wasm_body) and gzip.decompress(compressed_body) == wasm_body,
+                   "gzip did not round-trip the WASM file")
+            c.request("GET", "/rewriter-wasm.wasm", headers={"Accept-Encoding": "gzip;q=0, *;q=1",
+                                                             "If-None-Match": gzip_etag})
+            identity = c.getresponse()
+            expect(identity.status == 200 and not identity.getheader("Content-Encoding") and identity.read() == wasm_body,
+                   "explicit gzip rejection must override wildcard and gzip validator")
+            c.request("GET", "/rewriter-wasm.wasm", headers={"Accept-Encoding": "gzip", "If-None-Match": gzip_etag})
+            cached_gzip = c.getresponse()
+            expect(cached_gzip.status == 304 and cached_gzip.read() == b"", "gzip validator should revalidate")
+            c.request("HEAD", "/rewriter-wasm.wasm", headers={"Accept-Encoding": "gzip"})
+            head = c.getresponse()
+            expect(head.getheader("Content-Length") == str(len(compressed_body)) and head.read() == b"",
+                   "gzip HEAD must report compressed length")
+            c.close()
 
             c = http.client.HTTPConnection(host, port, timeout=5)
             c.request("GET", "/status")

@@ -109,7 +109,7 @@ export function isNetWasmReady() {
   return wasmExports !== null;
 }
 
-export async function initNetWasm(source) {
+export async function initNetWasm(source, fetchAsset = globalThis.fetch) {
   if (wasmExports !== null) return true;
   if (initPromise && source === undefined) return initPromise;
 
@@ -120,11 +120,11 @@ export async function initNetWasm(source) {
         const res = await WebAssembly.instantiate(source, imports);
         return bindInstance(res.instance || res);
       }
-      if (typeof fetch !== "function") {
+      if (typeof fetchAsset !== "function") {
         return false;
       }
       const loadUrl = async (url) => {
-        const resp = await fetch(url);
+        const resp = await fetchAsset(url);
         if (!resp || !resp.ok) return false;
         if (typeof WebAssembly.instantiateStreaming === "function") {
           try {
@@ -161,8 +161,8 @@ export async function initNetWasm(source) {
   return runner;
 }
 
-// In Browser/SW, start loading WASM eagerly in the background.
-if (wasmExports === null && typeof fetch === "function") {
+// The service worker starts this with its versioned cache loader.
+if (wasmExports === null && typeof fetch === "function" && typeof ServiceWorkerGlobalScope === "undefined") {
   initNetWasm().catch(() => {});
 }
 

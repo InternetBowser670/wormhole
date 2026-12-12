@@ -1,7 +1,6 @@
 // Storage key matches the boot script in app/layout.tsx.
 export const THEME_KEY = "color-scheme";
 
-export type ThemePreference = "system" | "light" | "dark";
 export type ResolvedScheme = "light" | "dark";
 
 const listeners = new Set<() => void>();
@@ -18,65 +17,41 @@ export function readStored(): "light" | "dark" | null {
   }
 }
 
-export function readPreference(): ThemePreference {
-  return readStored() ?? "system";
-}
-
-export function systemScheme(): ResolvedScheme {
-  if (typeof window === "undefined") {
-    return "light";
-  }
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-}
-
 export function renderedScheme(): ResolvedScheme {
-  return readStored() ?? systemScheme();
+  return document.documentElement.dataset.theme === "light" ? "light" : "dark";
 }
 
-export function applyMeta(content: ResolvedScheme | "light dark") {
+export function applyMeta(content: ResolvedScheme) {
   const meta = document.querySelector('meta[name="color-scheme"]');
   if (meta) {
     meta.setAttribute("content", content);
   }
-  if (content === "light" || content === "dark") {
-    document.documentElement.dataset.theme = content;
-  } else {
-    delete document.documentElement.dataset.theme;
-  }
+  document.documentElement.dataset.theme = content;
 }
 
 export function subscribeTheme(onChange: () => void) {
-  const media = window.matchMedia("(prefers-color-scheme: dark)");
-  const onMedia = () => onChange();
   const onStorage = (event: StorageEvent) => {
     if (event.key !== THEME_KEY && event.key !== null) {
       return;
     }
-    applyMeta(readStored() ?? "light dark");
+    applyMeta(readStored() ?? "dark");
     onChange();
   };
-  media.addEventListener("change", onMedia);
   window.addEventListener("storage", onStorage);
   listeners.add(onChange);
   return () => {
-    media.removeEventListener("change", onMedia);
     window.removeEventListener("storage", onStorage);
     listeners.delete(onChange);
   };
 }
 
-export function setThemePreference(next: ThemePreference) {
+export function setThemePreference(next: ResolvedScheme) {
   try {
-    if (next === "system") {
-      localStorage.removeItem(THEME_KEY);
-      applyMeta("light dark");
-    } else {
-      localStorage.setItem(THEME_KEY, next);
-      applyMeta(next);
-    }
+    localStorage.setItem(THEME_KEY, next);
   } catch {
-    applyMeta(next === "system" ? "light dark" : next);
+    // The selection still works on this page if storage is unavailable.
   }
+  applyMeta(next);
   for (const listener of listeners) {
     listener();
   }

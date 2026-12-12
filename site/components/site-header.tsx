@@ -7,74 +7,72 @@ import { ThemeToggle } from "@/components/theme-toggle";
 import { VERSION } from "@/lib/release";
 
 const links = [
-  { href: "/docs", label: "Docs", path: "/docs" },
-  { href: "/demo", label: "Demo", path: "/demo" },
-  { href: "/dashboard", label: "Dashboard", path: "/dashboard" },
-  { href: "/status", label: "Status", path: "/status" },
-  { href: "/changelog", label: "Changelog", path: "/changelog" },
-] as const;
+  { href: "/docs", label: "Docs" },
+  { href: "/dashboard", label: "Dashboard" },
+  { href: "/status", label: "Status" },
+  { href: "/changelog", label: "Changelog" },
+];
 
-function StaticNavLinks() {
+function HeaderBar({ pathname }: { pathname?: string }) {
+  const navigation = links.map(({ href, label }) => (
+    <Link
+      key={href}
+      href={href}
+      aria-current={
+        pathname === href || pathname?.startsWith(href + "/") ? "page" : undefined
+      }
+    >
+      {label}
+    </Link>
+  ));
+
   return (
-    <div className="nav-links">
-      {links.map((link) => (
-        <Link key={link.href} href={link.href} className="nav-link">
-          {link.label}
-        </Link>
-      ))}
+    <div className="header-bar">
+      <Link className="brand" href="/">
+        {/* eslint-disable-next-line @next/next/no-img-element */}
+        <img src="/icon.svg" width="26" height="26" alt="" />
+        Wormhole
+      </Link>
+      <Link className="site-version" href="/changelog" aria-label={`Version ${VERSION}, view changelog`}>
+        v{VERSION}
+      </Link>
+      <nav className="site-links" aria-label="Primary">
+        {navigation}
+      </nav>
+      <ThemeToggle />
+      <Link className="site-demo" href="/demo" aria-current={pathname === "/demo" ? "page" : undefined}>
+        Try demo
+        <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+          <path d="M3 13 13 3M4 3h9v9" fill="none" stroke="currentColor" strokeWidth="1.6" />
+        </svg>
+      </Link>
+      <button className="site-menu" type="button" aria-label="Menu" popoverTarget="mobile-nav">
+        <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true">
+          <path d="M1 7h18M1 13h18" fill="none" stroke="currentColor" strokeWidth="1.5" />
+        </svg>
+      </button>
+      <nav
+        id="mobile-nav"
+        popover="auto"
+        aria-label="Primary"
+        onClick={(event) => event.currentTarget.hidePopover()}
+      >
+        {navigation}
+      </nav>
     </div>
   );
 }
 
-function ActiveNavLinks() {
-  const pathname = usePathname();
-
-  return (
-    <div className="nav-links">
-      {links.map((link) => {
-        const current =
-          pathname === link.path ||
-          (link.path === "/docs" && pathname.startsWith("/docs/"));
-        return (
-          <Link
-            key={link.href}
-            href={link.href}
-            className="nav-link"
-            aria-current={current ? "page" : undefined}
-          >
-            {link.label}
-          </Link>
-        );
-      })}
-    </div>
-  );
+function CurrentHeader() {
+  return <HeaderBar pathname={usePathname()} />;
 }
 
 export function SiteHeader() {
   return (
     <header className="site-header">
-      <div className="header-bar">
-        <div className="brand-group">
-          <Link className="brand" href="/">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src="/icon.svg" width="30" height="30" alt="" />
-            <span>Wormhole</span>
-          </Link>
-          <Link
-            className="version-badge"
-            href="/changelog"
-            aria-label={`Version ${VERSION}, view changelog`}
-          >
-            {VERSION}
-          </Link>
-        </div>
-        <nav className="header-nav" aria-label="Primary">
-          <Suspense fallback={<StaticNavLinks />}>
-            <ActiveNavLinks />
-          </Suspense>
-          <ThemeToggle />
-        </nav>
-      </div>
+      <Suspense fallback={<HeaderBar />}>
+        <CurrentHeader />
+      </Suspense>
     </header>
   );
 }

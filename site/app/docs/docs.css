@@ -1,4 +1,4 @@
-/* Warm-archival documentation system for Wormhole */
+/* Documentation layout and markdown components */
 
 @layer components {
   .docs-root {
@@ -46,8 +46,8 @@
   /* Left sidebar */
   .docs-sidebar-inner {
     position: sticky;
-    top: 5.25rem;
-    max-block-size: calc(100dvh - 6.5rem);
+    top: calc(var(--header-height) + 1.25rem);
+    max-block-size: calc(100dvh - var(--header-height) - 2.5rem);
     overflow-y: auto;
     scrollbar-width: thin;
     padding-inline-end: 0.75rem;
@@ -239,15 +239,7 @@
     display: flex;
     flex-direction: column;
     gap: 0.8rem;
-    padding: 1.15rem 1.25rem 1.25rem;
-    border: 1px solid var(--line);
-    border-radius: var(--radius-card);
-    background-color: var(--bg-raised);
-    background-image:
-      linear-gradient(to right, color-mix(in oklab, var(--grid) 55%, transparent) 1px, transparent 1px),
-      linear-gradient(to bottom, color-mix(in oklab, var(--grid) 55%, transparent) 1px, transparent 1px);
-    background-size: 1.75rem 1.75rem;
-    box-shadow: var(--shadow-sm);
+    padding-block-end: 0.5rem;
   }
 
   .docs-article-topline {
@@ -307,7 +299,7 @@
   }
 
   .docs-article-head h1 {
-    font-size: clamp(1.9rem, 3.5vw, 2.55rem);
+    font-size: clamp(2rem, 3.6vw, 3rem);
     line-height: 1.1;
   }
 
@@ -401,7 +393,6 @@
     padding-block-end: 0.5rem;
     border-block-end: 1px solid var(--line);
     font-size: clamp(1.32rem, 2vw, 1.62rem);
-    scroll-margin-top: 5.5rem;
   }
 
   .doc-prose h3 {
@@ -413,7 +404,6 @@
     margin-block-start: 1.85rem;
     margin-block-end: 0.5rem;
     font-size: 1.15rem;
-    scroll-margin-top: 5.5rem;
   }
 
   .doc-heading-anchor {
@@ -542,11 +532,10 @@
     gap: 0.55rem;
   }
 
+  /* Block layout keeps inline text and code in one wrapping run. */
   .doc-prose .task-list-item {
-    display: flex;
-    align-items: flex-start;
-    gap: 0.6rem;
-    padding: 0.35rem 0.45rem;
+    position: relative;
+    padding: 0.35rem 0.45rem 0.35rem 2.1rem;
     border-radius: var(--radius-control);
     transition: background-color 120ms ease, opacity 120ms ease;
   }
@@ -556,10 +545,12 @@
   }
 
   .doc-prose .task-list-item input[type="checkbox"] {
-    flex: none;
+    position: absolute;
+    inset-inline-start: 0.45rem;
+    inset-block-start: 0.6rem;
     inline-size: 1.05rem;
     block-size: 1.05rem;
-    margin: 0.25rem 0 0;
+    margin: 0;
     accent-color: var(--accent-fill);
     cursor: pointer;
   }
@@ -844,7 +835,7 @@
   }
 
   .doc-card-title {
-    font-family: var(--font-serif);
+    font-family: var(--font-sans);
     font-size: 1.02rem;
     font-weight: 600;
     color: var(--ink);
@@ -934,7 +925,7 @@
   }
 
   .doc-step-title {
-    font-family: var(--font-serif);
+    font-family: var(--font-sans);
     font-size: 1.03rem;
     color: var(--ink);
   }
@@ -989,7 +980,7 @@
   }
 
   .doc-diagram-title {
-    font-family: var(--font-serif);
+    font-family: var(--font-sans);
     font-size: 1.05rem;
     color: var(--ink);
   }
@@ -1050,7 +1041,7 @@
   }
 
   .doc-flow-name {
-    font-family: var(--font-serif);
+    font-family: var(--font-sans);
     font-size: 0.94rem;
     line-height: 1.2;
     color: var(--ink);
@@ -1251,7 +1242,7 @@
   }
 
   .doc-compare-title {
-    font-family: var(--font-serif);
+    font-family: var(--font-sans);
     font-size: 1.02rem;
     color: var(--ink);
   }
@@ -1395,19 +1386,11 @@
   }
 
   .doc-prose pre.shiki span {
-    color: var(--shiki-light);
-  }
-
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]):not(:has(> head > meta[name="color-scheme"][content="light"]))
-      .doc-prose pre.shiki span {
-      color: var(--shiki-dark);
-    }
-  }
-
-  :root[data-theme="dark"] .doc-prose pre.shiki span,
-  :root:has(> head > meta[name="color-scheme"][content="dark"]) .doc-prose pre.shiki span {
     color: var(--shiki-dark);
+  }
+
+  :root[data-theme="light"] .doc-prose pre.shiki span {
+    color: var(--shiki-light);
   }
 
   /* Multi-language Tabs */
@@ -1525,7 +1508,7 @@
   }
 
   .doc-prompt-title {
-    font-family: var(--font-serif);
+    font-family: var(--font-sans);
     font-size: 1.08rem;
     color: var(--ink);
   }
@@ -1666,7 +1649,7 @@
   }
 
   .docs-pager-title {
-    font-family: var(--font-serif);
+    font-family: var(--font-sans);
     font-size: 1.05rem;
     color: var(--link);
   }
@@ -1674,8 +1657,8 @@
   /* Right TOC */
   .docs-toc-inner {
     position: sticky;
-    top: 5.25rem;
-    max-block-size: calc(100dvh - 6.5rem);
+    top: calc(var(--header-height) + 1.25rem);
+    max-block-size: calc(100dvh - var(--header-height) - 2.5rem);
     overflow-y: auto;
     scrollbar-width: thin;
     display: flex;
@@ -1944,7 +1927,7 @@
   }
 
   .docs-search-item-title {
-    font-family: var(--font-serif);
+    font-family: var(--font-sans);
     font-size: 1.02rem;
     color: var(--ink);
   }
@@ -2090,10 +2073,6 @@
       position: static;
       max-block-size: none;
       padding-inline-end: 0;
-    }
-
-    .docs-article-head {
-      padding: 1rem;
     }
 
     .doc-cards,

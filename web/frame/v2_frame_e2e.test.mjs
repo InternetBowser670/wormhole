@@ -708,6 +708,8 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
       trustedCerts: pki.caPem,
     });
     assert.equal(frameState.transportMode, "v2");
+    assert.equal(dom.win.wormholeHttpClient, frameState.httpClient);
+    assert.equal(typeof dom.win.wormholeHttpClient.fetch, "function");
 
     // 2. Submit target URL in the frame form -> navigates to local /frame/v2/<token>/...
     dom.elements.get("#target-url").value = "https://fixture.local/page";
@@ -717,10 +719,13 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     assert.equal(navUrl, `${proxyBase}/frame/v2/v2frame/https://fixture.local/page`);
 
     // 3. Service Worker handles navigation through WormholeHttpClient -> TLS -> /t/v2frame/fixture.local:443
-    const pageResp = await runtime.handleRequest(new Request(navUrl));
+    const pageResp = await runtime.handleRequest({
+      url: navUrl, method: "GET", mode: "navigate", headers: new Headers(),
+    });
     assert.equal(pageResp.status, 200);
     assert.equal(pageResp.headers.get("x-frame-options"), null);
     assert.equal(pageResp.headers.get("content-security-policy"), null);
+    assert.ok(pageResp.headers.get("link").includes(`<${proxyBase}/frame/v2-runtime.js>; rel=preload; as=script`));
     const pageHtml = await pageResp.text();
 
     // Verify HTML/CSS/URL rewriter rules (including bootstrapHtml, <base>, meta refresh, srcset, inline style, <style>, and safe <script>)
@@ -935,12 +940,22 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     assert.equal(rtResp1.headers.get("content-type"), "text/javascript; charset=utf-8");
     const rtBody1 = await rtResp1.text();
     assert.ok(rtBody1.includes("WormholeLocation"));
-    assert.equal(runtimeFetchCount, 5);
+    assert.equal(rtBody1, readFileSync(path.join(WEB_DIR, "frame/v2-runtime.js"), "utf8"));
+    assert.equal(runtimeFetchCount, 1);
 
     const rtResp2 = await runtime.handleRequest(new Request(`${proxyBase}/frame/v2-runtime.js`));
     assert.equal(rtResp2.status, 200);
     assert.equal(await rtResp2.text(), rtBody1);
-    assert.equal(runtimeFetchCount, 5);
+    const etag = rtResp1.headers.get("etag");
+    assert.match(etag, /^"[0-9a-f]{64}"$/);
+    const conditional = await runtime.handleRequest(new Request(`${proxyBase}/frame/v2-runtime.js`, {
+      headers: { "If-None-Match": etag },
+    }));
+    assert.equal(conditional.status, 304);
+    const head = await runtime.handleRequest(new Request(`${proxyBase}/frame/v2-runtime.js`, { method: "HEAD" }));
+    assert.equal(head.headers.get("etag"), etag);
+    assert.equal(head.body, null);
+    assert.equal(runtimeFetchCount, 1);
 
     // Worker script request prepends synchronous worker runtime bootstrap
     const workerResp = await runtime.handleRequest({

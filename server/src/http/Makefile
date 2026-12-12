@@ -24,6 +24,7 @@ EG_RUN := ./$(BUILD)/egress_test
 H2_RUN := ./$(BUILD)/h2_inflate_test
 TUN_RUN := ./$(BUILD)/tunnel_test
 endif
+LDLIBS += -lz
 
 vpath %.cpp . ../auth ../proxy ../guard ../jar ../store ../meter ../rewriter ../session ../x402
 

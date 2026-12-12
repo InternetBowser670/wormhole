@@ -48,6 +48,7 @@ struct StaticHit {
   std::string content_type = "text/html; charset=utf-8";
   std::string body;
   std::shared_ptr<const std::string> shared_body;
+  std::shared_ptr<const std::string> gzip_body;
 };
 
 class StaticCache {
@@ -69,6 +70,7 @@ class StaticCache {
   struct Entry {
     std::string content_type;
     std::shared_ptr<const std::string> body;
+    std::shared_ptr<const std::string> gzip_body;
     std::filesystem::path disk_path;
     std::filesystem::file_time_type mtime{};
     std::uintmax_t file_size = 0;

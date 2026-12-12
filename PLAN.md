@@ -12,6 +12,10 @@
 
 ## Product
 
+The Wormhole v2 product page includes a session walkthrough, pricing, the React embed and a demo. The sample at `/#demo` uses the built-in v1 fixture without sign-in. The browser at `/demo` requires sign-in.
+
+The Next.js site defaults to the homepage's dark theme. Visitors can switch between light and dark from the shared navigation or with the D shortcut. Their choice persists across pages, and decorative animations respect reduced-motion preferences.
+
 Wormhole is a hosted web proxy for the person who runs a site in the shape of CroxyProxy or PeteZah. That operator connects Wormhole to their site. A visitor opens an `http` or `https` URL through it.
 
 | | v1 | v2 |
@@ -246,6 +250,14 @@ flowchart TB
 - **Browser client transport seam** (`web/tunnel.js`, `web/url.js`, `web/frame/frame.js`): exposes `WormholeTunnelStream`, `WormholeTransport`, and the `postMessage` bridge (`wormhole:tunnel-*`) behind `<WormholeFrame sessionUrl>`. Props stay unchanged. v1 HTTP fetch and rewrite keeps working beside v2.
 
 ### Engine cache and multiplexed tunnel (2.2.0)
+
+From 2.2.11, the worker still rewrites incoming content with its own engine. A page starts a separate WebAssembly instance only when it rewrites dynamic HTML, CSS, import maps, or scripts. Its JavaScript rewriter handles synchronous calls while WebAssembly loads.
+
+From 2.2.9, the browser preloads the classic runtime on navigations that use script rewriting. The frame builds proxy URLs without loading the rewriter, and plain HTTP sessions skip downloading the certificate roots. The server may compress static engine files with gzip when the browser accepts it. Target-site responses continue through the normal proxy and metering paths.
+
+From 2.2.7, automatic navigation starts the service worker without creating another HTTP, TLS or WebSocket client in the temporary frame. The interactive URL bar keeps its client APIs. The worker caches the prebuilt classic runtime and reuses the same WebAssembly responses for compilation and later page requests. It loads the scalar or SIMD networking module as needed. Long-lived connections release sent chunks as they drain.
+
+The page runtime uses the browser's live base URI to avoid repeated document searches when the default base applies. Changes to a base tag take effect synchronously. Plain styles and text bypass rewriting, and repeated cookie reads reuse the last value until a write, sync, URL change or expiry.
 
 The service worker caches `rewriter-wasm.wasm`, `net-wasm.wasm`, `net-wasm-simd.wasm`, `proto-wasm.wasm`, and `/frame/v2-runtime.js` under `wormhole-engine-<version>`, where `<version>` is the same string `GET /status` returns. `web/net-wasm.js` instantiates `net-wasm-simd.wasm` when `WebAssembly.validate` accepts WASM SIMD and otherwise instantiates scalar `net-wasm.wasm`. Redirects inside that version do not transfer those bodies again. The server sends a strong ETag and `Cache-Control: no-cache` on the wasm files. A new service worker deletes older `wormhole-engine-*` caches. Target-site responses stay uncached. `<WormholeFrame sessionUrl title>` does not fetch those files itself.
 

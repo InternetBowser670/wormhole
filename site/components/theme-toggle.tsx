@@ -12,12 +12,8 @@ import {
   type ResolvedScheme,
 } from "@/lib/theme";
 
-function getSnapshot(): ResolvedScheme {
-  return renderedScheme();
-}
-
 function getServerSnapshot(): ResolvedScheme {
-  return "light";
+  return "dark";
 }
 
 function isEditableTarget(target: EventTarget | null): boolean {
@@ -51,7 +47,7 @@ function getCircleClipPaths(
 export function ThemeToggle() {
   const scheme = useSyncExternalStore(
     subscribeTheme,
-    getSnapshot,
+    renderedScheme,
     getServerSnapshot,
   );
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -143,7 +139,7 @@ export function ThemeToggle() {
   }, []);
 
   useEffect(() => {
-    applyMeta(readStored() ?? "light dark");
+    applyMeta(readStored() ?? "dark");
 
     function onKeyDown(event: KeyboardEvent) {
       if (
@@ -185,9 +181,6 @@ export function ThemeToggle() {
       <span className="theme-icon-wrap" aria-hidden="true">
         {isDark ? <SunIcon /> : <MoonIcon />}
       </span>
-      <kbd className="theme-kbd" aria-hidden="true">
-        D
-      </kbd>
     </button>
   );
 }

@@ -6,6 +6,7 @@
 import { V2_PROXY_PREFIX, parseV2ProxyUrl } from "./url.js";
 import {
   formatProxyUrl,
+  formatResolvedTarget,
   parseDocumentBase,
   resolveReference,
   rewriteCss,
@@ -246,6 +247,7 @@ function pathMatches(reqPath, cookiePath) {
 function createMemoryCookieStore(getTargetUrl, nowFn) {
   const cookies = new Map();
   let seq = 0;
+  let lastHeader = null;
 
   function keyFor(c) {
     return `${c.hostOnly ? "H" : "D"}\t${c.domain}\t${c.path}\t${c.name}`;
@@ -316,6 +318,7 @@ function createMemoryCookieStore(getTargetUrl, nowFn) {
 
   function seed(initialCookies, urlStr) {
     if (!initialCookies) return;
+    lastHeader = null;
     if (typeof initialCookies === "string") {
       seedFromCookieString(initialCookies, urlStr);
       return;
@@ -445,6 +448,7 @@ function createMemoryCookieStore(getTargetUrl, nowFn) {
       _order: ++seq,
     };
     const key = keyFor(entry);
+    lastHeader = null;
     supersedeSeeded(name, domain, hostOnly, path);
     if (expiresAt !== null && expiresAt <= nowMs) {
       cookies.delete(key);
@@ -462,6 +466,9 @@ function createMemoryCookieStore(getTargetUrl, nowFn) {
 
   function getHeader(urlStr = getTargetUrl()) {
     const nowMs = nowFn();
+    if (lastHeader && lastHeader.url === urlStr && nowMs < lastHeader.until) {
+      return lastHeader.value;
+    }
     pruneExpired(nowMs);
     let url;
     try {
@@ -475,7 +482,9 @@ function createMemoryCookieStore(getTargetUrl, nowFn) {
     const reqSecure = url.protocol === "https:" || url.protocol === "wss:";
 
     const matched = [];
+    let until = Infinity;
     for (const c of cookies.values()) {
+      if (c.expiresAt !== null && c.expiresAt < until) until = c.expiresAt;
       if (c.secure && !reqSecure) continue;
       if (c.hostOnly) {
         if (reqHost !== c.domain) continue;
@@ -492,7 +501,9 @@ function createMemoryCookieStore(getTargetUrl, nowFn) {
       return a._order - b._order;
     });
 
-    return matched.map((c) => `${c.name}=${c.value}`).join("; ");
+    const value = matched.map((c) => `${c.name}=${c.value}`).join("; ");
+    lastHeader = typeof urlStr === "string" ? { url: urlStr, until, value } : null;
+    return value;
   }
 
   return { seed, set, getHeader, _map: cookies };
@@ -904,9 +915,16 @@ export function createWormholeRuntime(rawConfig = {}) {
     },
   });
 
+  // Capture the browser's live base before installing our virtual baseURI.
+  // In the common no-<base> case this avoids walking every node on each write.
+  const nativeBase = globalObj.Node?.prototype &&
+    Object.getOwnPropertyDescriptor(globalObj.Node.prototype, "baseURI")?.get;
   function getActiveBaseUrl() {
     if (globalObj && globalObj.document && typeof globalObj.document.querySelector === "function") {
       try {
+        if (nativeBase && nativeBase.call(globalObj.document) === cfg.realLoc.href) {
+          return currentBaseUrl || currentTargetUrl;
+        }
         const baseEl = globalObj.document.querySelector("base[href]");
         if (baseEl) {
           const href = baseEl.href;
@@ -935,15 +953,20 @@ export function createWormholeRuntime(rawConfig = {}) {
     return "";
   }
 
+  const proxyOrigin = getProxyOrigin();
+  const proxyStem = cfg.proxyBase + cfg.proxyPrefix + "/" + encodeURIComponent(cfg.token) + "/";
+  function parseProxyCandidate(rawUrl) {
+    // URL parsing can normalize backslashes, dot segments and ASCII whitespace.
+    // Ordinary relative references need neither an origin lookup nor a thrown URL error.
+    if (!rawUrl.includes("frame") && !/[\t\n\r]/.test(rawUrl)) return null;
+    const candidate = rawUrl.startsWith("/") ? proxyOrigin + rawUrl : rawUrl;
+    return parseV2ProxyUrl(candidate, cfg.proxyBase);
+  }
+
   function unwrapUrl(rawUrl, options = {}) {
     if (typeof rawUrl !== "string" || !rawUrl) return rawUrl;
-    let candidate = rawUrl;
-    if (rawUrl.startsWith("/")) {
-      const origin = getProxyOrigin();
-      if (origin) candidate = origin + rawUrl;
-    }
-    const parsed = parseV2ProxyUrl(candidate, cfg.proxyBase);
-    if (!parsed.ok) return rawUrl;
+    const parsed = parseProxyCandidate(rawUrl);
+    if (!parsed?.ok) return rawUrl;
     return options.stripFragment ? parsed.targetWithoutFragment : parsed.target;
   }
 
@@ -959,13 +982,8 @@ export function createWormholeRuntime(rawConfig = {}) {
     }
 
     // Already proxied? Avoid double-wrapping.
-    let proxyCandidate = trimmed;
-    if (trimmed.startsWith("/")) {
-      const origin = getProxyOrigin();
-      if (origin) proxyCandidate = origin + trimmed;
-    }
-    const already = parseV2ProxyUrl(proxyCandidate, cfg.proxyBase);
-    if (already.ok) {
+    const already = parseProxyCandidate(trimmed);
+    if (already?.ok) {
       return formatProxyUrl(
         cfg.proxyBase,
         cfg.proxyPrefix,
@@ -977,6 +995,18 @@ export function createWormholeRuntime(rawConfig = {}) {
     }
 
     const base = baseOverride || getActiveBaseUrl();
+    // Ordinary relative paths need one native resolution. Keep unusual syntax,
+    // authority changes and nested proxy URLs on the general rewriter path.
+    if (!trimmed.startsWith("//") && /^[a-z0-9._~/-]+$/i.test(trimmed)) {
+      try {
+        const target = new URL(trimmed, base);
+        if ((target.protocol === "http:" || target.protocol === "https:") && target.origin !== proxyOrigin) {
+          return formatResolvedTarget(proxyStem, target.href, cfg.encodeTarget);
+        }
+      } catch {
+        // Fall through for malformed or nonstandard bases.
+      }
+    }
     const resolved = resolveReference(trimmed, base);
     if (!resolved) return str;
     return formatProxyUrl(cfg.proxyBase, cfg.proxyPrefix, cfg.token, resolved, cfg.encodeTarget);
@@ -1071,10 +1101,12 @@ export function createWormholeRuntime(rawConfig = {}) {
   }
 
   function rewriteHtmlFragment(html, opts = {}) {
+    const text = String(html ?? "");
+    if (!opts.bootstrap && !text.includes("<")) return text;
     const base = opts.baseUrl || getActiveBaseUrl();
     const { rewriteJs, rewriteImportMap } = resolveJsRewriter();
     const bootstrapHtml = opts.bootstrap ? buildChildBootstrapHtml() : "";
-    return rewriteHtml(String(html ?? ""), base, {
+    return rewriteHtml(text, base, {
       proxyBase: cfg.proxyBase,
       proxyPrefix: cfg.proxyPrefix,
       token: cfg.token,
@@ -1100,7 +1132,9 @@ export function createWormholeRuntime(rawConfig = {}) {
   }
 
   function rewriteCssText(css, opts = {}) {
-    return rewriteCss(String(css ?? ""), opts.baseUrl || getActiveBaseUrl(), {
+    const text = String(css ?? "");
+    if (!/url|@|\\/i.test(text)) return text;
+    return rewriteCss(text, opts.baseUrl || getActiveBaseUrl(), {
       proxyBase: cfg.proxyBase,
       proxyPrefix: cfg.proxyPrefix,
       token: cfg.token,
@@ -1734,8 +1768,8 @@ function patchProperty(targets, prop, descriptorFactory) {
     if (!target || (typeof target !== "object" && typeof target !== "function")) continue;
     const own = Object.getOwnPropertyDescriptor(target, prop);
     if (own && !own.configurable) continue;
-    const orig = getPropDescriptor(target, prop);
-    const nextDesc = descriptorFactory(orig ? orig.desc : null);
+    const original = own || getPropDescriptor(Object.getPrototypeOf(target), prop)?.desc;
+    const nextDesc = descriptorFactory(original || null);
     if (!nextDesc) continue;
     try {
       Object.defineProperty(target, prop, {
@@ -3042,20 +3076,17 @@ export function installWormholeRuntime(global, config = {}) {
       return new Promise((resolve) => {
         let settled = false;
         const ch = new OrigMessageChannel();
-        const timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          ch.port1.onmessage = null;
-          resolve(null);
-        }, 500);
-        if (timer && typeof timer.unref === "function") timer.unref();
-        ch.port1.onmessage = (event) => {
+        const finish = (data) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
           ch.port1.onmessage = null;
-          resolve(event && event.data && event.data.ok ? event.data : null);
+          ch.port1.close?.();
+          resolve(data?.ok ? data : null);
         };
+        const timer = setTimeout(() => finish(null), 500);
+        if (timer && typeof timer.unref === "function") timer.unref();
+        ch.port1.onmessage = (event) => finish(event?.data);
         try {
           postFn.call(
             ctrl,
@@ -3069,11 +3100,7 @@ export function installWormholeRuntime(global, config = {}) {
             [ch.port2],
           );
         } catch {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            resolve(null);
-          }
+          finish(null);
         }
       });
     }
@@ -3124,7 +3151,6 @@ export function installWormholeRuntime(global, config = {}) {
           let credit = 0;
           const pending = [];
           const waiters = [];
-          let waiterHead = 0;
           const queue = [];
           let queueHead = 0;
           let closed = null;
@@ -3160,6 +3186,10 @@ export function installWormholeRuntime(global, config = {}) {
                 const chunk = queue[queueHead];
                 queue[queueHead] = undefined;
                 queueHead += 1;
+                if (queueHead === queue.length || (queueHead >= 64 && queueHead * 2 >= queue.length)) {
+                  queue.splice(0, queueHead);
+                  queueHead = 0;
+                }
                 return Promise.resolve(chunk);
               }
               if (closed) return Promise.resolve(null);
@@ -3221,11 +3251,11 @@ export function installWormholeRuntime(global, config = {}) {
               bytesReceived: stream.bytesReceived,
             };
             stream._closedInfo = closed;
-            while (waiterHead < waiters.length) {
-              const waiter = waiters[waiterHead];
-              waiterHead += 1;
-              waiter(null);
-            }
+            pagePort.onmessage = null;
+            pagePort.close?.();
+            pending.length = 0;
+            for (const waiter of waiters) waiter(null);
+            waiters.length = 0;
             if (!opened) rejectReady(new Error(closed.reason || "mux bridge closed"));
             if (typeof stream._closeListener === "function") {
               try {
@@ -3250,10 +3280,8 @@ export function installWormholeRuntime(global, config = {}) {
             } else if (msg.type === "data" && msg.data) {
               const chunk = new Uint8Array(msg.data);
               stream.bytesReceived += chunk.byteLength;
-              if (waiterHead < waiters.length) {
-                const waiter = waiters[waiterHead];
-                waiterHead += 1;
-                waiter(chunk);
+              if (waiters.length) {
+                waiters.shift()(chunk);
               } else {
                 queue.push(chunk);
               }
@@ -4283,13 +4311,17 @@ export function installWormholeRuntime(global, config = {}) {
     const WrappedFunction = wrapFunctionCtor(OrigFunction, "function");
     defineNonEnumerable(g, "Function", WrappedFunction);
 
-    for (const [probe, prefix] of [
-      ["return Object.getPrototypeOf(async function(){}).constructor", "async function"],
-      ["return Object.getPrototypeOf(function*(){}).constructor", "function*"],
-      ["return Object.getPrototypeOf(async function*(){}).constructor", "async function*"],
+    for (const [sample, syntax, prefix] of [
+      [async function () {}, "async function(){}", "async function"],
+      [function* () {}, "function*(){}", "function*"],
+      [async function* () {}, "async function*(){}", "async function*"],
     ]) {
       try {
-        const SpecialCtor = new OrigFunction(probe)();
+        // Use functions from this realm directly. A different realm, such
+        // as an about:blank child, still needs its own prototype patched.
+        const SpecialCtor = g === globalThis
+          ? Object.getPrototypeOf(sample).constructor
+          : new OrigFunction(`return Object.getPrototypeOf(${syntax}).constructor`)();
         if (typeof SpecialCtor === "function" && SpecialCtor !== OrigFunction) {
           wrapFunctionCtor(SpecialCtor, prefix);
         }
@@ -4339,7 +4371,7 @@ export function installWormholeRuntime(global, config = {}) {
     }
   }
 
-  function isUrlAttrForTag(tagUpper, attrLower) {
+  function isUrlAttrForTag(element, attrLower) {
     if (
       attrLower === "href" ||
       attrLower === "src" ||
@@ -4352,7 +4384,7 @@ export function installWormholeRuntime(global, config = {}) {
     ) {
       return true;
     }
-    return attrLower === "data" && tagUpper === "OBJECT";
+    return attrLower === "data" && String(element.tagName).toUpperCase() === "OBJECT";
   }
 
   function rewriteSrcsetValue(val) {
@@ -4375,7 +4407,6 @@ export function installWormholeRuntime(global, config = {}) {
           return origSetAttr.call(this, name, value);
         }
         const lower = String(name || "").toLowerCase();
-        const tagUpper = String(this.tagName || "").toUpperCase();
         if (lower === "integrity") {
           if (origRemoveAttr) {
             try {
@@ -4393,9 +4424,9 @@ export function installWormholeRuntime(global, config = {}) {
           nextVal = rewriteSrcsetValue(nextVal);
         } else if (/^on[a-z]+$/.test(lower)) {
           nextVal = runtime.rewriteJs(nextVal, { inlineEvent: true });
-        } else if (tagUpper === "IFRAME" && lower === "srcdoc") {
+        } else if (lower === "srcdoc" && String(this.tagName).toUpperCase() === "IFRAME") {
           nextVal = runtime.rewriteHtml(nextVal, { bootstrap: true });
-        } else if (isUrlAttrForTag(tagUpper, lower)) {
+        } else if (isUrlAttrForTag(this, lower)) {
           nextVal = runtime._rewriteAttrUrlOrJs(nextVal);
         }
         return withDomHookGuard(() => origSetAttr.call(this, name, nextVal));
@@ -4407,11 +4438,10 @@ export function installWormholeRuntime(global, config = {}) {
         const val = origGetAttr.call(this, name);
         if (val === null || val === undefined) return val;
         const lower = String(name || "").toLowerCase();
-        const tagUpper = String(this.tagName || "").toUpperCase();
         if (lower === "srcset" || lower === "imagesrcset") {
           return unwrapSrcsetValue(String(val));
         }
-        if (isUrlAttrForTag(tagUpper, lower)) {
+        if (isUrlAttrForTag(this, lower)) {
           return runtime.unwrapUrl(String(val));
         }
         return val;

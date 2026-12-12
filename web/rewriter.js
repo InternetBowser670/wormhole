@@ -188,16 +188,17 @@ export function formatProxyUrl(
 
   const collapsed = collapseProxyTarget(cleanBase, absoluteUrl);
   if (collapsed.self) return collapsed.url;
-  const abs = collapsed.url;
+  const popupSeg = popupNav ? "/popup" : "";
+  return formatResolvedTarget(`${cleanBase}${cleanPrefix}/${cleanToken}${popupSeg}/`, collapsed.url, encodeTarget);
+}
+
+// Caller has already excluded the proxy origin and normalized the session path.
+export function formatResolvedTarget(stem, abs, encodeTarget) {
+  if (!encodeTarget) return stem + abs;
   const hashIdx = abs.indexOf("#");
   const bare = hashIdx === -1 ? abs : abs.slice(0, hashIdx);
   const fragment = hashIdx === -1 ? "" : abs.slice(hashIdx);
-  const popupSeg = popupNav ? "/popup" : "";
-
-  if (encodeTarget) {
-    return `${cleanBase}${cleanPrefix}/${cleanToken}${popupSeg}/e/${encodeTargetUrl(bare)}${fragment}`;
-  }
-  return `${cleanBase}${cleanPrefix}/${cleanToken}${popupSeg}/${bare}${fragment}`;
+  return `${stem}e/${encodeTargetUrl(bare)}${fragment}`;
 }
 
 export function rewriteUrl(rawUrl, documentUrl, options = {}) {

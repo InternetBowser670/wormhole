@@ -7,7 +7,7 @@ Node is not installed on this machine. The marketing site is separate. This proc
 ## Packages
 
 ```
-sudo apt install g++ make libsqlite3-dev libssl-dev libpq-dev
+sudo apt install g++ make libsqlite3-dev libssl-dev libpq-dev zlib1g-dev
 ```
 
 The process links OpenSSL for identity-assertion checks, outbound OAuth token and JWKS fetches, and outbound `https` upstream proxy fetches (with SNI and peer/hostname verification against the system trust store).

@@ -385,6 +385,14 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.match(h1Match[1], /Wormhole/i);
     assert.match(h1Match[1], /hosted web proxy/i);
 
+    assert.match(html, /<section\b[^>]*id="demo"/i);
+    assert.match(html, /id="open-fixture"/i);
+    assert.match(html, /href="\/demo"/i);
+    assert.match(html, /href="#demo"/i);
+    assert.match(html, /id="how-title"/i);
+    assert.match(html, /id="limits-title"/i);
+    assert.match(html, /&lt;WormholeFrame sessionUrl=/);
+
     assert.match(html, /<meta[^>]+name="keywords"[^>]+content="[^"]*hosted web proxy/i);
     assert.match(html, /href="https:\/\/github\.com\/InternetBowser670"/i);
     assert.match(html, /href="https:\/\/github\.com\/InternetBowser670\/wormhole"/i);

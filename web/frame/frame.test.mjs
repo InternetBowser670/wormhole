@@ -233,6 +233,9 @@ test("buildSessionProxyUrl supports path-rewrite prefixes and base64url encoded 
   assert.ok(!encoded.includes("="));
   assert.equal(decodeTargetUrl(encoded), target);
   assert.equal(decodeTargetUrl("!!!bad!!!"), null);
+  assert.equal(decodeTargetUrl("YR"), null);
+  assert.equal(decodeTargetUrl("YWF"), null);
+  assert.equal(decodeTargetUrl("_w"), null); // Invalid UTF-8.
 
   const res = buildSessionProxyUrl(
     "https://embedder.example/portal",

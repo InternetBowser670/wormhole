@@ -221,29 +221,33 @@ export function isRewriterWasmReady() {
   return wasmReady;
 }
 
-export async function initRewriterWasm(wasmUrlOverride) {
+export async function initRewriterWasm(wasmUrlOverride, fetchAsset = globalThis.fetch) {
   if (wasmReady) return wasmExports;
   if (trySyncNodeLoad()) return wasmExports;
   if (initPromise) return initPromise;
 
   initPromise = (async () => {
     try {
-      if (typeof fetch !== "function" || typeof WebAssembly === "undefined") {
+      if (typeof fetchAsset !== "function" || typeof WebAssembly === "undefined") {
         return null;
       }
       const wasmUrl = wasmUrlOverride || new URL("./rewriter-wasm.wasm", import.meta.url).href;
       const imports = buildImports();
-      if (typeof WebAssembly.instantiateStreaming === "function") {
+      let resp = await fetchAsset(wasmUrl);
+      if (!resp || !resp.ok) return null;
+      if (typeof WebAssembly.instantiateStreaming === "function" &&
+          resp.headers?.get("content-type") === "application/wasm") {
         try {
-          const resp = fetch(wasmUrl);
           const result = await WebAssembly.instantiateStreaming(resp, imports);
           return finalizeInstance(result.instance);
         } catch {
-          // Fall back to ArrayBuffer instantiate if server MIME or response type differs.
+          // A failed streaming compile may already have consumed the body.
+          if (resp.bodyUsed) {
+            resp = await fetchAsset(wasmUrl);
+            if (!resp?.ok) return null;
+          }
         }
       }
-      const resp = await fetch(wasmUrl);
-      if (!resp || !resp.ok) return null;
       const buf = await resp.arrayBuffer();
       const result = await WebAssembly.instantiate(buf, imports);
       return finalizeInstance(result.instance);
@@ -257,15 +261,17 @@ export async function initRewriterWasm(wasmUrlOverride) {
   return res;
 }
 
-function maybeStartBrowserWasm() {
-  if (wasmReady || typeof fetch !== "function") return;
-  const g = typeof globalThis !== "undefined" ? globalThis : null;
-  const cfg = g && g.__wormholeConfig;
-  if (!cfg || typeof cfg.proxyBase !== "string" || !cfg.proxyBase) return;
-  initRewriterWasm().catch(() => {});
+// Capture native fetch before the classic runtime installs its URL hooks.
+// Only start a page-local instance when the page actually rewrites content.
+const pageFetch = typeof fetch === "function" && globalThis.__wormholeConfig?.proxyBase
+  ? fetch.bind(globalThis)
+  : null;
+let pageLoadStarted = false;
+function startPageWasm() {
+  if (pageLoadStarted || !pageFetch) return;
+  pageLoadStarted = true;
+  initRewriterWasm(undefined, pageFetch).catch(() => {});
 }
-
-maybeStartBrowserWasm();
 
 // --- Contiguous argument packing helpers ---
 
@@ -396,7 +402,10 @@ export function wasmRewriteUrl(rawUrl, docUrl, proxyBase, proxyPrefix, token, en
 }
 
 export function wasmRewriteCss(cssText, docUrl, proxyBase, proxyPrefix, token, encodeTarget) {
-  if (!wasmReady) return null;
+  if (!wasmReady) {
+    startPageWasm();
+    return null;
+  }
   try {
     const flags = encodeTarget ? FLAG_ENCODE_TARGET : 0;
     const { ptr, lens } = packStrings([cssText, docUrl, proxyBase, proxyPrefix, token]);
@@ -423,7 +432,10 @@ export function wasmRewriteJs(code, opts) {
   ) {
     return code;
   }
-  if (!wasmReady) return null;
+  if (!wasmReady) {
+    startPageWasm();
+    return null;
+  }
   try {
     let flags = 0;
     if (opts.encodeTarget) flags |= FLAG_ENCODE_TARGET;
@@ -458,7 +470,10 @@ export function wasmRewriteJs(code, opts) {
 }
 
 export function wasmRewriteImportMap(jsonText, baseUrl, proxyBase, proxyPrefix, token, encodeTarget) {
-  if (!wasmReady) return null;
+  if (!wasmReady) {
+    startPageWasm();
+    return null;
+  }
   try {
     const flags = encodeTarget ? FLAG_ENCODE_TARGET : 0;
     const { ptr, lens } = packStrings([jsonText, baseUrl, proxyBase, proxyPrefix, token]);
@@ -481,7 +496,10 @@ export function wasmRewriteImportMap(jsonText, baseUrl, proxyBase, proxyPrefix, 
 }
 
 export function wasmRewriteHtml(htmlText, docUrl, opts) {
-  if (!wasmReady) return null;
+  if (!wasmReady) {
+    startPageWasm();
+    return null;
+  }
   const rewriteScript = typeof opts.rewriteScript === "function" ? opts.rewriteScript : null;
   const rewriteImportMap = typeof opts.rewriteImportMap === "function" ? opts.rewriteImportMap : null;
   const builtinJs = rewriteScript ? isBuiltinJsRewriter(rewriteScript) : false;

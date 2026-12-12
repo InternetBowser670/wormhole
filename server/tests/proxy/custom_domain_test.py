@@ -444,7 +444,8 @@ def run_tests(binary, token_port, upstream_port, challenge_port):
                    f"/portal/backend.js got {bst} {bbody!r}")
 
             # /portal/frame/frame.js and /portal/url.js served cleanly
-            for asset in ("/portal/frame/frame.js", "/portal/url.js", "/frame/frame.css"):
+            for asset in ("/portal/frame/frame.js", "/portal/frame/clients.js", "/portal/frame/v2-runtime.js",
+                          "/portal/url.js", "/frame/frame.css"):
                 ast, _, _ = http_exchange(host, port, "GET", asset, headers=pr_headers)
                 expect(ast == 200, f"asset {asset} got {ast}")
 

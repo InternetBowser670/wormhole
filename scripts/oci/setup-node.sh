@@ -38,7 +38,7 @@ case "${WORMHOLE_LISTEN}" in
 esac
 
 export DEBIAN_FRONTEND=noninteractive
-apt_pkgs=(g++ make git libsqlite3-dev libssl-dev libpq-dev curl)
+apt_pkgs=(g++ make git libsqlite3-dev libssl-dev libpq-dev zlib1g-dev curl)
 if [ "${WORMHOLE_SKIP_IPTABLES}" != "1" ] && [ "${is_loopback_listen}" != "1" ]; then
   apt_pkgs+=(iptables-persistent)
 fi

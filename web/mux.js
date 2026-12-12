@@ -71,6 +71,21 @@ function readU32(bytes, off) {
   return ((bytes[off] << 24) | (bytes[off + 1] << 16) | (bytes[off + 2] << 8) | bytes[off + 3]) >>> 0;
 }
 
+// A stream may live for hours. Drop references as soon as each item is
+// consumed and compact occasionally even when the queue never empties.
+function advance(queue, head) {
+  queue[head++] = undefined;
+  if (head === queue.length) {
+    queue.length = 0;
+    return 0;
+  }
+  if (head >= 64 && head * 2 >= queue.length) {
+    queue.splice(0, head);
+    return 0;
+  }
+  return head;
+}
+
 class MuxStream {
   constructor(session, id, host, port) {
     this._session = session;
@@ -121,8 +136,7 @@ class MuxStream {
   read() {
     if (this._readQueueHead < this._readQueue.length) {
       const chunk = this._readQueue[this._readQueueHead];
-      this._readQueue[this._readQueueHead] = undefined;
-      this._readQueueHead += 1;
+      this._readQueueHead = advance(this._readQueue, this._readQueueHead);
       return Promise.resolve(chunk);
     }
     if (this._closedInfo) return Promise.resolve(null);
@@ -164,8 +178,7 @@ class MuxStream {
     this.bytesReceived += chunk.byteLength;
     if (this._readWaitersHead < this._readWaiters.length) {
       const waiter = this._readWaiters[this._readWaitersHead];
-      this._readWaiters[this._readWaitersHead] = undefined;
-      this._readWaitersHead += 1;
+      this._readWaitersHead = advance(this._readWaiters, this._readWaitersHead);
       waiter(chunk);
     } else if (this._dataListeners.size === 0) {
       this._readQueue.push(chunk);
@@ -204,13 +217,14 @@ class MuxStream {
       bytesReceived: this.bytesReceived,
     };
     this._closedInfo = info;
+    this._out.length = 0;
+    this._outHead = 0;
     if (!this._openedOnce) {
       this._rejectReady(Object.assign(new Error(info.reason || "mux stream closed"), { code: info.code }));
     }
     while (this._readWaitersHead < this._readWaiters.length) {
       const waiter = this._readWaiters[this._readWaitersHead];
-      this._readWaiters[this._readWaitersHead] = undefined;
-      this._readWaitersHead += 1;
+      this._readWaitersHead = advance(this._readWaiters, this._readWaitersHead);
       waiter(null);
     }
     for (const fn of this._closeListeners) {
@@ -340,7 +354,7 @@ export class WormholeMuxSession {
         stream._out[stream._outHead] = chunk.subarray(n);
         chunk = chunk.subarray(0, n);
       } else {
-        stream._outHead += 1;
+        stream._outHead = advance(stream._out, stream._outHead);
       }
       stream._sendCredit -= chunk.byteLength;
       stream.bytesSent += chunk.byteLength;

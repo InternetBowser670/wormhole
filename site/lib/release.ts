@@ -14,6 +14,71 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.2.11",
+    date: "2026-12-11",
+    displayDate: "11 December 2026",
+    summary: "Pages load the WebAssembly rewriter when they first need it.",
+    notes: [
+      {
+        id: "v2-2-11-lazy-page-rewriter",
+        title: "Skip unused rewriter instances on reload",
+        body: "The service worker still rewrites incoming content. Each page uses JavaScript for its first dynamic rewrite and starts WebAssembly in the background. Pages that only read cookies or update ordinary URLs never start a separate instance. The worker also reuses its engine cache handle.",
+      },
+    ],
+  },
+  {
+    version: "2.2.10",
+    date: "2026-12-11",
+    displayDate: "11 December 2026",
+    summary: "The homepage design now extends across the Wormhole site.",
+    notes: [
+      {
+        id: "v2-2-10-site-theme",
+        title: "One theme across the site",
+        body: "Docs, dashboards, and other pages share the homepage typography, navigation, and colors. Dark is the default, and the theme switch remembers your choice across pages. Quickstart checklists wrap on narrow screens.",
+      },
+    ],
+  },
+  {
+    version: "2.2.9",
+    date: "2026-12-11",
+    displayDate: "11 December 2026",
+    summary: "Faster reloads and smaller proxy downloads.",
+    notes: [
+      {
+        id: "v2-2-9-client",
+        title: "Start the page runtime sooner",
+        body: "Proxied documents preload the runtime as the browser starts parsing. Relative link updates reuse the session path. The frame no longer loads the rewriter just to encode URLs, and the server caches gzip versions of static engine files for browsers that accept them.",
+      },
+    ],
+  },
+  {
+    version: "2.2.8",
+    date: "2026-12-11",
+    displayDate: "11 December 2026",
+    summary: "Wormhole has a new product page with an animated illustration.",
+    notes: [
+      {
+        id: "v2-2-8-homepage",
+        title: "A new look for the homepage",
+        body: "The homepage puts the browser demo in the header and keeps the session walkthrough, pricing and React embed together below the artwork. The illustration stays still when you prefer reduced motion.",
+      },
+    ],
+  },
+  {
+    version: "2.2.7",
+    date: "2026-12-11",
+    displayDate: "11 December 2026",
+    summary: "Faster proxy startup and less work on the main thread when pages update links and styles.",
+    notes: [
+      {
+        id: "v2-2-7-client",
+        title: "Lighter browser startup and DOM updates",
+        body: "Automatic navigation leaves networking to the service worker. The worker loads a prebuilt page runtime and shares cached WebAssembly responses with the engine. Pages skip repeated document scans for the default base URL, bypass rewriting for plain styles and text, and reuse the current cookie string until it changes or expires.",
+      },
+    ],
+  },
+  {
     version: "2.2.6",
     date: "2026-12-11",
     displayDate: "11 December 2026",

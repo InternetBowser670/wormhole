@@ -56,6 +56,8 @@ web/embed/              <WormholeFrame> (TypeScript component and package metada
 web/frame/              Document loaded inside the iframe (fixture demo and live URL-bar browse shell).
 web/dashboard/          Google sign-in, synced identity, admin account directory.
 site/app/dashboard/     Live embedder and admin dashboard on the main Next.js site.
+site/app/page.tsx       Server-rendered v2 product page. Respect reduced motion. Keep the sample at /#demo and the signed-in browser at /demo distinct.
+site/app/globals.css    Shared site typography, layout, and theme colors. Keep the dark default, saved light preference, and docs code highlighting in sync.
 site/app/docs/          Markdown + Shiki documentation system (/docs, /llms.txt, /llms-full.txt).
 site/content/docs/      Source Markdown docs, code examples, and AI agent prompts.
 site/app/admin/         Restricted live admin dashboard on the main Next.js site.
@@ -244,6 +246,10 @@ Implement browser-side proxied `ws://` and `wss://` WebSocket support in plain b
 
 Cache Wormhole's engine files in the service worker and carry every v2 upstream connection for one browse token on one WebSocket.
 
+- From 2.2.7, run `node scripts/build-runtime.mjs` after changing the classic runtime sources or linker. It uses `buildClassicRuntimeBundle` and the minifier in the locked site dependencies (`npm ci --prefix site`). Commit `web/frame/v2-runtime.js` and verify it with `node scripts/build-runtime.mjs --check`. The server serves it with the same ETag policy as WASM, including on custom domains. No production Node process is required.
+- Keep the fixture and automatic navigation free of the interactive shell's `web/frame/clients.js` imports. Initialize networking in the worker with the versioned cache loader and load only the selected network WASM variant unless it fails. Retire sent mux buffers and close finished message ports. Run the browser and retained-buffer benchmarks in `bench/v2-client/` when changing these paths.
+- From 2.2.9, preload the classic runtime on rewritten navigations and keep its blocking script tag ahead of target scripts. Leave the frame URL codec independent of the WASM loader. Start default root loading alongside verified HTTPS connections that need it. The HTTP build links zlib for gzip variants of static engine assets. Keep cache validators specific to the selected representation and vary on `Accept-Encoding`.
+- From 2.2.11, initialize the page-local rewriter on its first dynamic HTML, CSS, import map or script rewrite. Use the captured browser fetch and keep the synchronous JavaScript fallback while it loads. The worker still initializes its own rewriter before rewriting incoming content and reuses its engine cache handle.
 - Service worker cache name `wormhole-engine-<version>` uses the `GET /status` version baked into `/frame/sw.js` when the process serves it (`{{WORMHOLE_VERSION}}`). `rewriter-wasm.wasm`, `net-wasm.wasm`, `net-wasm-simd.wasm`, `proto-wasm.wasm`, and `/frame/v2-runtime.js` are answered from that cache, including a custom-domain prefix. Paths under `/frame/v2/<token>/` stay upstream fetches. Activating a new version deletes other `wormhole-engine-*` caches.
 - The C++ static handler sends a SHA-256 ETag and `Cache-Control: no-cache` for those wasm files, and `304` when `If-None-Match` matches. Target-site HTML, CSS, and JS stay uncached.
 - `<WormholeFrame>` keeps `sessionUrl` and `title` only. The iframe document loads the frame that owns the cache.

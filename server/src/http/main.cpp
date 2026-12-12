@@ -8,6 +8,7 @@
 #include "version.hpp"
 
 #include <openssl/evp.h>
+#include <zlib.h>
 
 #include "proxy/custom_domain.hpp"
 #include "proxy/forwarded.hpp"
@@ -229,6 +230,24 @@ std::string content_type_for(const std::filesystem::path& path) {
   return "application/octet-stream";
 }
 
+bool is_custom_domain_static_path(std::string_view path);
+
+// Only called on bounded static cache fills, outside the cache lock. Never
+// compress a target response, a session-specific page or a live tunnel here.
+std::shared_ptr<const std::string> gzip_asset(const std::string& input) {
+  std::string output(input.size(), '\0');
+  z_stream stream{};
+  if (deflateInit2(&stream, 6, Z_DEFLATED, MAX_WBITS + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) return {};
+  stream.next_in = reinterpret_cast<Bytef*>(const_cast<char*>(input.data()));
+  stream.avail_in = static_cast<uInt>(input.size());
+  stream.next_out = reinterpret_cast<Bytef*>(output.data());
+  stream.avail_out = static_cast<uInt>(output.size());
+  const int result = deflate(&stream, Z_FINISH);
+  deflateEnd(&stream);
+  if (result != Z_STREAM_END || stream.total_out >= input.size()) return {};
+  return std::make_shared<const std::string>(output.data(), stream.total_out);
+}
+
 bool read_file_fast(const std::filesystem::path& path, std::string& out) {
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in) return false;
@@ -281,6 +300,7 @@ std::optional<StaticHit> StaticCache::try_get_cached(std::string_view url_path) 
   hit.status = 200;
   hit.content_type = it->second.content_type;
   hit.shared_body = it->second.body;
+  hit.gzip_body = it->second.gzip_body;
   return hit;
 }
 
@@ -295,6 +315,7 @@ StaticHit StaticCache::serve(std::string_view url_path, std::string_view query) 
     std::filesystem::file_time_type prev_mtime{};
     std::uintmax_t prev_size = 0;
     std::shared_ptr<const std::string> prev_body;
+    std::shared_ptr<const std::string> prev_gzip;
     std::string prev_ct;
     {
       std::shared_lock lock(mu_);
@@ -304,6 +325,7 @@ StaticHit StaticCache::serve(std::string_view url_path, std::string_view query) 
         prev_mtime = it->second.mtime;
         prev_size = it->second.file_size;
         prev_body = it->second.body;
+        prev_gzip = it->second.gzip_body;
         prev_ct = it->second.content_type;
       }
     }
@@ -324,6 +346,7 @@ StaticHit StaticCache::serve(std::string_view url_path, std::string_view query) 
           hit.status = 200;
           hit.content_type = std::move(prev_ct);
           hit.shared_body = std::move(prev_body);
+          hit.gzip_body = std::move(prev_gzip);
           return hit;
         }
       }
@@ -405,6 +428,14 @@ StaticHit StaticCache::serve(std::string_view url_path, std::string_view query) 
   }
   hit.status = 200;
   hit.content_type = content_type_for(candidate);
+  const auto disk_size = body.size();
+  if (url_path.ends_with("/frame/sw.js")) {
+    constexpr std::string_view token = "{{WORMHOLE_VERSION}}";
+    const auto ver = server_version();
+    for (auto at = body.find(token); at != std::string::npos; at = body.find(token, at + ver.size())) {
+      body.replace(at, token.size(), ver);
+    }
+  }
   auto shared = std::make_shared<const std::string>(std::move(body));
   hit.shared_body = shared;
 
@@ -414,15 +445,18 @@ StaticHit StaticCache::serve(std::string_view url_path, std::string_view query) 
   if (shared->size() <= k_max_cache_file_bytes) {
     std::error_code st_err;
     const auto mtime = std::filesystem::last_write_time(candidate, st_err);
-    const std::uintmax_t fsize = shared->size();
+    if (shared->size() >= 1024 && is_custom_domain_static_path(url_path)) {
+      hit.gzip_body = gzip_asset(*shared);
+    }
     std::unique_lock lock(mu_);
     if (entries_.size() < k_max_cache_entries || entries_.find(url_path) != entries_.end()) {
       entries_.insert_or_assign(std::string(url_path), Entry{
           hit.content_type,
           std::move(shared),
+          hit.gzip_body,
           candidate,
           st_err ? std::filesystem::file_time_type{} : mtime,
-          fsize,
+          disk_size,
           std::chrono::steady_clock::now() + k_cache_ttl,
       });
     }
@@ -1111,6 +1145,42 @@ bool header_has_token(std::string_view value, std::string_view token) {
   return false;
 }
 
+bool accepts_gzip(const proxy::Headers& headers) {
+  auto trim = [](std::string_view text) {
+    const auto first = text.find_first_not_of(" \t");
+    if (first == std::string_view::npos) return std::string_view{};
+    return text.substr(first, text.find_last_not_of(" \t") - first + 1);
+  };
+  bool wildcard = false;
+  for (const auto& [key, value] : headers) {
+    if (!ascii_iequal(key, "accept-encoding")) continue;
+    std::string_view remaining(value);
+    while (!remaining.empty()) {
+      const auto comma = remaining.find(',');
+      const auto item = remaining.substr(0, comma);
+      remaining = comma == std::string_view::npos ? std::string_view{} : remaining.substr(comma + 1);
+      const auto semi = item.find(';');
+      const auto coding = trim(item.substr(0, semi));
+      if (!ascii_iequal(coding, "gzip") && coding != "*") continue;
+      bool positive = true;
+      if (semi != std::string_view::npos) {
+        const auto parameter = trim(item.substr(semi + 1));
+        const auto eq = parameter.find('=');
+        if (eq == std::string_view::npos || !ascii_iequal(trim(parameter.substr(0, eq)), "q")) continue;
+        const auto q = trim(parameter.substr(eq + 1));
+        if (q.empty() || (q[0] != '0' && q[0] != '1')) continue;
+        const auto fraction = q.size() > 1 ? q.substr(2) : std::string_view{};
+        if (q.size() > 1 && (q[1] != '.' || fraction.size() > 3 ||
+            fraction.find_first_not_of(q[0] == '1' ? "0" : "0123456789") != std::string_view::npos)) continue;
+        positive = q[0] == '1' || fraction.find_first_not_of('0') != std::string_view::npos;
+      }
+      if (coding != "*") return positive;
+      wildcard = positive;
+    }
+  }
+  return wildcard;
+}
+
 bool parse_request_headers(std::string_view header_block, Incoming& incoming, std::int64_t& content_length,
                            std::string& error_body) {
   incoming = Incoming{};
@@ -1215,9 +1285,9 @@ HttpResponse make_simple_response(int status, std::string content_type, proxy::H
   return res;
 }
 
-bool engine_wasm_path(std::string_view path) {
+bool engine_asset_path(std::string_view path) {
   return path == "/rewriter-wasm.wasm" || path == "/net-wasm.wasm" || path == "/net-wasm-simd.wasm" ||
-         path == "/proto-wasm.wasm";
+         path == "/proto-wasm.wasm" || path == "/frame/v2-runtime.js";
 }
 
 std::string strong_etag(std::string_view bytes) {
@@ -1236,22 +1306,15 @@ std::string strong_etag(std::string_view bytes) {
 HttpResponse make_static_response(StaticHit file, proxy::Headers extra, bool head);
 
 HttpResponse finish_static(std::string_view path, StaticHit file, const Incoming& incoming, bool head) {
-  const std::string& bytes = file.shared_body ? *file.shared_body : file.body;
-  if (file.status == 200 && (path == "/frame/sw.js" || path.ends_with("/frame/sw.js"))) {
-    const std::string token = "{{WORMHOLE_VERSION}}";
-    const auto pos = bytes.find(token);
-    if (pos != std::string::npos) {
-      std::string replaced = bytes;
-      const std::string ver(server_version());
-      for (std::size_t at = replaced.find(token); at != std::string::npos; at = replaced.find(token, at + ver.size())) {
-        replaced.replace(at, token.size(), ver);
-      }
-      file.body = std::move(replaced);
-      file.shared_body.reset();
+  proxy::Headers extra;
+  if (file.gzip_body) {
+    extra.emplace_back("Vary", "Accept-Encoding");
+    if (accepts_gzip(incoming.headers)) {
+      file.shared_body = std::move(file.gzip_body);
+      extra.emplace_back("Content-Encoding", "gzip");
     }
   }
-  proxy::Headers extra;
-  if (file.status == 200 && engine_wasm_path(path)) {
+  if (file.status == 200 && engine_asset_path(path)) {
     const std::string& body = file.shared_body ? *file.shared_body : file.body;
     const std::string etag = strong_etag(body);
     if (!etag.empty()) {
@@ -1282,6 +1345,7 @@ HttpResponse make_static_response(StaticHit file, proxy::Headers extra, bool hea
 
 bool is_custom_domain_static_path(std::string_view path) {
   return path == "/frame/frame.css" || path == "/frame/frame.js" || path == "/frame/sw.js" ||
+         path == "/frame/clients.js" || path == "/frame/v2-runtime.js" ||
          path == "/url.js" || path == "/rewriter.js" || path == "/js-rewriter.js" ||
          path == "/js-runtime.js" || path == "/runtime-bundle.js" || path == "/tunnel.js" ||
          path == "/ws-client.js" ||
