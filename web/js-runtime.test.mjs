@@ -1870,103 +1870,77 @@ test("cross-window postMessage preserves sender realm and MessageEvent.source id
   assert.equal(evFromTop.origin, "https://www.google.com");
 });
 
-function makeAnimation(playState, endTime, log, name) {
-  return {
-    playState,
-    effect: { getComputedTiming: () => ({ endTime }) },
-    finish() {
-      log.push(`finish:${name}`);
-    },
-    pause() {
-      log.push(`pause:${name}`);
-      this.playState = "paused";
-    },
-    play() {
-      log.push(`play:${name}`);
-      this.playState = "running";
-    },
-  };
-}
-
-function installViewTransitionEnv({ framed, userAgent }) {
-  const outerHost = { location: { href: `${PROXY_BASE}/frame/?token=${TOKEN}`, pathname: "/frame/" } };
-  const env = createMockDomEnvironment(framed ? { parent: outerHost, top: outerHost } : {});
-  const log = [];
-  const anims = [
-    makeAnimation("running", 200, log, "transition"),
-    makeAnimation("running", Infinity, log, "spinner"),
-    makeAnimation("finished", 100, log, "done"),
-  ];
-  let resolveReady;
-  let resolveFinished;
-  const vt = {
-    ready: new Promise((r) => {
-      resolveReady = r;
-    }),
-    finished: new Promise((r) => {
-      resolveFinished = r;
-    }),
-  };
-  env.win.document.getAnimations = () => anims;
-  env.win.document.startViewTransition = function startViewTransition(cb) {
-    log.push("start");
-    this.lastCb = cb;
-    return vt;
-  };
-  Object.defineProperty(env.win.navigator, "userAgent", { value: userAgent, configurable: true });
-  installWormholeRuntime(env.win, {
+test("v2 runtime keeps the native view transition method outside affected Chromium versions", () => {
+  const outer = {};
+  const { win } = createMockDomEnvironment({ parent: outer, top: outer });
+  win.navigator.userAgent = "Mozilla/5.0 Chrome/161.0.0.0";
+  const nativeTransition = () => ({});
+  win.document.startViewTransition = nativeTransition;
+  installWormholeRuntime(win, {
     proxyBase: PROXY_BASE,
     token: TOKEN,
-    documentUrl: "https://www.youtube.com/watch?v=x",
+    documentUrl: "https://example.com/",
     rewriteJs: mockRewriteJs,
   });
-  return { env, log, vt, resolveReady, resolveFinished };
-}
-
-const CHROME_160 = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/160.0.0.0 Safari/537.36";
-const CHROME_161 = CHROME_160.replace("160", "161");
-
-test("framed documents pause and resume running animations even on Chrome 161", async () => {
-  const t = installViewTransitionEnv({ framed: true, userAgent: CHROME_161 });
-  const cb = () => {};
-  const result = t.env.win.document.startViewTransition(cb);
-  assert.equal(result, t.vt);
-  assert.equal(t.env.win.document.lastCb, cb);
-  assert.deepEqual(t.log, ["pause:transition", "pause:spinner", "start"]);
-  t.resolveReady();
-  await result.ready;
-  await Promise.resolve();
-  assert.deepEqual(t.log, ["pause:transition", "pause:spinner", "start", "play:transition", "play:spinner"]);
-  t.resolveFinished();
-  await result.finished;
-  await Promise.resolve();
-  assert.equal(t.log.filter((e) => e === "play:spinner").length, 1);
+  assert.equal(win.document.startViewTransition, nativeTransition);
 });
 
-test("view transition guard resumes animations when startViewTransition throws", () => {
-  // The wrapper delegates to whatever native method was installed first; rebuild with a throwing one.
-  const outerHost = { location: { href: `${PROXY_BASE}/frame/?token=${TOKEN}`, pathname: "/frame/" } };
-  const env = createMockDomEnvironment({ parent: outerHost, top: outerHost });
-  const log = [];
-  env.win.document.getAnimations = () => [makeAnimation("running", Infinity, log, "spinner")];
-  env.win.document.startViewTransition = () => {
-    throw new TypeError("boom");
+test("framed Chromium transitions keep native animation and restore the viewport scrollbar", async () => {
+  const outer = {};
+  const { win } = createMockDomEnvironment({ parent: outer, top: outer });
+  win.navigator.userAgent = "Mozilla/5.0 Chrome/159.0.0.0";
+  win.innerWidth = 800;
+  win.innerHeight = 600;
+  const doc = win.document;
+  let width = "thin";
+  let priority = "";
+  Object.assign(doc.documentElement, {
+    clientWidth: 790,
+    clientHeight: 600,
+    style: {
+      getPropertyValue() { return width; },
+      getPropertyPriority() { return priority; },
+      setProperty(name, value, important) {
+        assert.equal(name, "scrollbar-width");
+        width = value;
+        priority = important;
+      },
+    },
+  });
+  doc.getAnimations = () => assert.fail("No existing animation should be touched");
+  const a = Promise.withResolvers();
+  const b = Promise.withResolvers();
+  const first = { finished: a.promise };
+  const second = { finished: b.promise };
+  const transitions = [first, second];
+  const scope = new win.Element("div");
+  scope.ownerDocument = doc;
+  doc.startViewTransition = win.Element.prototype.startViewTransition = function (callback) {
+    assert.equal(width, "none");
+    assert.equal(priority, "important");
+    assert.ok(this === doc || this === scope);
+    callback();
+    return transitions.shift();
   };
-  Object.defineProperty(env.win.navigator, "userAgent", { value: CHROME_160, configurable: true });
-  installWormholeRuntime(env.win, {
+
+  installWormholeRuntime(win, {
     proxyBase: PROXY_BASE,
     token: TOKEN,
-    documentUrl: "https://www.youtube.com/watch?v=x",
+    documentUrl: "https://example.com/",
     rewriteJs: mockRewriteJs,
   });
-  assert.throws(() => env.win.document.startViewTransition(), /boom/);
-  assert.deepEqual(log, ["pause:spinner", "play:spinner"]);
-});
-
-test("view transitions stay native in top-level documents", () => {
-  for (const [framed, userAgent] of [[false, CHROME_160], [false, CHROME_161]]) {
-    const t = installViewTransitionEnv({ framed, userAgent });
-    t.env.win.document.startViewTransition(() => {});
-    assert.deepEqual(t.log, ["start"], `${framed} ${userAgent}`);
-  }
+  let updates = 0;
+  const update = () => { updates++; };
+  assert.equal(doc.startViewTransition(update), first);
+  assert.equal(scope.startViewTransition(update), second);
+  assert.equal(updates, 2);
+  a.resolve();
+  await a.promise;
+  assert.equal(width, "none");
+  b.reject(new Error("transition aborted"));
+  await b.promise.catch(() => {});
+  assert.equal(width, "thin");
+  assert.equal(priority, "");
+  assert.throws(() => doc.startViewTransition(() => { throw new Error("update failed"); }), /update failed/);
+  assert.equal(width, "thin");
 });

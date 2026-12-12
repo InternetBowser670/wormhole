@@ -14,6 +14,45 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.2.16",
+    date: "2026-12-12",
+    displayDate: "12 December 2026",
+    summary: "Keep native view transitions working in proxied Chromium frames.",
+    notes: [
+      {
+        id: "v2-2-16-framed-scrollbar-capture",
+        title: "Embedded playback with native animations",
+        body: "On affected Chromium frames, Wormhole temporarily hides the classic viewport scrollbar during view transitions. Scrolling, native transitions and site animations remain enabled.",
+      },
+    ],
+  },
+  {
+    version: "2.2.15",
+    date: "2026-12-12",
+    displayDate: "12 December 2026",
+    summary: "Open proxied pages in a browser tab with native animations.",
+    notes: [
+      {
+        id: "v2-2-15-standalone-browse",
+        title: "Top-level playback through the same session",
+        body: "Open a demo URL in a browser tab to work around Chromium renderer crashes during view transitions inside frames. Wormhole leaves the browser's animation and view-transition APIs intact.",
+      },
+    ],
+  },
+  {
+    version: "2.2.14",
+    date: "2026-12-12",
+    displayDate: "12 December 2026",
+    summary: "Run the site and proxy together for local browser testing.",
+    notes: [
+      {
+        id: "v2-2-14-local-proxy-dev",
+        title: "Local v2 playback testing",
+        body: "The root development command builds the browser runtime and C++ server, then connects the dev demo to a loopback proxy with a disposable browse session.",
+      },
+    ],
+  },
+  {
     version: "2.2.13",
     date: "2026-12-12",
     displayDate: "12 December 2026",

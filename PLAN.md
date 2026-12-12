@@ -135,6 +135,8 @@ A proxied resource is `https://<wormhole>/p/<token>/<target-url>`.
 
 ### Free-Tier Browser Demo
 
+The root `npm run dev` workflow serves a local test browser at `http://127.0.0.1:3000/demo` with a disposable, metered browse session. Both servers bind to loopback and use the local checkout. The local session can browse public destinations through the normal address guard so media hosts can change during playback. The hosted demo requires Google sign-in.
+
 | Who | What they get |
 | --- | --- |
 | Signed-in embedder | Account-gated demo at `/demo` (from `/dashboard`, `/#demo`, or Google `next=/demo`). |
@@ -322,7 +324,7 @@ Plain browser ESM. Proxied modules, classic scripts, inline scripts, event handl
 
 - The tokenizer rewrites static `import` / `export ... from`, dynamic `import(...)`, `import.meta.url`, `import.meta.resolve`, direct `eval(...)`, and scope-safe `location` reads, assignments, member access, and destructuring (`location`, `window.location`, `document.location`, `self.location`, `globalThis.location`, `obj["location"]`), plus `top` and `parent`. It leaves strings, comments, regex versus division, nested templates, object keys, declarations, and shadowed parameters alone. `rewriteImportMap` covers `<script type="importmap">`.
 - The runtime virtualizes `WormholeLocation`, synchronous `document.cookie` backed by `WormholeCookieJar` (Service Worker sync for non-`HttpOnly` writes), `document.URL`, `documentURI`, `baseURI`, `referrer`, `domain`, `fetch`, `Request`, `Response.prototype.url`, `XMLHttpRequest.prototype.open` and `responseURL`, `navigator.sendBeacon`, `EventSource`, `Worker`, `SharedWorker`, `importScripts` (Wormhole's own `/frame/sw.js` is protected from `navigator.serviceWorker.register`), `window.open`, `history.pushState` / `replaceState`, `Window.prototype.postMessage`, `Function`, `eval`, `setTimeout`, `setInterval`, DOM URL and HTML setters (`setAttribute`, `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `DOMParser`, `document.write`, anchor URL getters, `CSSStyleDeclaration`), SRI `integrity` stripping, and target-origin `localStorage` / `sessionStorage`.
-- The v2 runtime wraps native `document.startViewTransition` in framed documents. It temporarily pauses running animations and resumes them when the transition is ready or finishes, or if the native call throws. This is a mitigation for a suspected renderer crash during capture.
+- The v2 runtime preserves native view transitions and animations. In framed Chromium 152–160 documents with a classic viewport scrollbar, it temporarily hides that scrollbar until the native document or scoped transition finishes. Scrolling stays enabled and overlapping transitions share the workaround. The demo also offers **Open in browser tab** to browse in a top-level document with the same proxy session.
 - HTML integration rewrites JavaScript and module scripts, leaves `application/json` alone, rewrites import maps, strips `integrity` and `<meta http-equiv="Content-Security-Policy">`, rewrites `on*` handlers and `javascript:` URLs, and injects the runtime into documents and Worker scripts. Custom domains allow `/js-rewriter.js`, `/js-runtime.js`, and `/runtime-bundle.js`.
 
 </details>

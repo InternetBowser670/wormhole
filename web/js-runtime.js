@@ -1686,37 +1686,6 @@ function defineNonEnumerable(obj, key, value) {
   }
 }
 
-// Hold running animations during view-transition capture without forcing them to finish.
-function pauseAnimationsForViewTransition(doc) {
-  const paused = [];
-  try {
-    const list = typeof doc.getAnimations === "function" ? doc.getAnimations() : [];
-    for (const anim of list) {
-      try {
-        if (anim?.playState !== "running") continue;
-        anim.pause();
-        paused.push(anim);
-      } catch {
-        // Ignore animations that cannot be paused.
-      }
-    }
-  } catch {
-    // Ignore.
-  }
-  let resumed = false;
-  return function resume() {
-    if (resumed) return;
-    resumed = true;
-    for (const anim of paused) {
-      try {
-        if (anim.playState === "paused") anim.play();
-      } catch {
-        // Ignore.
-      }
-    }
-  };
-}
-
 function getPropDescriptor(obj, prop) {
   let cur = obj;
   while (cur) {
@@ -1860,6 +1829,71 @@ function getVirtualDomain(targetUrl) {
   }
 }
 
+function installFramedTransitionScrollbarWorkaround(g) {
+  const doc = g.document;
+  const major = Number(/\bChrome\/(\d+)/.exec(g.navigator?.userAgent || "")?.[1]);
+  if (!doc || !g.top || g.top === g || !(major >= 152 && major <= 160)) return;
+
+  // Chromium issue 588510068: the root scrollbar can split the subframe's
+  // capture effect. Keep scrolling enabled and leave the animations native.
+  const property = "scrollbar-width";
+  const captures = new WeakMap();
+
+  function holdScrollbar() {
+    const root = doc.documentElement;
+    const style = root?.style;
+    if (!style) return null;
+    let capture = captures.get(root);
+    if (!capture) {
+      const { clientWidth, clientHeight } = root;
+      if (!clientWidth || !clientHeight ||
+          (g.innerWidth <= clientWidth && g.innerHeight <= clientHeight)) return null;
+      capture = {
+        count: 0,
+        value: style.getPropertyValue(property),
+        priority: style.getPropertyPriority(property),
+      };
+      style.setProperty(property, "none", "important");
+      captures.set(root, capture);
+    }
+    capture.count += 1;
+    return () => {
+      if (--capture.count > 0) return;
+      captures.delete(root);
+      // The update callback can edit inline styles while the transition runs.
+      if (style.getPropertyValue(property) === "none" &&
+          style.getPropertyPriority(property) === "important") {
+        style.setProperty(property, capture.value, capture.priority);
+      }
+    };
+  }
+
+  function wrap(target, inDocument) {
+    const original = target && getPropDescriptor(target, "startViewTransition");
+    const start = original?.desc.value;
+    if (typeof start !== "function" || !original.desc.configurable) return;
+    Object.defineProperty(original.owner, "startViewTransition", {
+      ...original.desc,
+      value: function startViewTransition(...args) {
+        const release = inDocument(this) ? holdScrollbar() : null;
+        try {
+          const transition = Reflect.apply(start, this, args);
+          if (release) transition.finished.then(release, release);
+          return transition;
+        } catch (error) {
+          release?.();
+          throw error;
+        }
+      },
+    });
+  }
+
+  wrap(doc, receiver => receiver === doc);
+  if (g.Element?.prototype) {
+    wrap(g.Element.prototype, receiver => receiver instanceof g.Element && receiver.ownerDocument === doc);
+  }
+}
+
 export function installWormholeRuntime(global, config = {}) {
   const g = global || (typeof globalThis !== "undefined" ? globalThis : {});
   if (g[INSTALLED_MARK] && g.__wormholeRuntime) {
@@ -1874,18 +1908,12 @@ export function installWormholeRuntime(global, config = {}) {
     return existing;
   }
 
-  // Real framing, read before `top` / `parent` are virtualized below.
-  let rawFramed = false;
-  try {
-    rawFramed = !!g.top && g.top !== g;
-  } catch {
-    rawFramed = true; // A cross-origin `top` throws, which also means framed.
-  }
-
   const runtime = createWormholeRuntime({ ...config, global: g });
   defineNonEnumerable(g, runtime.runtimeName, runtime);
   defineNonEnumerable(g, "__wormholeRuntime", runtime);
   defineNonEnumerable(g, INSTALLED_MARK, true);
+
+  installFramedTransitionScrollbarWorkaround(g);
 
   const origFrameElPropEarly = getPropDescriptor(g, "frameElement");
   defineNonEnumerable(g, RAW_FRAME_ELEMENT_FN, () => {
@@ -2570,51 +2598,6 @@ export function installWormholeRuntime(global, config = {}) {
           return runtime.unwrapUrl(origGet.call(this), { stripFragment: true });
         },
       }));
-    }
-  }
-
-  // --- 3b. Framed view-transition crash mitigation ---
-  // Mitigate a suspected interaction between compositor animations and framed capture.
-  // Use the native API when present, independent of the reported browser version.
-  if (rawFramed && g.document) {
-    const vtDesc = getPropDescriptor(g.document, "startViewTransition");
-    const origStartVt = vtDesc && vtDesc.desc && vtDesc.desc.value;
-    if (typeof origStartVt === "function") {
-      try {
-        Object.defineProperty(vtDesc.owner, "startViewTransition", {
-          value: function startViewTransition() {
-            const resume = pauseAnimationsForViewTransition(this);
-            let transition;
-            try {
-              transition = origStartVt.apply(this, arguments);
-            } catch (err) {
-              resume();
-              throw err;
-            }
-            if (transition && typeof transition === "object") {
-              const done = () => resume();
-              try {
-                if (transition.ready && typeof transition.ready.then === "function") {
-                  transition.ready.then(done, done);
-                }
-                if (transition.finished && typeof transition.finished.then === "function") {
-                  transition.finished.then(done, done);
-                }
-              } catch {
-                resume();
-              }
-            } else {
-              resume();
-            }
-            return transition;
-          },
-          writable: true,
-          enumerable: vtDesc.desc.enumerable !== false,
-          configurable: true,
-        });
-      } catch {
-        // Ignore non-configurable.
-      }
     }
   }
 

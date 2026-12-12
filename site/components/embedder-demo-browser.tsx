@@ -10,6 +10,7 @@ import {
   applyBridgeLoading,
   applyBridgeNavigated,
   applyIframeLoad,
+  buildProxiedTabUrl,
   buildSearchResolution,
   createHomeTab,
   createProxiedTab,
@@ -707,6 +708,9 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
 
   const activeEngine = SEARCH_ENGINES[searchEngine];
   const omniboxPreview = resolveOmniboxInput(omniboxInput, searchEngine);
+  const browserTabHref = omniboxPreview && sessionGrant && !sessionExpired && !quotaExhausted
+    ? buildProxiedTabUrl(sessionGrant.proxyBase, omniboxPreview.url, { bridge: false })
+    : null;
   const omniboxModeLabel = !omniboxPreview
     ? "Search / URL"
     : omniboxPreview.kind === "search"
@@ -1267,6 +1271,17 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                     >
                       Go
                     </button>
+                    {browserTabHref && (
+                      <a
+                        className="omnibox-go-btn"
+                        href={browserTabHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        title="Open through Wormhole outside the embedded frame"
+                      >
+                        Open in browser tab
+                      </a>
+                    )}
                   </form>
 
                   <div

@@ -190,7 +190,11 @@ export function resolveOmniboxInput(
   return buildSearchResolution(trimmed, engine);
 }
 
-export function buildProxiedTabUrl(proxyBase: string, targetUrl: string): string {
+export function buildProxiedTabUrl(
+  proxyBase: string,
+  targetUrl: string,
+  { bridge = true } = {},
+): string {
   const normalizedBase = proxyBase.endsWith("/") ? proxyBase : `${proxyBase}/`;
   const match = /^(https?:\/\/[^/?#]+)(?:\/p\/([^/]+)\/?)$/i.exec(normalizedBase);
   if (match) {
@@ -203,7 +207,7 @@ export function buildProxiedTabUrl(proxyBase: string, targetUrl: string): string
       isFixture = false;
     }
     if (!isFixture) {
-      return `${origin}/frame/?token=${encodeURIComponent(token)}&url=${encodeURIComponent(targetUrl)}&autonav=1&bridge=1`;
+      return `${origin}/frame/?token=${encodeURIComponent(token)}&url=${encodeURIComponent(targetUrl)}&autonav=1${bridge ? "&bridge=1" : ""}`;
     }
   }
   return `${normalizedBase}${targetUrl}`;
