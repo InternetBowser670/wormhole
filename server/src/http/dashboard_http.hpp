@@ -100,6 +100,7 @@ HttpResponse handle_dashboard(AuthContext& auth, const Incoming& incoming, Stati
 HttpResponse handle_grant(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_user_remaining(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_admin(AuthContext& auth, const Incoming& incoming, bool head);
+HttpResponse handle_feedback_triage(AuthContext& auth, const Incoming& incoming, std::string_view query, bool head);
 HttpResponse handle_embedder_balance(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_embedder_trial(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_embedder_secret(AuthContext& auth, const Incoming& incoming, bool head);

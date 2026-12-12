@@ -6,8 +6,9 @@
   align-items: center;
   min-block-size: max(24rem, 42.36cqi);
   padding-block: 3cqi 25.2cqi;
-  color: white;
-  background: #000;
+  isolation: isolate;
+  color: var(--ink);
+  background: var(--bg);
   text-align: center;
 }
 
@@ -19,6 +20,7 @@
   translate: -50% 0;
   inline-size: max(100%, 56.66rem);
   aspect-ratio: 1440 / 610;
+  mask-image: var(--landscape-fade, none);
   pointer-events: none;
 }
 
@@ -32,11 +34,12 @@
 }
 
 .sky {
-  background-image: url("/horizon.webp");
+  background-image: var(--horizon-sky, url("/horizon.webp"));
 }
 
 .ridges {
   background-image: url("/ridges.webp");
+  filter: var(--ridge-filter, none);
 }
 
 .cover h1 {
@@ -59,7 +62,7 @@
   letter-spacing: -0.08em;
   line-height: 0.86;
   font-weight: 400;
-  color: #ffae88;
+  color: var(--link);
   padding-inline-end: 0.08em;
 }
 

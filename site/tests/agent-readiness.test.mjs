@@ -222,6 +222,8 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.ok(spec.paths["/v1/users"]?.post);
     assert.ok(spec.paths["/v1/sessions"]?.post);
     assert.ok(spec.paths["/v1/topup"]?.post);
+    assert.ok(spec.paths["/v1/feedback"]?.post);
+    assert.ok(spec.paths["/v1/feedback/mcp"]?.post);
     assert.ok(spec.paths["/p/{token}/e/{encodedTarget}"]?.get);
     assert.ok(spec.paths["/internal/tls-check"]?.get);
     assert.ok(spec.paths["/status"]?.get);
@@ -247,6 +249,11 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.match(llmsTxt, /\/cli/);
     assert.match(llmsTxt, /\/sdk/);
     assert.match(llmsTxt, /\/docs\/custom-domains/);
+    assert.match(llmsTxt, /\/docs\/feedback/);
+
+    const feedbackDoc = await fetch(`${baseUrl}/docs/feedback`, { headers: { Accept: "text/markdown" } });
+    assert.equal(feedbackDoc.status, 200);
+    assert.match(await feedbackDoc.text(), /submit_feedback/);
     assert.match(llmsTxt, /\/agent-instructions\.md/);
     assert.match(llmsTxt, /https:\/\/github\.com\/InternetBowser670/);
 

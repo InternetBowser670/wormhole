@@ -70,6 +70,13 @@
   :root[data-theme="light"] {
     color-scheme: light;
     --bg: #f3ecdf;
+    /* Let the original black hole and accretion disk show through the warm sky. */
+    --horizon-sky: radial-gradient(ellipse 60% 43% at 50% 60%,
+      transparent 34%, #ffae6659 42%, #ffcb99cf 56%, #f9e2cbed 76%, var(--bg) 100%),
+      url("/horizon.webp");
+    --landscape-fade: linear-gradient(transparent 12%, #0009 35%, black 45% 84%, transparent);
+    --ridge-filter: invert(1) hue-rotate(180deg) brightness(.89) sepia(.2);
+    --horizon-reveal: 48%;
     --bg-raised: #fffaf3;
     --bg-sunken: #eae1d1;
     --ink: #1c1612;
@@ -338,17 +345,6 @@
     isolation: isolate;
     padding-block: clamp(2.5rem, 4.25vw, 4rem);
     padding-inline-end: 35%;
-    color: #faf9f8;
-    --ink: #faf9f8;
-    --muted: #c0bdbc;
-    --accent-fill: #ffa473;
-    --accent-hover: #ffbd9a;
-    --accent-ink: #1d0a02;
-    --accent-tint: #2e180f;
-    --bg-raised: #101010;
-    --line-strong: #585553;
-    --focus: #ffae82;
-    --link: #ffad82;
     display: flex;
     flex-direction: column;
     align-items: flex-start;
@@ -357,28 +353,32 @@
 
   .page-head::before,
   .page-head::after {
-    content: "";
     position: absolute;
     inset-block: 0;
     z-index: -1;
     pointer-events: none;
-  }
-
-  .page-head::before {
-    inline-size: 100cqi;
-    left: 50%;
-    translate: -50% 0;
-    background: #000;
+    right: calc(50% - 50cqi);
+    inline-size: calc(50cqi - 10%);
+    background-position: center 64%;
+    background-size: cover;
+    mask-image: linear-gradient(to right, transparent, black var(--horizon-reveal, 65%)),
+                linear-gradient(transparent, black 24%, black 78%, transparent);
+    mask-composite: intersect;
   }
 
   .page-head::after {
-    right: calc(50% - 50cqi);
-    inline-size: calc(50cqi - 10%);
-    background: url("/ridges.webp") center 64% / cover,
-                url("/horizon.webp") center 64% / cover;
-    mask-image: linear-gradient(to right, transparent, black 65%),
-                linear-gradient(transparent, black 24%, black 78%, transparent);
-    mask-composite: intersect;
+    content: "";
+    background-image: url("/ridges.webp"), url("/horizon.webp");
+  }
+
+  :root[data-theme="light"] .page-head::before {
+    content: "";
+    background-image: var(--horizon-sky);
+  }
+
+  :root[data-theme="light"] .page-head::after {
+    background-image: url("/ridges.webp");
+    filter: var(--ridge-filter);
   }
 
   .page-head .lede {
@@ -398,6 +398,7 @@
       padding-block: 2.25rem 7.5rem;
     }
 
+    .page-head::before,
     .page-head::after {
       inline-size: 100cqi;
       inset-block: auto 0;
@@ -412,9 +413,8 @@
     position: sticky;
     inset-block-start: 0;
     z-index: 20;
-    background: #000;
-    color: white;
-    --focus: #ffae82;
+    background: var(--bg);
+    color: var(--ink);
   }
 
   .header-bar {
@@ -423,7 +423,7 @@
     inline-size: min(var(--site-width), calc(100% - 2.75rem));
     min-block-size: var(--header-height);
     margin-inline: auto;
-    border-block-end: 1px solid #282828;
+    border-block-end: 1px solid var(--line);
   }
 
   .brand {
@@ -439,7 +439,7 @@
 
   .site-version {
     margin-inline-start: 0.8rem;
-    color: #aaa5a3;
+    color: var(--muted);
     font: 0.78rem var(--font-mono);
     text-decoration: none;
   }
@@ -454,7 +454,7 @@
   .site-links a,
   #mobile-nav a {
     padding-block: 0.75rem;
-    color: #ccc9c7;
+    color: var(--muted);
     font-size: 0.94rem;
     text-decoration: none;
   }
@@ -467,7 +467,7 @@
     block-size: 2.75rem;
     padding: 0;
     border: none;
-    color: white;
+    color: var(--ink);
     background: transparent;
     cursor: pointer;
     box-shadow: none;
@@ -478,7 +478,7 @@
   .header-bar .theme-toggle-btn:hover,
   .header-bar a:not(.site-demo):hover,
   .site-menu:hover {
-    color: #ffae88;
+    color: var(--link);
   }
 
   .site-menu {
@@ -492,8 +492,8 @@
     margin-inline-start: 1rem;
     padding: 0.58rem 1.05rem;
     border-radius: var(--radius-pill);
-    background: #fff6ee;
-    color: #150c08;
+    background: light-dark(var(--accent-fill), #fff6ee);
+    color: var(--accent-ink);
     text-decoration: none;
     font-size: 0.9rem;
     font-weight: 550;
@@ -501,7 +501,7 @@
 
   .header-bar .site-demo[aria-current],
   .header-bar .site-demo:hover {
-    background: #ffb48e;
+    background: light-dark(var(--accent-hover), #ffb48e);
   }
 
   #mobile-nav {
@@ -510,9 +510,9 @@
     margin: 0;
     inline-size: min(15rem, 90%);
     padding: 0.5rem 1rem;
-    border: 1px solid #333;
+    border: 1px solid var(--line);
     border-radius: var(--radius-card);
-    background: #101010;
+    background: var(--bg-raised);
   }
 
   #mobile-nav a {
@@ -2223,6 +2223,8 @@
   }
 
   .dash-form input,
+  .feedback-form-card :is(select, textarea),
+  .feedback-controls select,
   .cell-form input[type="text"],
   .cell-form input[type="number"] {
     inline-size: 100%;
@@ -2235,6 +2237,58 @@
     color: var(--ink);
     font-family: var(--font-mono);
     font-size: 0.88rem;
+  }
+
+  .feedback-form-card {
+    inline-size: min(100%, 42rem);
+  }
+
+  .feedback-form-card textarea {
+    resize: vertical;
+  }
+
+  .feedback-controls {
+    display: flex;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    gap: 0.75rem;
+    margin-block-end: 0.75rem;
+  }
+
+  .feedback-field {
+    display: grid;
+    gap: 0.25rem;
+  }
+
+  .feedback-field label {
+    font-size: 0.86rem;
+    color: var(--muted);
+  }
+
+  .feedback-report {
+    inline-size: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .feedback-report summary {
+    cursor: pointer;
+  }
+
+  .feedback-report summary .aside {
+    display: block;
+    margin-block-start: 0.25rem;
+  }
+
+  .feedback-report .dash-form {
+    margin-block-start: 1rem;
+  }
+
+  .feedback-message {
+    white-space: pre-wrap;
+  }
+
+  .feedback-empty-notice {
+    position: absolute;
   }
 
   .cell-form input[type="number"] {
@@ -3575,6 +3629,7 @@ html[data-theme-vt="active"]::view-transition-new(root) {
   }
 
   .page-head > *,
+  .page-head::before,
   .page-head::after,
   .docs-article-head {
     animation: page-rise 540ms cubic-bezier(.16, 1, .3, 1) backwards;
@@ -3585,6 +3640,7 @@ html[data-theme-vt="active"]::view-transition-new(root) {
     animation-delay: 70ms;
   }
 
+  .page-head::before,
   .page-head::after {
     animation-duration: 900ms;
   }
@@ -3714,6 +3770,8 @@ html[data-theme-vt="active"]::view-transition-new(root) {
   .theme-toggle-btn,
   .dash-form input,
   .cell-form input,
+  .feedback-form-card :is(select, textarea),
+  .feedback-controls select,
   .legal-form :is(input, select, textarea),
   [data-slot="select-trigger"],
   [data-slot="dialog-content"],

@@ -15,6 +15,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
     "/terms",
     "/privacy",
     "/abuse",
+    "/feedback",
     "/agent-instructions.md",
   ];
   const docPaths = DOCS_NAV.flatMap((section) =>

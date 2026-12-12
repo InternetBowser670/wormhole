@@ -83,6 +83,12 @@ export const DOCS_NAV: readonly DocNavSection[] = [
         shortTitle: "API Reference",
       },
       {
+        slug: "feedback",
+        href: "/docs/feedback",
+        title: "Feedback API, MCP & Triage",
+        shortTitle: "Feedback",
+      },
+      {
         slug: "concepts",
         href: "/docs/concepts",
         title: "Metering, Cookies & Security",

@@ -2063,12 +2063,43 @@ export function installWormholeRuntime(global, config = {}) {
     return origPostMessage.apply(rawTarget, argList);
   }
 
+  const pendingPopupLocations = new WeakMap();
+
+  function trackBlankPopup(win, virtual) {
+    const navigate = (url, mode) => {
+      const next = rewrite(url);
+      if (mode === "href") win.location.href = next;
+      else win.location[mode](next);
+    };
+    const rewrite = (url) => {
+      const rewritten = runtime.rewriteUrl(new URL(String(url), runtime.baseUrl).href);
+      return virtual ? markPopupProxyUrl(rewritten) : rewritten;
+    };
+    pendingPopupLocations.set(win, {
+      get href() { return win.location.href; },
+      set href(url) { navigate(url, "href"); },
+      assign(url) { navigate(url, "assign"); },
+      replace(url) { navigate(url, "replace"); },
+    });
+  }
+
+  function getBlankPopupLocation(win) {
+    const pending = pendingPopupLocations.get(win);
+    if (!pending) return null;
+    try {
+      if (win.location.href === "about:blank") return pending;
+    } catch {
+      // The popup may have navigated out of the proxy.
+    }
+    return null;
+  }
+
   function wrapCrossWindow(win) {
     if (!win || (typeof win !== "object" && typeof win !== "function")) return win;
     const target = unwrapCrossWindow(win);
     if (target === g) return g;
     const targetPopup = getWindowPopupMeta(target);
-    if (!targetPopup && !runtime._isProxiedWormholeWindow(target)) return target;
+    if (!targetPopup && !pendingPopupLocations.has(target) && !runtime._isProxiedWormholeWindow(target)) return target;
     let hasPostMessage = false;
     try {
       hasPostMessage = typeof target.postMessage === "function";
@@ -2100,7 +2131,7 @@ export function installWormholeRuntime(global, config = {}) {
           return t;
         }
         if (prop === "location") {
-          return runtime.getLoc(t);
+          return getBlankPopupLocation(t) || runtime.getLoc(t);
         }
         if (prop === "top") {
           return wrapCrossWindow(runtime.checkTop(Reflect.get(t, "top", t)));
@@ -2148,6 +2179,11 @@ export function installWormholeRuntime(global, config = {}) {
       },
       set(t, prop, value) {
         if (prop === "location") {
+          const blankLocation = getBlankPopupLocation(t);
+          if (blankLocation) {
+            blankLocation.href = value;
+            return true;
+          }
           runtime.setLoc(t, value);
           return true;
         }
@@ -3841,7 +3877,8 @@ export function installWormholeRuntime(global, config = {}) {
       finalSrc && !/^about:blank$/i.test(finalSrc) ? markPopupProxyUrl(finalSrc) : finalSrc || "about:blank";
     frameEl.setAttribute("src", popupSrc);
 
-    const cw = frameEl.contentWindow;
+    const cw = unwrapCrossWindow(frameEl.contentWindow);
+    if (cw && popupSrc === "about:blank") trackBlankPopup(cw, true);
     return cw ? wrapCrossWindow(cw) : null;
   }
 
@@ -3851,6 +3888,11 @@ export function installWormholeRuntime(global, config = {}) {
       const targetStr = typeof target === "string" ? target.trim() : "";
       const lowerTarget = targetStr.toLowerCase();
       const featuresStr = typeof features === "string" ? features.trim() : "";
+      const suppressOpener = Array.from(
+        featuresStr.matchAll(/(?:^|[\s,])(?:noopener|noreferrer)(?:\s*=\s*([^\s,]*))?(?=$|[\s,])/gi),
+      ).some(([, value]) =>
+        value === undefined || value === "" || /^(?:yes|true)$/i.test(value) || Boolean(parseInt(value, 10)),
+      );
       const rawUrlStr = url === undefined || url === null ? "" : String(url).trim();
       const isBlankTargetUrl = !rawUrlStr || /^about:blank$/i.test(rawUrlStr);
       const isNamedPopup = Boolean(
@@ -3903,8 +3945,11 @@ export function installWormholeRuntime(global, config = {}) {
         }
       }
       if (opened) {
+        if (isBlankTargetUrl && wantsPopupWindow && !suppressOpener) trackBlankPopup(opened, false);
         return wrapCrossWindow(opened);
       }
+      // A successful noopener open also returns null. Do not open a second window with an opener.
+      if (suppressOpener) return null;
       if (wantsPopupWindow || lowerTarget === "_blank") {
         return openVirtualPopup(
           typeof rewrittenUrl === "string" ? rewrittenUrl : "about:blank",

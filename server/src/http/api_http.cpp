@@ -1,12 +1,14 @@
 #include "api_http.hpp"
 #include "x402_facilitator.hpp"
 
+#include "rewriter/charset.hpp"
 #include "session/session.hpp"
 #include "x402/store_ledger.hpp"
 #include "x402/x402.hpp"
 
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -116,7 +118,7 @@ std::string effective_dashboard_origin_for(const AuthContext& auth, const Incomi
   return derive_dashboard_origin(pub);
 }
 
-bool topup_origin_allowed(const AuthContext& auth, const Incoming& incoming, std::string_view req_origin) {
+bool browser_origin_allowed(const AuthContext& auth, const Incoming& incoming, std::string_view req_origin) {
   if (req_origin.empty()) return false;
   const std::string dash = effective_dashboard_origin_for(auth, incoming);
   const std::string pub = effective_origin_for(auth, incoming);
@@ -127,7 +129,7 @@ bool topup_origin_allowed(const AuthContext& auth, const Incoming& incoming, std
 
 void append_topup_cors_headers(const AuthContext& auth, const Incoming& incoming, proxy::Headers& out) {
   const std::string req_origin = header_value(incoming.headers, "origin");
-  if (topup_origin_allowed(auth, incoming, req_origin)) {
+  if (browser_origin_allowed(auth, incoming, req_origin)) {
     out.emplace_back("Access-Control-Allow-Origin", req_origin);
     out.emplace_back("Access-Control-Allow-Credentials", "true");
     out.emplace_back("Access-Control-Expose-Headers", "PAYMENT-REQUIRED, PAYMENT-RESPONSE");
@@ -385,6 +387,170 @@ bool parse_json_nonneg_int64(const Json& node, std::int64_t& out) {
   return parse_i64(node.text, out);
 }
 
+std::string_view json_text(const Json& node, std::string_view key) {
+  const Json* value = node.find(key);
+  return value && value->type == Json::Type::String ? std::string_view(value->text) : std::string_view{};
+}
+
+struct FeedbackReceipt {
+  int status;
+  std::string text;
+};
+
+FeedbackReceipt submit_feedback(AuthContext& auth, const Incoming& incoming, const Json& fields,
+                                std::string_view source) {
+  const auto category = json_text(fields, "category");
+  const auto title = trim_ows(json_text(fields, "title"));
+  const auto message = trim_ows(json_text(fields, "message"));
+  const auto email = trim_ows(json_text(fields, "email"));
+  const Json* email_field = fields.find("email");
+  if (fields.type != Json::Type::Object || (email_field && email_field->type != Json::Type::String)) {
+    return {400, "Provide feedback as an object with string fields."};
+  }
+  if (category != "bug" && category != "idea" && category != "other") {
+    return {400, "Choose bug, idea, or other."};
+  }
+  if (title.empty() || title.size() > 160 || title.find_first_of("\r\n\t") != std::string_view::npos ||
+      message.empty() || message.size() > 8000 ||
+      title.find('\0') != std::string_view::npos || message.find('\0') != std::string_view::npos) {
+    return {400, "Enter a single-line title up to 160 bytes and a message up to 8,000 bytes."};
+  }
+  if (!email.empty()) {
+    const auto at = email.find('@');
+    if (email.size() > 254 || at == 0 || at == std::string_view::npos || at + 1 == email.size() ||
+        email.find('@', at + 1) != std::string_view::npos || email.find_first_of(" \t\r\n") != std::string_view::npos ||
+        email.find('\0') != std::string_view::npos) {
+      return {400, "Enter a valid email address or leave it blank."};
+    }
+  }
+  const auto now = std::chrono::system_clock::now().time_since_epoch();
+  const store::Feedback report{"fb_" + session::random_hex(16), std::string(category), std::string(title),
+                               std::string(message), std::string(email), std::string(source), {}, {},
+                               std::chrono::duration_cast<std::chrono::milliseconds>(now).count()};
+  try {
+    std::lock_guard lock(auth.db_mutex);
+    if (!auth.db->submit_feedback(report, incoming.client_ip)) {
+      return {429, "Too many submissions. Try again in a few minutes."};
+    }
+  } catch (const std::exception&) {
+    return {503, "Feedback storage is temporarily unavailable. Try again."};
+  }
+  return {201, report.id};
+}
+
+constexpr std::string_view k_feedback_tool = R"json({"tools":[{
+  "name":"submit_feedback",
+  "description":"Send a Wormhole bug report, idea, or other feedback. Include an email only if the user wants a reply.",
+  "inputSchema":{"type":"object","required":["category","title","message"],"properties":{
+    "category":{"type":"string","enum":["bug","idea","other"]},
+    "title":{"type":"string","maxLength":160,"description":"Single line, at most 160 UTF-8 bytes."},
+    "message":{"type":"string","maxLength":8000,"description":"At most 8,000 UTF-8 bytes."},
+    "email":{"type":"string","maxLength":254}
+  }},
+  "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":true}
+}]})json";
+
+constexpr std::string_view k_mcp_version = "2025-11-25";
+
+bool supported_mcp_version(std::string_view version) {
+  return version == k_mcp_version || version == "2025-06-18" || version == "2025-03-26";
+}
+
+HttpResponse mcp_error(int status, std::string_view id, int code, std::string_view message) {
+  return make_json(status, "{\"jsonrpc\":\"2.0\",\"id\":" + std::string(id) +
+                           ",\"error\":{\"code\":" + std::to_string(code) +
+                           ",\"message\":" + js_quote(message) + "}}\n", false);
+}
+
+HttpResponse handle_feedback_mcp(AuthContext& auth, const Incoming& incoming, const Json& request) {
+  const Json* id = request.find("id");
+  const auto method = json_text(request, "method");
+  if (request.type != Json::Type::Object || json_text(request, "jsonrpc") != "2.0" || method.empty() ||
+      (id && id->type != Json::Type::Number && id->type != Json::Type::String)) {
+    return mcp_error(400, "null", -32600, "Invalid request");
+  }
+  if (!id) return make_json(202, "", false);
+  const auto reply_id = id->type == Json::Type::String ? js_quote(id->text) : id->text;
+  const auto result = [&](std::string payload) {
+    return make_json(200, "{\"jsonrpc\":\"2.0\",\"id\":" + reply_id +
+                          ",\"result\":" + payload + "}\n", false);
+  };
+  const Json* params = request.find("params");
+  if (method == "initialize") {
+    if (!params || json_text(*params, "protocolVersion").empty()) {
+      return mcp_error(200, reply_id, -32602, "Missing protocol version");
+    }
+    const auto requested = json_text(*params, "protocolVersion");
+    const auto version = supported_mcp_version(requested) ? requested : k_mcp_version;
+    return result("{\"protocolVersion\":" + js_quote(version) +
+                  ",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"wormhole-feedback\",\"version\":" +
+                  js_quote(server_version()) + "}}");
+  }
+  if (method == "ping") return result("{}");
+  if (method == "tools/list") return result(std::string(k_feedback_tool));
+  if (method != "tools/call") return mcp_error(200, reply_id, -32601, "Method not found");
+  if (!params || json_text(*params, "name") != "submit_feedback") {
+    return mcp_error(200, reply_id, -32602, "Unknown feedback tool");
+  }
+  const Json* fields = params->find("arguments");
+  if (!fields) return mcp_error(200, reply_id, -32602, "Missing feedback arguments");
+  const auto receipt = submit_feedback(auth, incoming, *fields, "mcp");
+  const bool ok = receipt.status == 201;
+  return result("{\"content\":[{\"type\":\"text\",\"text\":" +
+                js_quote(ok ? "Feedback submitted. Reference: " + receipt.text : receipt.text) +
+                "}],\"isError\":" + (ok ? "false}" : "true}"));
+}
+
+HttpResponse handle_feedback_api(AuthContext& auth, const Incoming& incoming, bool mcp, bool head) {
+  const std::string origin = header_value(incoming.headers, "origin");
+  proxy::Headers headers{{"Vary", "Origin"}};
+  if (!origin.empty() && !browser_origin_allowed(auth, incoming, origin)) {
+    return make_json_error(403, "Forbidden origin", "ORIGIN_NOT_ALLOWED",
+                           "This origin cannot submit feedback.", "", head);
+  }
+  if (!mcp && !origin.empty()) headers.emplace_back("Access-Control-Allow-Origin", origin);
+  if (!mcp && incoming.method == "OPTIONS") {
+    headers.emplace_back("Access-Control-Allow-Methods", "POST, OPTIONS");
+    headers.emplace_back("Access-Control-Allow-Headers", "Content-Type");
+    return make_json(204, "", true, std::move(headers));
+  }
+  if (incoming.method != "POST") {
+    headers.emplace_back("Allow", mcp ? "POST" : "POST, OPTIONS");
+    return make_json_error(405, "Method not allowed", "METHOD_NOT_ALLOWED",
+                           "Send feedback using POST.", "", head, std::move(headers));
+  }
+  const auto protocol = header_value(incoming.headers, "mcp-protocol-version");
+  if (mcp && !protocol.empty() && !supported_mcp_version(protocol)) {
+    return mcp_error(400, "null", -32600, "Unsupported MCP protocol version");
+  }
+  if (incoming.body.size() > 64 * 1024) {
+    return make_json_error(413, "Feedback body too large", "BODY_TOO_LARGE",
+                           "Send at most 64 KiB of JSON.", "", head, std::move(headers));
+  }
+  const auto content_type = header_value(incoming.headers, "content-type");
+  if (!ascii_iequal(trim_ows(std::string_view(content_type).substr(0, content_type.find(';'))), "application/json")) {
+    return make_json_error(415, "Expected JSON", "UNSUPPORTED_MEDIA_TYPE",
+                           "Use Content-Type: application/json.", "", head, std::move(headers));
+  }
+  Json fields;
+  if (!rewriter::decode_body(incoming.body, rewriter::Encoding::Utf8) || !JsonParser(incoming.body).parse(fields)) {
+    if (mcp) return mcp_error(400, "null", -32700, "Invalid JSON");
+    return make_json_error(400, "Invalid JSON", "INVALID_JSON_BODY",
+                           "Send a UTF-8 JSON object.", "", head, std::move(headers));
+  }
+  if (mcp) return handle_feedback_mcp(auth, incoming, fields);
+  const auto receipt = submit_feedback(auth, incoming, fields, "api");
+  if (receipt.status == 201) {
+    return make_json(201, "{\"id\":" + js_quote(receipt.text) + "}\n", head, std::move(headers));
+  }
+  if (receipt.status == 429) headers.emplace_back("Retry-After", "600");
+  const char* code = receipt.status == 429 ? "FEEDBACK_RATE_LIMIT" :
+                     receipt.status == 503 ? "FEEDBACK_UNAVAILABLE" : "INVALID_FEEDBACK";
+  return make_json_error(receipt.status, receipt.text,
+                         code, receipt.text, "See the feedback request fields at /docs/feedback.",
+                         head, std::move(headers));
+}
+
 HttpResponse handle_create_user(AuthContext& auth, const store::EmbedderIdentity& embedder,
                                 const Incoming& incoming, bool head) {
   std::int64_t remaining_bytes = 1048576;  // 1 MiB default
@@ -525,7 +691,7 @@ HttpResponse handle_create_session(AuthContext& auth, const store::EmbedderIdent
 
 HttpResponse handle_topup_options(const AuthContext& auth, const Incoming& incoming) {
   const std::string req_origin = header_value(incoming.headers, "origin");
-  if (!topup_origin_allowed(auth, incoming, req_origin)) {
+  if (!browser_origin_allowed(auth, incoming, req_origin)) {
     return make_json_error(403, "origin not allowed", "ORIGIN_NOT_ALLOWED",
                            "The request Origin is not allowed to call POST /v1/topup.",
                            "Send requests from the configured dashboard origin or primary API origin.", false);
@@ -669,6 +835,9 @@ bool api_v1_path(std::string_view path) {
 }
 
 HttpResponse handle_api_v1(AuthContext& auth, const Incoming& incoming, std::string_view path, bool head) {
+  if (path == "/v1/feedback" || path == "/v1/feedback/mcp") {
+    return handle_feedback_api(auth, incoming, path == "/v1/feedback/mcp", head);
+  }
   const bool is_users = path == "/v1/users";
   const bool is_sessions = path == "/v1/sessions";
   const bool is_topup = path == "/v1/topup";
@@ -676,7 +845,7 @@ HttpResponse handle_api_v1(AuthContext& auth, const Incoming& incoming, std::str
     return make_json_error(
         404, "not found", "ENDPOINT_NOT_FOUND",
         "No Wormhole v1 API endpoint exists at this path.",
-        "Available v1 endpoints are POST /v1/users, POST /v1/sessions, and POST /v1/topup. See https://wormhole.internetbowser.com/openapi.json.",
+        "See https://wormhole.internetbowser.com/openapi.json for the v1 endpoint catalog.",
         head);
   }
 
@@ -712,7 +881,7 @@ HttpResponse handle_api_v1(AuthContext& auth, const Incoming& incoming, std::str
   } else if (is_topup) {
     // Allow signed-in dashboard sessions (wh_dashboard cookie + X-CSRF-Token + allowed Origin) to call POST /v1/topup.
     const std::string req_origin = header_value(incoming.headers, "origin");
-    if (!req_origin.empty() && !topup_origin_allowed(auth, incoming, req_origin)) {
+    if (!req_origin.empty() && !browser_origin_allowed(auth, incoming, req_origin)) {
       return make_json_error(403, "origin not allowed", "ORIGIN_NOT_ALLOWED",
                              "The request Origin is not allowed for dashboard top-up requests.",
                              "Send top-up requests from the configured dashboard origin or use Bearer API secret authentication.",

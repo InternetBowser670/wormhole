@@ -3,6 +3,7 @@
 | | |
 | --- | --- |
 | [Product](#product) | Who pays, and what v1 and v2 are |
+| [Hosted release status](#hosted-release-status) | Current deployment and remaining release work |
 | [Locked decisions](#locked-decisions) | Rules that do not move |
 | [v1](#v1) | Server, sessions, proxy, demo, top-up |
 | [Encryption](#encryption) | What the network sees, and the v2 tunnel |
@@ -14,9 +15,15 @@
 
 The Wormhole v2 product page includes a session walkthrough, pricing, the React embed and a demo. The sample at `/#demo` uses the built-in v1 fixture without sign-in. The browser at `/demo` requires sign-in.
 
-The Next.js site defaults to the homepage's dark theme. Visitors can switch between light and dark from the shared navigation or with the D shortcut. Their choice persists across pages, and decorative animations respect reduced-motion preferences.
+The Next.js site defaults to the homepage's dark theme. Visitors can switch between light and dark from the shared navigation or with the D shortcut. Their choice persists across pages and applies to navigation and horizon artwork. In light mode the black hole keeps its dark center and glowing rim while the sky and ridges fade into the cream page background. Decorative animations respect reduced-motion preferences.
 
 The v1 request-flow diagram in the docs stacks its stages in request order and keeps text inside each stage on narrow screens and at browser zoom.
+
+## Product feedback
+
+Visitors can submit bugs, ideas, and other feedback without signing in at `/feedback` or `POST /v1/feedback` on the primary API origin. The stateless Streamable HTTP MCP endpoint at `/v1/feedback/mcp` exposes `submit_feedback` with the same input and receipt. Submissions require a title and message and may include a follow-up email. All three entry points share a five-submission limit per client IP per ten-minute window.
+
+The shared SQLite or PostgreSQL ledger stores reports. Saved admins open **Feedback triage** in `/admin` to review the queue, filter by status, and update a report's status and priority. Reports begin as New with Normal priority. Admin mutations require the dashboard session and CSRF token. Abuse and privacy requests use the separate reporting process at `/abuse`.
 
 Wormhole is a hosted web proxy for the person who runs a site in the shape of CroxyProxy or PeteZah. That operator connects Wormhole to their site. A visitor opens an `http` or `https` URL through it.
 
@@ -35,6 +42,18 @@ flowchart LR
   cpp --> target[Target]
   tunnel --> target
 ```
+
+## Hosted release status
+
+On 12 December 2026, the hosted site and C++ API were both verified on **2.2.16**. The API returned HTTP 200 from `GET /status`, and the site, proxy tests, and backend deploy jobs passed. See the [hosted status page](https://wormhole.internetbowser.com/status) and [GitHub Actions run](https://github.com/InternetBowser670/wormhole/actions/runs/48985382359).
+
+| Version | Shipped |
+| --- | --- |
+| 2.2.14 | Root `npm run dev` runs the site and a local C++ proxy with a disposable browse session. |
+| 2.2.15 | The hosted demo can open a proxied page in a top-level browser tab using the existing demo session. |
+| 2.2.16 | Affected Chromium frames temporarily hide the classic viewport scrollbar during native view transitions. Scrolling and page animations continue to work. |
+
+The [open roadmap items](#later) include sign-in inside proxied pages and live payment settlement through a hosted facilitator. Full-release verification still needs results for real-site browsing across browsers and mobile devices, sustained load, backup restoration, and rollback. The independent security review also remains unverified.
 
 ## Locked decisions
 
@@ -325,6 +344,7 @@ Plain browser ESM. Proxied modules, classic scripts, inline scripts, event handl
 - The tokenizer rewrites static `import` / `export ... from`, dynamic `import(...)`, `import.meta.url`, `import.meta.resolve`, direct `eval(...)`, and scope-safe `location` reads, assignments, member access, and destructuring (`location`, `window.location`, `document.location`, `self.location`, `globalThis.location`, `obj["location"]`), plus `top` and `parent`. It leaves strings, comments, regex versus division, nested templates, object keys, declarations, and shadowed parameters alone. `rewriteImportMap` covers `<script type="importmap">`.
 - The runtime virtualizes `WormholeLocation`, synchronous `document.cookie` backed by `WormholeCookieJar` (Service Worker sync for non-`HttpOnly` writes), `document.URL`, `documentURI`, `baseURI`, `referrer`, `domain`, `fetch`, `Request`, `Response.prototype.url`, `XMLHttpRequest.prototype.open` and `responseURL`, `navigator.sendBeacon`, `EventSource`, `Worker`, `SharedWorker`, `importScripts` (Wormhole's own `/frame/sw.js` is protected from `navigator.serviceWorker.register`), `window.open`, `history.pushState` / `replaceState`, `Window.prototype.postMessage`, `Function`, `eval`, `setTimeout`, `setInterval`, DOM URL and HTML setters (`setAttribute`, `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `DOMParser`, `document.write`, anchor URL getters, `CSSStyleDeclaration`), SRI `integrity` stripping, and target-origin `localStorage` / `sessionStorage`.
 - The v2 runtime preserves native view transitions and animations. In framed Chromium 152–160 documents with a classic viewport scrollbar, it temporarily hides that scrollbar until the native document or scoped transition finishes. Scrolling stays enabled and overlapping transitions share the workaround. The demo also offers **Open in browser tab** to browse in a top-level document with the same proxy session.
+- From 2.2.19, a popup opened first at `about:blank` keeps the opener's browse session when a site assigns its destination. The v2 Service Worker saves cookies set by redirect responses before returning the redirect and restores saved cookies before initializing a session after a restart. These changes support standard login flows through the proxy. Live Google OAuth compatibility remains open.
 - HTML integration rewrites JavaScript and module scripts, leaves `application/json` alone, rewrites import maps, strips `integrity` and `<meta http-equiv="Content-Security-Policy">`, rewrites `on*` handlers and `javascript:` URLs, and injects the runtime into documents and Worker scripts. Custom domains allow `/js-rewriter.js`, `/js-runtime.js`, and `/runtime-bundle.js`.
 
 </details>
@@ -477,4 +497,4 @@ Milestone 3 is complete as of 1.5.0.
 | 2 | Custom-domain serving: path-rewrite bases, encoded target segments, verified subdomains, `/internal/tls-check` | Shipped in 1.4.0 |
 | 3 | Egress rotation: `--egress-ip`, `--egress-peer`, sticky and per-request policy, cooldown failover | Shipped in 1.5.0 |
 | 4 | `POST /v1/topup`: EIP-712 and secp256k1, single-use nonce, verify then credit `amount * bytesPerUnit` then settle, with rollback | Shipped in 1.6.0 |
-| 5 | v2 browser engine | Tunnel 1.7.0. Browser TLS, HTTP, and cookies 1.8.0. HTML/CSS rewriter and Service Worker 1.9.0. Script rewriting 1.11.0. WebSockets 2.0.0. **Left: in-proxy OAuth sign-in.** |
+| 5 | v2 browser engine | Tunnel 1.7.0. Browser TLS, HTTP, and cookies 1.8.0. HTML/CSS rewriter and Service Worker 1.9.0. Script rewriting 1.11.0. WebSockets 2.0.0. Engine cache and multiplexed tunnel 2.2.0. Top-level demo browsing and the framed Chromium workaround shipped in 2.2.15–2.2.16. **Left: in-proxy OAuth sign-in.** |

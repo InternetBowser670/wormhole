@@ -1110,6 +1110,7 @@ const char* reason_phrase(int status) {
   switch (status) {
     case 200: return "OK";
     case 201: return "Created";
+    case 202: return "Accepted";
     case 204: return "No Content";
     case 301: return "Moved Permanently";
     case 302: return "Found";
@@ -1121,6 +1122,7 @@ const char* reason_phrase(int status) {
     case 405: return "Method Not Allowed";
     case 409: return "Conflict";
     case 413: return "Payload Too Large";
+    case 415: return "Unsupported Media Type";
     case 422: return "Unprocessable Content";
     case 429: return "Too Many Requests";
     case 500: return "Internal Server Error";
@@ -1625,6 +1627,10 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
   }
 
   const std::string effective_primary_host = incoming.has_forwarded_host ? incoming.effective_host : res.primary_host;
+  if ((path == "/v1/feedback" || path == "/v1/feedback/mcp") && incoming.request_host != effective_primary_host) {
+    return make_simple_response(403, "text/html; charset=utf-8", {},
+                                html_page("Feedback is only available on Wormhole's primary origin."), head);
+  }
 
   // Reject direct access to dashboard/admin/OAuth routes when Host is an unregistered non-primary domain.
   if (!incoming.has_forwarded_host && !incoming.request_host.empty() && incoming.request_host != res.primary_host &&
@@ -1663,6 +1669,9 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
       return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
     }
     return handle_dashboard_session(*auth, incoming, head);
+  }
+  if (auth != nullptr && path == "/dashboard/feedback") {
+    return handle_feedback_triage(*auth, incoming, query, head);
   }
   if (auth != nullptr && path == "/dashboard/logout") {
     if (incoming.method != "POST") {

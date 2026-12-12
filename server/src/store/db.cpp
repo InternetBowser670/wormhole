@@ -603,6 +603,25 @@ Db::Db(std::string_view path) {
         "CREATE TABLE IF NOT EXISTS admins ("
         "  entry TEXT PRIMARY KEY NOT NULL"
         ");"
+        "CREATE TABLE IF NOT EXISTS feedback ("
+        "  id TEXT PRIMARY KEY NOT NULL,"
+        "  category TEXT NOT NULL,"
+        "  title TEXT NOT NULL,"
+        "  message TEXT NOT NULL,"
+        "  email TEXT NOT NULL,"
+        "  source TEXT NOT NULL,"
+        "  status TEXT NOT NULL DEFAULT 'new',"
+        "  priority TEXT NOT NULL DEFAULT 'normal',"
+        "  created_ms BIGINT NOT NULL"
+        ");"
+        "CREATE INDEX IF NOT EXISTS feedback_created ON feedback (created_ms, id);"
+        "CREATE INDEX IF NOT EXISTS feedback_status_created ON feedback (status, created_ms, id);"
+        "CREATE TABLE IF NOT EXISTS feedback_rate ("
+        "  bucket BIGINT NOT NULL,"
+        "  client TEXT NOT NULL,"
+        "  submissions INTEGER NOT NULL,"
+        "  PRIMARY KEY (bucket, client)"
+        ");"
         "CREATE TABLE IF NOT EXISTS free_demo_quotas ("
         "  embedder_id TEXT PRIMARY KEY NOT NULL,"
         "  window_start_ns INTEGER NOT NULL,"
@@ -1600,6 +1619,76 @@ std::vector<std::string> Db::list_admins() const {
     }
     rows.push_back(stmt.text(0));
   }
+}
+
+bool Db::submit_feedback(const Feedback& report, std::string_view client_ip) {
+  const std::int64_t bucket = report.created_ms / 600'000;
+  Transaction tx(db_);
+  {
+    Statement cleanup(db_, "DELETE FROM feedback_rate WHERE bucket < ?");
+    cleanup.bind_int64(1, bucket - 1);
+    if (cleanup.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("clean feedback rate: ") + errmsg(db_));
+    }
+  }
+  {
+    Statement quota(db_, "INSERT INTO feedback_rate (bucket, client, submissions) VALUES (?, ?, 1) "
+                        "ON CONFLICT (bucket, client) DO UPDATE SET submissions = feedback_rate.submissions + 1 "
+                        "WHERE feedback_rate.submissions < 5");
+    quota.bind_int64(1, bucket);
+    quota.bind_text(2, sha256_hex(std::to_string(bucket) + ":" + std::string(client_ip)));
+    if (quota.step() != SQLITE_DONE) {
+      throw std::runtime_error(std::string("check feedback rate: ") + errmsg(db_));
+    }
+    if (changes(db_) == 0) return false;
+  }
+  Statement insert(db_, "INSERT INTO feedback (id, category, title, message, email, source, created_ms) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?)");
+  insert.bind_text(1, report.id);
+  insert.bind_text(2, report.category);
+  insert.bind_text(3, report.title);
+  insert.bind_text(4, report.message);
+  insert.bind_text(5, report.email);
+  insert.bind_text(6, report.source);
+  insert.bind_int64(7, report.created_ms);
+  if (insert.step() != SQLITE_DONE) {
+    throw std::runtime_error(std::string("submit feedback: ") + errmsg(db_));
+  }
+  tx.commit();
+  return true;
+}
+
+std::vector<Feedback> Db::list_feedback(std::string_view status, std::int64_t before_ms,
+                                       std::string_view before_id) const {
+  Statement stmt(db_, status.empty()
+    ? "SELECT id, category, title, message, email, source, status, priority, created_ms FROM feedback "
+      "WHERE (created_ms, id) < (?, ?) ORDER BY created_ms DESC, id DESC LIMIT 26"
+    : "SELECT id, category, title, message, email, source, status, priority, created_ms FROM feedback "
+      "WHERE (created_ms, id) < (?, ?) AND status = ? ORDER BY created_ms DESC, id DESC LIMIT 26");
+  stmt.bind_int64(1, before_ms);
+  stmt.bind_text(2, before_id);
+  if (!status.empty()) stmt.bind_text(3, status);
+  std::vector<Feedback> rows;
+  for (;;) {
+    const int rc = stmt.step();
+    if (rc == SQLITE_DONE) return rows;
+    if (rc != SQLITE_ROW) {
+      throw std::runtime_error(std::string("list feedback: ") + errmsg(db_));
+    }
+    rows.push_back({stmt.text(0), stmt.text(1), stmt.text(2), stmt.text(3), stmt.text(4),
+                    stmt.text(5), stmt.text(6), stmt.text(7), stmt.i64(8)});
+  }
+}
+
+bool Db::triage_feedback(std::string_view id, std::string_view status, std::string_view priority) {
+  Statement stmt(db_, "UPDATE feedback SET status = ?, priority = ? WHERE id = ?");
+  stmt.bind_text(1, status);
+  stmt.bind_text(2, priority);
+  stmt.bind_text(3, id);
+  if (stmt.step() != SQLITE_DONE) {
+    throw std::runtime_error(std::string("triage feedback: ") + errmsg(db_));
+  }
+  return changes(db_) != 0;
 }
 
 bool Db::set_admin_bit(std::string_view subject, bool on) {

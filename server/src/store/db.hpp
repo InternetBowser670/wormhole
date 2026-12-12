@@ -13,6 +13,18 @@ struct sqlite3_stmt;
 
 namespace wormhole::store {
 
+struct Feedback {
+  std::string id;
+  std::string category;
+  std::string title;
+  std::string message;
+  std::string email;
+  std::string source;
+  std::string status;
+  std::string priority;
+  std::int64_t created_ms = 0;
+};
+
 struct Conn;
 
 class Db {
@@ -152,6 +164,10 @@ class Db {
   void forget_admin(std::string_view entry);
   bool is_saved_admin(std::string_view subject, std::string_view email) const;
   std::vector<std::string> list_admins() const;
+  bool submit_feedback(const Feedback& report, std::string_view client_ip);
+  std::vector<Feedback> list_feedback(std::string_view status, std::int64_t before_ms,
+                                      std::string_view before_id) const;
+  bool triage_feedback(std::string_view id, std::string_view status, std::string_view priority);
   // Writes the admin column only. Does not change the admin list.
   // False if the subject does not exist.
   bool set_admin_bit(std::string_view subject, bool on);

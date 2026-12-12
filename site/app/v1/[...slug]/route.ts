@@ -9,6 +9,22 @@ async function respond(
   const pathname = `/v1/${slug.join("/")}`;
   const apiOrigin = backendOrigin();
 
+  if (pathname === "/v1/feedback" || pathname === "/v1/feedback/mcp") {
+    const docs = "https://wormhole.internetbowser.com/docs/feedback";
+    return apiErrorResponse(
+      {
+        error: "not_found",
+        code: "WRONG_API_HOST",
+        message: "Feedback API and MCP requests are served on the Wormhole API origin.",
+        hint: `Use ${apiOrigin}${pathname} without an embedder API secret. See ${docs}.`,
+        status: 404,
+        docs,
+      },
+      undefined,
+      headOnly,
+    );
+  }
+
   if (pathname === "/v1/topup") {
     return apiErrorResponse(
       {

@@ -302,6 +302,26 @@ function createTlsHtmlFixture(pki) {
         return;
       }
 
+      if (req.url === "/oauth/authorize") {
+        res.writeHead(302, {
+          Location: "/oauth/callback?code=a%2Bb&state=test%2Fstate",
+          "Set-Cookie": "oauth_state=fixture; Path=/oauth; HttpOnly; Secure; SameSite=Lax",
+        });
+        res.end();
+        return;
+      }
+
+      if (req.url?.startsWith("/oauth/callback?")) {
+        const url = new URL(req.url, "https://fixture.local");
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({
+          code: url.searchParams.get("code"),
+          state: url.searchParams.get("state"),
+          cookie: req.headers.cookie || "",
+        }));
+        return;
+      }
+
       if (req.url === "/account/profile") {
         const payload = JSON.stringify({
           ok: true,
@@ -769,6 +789,21 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     assert.equal(profileResp.status, 200);
     const profileJson = await profileResp.json();
     assert.equal(profileJson.cookie, "v2_sid=secret_cookie_42");
+
+    const authorize = new Request(`${proxyBase}/frame/v2/v2frame/popup/https://fixture.local/oauth/authorize`);
+    Object.defineProperty(authorize, "mode", { value: "navigate" });
+    const authRedirect = await runtime.handleRequest(authorize);
+    assert.equal(authRedirect.status, 302);
+    assert.equal(authRedirect.headers.get("set-cookie"), null);
+    const callback = authRedirect.headers.get("location");
+    assert.equal(callback,
+      `${proxyBase}/frame/v2/v2frame/popup/https://fixture.local/oauth/callback?code=a%2Bb&state=test%2Fstate`);
+    const authResult = await runtime.handleRequest(new Request(callback));
+    assert.deepEqual(await authResult.json(), {
+      code: "a+b",
+      state: "test/state",
+      cookie: "oauth_state=fixture; v2_sid=secret_cookie_42",
+    });
 
     // Confirm Wormhole server SQLite cookies table stored ZERO cookies for the v2 user
     const db = new DatabaseSync(dbPath, { readOnly: true });

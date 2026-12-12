@@ -893,6 +893,7 @@ export async function buildLlmsTxt(): Promise<string> {
     "",
     "- [Wormhole API Documentation](https://wormhole.internetbowser.com/docs): Main developer documentation and v2/v1 scope.",
     "- [Wormhole HTTP API Reference](https://wormhole.internetbowser.com/docs/api): Exact `/v1/users`, `/v1/sessions`, `/v1/topup`, `/t/{token}/{hostPort}`, `/p/{token}/{targetUrl}`, and `/status` contracts.",
+    "- [Product Feedback](https://wormhole.internetbowser.com/docs/feedback): Public feedback form, HTTP request fields, MCP setup, and admin triage.",
     "- [Wormhole CLI](https://wormhole.internetbowser.com/cli): Official CLI (`@internetbowser/wormhole-cli`) for status, users, sessions, proxy URLs, and cluster VMs.",
     "- [Wormhole SDK & React Embed](https://wormhole.internetbowser.com/sdk): `<WormholeFrame>` React/TypeScript component and vanilla DOM embed guide.",
     "- [Agent Instructions](https://wormhole.internetbowser.com/agent-instructions.md): Dedicated when-to-use and integration rules for coding agents.",

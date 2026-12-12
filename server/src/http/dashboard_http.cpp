@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -591,7 +592,8 @@ bool dashboard_api_path(std::string_view path) {
   return path == "/dashboard/session" || path == "/dashboard/grant" || path == "/dashboard/users" ||
          path == "/dashboard/admin" || path == "/dashboard/balance" || path == "/dashboard/trial" ||
          path == "/dashboard/secret" || path == "/dashboard/domain" || path == "/dashboard/domain/verify" ||
-         path == "/dashboard/logout" || path == "/dashboard/demo/status" || path == "/dashboard/demo/session";
+         path == "/dashboard/logout" || path == "/dashboard/demo/status" || path == "/dashboard/demo/session" ||
+         path == "/dashboard/feedback";
 }
 
 HttpResponse make_dashboard_error(const AuthContext& auth, const Incoming& incoming, int status,
@@ -922,6 +924,80 @@ HttpResponse handle_user_remaining(AuthContext& auth, const Incoming& incoming, 
     return make_response(200, "application/json; charset=utf-8", std::move(extra), std::move(response_body), head);
   }
   return make_response(200, "text/html; charset=utf-8", {}, std::move(response_body), head);
+}
+
+HttpResponse handle_feedback_triage(AuthContext& auth, const Incoming& incoming, std::string_view query, bool head) {
+  const bool update = incoming.method == "POST";
+  const auto error = [&](int status, std::string_view message) {
+    return make_dashboard_error(auth, incoming, status, message, head);
+  };
+  if (!update && incoming.method != "GET" && !head) return error(405, "Method not allowed.");
+  if (!origin_allowed_for_post(auth, incoming)) return error(403, "Origin not allowed.");
+  const auto valid_status = [](std::string_view status) {
+    return status == "new" || status == "in-review" || status == "resolved" || status == "dismissed";
+  };
+  const auto valid_id = [](std::string_view id) {
+    return id.size() == 35 && id.starts_with("fb_") && id.substr(3).find_first_not_of("0123456789abcdef") ==
+           std::string_view::npos;
+  };
+  proxy::Headers headers{{"Cache-Control", "no-store"}};
+  append_cors_headers(auth, incoming, headers);
+  std::vector<store::Feedback> rows;
+  try {
+    std::lock_guard lock(auth.db_mutex);
+    const auto session = dashboard_session_locked(*auth.db, incoming.headers);
+    if (!session || !auth::is_admin(*auth.db, session->embedder_id)) return error(403, "Admin access required.");
+    std::vector<std::pair<std::string, std::string>> fields;
+    if (!parse_form(update ? std::string_view(incoming.body) : query, fields)) {
+      return error(400, "Feedback request was unreadable.");
+    }
+    const auto value = [&](std::string_view key) -> std::string_view {
+      const auto* field = form_field(fields, key);
+      return field ? std::string_view(*field) : std::string_view{};
+    };
+    const auto status = value("status");
+    if (update) {
+      if (value("csrf") != session->csrf) return error(403, "The form token does not match.");
+      const auto id = value("id");
+      const auto priority = value("priority");
+      if (!valid_id(id) || !valid_status(status) ||
+          (priority != "low" && priority != "normal" && priority != "high")) {
+        return error(400, "Choose a valid report, status, and priority.");
+      }
+      if (!auth.db->triage_feedback(id, status, priority)) return error(404, "Feedback report not found.");
+      return make_response(200, "application/json; charset=utf-8", std::move(headers), "{\"ok\":true}\n", head);
+    }
+    if (!status.empty() && !valid_status(status)) return error(400, "Invalid feedback status.");
+    auto before_ms = std::numeric_limits<std::int64_t>::max();
+    std::string_view before_id;
+    const auto cursor = value("cursor");
+    if (!cursor.empty()) {
+      const auto split = cursor.find('.');
+      if (split == std::string_view::npos || !parse_i64(cursor.substr(0, split), before_ms) ||
+          before_ms < 0 || !valid_id(cursor.substr(split + 1))) {
+        return error(400, "Invalid feedback page cursor.");
+      }
+      before_id = cursor.substr(split + 1);
+    }
+    rows = auth.db->list_feedback(status, before_ms, before_id);
+  } catch (const std::exception&) {
+    return error(503, "Feedback storage is temporarily unavailable. Try again.");
+  }
+  const bool more = rows.size() > 25;
+  if (more) rows.pop_back();
+  std::string body = "{\"reports\":[";
+  for (const auto& row : rows) {
+    if (body.back() != '[') body += ',';
+    body += "{\"id\":" + js_quote(row.id) + ",\"category\":" + js_quote(row.category) +
+            ",\"title\":" + js_quote(row.title) + ",\"message\":" + js_quote(row.message) +
+            ",\"email\":" + js_quote(row.email) + ",\"source\":" + js_quote(row.source) +
+            ",\"status\":" + js_quote(row.status) + ",\"priority\":" + js_quote(row.priority) +
+            ",\"createdAt\":" + std::to_string(row.created_ms) + "}";
+  }
+  body += "],\"nextCursor\":";
+  body += more ? js_quote(std::to_string(rows.back().created_ms) + "." + rows.back().id) : "null";
+  body += "}\n";
+  return make_response(200, "application/json; charset=utf-8", std::move(headers), std::move(body), head);
 }
 
 HttpResponse handle_admin(AuthContext& auth, const Incoming& incoming, bool head) {

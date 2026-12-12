@@ -379,7 +379,7 @@ export function createV2Runtime(defaultConfig = {}) {
       updatedAt: Date.now(),
     };
     try {
-      Promise.resolve(sessionStore.put(record)).catch(() => {});
+      return Promise.resolve(sessionStore.put(record)).catch(() => {});
     } catch {
       // Ignore persistence errors.
     }
@@ -980,7 +980,8 @@ export function createV2Runtime(defaultConfig = {}) {
         ? upstream.headers.getSetCookie()
         : [];
     if (setCookies.length > 0) {
-      persistSession(session);
+      const saved = persistSession(session);
+      if (REDIRECT_STATUSES.has(upstream.status)) await saved;
       broadcastCookieSync(parsed.proxyBase, parsed.token, targetUrl, setCookies);
     }
 
@@ -1433,7 +1434,9 @@ if (isServiceWorker) {
       }
     };
     if (
-      (data.type === "wormhole:v2-cookie-set" || data.type === "wormhole:v2-ws-handshake-init") &&
+      (data.type === "wormhole:v2-init" ||
+        data.type === "wormhole:v2-cookie-set" ||
+        data.type === "wormhole:v2-ws-handshake-init") &&
       data.token &&
       !runtime.sessions.has(
         `${String(data.proxyBase || scopeBase).replace(/\/+$/, "")}|${String(data.token)}`,

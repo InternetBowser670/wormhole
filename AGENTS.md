@@ -59,10 +59,11 @@ web/frame/              Document loaded inside the iframe (fixture demo and live
 web/dashboard/          Google sign-in, synced identity, admin account directory.
 site/app/dashboard/     Live embedder and admin dashboard on the main Next.js site.
 site/app/page.tsx       Server-rendered v2 product page. Respect reduced motion. Keep the sample at /#demo and the signed-in browser at /demo distinct.
-site/app/globals.css    Shared site typography, layout, and theme colors. Keep the dark default, saved light preference, and docs code highlighting in sync.
+site/app/globals.css    Shared site typography, layout, and theme colors. Keep the dark default, saved light preference, and docs code highlighting in sync. Share the sky gradient and ridge filter across the homepage and compact headers. Apply inversion only to the foreground ridges.
 site/app/docs/          Markdown + Shiki documentation system (/docs, /llms.txt, /llms-full.txt). Size request-flow cards to the diagram's available width.
 site/content/docs/      Source Markdown docs, code examples, and AI agent prompts.
 site/app/admin/         Restricted live admin dashboard on the main Next.js site.
+site/app/feedback/      Public product feedback form on the main Next.js site.
 site/app/demo/          Account-gated Free-Tier Browser Demo on the main Next.js site.
 site/app/status/        Live API reachability and version status page on the Next.js site.
 site/app/terms/         Hosted-service terms.
@@ -71,6 +72,8 @@ site/app/abuse/         Abuse and privacy report process. A report is filed by e
 ```
 
 The rewriter, meter, guard, jar, and x402 codec are libraries with no listening socket. The HTTP process is the only place that binds a port. Tests of those libraries call the functions. Tests of the proxy start the server binary.
+
+Product feedback is stored in the shared ledger. `api_http.cpp` handles `POST /v1/feedback` and the MCP transport at `/v1/feedback/mcp` using the same submission validation and transactional rate limit. `dashboard_http.cpp` handles `GET /dashboard/feedback` and CSRF-protected `POST /dashboard/feedback` for saved admins. Keep the browser form, MCP tool schema, and [feedback documentation](site/content/docs/feedback.md) in sync with the API.
 
 ## Rewriter
 
@@ -216,6 +219,8 @@ Implement the v2 browser-side HTML/CSS/URL rewriter and Service Worker navigatio
 - `web/frame/frame.js` & `server/src/http/main.cpp`: default `/frame/?token=<token>` to v2 via `buildFrameNavigationUrl` and `ensureV2ServiceWorker` so form submissions and navigations register and initialize `/frame/sw.js` before navigating to `/frame/v2/<token>/...` (falling back cleanly to v1 `/p/<token>/...` when `?transport=v1` / `?mode=v1` is passed or when Service Worker is unavailable without explicit `?transport=v2`), and allowlist `/rewriter.js` and `/frame/sw.js` on verified custom domains in `server/src/http/main.cpp`.
 
 ## v2 Browser-Side Script Rewriting and Runtime Instrumentation
+
+Keep delayed navigation of blank popups in the opener's v2 browse session for both native windows and in-page popups. Preserve explicit `noopener` and `noreferrer`. Restore saved session cookies before Service Worker initialization and persist redirect response cookies before returning the redirect.
 
 Implement full browser-side JavaScript rewriting and runtime API virtualization in plain browser-compatible ESM under `web/` with zero third-party proxy code and zero Node-only runtime dependencies:
 

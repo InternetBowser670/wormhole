@@ -22,6 +22,9 @@ export function SiteFooter() {
           <Link href="/privacy">Privacy</Link>
           <Link href="/abuse">Report abuse</Link>
         </nav>
+        <nav className="footer-links" aria-label="Product feedback">
+          <Link href="/feedback">Send feedback</Link>
+        </nav>
         <nav className="footer-links" aria-label="Developer resources">
           <Link href="/docs">Wormhole API Docs</Link>
           <Link href="/docs/api">HTTP API Reference</Link>

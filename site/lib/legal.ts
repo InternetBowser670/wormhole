@@ -368,6 +368,9 @@ export const privacyDocument: LegalDoc = {
           { t: "a", href: `mailto:${CONTACT_EMAIL}`, label: CONTACT_EMAIL },
           " receives it.",
         ),
+        p(
+          "When you send product feedback through the website, API, or MCP, InternetBowser stores the category, title, description, submission time, source, and email if provided. Saved admins use those details to review the feedback and follow up. The service uses a separate, temporary record derived from your IP address to limit repeat submissions.",
+        ),
       ],
     },
     {

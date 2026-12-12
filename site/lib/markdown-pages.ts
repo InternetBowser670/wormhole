@@ -441,6 +441,20 @@ export async function renderPageMarkdown(
     };
   }
 
+  if (pathname === "/feedback") {
+    return {
+      status: 200,
+      markdown: [
+        "# Send feedback",
+        "",
+        `Use the [feedback form](${SITE_ORIGIN}/feedback) to report a bug or suggest an improvement.`,
+        `For programmatic submissions, see the [HTTP API and MCP guide](${SITE_ORIGIN}/docs/feedback).`,
+        "",
+      ].join("\n"),
+      cacheControl: "public, max-age=300",
+    };
+  }
+
   if (pathname === "/admin") {
     return {
       status: 200,

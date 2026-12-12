@@ -14,6 +14,45 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.2.19",
+    date: "2026-12-12",
+    displayDate: "12 December 2026",
+    summary: "Keep proxied login popups and redirect cookies in the browse session.",
+    notes: [
+      {
+        id: "v2-2-19-login-popups",
+        title: "Popup and redirect handling",
+        body: "Sites can open a blank popup and set its destination later without leaving the proxy. The service worker saves cookies before returning a redirect and restores them before resuming a browse session.",
+      },
+    ],
+  },
+  {
+    version: "2.2.18",
+    date: "2026-12-12",
+    displayDate: "12 December 2026",
+    summary: "Submit Wormhole feedback from the website, HTTP API, or MCP.",
+    notes: [
+      {
+        id: "v2-2-18-feedback",
+        title: "Product feedback and admin triage",
+        body: "Send a bug report or feature idea from the feedback page, HTTP API, or MCP tool. Saved admins can review reports and set their status and priority in the admin dashboard.",
+      },
+    ],
+  },
+  {
+    version: "2.2.17",
+    date: "2026-12-12",
+    displayDate: "12 December 2026",
+    summary: "Navigation and horizon artwork follow the selected theme.",
+    notes: [
+      {
+        id: "v2-2-17-light-horizon",
+        title: "Light mode across the whole page",
+        body: "The black hole keeps its dark center and glowing rim as the landscape fades into the cream background. The navigation bar and mobile menu also use the selected colors.",
+      },
+    ],
+  },
+  {
     version: "2.2.16",
     date: "2026-12-12",
     displayDate: "12 December 2026",

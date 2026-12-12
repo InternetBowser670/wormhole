@@ -36,12 +36,86 @@ export function buildOpenApiSpec() {
     tags: [
       { name: "Users", description: "Manage metered end users owned by an embedder." },
       { name: "Sessions", description: "Mint short-lived browse tokens for iframe embedding." },
+      { name: "Feedback", description: "Submit product feedback for admin triage." },
       { name: "Billing", description: "x402 v2 exact-scheme bandwidth top-ups for embedders." },
       { name: "Proxy", description: "Metered v2 encrypted byte tunnel (/t/*) and v1 HTML/CSS fallback (/p/*) data plane." },
       { name: "Status", description: "Service health, drain readiness, and version probes." },
       { name: "Discovery", description: "Machine-readable API discovery endpoints." },
     ],
     paths: {
+      "/v1/feedback": {
+        servers: [{ url: apiOrigin }],
+        post: {
+          tags: ["Feedback"],
+          operationId: "submitFeedback",
+          summary: "Submit a bug report, feature idea, or other feedback",
+          description: "Titles and messages are limited to 160 and 8,000 UTF-8 bytes respectively. A client IP can submit up to five reports per ten-minute window across HTTP and MCP.",
+          security: [],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["category", "title", "message"],
+                  properties: {
+                    category: { type: "string", enum: ["bug", "idea", "other"] },
+                    title: { type: "string", minLength: 1, maxLength: 160 },
+                    message: { type: "string", minLength: 1, maxLength: 8000 },
+                    email: { type: "string", maxLength: 254, description: "Optional email address for follow-up." },
+                  },
+                },
+              },
+            },
+          },
+          responses: {
+            "201": {
+              description: "Feedback received.",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    required: ["id"],
+                    properties: { id: { type: "string", pattern: "^fb_[0-9a-f]{32}$" } },
+                  },
+                },
+              },
+            },
+            "400": { description: "Invalid feedback or malformed JSON." },
+            "403": { description: "Request origin is not allowed." },
+            "413": { description: "JSON body exceeded 64 KiB." },
+            "415": { description: "Content-Type must be application/json." },
+            "429": {
+              description: "Submission limit reached.",
+              headers: { "Retry-After": { schema: { type: "integer" } } },
+            },
+          },
+        },
+      },
+      "/v1/feedback/mcp": {
+        servers: [{ url: apiOrigin }],
+        post: {
+          tags: ["Feedback"],
+          operationId: "submitMcpMessage",
+          summary: "Connect to the stateless feedback MCP server",
+          description: "Streamable HTTP endpoint for MCP clients. The submit_feedback tool uses the same fields and limits as POST /v1/feedback.",
+          externalDocs: { url: `${SITE_ORIGIN}/docs/feedback#mcp` },
+          security: [],
+          requestBody: {
+            required: true,
+            content: { "application/json": { schema: { type: "object" } } },
+          },
+          responses: {
+            "200": {
+              description: "JSON-RPC response to an MCP request.",
+              content: { "application/json": { schema: { type: "object" } } },
+            },
+            "202": { description: "Notification accepted." },
+            "400": { description: "Invalid MCP message or unsupported protocol version." },
+            "403": { description: "Request origin is not allowed." },
+          },
+        },
+      },
       "/v1/users": {
         post: {
           tags: ["Users"],

@@ -1,6 +1,8 @@
 """Boot the shipped wormhole binary and the shipped auth test. This file does not reimplement them."""
 
 import argparse
+import contextlib
+import hashlib
 import http.client
 import json
 import re
@@ -949,6 +951,113 @@ def try_playwright(binary, scratch):
     expect(shot.stat().st_size >= 2000, "dashboard screenshot is blank")
 
 
+def run_feedback(binary, lines):
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = str(Path(tmp) / "feedback.sqlite")
+        origin = "http://127.0.0.1:3000"
+        args = base_args(db_path, ["--demo", "--dashboard-origin", origin, "--trust-proxy", "127.0.0.1"])
+        proc, host, port = start_server(binary, args)
+        try:
+            def request(method, path, body=None, headers=None):
+                return http_exchange(host, port, method, path, body, headers)
+
+            submit_path = "/v1/feedback"
+            mcp_path = submit_path + "/mcp"
+            triage_path = "/dashboard/feedback"
+            report = {"category": "bug", "title": "Example 🐛", "message": "<b>Example</b>\nSecond line"}
+            raw = json.dumps(report)
+            json_headers = {"Content-Type": "application/json", "Origin": origin}
+            status, headers, _ = request("OPTIONS", submit_path, headers={"Origin": origin})
+            expect(status == 204 and header_values(headers, "Access-Control-Allow-Origin") == [origin],
+                   "feedback form CORS preflight")
+            expect(request("POST", submit_path, raw, {"Content-Type": "application/json",
+                                                      "Origin": "https://other.test"})[0] == 403,
+                   "unexpected browser origin refused")
+            expect(request("POST", submit_path, "{}", json_headers)[0] == 400, "empty feedback refused")
+            expect(request("POST", submit_path, raw)[0] == 415, "JSON content type required")
+            expect(request("POST", submit_path, b"\xff", json_headers)[0] == 400, "invalid UTF-8 refused")
+            status, headers, payload = request("POST", submit_path, raw, json_headers)
+            report_id = json.loads(payload)["id"]
+            expect(status == 201 and re.fullmatch(r"fb_[a-f0-9]{32}", report_id), "HTTP feedback receipt")
+            expect(header_values(headers, "Access-Control-Allow-Origin") == [origin], "feedback form CORS")
+
+            mcp_headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+
+            def rpc(method, params=None, ident="request-1"):
+                body = {"jsonrpc": "2.0", "method": method}
+                if params is not None:
+                    body["params"] = params
+                if ident is not None:
+                    body["id"] = ident
+                status, _, payload = request("POST", mcp_path, json.dumps(body), mcp_headers)
+                return status, json.loads(payload) if payload else None
+
+            status, initialized = rpc("initialize", {"protocolVersion": "2025-11-25",
+                                                     "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
+            expect(status == 200 and initialized["id"] == "request-1" and
+                   initialized["result"]["protocolVersion"] == "2025-11-25", "MCP initialize")
+            mcp_headers["MCP-Protocol-Version"] = "2025-11-25"
+            expect(rpc("notifications/initialized", ident=None) == (202, None), "MCP notification")
+            expect(rpc("tools/list")[1]["result"]["tools"][0]["name"] == "submit_feedback", "MCP tool discovery")
+            expect(request("GET", mcp_path)[0] == 405, "MCP standalone stream is optional")
+            tool = {"name": "submit_feedback", "arguments": {**report, "email": "reply@example.com"}}
+            result = rpc("tools/call", tool)[1]["result"]
+            expect(not result["isError"] and "fb_" in result["content"][0]["text"], "MCP feedback receipt")
+
+            for _ in range(3):
+                expect(request("POST", submit_path, raw, json_headers)[0] == 201, "submissions within limit")
+            expect(request("POST", submit_path, raw, json_headers)[0] == 429, "shared HTTP/MCP feedback limit")
+            expect(rpc("tools/call", tool)[1]["result"]["isError"], "MCP tool reports rate limit")
+            for i in range(1, 23):
+                headers = {**json_headers, "X-Forwarded-For": f"192.0.2.{i}"}
+                expect(request("POST", submit_path, raw, headers)[0] == 201, "other clients can submit")
+
+            def dashboard_headers(token):
+                return {"Cookie": "wh_dashboard=" + token, "Accept": "application/json", "Origin": origin,
+                        "Content-Type": "application/x-www-form-urlencoded"}
+
+            with contextlib.closing(sqlite3.connect(db_path, timeout=5)) as db, db:
+                db.execute("INSERT INTO embedders (id, balance) VALUES ('feedback-admin', 0)")
+                db.execute("INSERT INTO admins (entry) VALUES ('feedback-admin')")
+                db.executemany("INSERT INTO dashboard_sessions VALUES (?, ?, ?, ?)", [
+                    (hashlib.sha256(token.encode()).hexdigest(), subject, "feedback-csrf", time.time_ns() + 60_000_000_000)
+                    for token, subject in [("admin-token", "feedback-admin"), ("viewer-token", "demo-embedder")]
+                ])
+            expect(request("GET", triage_path, headers={"Accept": "application/json"})[0] == 403,
+                   "anonymous feedback queue access refused")
+            expect(request("GET", triage_path, headers=dashboard_headers("viewer-token"))[0] == 403,
+                   "non-admin feedback queue access refused")
+            admin = dashboard_headers("admin-token")
+            status, headers, payload = request("GET", triage_path + "?status=new", headers=admin)
+            page = json.loads(payload)
+            expect(status == 200 and len(page["reports"]) == 25 and page["nextCursor"], "admin queue first page")
+            expect(header_values(headers, "Cache-Control") == ["no-store"], "admin feedback is not cached")
+            cursor_query = urllib.parse.urlencode({"status": "new", "cursor": page["nextCursor"]})
+            page_two = json.loads(request("GET", triage_path + "?" + cursor_query, headers=admin)[2])
+            expect(len(page_two["reports"]) == 2 and page_two["nextCursor"] is None, "admin queue second page")
+            rows = {row["id"]: row for row in page["reports"] + page_two["reports"]}
+            expect(len(rows) == 27 and rows[report_id]["message"] == report["message"], "reports and content preserved")
+            expect(any(row["source"] == "mcp" and row["email"] == "reply@example.com" for row in rows.values()),
+                   "MCP report enters the same triage queue")
+            update = urllib.parse.urlencode({"id": report_id, "status": "resolved", "priority": "high"})
+            expect(request("POST", triage_path, update, admin)[0] == 403, "triage CSRF required")
+            update += "&csrf=feedback-csrf"
+            expect(request("POST", triage_path, update, dashboard_headers("viewer-token"))[0] == 403,
+                   "non-admin cannot triage")
+            expect(request("POST", triage_path, update, admin)[0] == 200, "admin triage update")
+        finally:
+            stop_process(proc)
+        proc, host, port = start_server(binary, args)
+        try:
+            status, _, payload = http_exchange(host, port, "GET", triage_path + "?status=resolved", headers=admin)
+            rows = json.loads(payload)["reports"]
+            expect(status == 200 and len(rows) == 1 and rows[0]["id"] == report_id and
+                   rows[0]["priority"] == "high", "filtered triage update survives restart")
+        finally:
+            stop_process(proc)
+    lines.append("feedback HTTP, MCP, admin permissions, paging, rate limits, and persistence passed")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("wormhole")
@@ -972,6 +1081,7 @@ def main():
     launch_once(binary, 2, scratch)
     run_http(binary, lines, scratch)
     run_dashboard_origin(binary, lines)
+    run_feedback(binary, lines)
     text = "\n".join(lines) + "\n"
     if scratch is not None:
         (scratch / "auth-tests.log").write_text(text, encoding="utf-8")

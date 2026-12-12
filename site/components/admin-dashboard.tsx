@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import { AdminDirectory } from "@/components/admin-directory";
+import { FeedbackTriage } from "@/components/feedback-triage";
 import { GoogleSignIn } from "@/components/google-sign-in";
 import { RefreshIcon } from "@/components/icons";
 import { LedgerForm } from "@/components/ledger-form";
@@ -539,6 +540,9 @@ export function AdminDashboard({
               <Link className="button" href="/dashboard">
                 Embedder dashboard
               </Link>
+              <Link className="button" href="#feedback-triage">
+                Feedback triage
+              </Link>
               <button
                 type="button"
                 className="button"
@@ -551,6 +555,8 @@ export function AdminDashboard({
           </header>
 
           <hr className="section-rule" />
+
+          <FeedbackTriage origin={origin} csrf={session.csrf} />
 
           <AdminDirectory
             origin={origin}

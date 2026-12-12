@@ -22,6 +22,7 @@ const STATIC_PAGES = new Set([
   "/privacy",
   "/abuse",
   "/abuse/ready",
+  "/feedback",
 ]);
 
 const KNOWN_DOC_SLUGS = new Set(DOC_SLUGS);

@@ -534,6 +534,9 @@ function createMockDomEnvironment(options = {}) {
     open(url, target, features) {
       openCalls.push({ url, target, features });
       if (options.openReturnsNull) return null;
+      if (url === "about:blank") {
+        return { closed: false, location: new MockLocation(url), postMessage() {} };
+      }
       return { closed: false };
     },
     history: {
@@ -1503,6 +1506,37 @@ test("blocked OAuth window.open falls back to an in-page popup", () => {
   assert.match(popupFrame._attrs.get("src"), /\/popup\/https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth/);
   popup.close();
   assert.equal(popup.closed, true);
+});
+
+test("an intent to navigate a blank popup stays inside the opener's browse session", () => {
+  for (const openReturnsNull of [false, true]) {
+    const { win, navCalls } = createMockDomEnvironment({ openReturnsNull });
+    installWormholeRuntime(win, {
+      proxyBase: PROXY_BASE,
+      token: TOKEN,
+      documentUrl: "https://app.example.com/start",
+    });
+    const popup = win.open("", "login", "popup");
+    assert.equal(popup.location.href, "about:blank");
+    popup.location.replace("/authorize?state=state%2Bvalue#fragment");
+    const prefix = openReturnsNull ? "popup/" : "";
+    assert.deepEqual(navCalls.at(-1), {
+      mode: "replace",
+      url: `${PROXY_BASE}/frame/v2/${TOKEN}/${prefix}https://app.example.com/authorize?state=state%2Bvalue#fragment`,
+    });
+  }
+});
+
+test("a null result from a noopener open does not trigger a virtual popup", () => {
+  const { win, openCalls } = createMockDomEnvironment({ openReturnsNull: true });
+  installWormholeRuntime(win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://app.example.com/start",
+  });
+  assert.equal(win.open("/authorize", "login", "popup,noopener"), null);
+  assert.equal(openCalls.length, 1);
+  assert.equal(win.document.created.some((el) => el.tagName === "IFRAME"), false);
 });
 
 test("installWormholeRuntime hooks WebSocket across Window, Worker, and SW handshake sync", async () => {

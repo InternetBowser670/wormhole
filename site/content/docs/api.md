@@ -27,12 +27,20 @@ All JSON API error responses (across `https://wormhole-api.internetbowser.com/v1
 
 ## Authentication
 
-Server-to-server `/v1/*` endpoints authenticate with your embedder API secret (`whk_...`), generated or rotated in `/dashboard`:
+The users, sessions, and top-up endpoints accept an embedder API secret (`whk_...`), generated or rotated in `/dashboard`:
 
 - Preferred: `Authorization: Bearer whk_...`
 - Alternative: `X-Wormhole-Secret: whk_...`
 
 Missing, malformed, rotated, or unknown secrets return `401 Unauthorized` with `code: "UNAUTHORIZED"`.
+
+The [feedback API and MCP tool](/docs/feedback) accept submissions without an account or API secret. The MCP endpoint uses JSON-RPC for protocol responses.
+
+## `POST /v1/feedback`
+
+Submits a bug report, feature idea, or other feedback. Send a UTF-8 JSON object with `category`, `title`, `message`, and an optional `email`. The response is HTTP `201` with an `id` you can keep as a reference.
+
+[See the feedback request, rate limits, and MCP example.](/docs/feedback)
 
 ## `POST /v1/users`
 
