@@ -14,6 +14,19 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.2.12",
+    date: "2026-12-11",
+    displayDate: "11 December 2026",
+    summary: "The docs architecture diagram fits narrow screens and zoomed layouts.",
+    notes: [
+      {
+        id: "v2-2-12-docs-request-flow",
+        title: "Readable request flow across screen sizes",
+        body: "The request flow stacks its four stages and gives labels, descriptions, and API paths room to wrap inside each card.",
+      },
+    ],
+  },
+  {
     version: "2.2.11",
     date: "2026-12-11",
     displayDate: "11 December 2026",

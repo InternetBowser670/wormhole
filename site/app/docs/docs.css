@@ -985,24 +985,40 @@
     color: var(--ink);
   }
 
+  .doc-diagram-flow {
+    container-type: inline-size;
+  }
+
   .doc-flow-grid {
     display: grid;
-    grid-template-columns:
-      minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr) auto minmax(0, 1fr);
-    gap: 0.5rem;
-    align-items: stretch;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.35rem;
   }
 
   .doc-flow-node {
-    display: flex;
-    flex-direction: column;
-    gap: 0.35rem;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.45rem 1rem;
     padding: 0.78rem;
     border: 1px solid var(--line-strong);
     border-radius: 0.6rem;
     background: var(--bg-raised);
     box-shadow: var(--shadow-sm);
+    overflow-wrap: anywhere;
+  }
+
+  .doc-flow-heading,
+  .doc-flow-detail {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
     min-inline-size: 0;
+  }
+
+  @container (min-width: 32rem) {
+    .doc-flow-node {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+    }
   }
 
   .doc-flow-node.is-accent {
@@ -1052,11 +1068,11 @@
     font-size: 0.78rem;
     line-height: 1.42;
     color: var(--muted);
-    flex: 1 1 auto;
   }
 
   .doc-flow-pill {
     align-self: flex-start;
+    max-inline-size: 100%;
     padding: 0.12rem 0.44rem;
     border: 1px solid var(--line);
     border-radius: var(--radius-pill);
@@ -1069,13 +1085,12 @@
 
   .doc-flow-arrow {
     display: flex;
-    flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 0.1rem;
+    gap: 0.4rem;
     color: var(--accent-fill);
     font-weight: 700;
-    padding-inline: 0.1rem;
+    padding-block: 0.1rem;
   }
 
   .doc-flow-arrow span {
@@ -1088,7 +1103,7 @@
     font-size: 0.62rem;
     font-weight: 600;
     color: var(--muted);
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
 
   .doc-diagram-foot {
@@ -1994,21 +2009,6 @@
 
     .docs-mobile-toc {
       display: block;
-    }
-
-    .doc-flow-grid {
-      grid-template-columns: minmax(0, 1fr);
-      gap: 0.45rem;
-    }
-
-    .doc-flow-arrow {
-      flex-direction: row;
-      gap: 0.4rem;
-      padding-block: 0.1rem;
-    }
-
-    .doc-flow-arrow span {
-      transform: rotate(90deg);
     }
 
     .doc-pipeline-3 {

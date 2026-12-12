@@ -16,6 +16,8 @@ The Wormhole v2 product page includes a session walkthrough, pricing, the React 
 
 The Next.js site defaults to the homepage's dark theme. Visitors can switch between light and dark from the shared navigation or with the D shortcut. Their choice persists across pages, and decorative animations respect reduced-motion preferences.
 
+The v1 request-flow diagram in the docs stacks its stages in request order and keeps text inside each stage on narrow screens and at browser zoom.
+
 Wormhole is a hosted web proxy for the person who runs a site in the shape of CroxyProxy or PeteZah. That operator connects Wormhole to their site. A visitor opens an `http` or `https` URL through it.
 
 | | v1 | v2 |

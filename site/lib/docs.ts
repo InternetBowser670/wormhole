@@ -246,35 +246,35 @@ function renderDiagramHtml(kind: string, title: string | null): string {
 
   if (kind === "architecture-v1") {
     return (
-      `<figure class="doc-diagram" role="img" aria-label="Wormhole v1 request flow from visitor browser through your backend and the Wormhole C++20 server to the target website">` +
+      `<figure class="doc-diagram doc-diagram-flow" role="img" aria-label="Wormhole v1 request flow from visitor browser through your backend and the Wormhole C++20 server to the target website">` +
       heading +
       `<div class="doc-flow-grid">` +
       `<div class="doc-flow-node">` +
-      `<span class="doc-flow-step">Browser</span>` +
-      `<strong class="doc-flow-name">Visitor &amp; &lt;WormholeFrame&gt;</strong>` +
-      `<p class="doc-flow-desc">Receives only <code>iframeUrl</code>. Never sees <code>whk_...</code> or target cookies.</p>` +
-      `<span class="doc-flow-pill">Origin-isolated iframe</span>` +
+      `<div class="doc-flow-heading"><span class="doc-flow-step">Browser</span>` +
+      `<strong class="doc-flow-name">Visitor &amp; &lt;WormholeFrame&gt;</strong></div>` +
+      `<div class="doc-flow-detail"><p class="doc-flow-desc">Receives only <code>iframeUrl</code>. Never sees <code>whk_...</code> or target cookies.</p>` +
+      `<span class="doc-flow-pill">Origin-isolated iframe</span></div>` +
       `</div>` +
-      `<div class="doc-flow-arrow" aria-hidden="true"><span>→</span><small>1. Load page</small></div>` +
+      `<div class="doc-flow-arrow" aria-hidden="true"><span>↓</span><small>Load page</small></div>` +
       `<div class="doc-flow-node is-accent">` +
-      `<span class="doc-flow-step">Your Server · Secret Boundary</span>` +
-      `<strong class="doc-flow-name">Backend / Serverless</strong>` +
-      `<p class="doc-flow-desc">Holds <code>WORMHOLE_API_SECRET</code>, persists <code>usr_...</code>, mints 1h tokens.</p>` +
-      `<span class="doc-flow-pill">POST /v1/users · /v1/sessions</span>` +
+      `<div class="doc-flow-heading"><span class="doc-flow-step">Your Server · Secret Boundary</span>` +
+      `<strong class="doc-flow-name">Backend / Serverless</strong></div>` +
+      `<div class="doc-flow-detail"><p class="doc-flow-desc">Holds <code>WORMHOLE_API_SECRET</code>, persists <code>usr_...</code>, mints 1h tokens.</p>` +
+      `<span class="doc-flow-pill">POST /v1/users · /v1/sessions</span></div>` +
       `</div>` +
-      `<div class="doc-flow-arrow" aria-hidden="true"><span>⇄</span><small>Bearer whk_...</small></div>` +
+      `<div class="doc-flow-arrow" aria-hidden="true"><span>⇅</span><small>Bearer whk_...</small></div>` +
       `<div class="doc-flow-node is-chrome">` +
-      `<span class="doc-flow-step">Hot Path · C++20 + SQLite</span>` +
-      `<strong class="doc-flow-name">Wormhole Server</strong>` +
-      `<p class="doc-flow-desc">Budget &amp; inflight gate, SSRF guard, cookie jar, HTML/CSS rewriter.</p>` +
-      `<span class="doc-flow-pill">/p/&lt;token&gt;/...</span>` +
+      `<div class="doc-flow-heading"><span class="doc-flow-step">Hot Path · C++20 + SQLite</span>` +
+      `<strong class="doc-flow-name">Wormhole Server</strong></div>` +
+      `<div class="doc-flow-detail"><p class="doc-flow-desc">Budget &amp; inflight gate, SSRF guard, cookie jar, HTML/CSS rewriter.</p>` +
+      `<span class="doc-flow-pill">/p/&lt;token&gt;/...</span></div>` +
       `</div>` +
-      `<div class="doc-flow-arrow" aria-hidden="true"><span>⇄</span><small>TLS + SNI</small></div>` +
+      `<div class="doc-flow-arrow" aria-hidden="true"><span>⇅</span><small>TLS + SNI</small></div>` +
       `<div class="doc-flow-node">` +
-      `<span class="doc-flow-step">Public Web</span>` +
-      `<strong class="doc-flow-name">Target Website</strong>` +
-      `<p class="doc-flow-desc">Receives pinned public IP fetch with per-user jar cookies only.</p>` +
-      `<span class="doc-flow-pill">http / https</span>` +
+      `<div class="doc-flow-heading"><span class="doc-flow-step">Public Web</span>` +
+      `<strong class="doc-flow-name">Target Website</strong></div>` +
+      `<div class="doc-flow-detail"><p class="doc-flow-desc">Receives pinned public IP fetch with per-user jar cookies only.</p>` +
+      `<span class="doc-flow-pill">http / https</span></div>` +
       `</div>` +
       `</div>` +
       `<div class="doc-diagram-foot">` +

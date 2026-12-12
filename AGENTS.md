@@ -58,7 +58,7 @@ web/dashboard/          Google sign-in, synced identity, admin account directory
 site/app/dashboard/     Live embedder and admin dashboard on the main Next.js site.
 site/app/page.tsx       Server-rendered v2 product page. Respect reduced motion. Keep the sample at /#demo and the signed-in browser at /demo distinct.
 site/app/globals.css    Shared site typography, layout, and theme colors. Keep the dark default, saved light preference, and docs code highlighting in sync.
-site/app/docs/          Markdown + Shiki documentation system (/docs, /llms.txt, /llms-full.txt).
+site/app/docs/          Markdown + Shiki documentation system (/docs, /llms.txt, /llms-full.txt). Size request-flow cards to the diagram's available width.
 site/content/docs/      Source Markdown docs, code examples, and AI agent prompts.
 site/app/admin/         Restricted live admin dashboard on the main Next.js site.
 site/app/demo/          Account-gated Free-Tier Browser Demo on the main Next.js site.
