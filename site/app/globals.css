@@ -2578,6 +2578,26 @@
     cursor: not-allowed;
   }
 
+  .omnibox-ext-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    inline-size: 1.85rem;
+    block-size: 1.85rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-pill);
+    background: var(--bg-sunken);
+    color: var(--ink);
+    text-decoration: none;
+  }
+
+  .omnibox-ext-btn:hover {
+    border-color: var(--line-strong);
+    background: var(--accent-tint);
+    color: var(--accent-fill);
+  }
+
   .browser-engine-switch {
     display: inline-flex;
     align-items: center;
@@ -3163,6 +3183,7 @@ html[data-theme-vt="active"]::view-transition-new(root) {
   .browser-tab-item,
   .browser-nav-btn,
   .omnibox-form,
+  .omnibox-ext-btn,
   .browser-viewport,
   .browser-start-inner,
   .browser-start-input,

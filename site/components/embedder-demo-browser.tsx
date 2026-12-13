@@ -152,6 +152,21 @@ function CloseIcon() {
   );
 }
 
+function ExternalTabIcon() {
+  return (
+    <svg className="icon" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+      <path
+        d="M9.5 2.75h3.75v3.75M13.25 2.75 7.5 8.5M6.75 3.75H4A1.25 1.25 0 0 0 2.75 5v7A1.25 1.25 0 0 0 4 13.25h7A1.25 1.25 0 0 0 12.25 12V9.25"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
 function FreeTierSpecsList({ limits }: { limits: DemoLimits }) {
   const ttlMinutes = Math.max(1, Math.round(limits.sessionTtlSeconds / 60));
   return (
@@ -1287,13 +1302,14 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                     </button>
                     {browserTabHref && (
                       <a
-                        className="omnibox-go-btn"
+                        className="omnibox-ext-btn"
                         href={browserTabHref}
                         target="_blank"
                         rel="noopener noreferrer"
+                        aria-label="Open in browser tab"
                         title="Open through Wormhole outside the embedded frame"
                       >
-                        Open in browser tab
+                        <ExternalTabIcon />
                       </a>
                     )}
                   </form>
