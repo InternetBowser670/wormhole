@@ -124,7 +124,7 @@ Or copy `web/embed/WormholeFrame.tsx` directly from the Wormhole repository, the
 </div>
 ```
 
-When loaded with a minted `?token=<token>`, Wormhole's iframe shell renders a live URL bar that defaults to **v2** (browser-side TLS + HTML/CSS/JS rewriter over `/t/<token>/...`, with automatic v1 `/p/<token>/...` fallback when Service Workers are unavailable or `?transport=v1` is passed).
+When loaded with a minted `?token=<token>`, Wormhole's iframe shell renders a live URL bar that defaults to **v2** (browser-side TLS + HTML/CSS/JS rewriter over `/t/<token>/...`, with automatic on-demand Hybrid Remote Chromium `/r/<token>/ws` for Google Accounts when `--remote-chromium` is enabled or `#google=` external-tab fallback when disabled, and automatic v1 `/p/<token>/...` fallback when Service Workers are unavailable or `?transport=v1` is passed).
 
 ## Step 6 — Verify locally before shipping
 
@@ -132,7 +132,7 @@ Check the API health endpoint first:
 
 ```bash title="Verify API reachability"
 curl -sS "$WORMHOLE_API_ORIGIN/status"
-# {"ok":true,"version":"{{VERSION}}"}
+# {"ok":true,"version":"{{VERSION}}","remoteChromium":false}
 ```
 
 If you want a completely local loop without touching the hosted API, start the local C++ server from the repo root:
