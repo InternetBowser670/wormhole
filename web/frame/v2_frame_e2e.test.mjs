@@ -636,6 +636,8 @@ test("v2 normalizes embedded iframe navigations to sec-fetch-dest document and s
   assert.equal(seen[0].headers["sec-fetch-user"], "?1");
   // Cross-origin Referer applies strict-origin-when-cross-origin (no path/query leak)
   assert.equal(seen[0].headers.referer, "https://app.example.com/");
+  assert.equal(seen[0].headers["upgrade-insecure-requests"], "1");
+  assert.match(seen[0].headers.accept, /^text\/html,/);
 
   // 2. Cross-origin CORS GET (e.g. accounts.google.com/gsi/status) synthesizes Origin
   const gsiUrl = "https://accounts.google.com/gsi/status?client_id=fixture";
@@ -654,6 +656,144 @@ test("v2 normalizes embedded iframe navigations to sec-fetch-dest document and s
   assert.equal(seen[1].headers["sec-fetch-site"], "cross-site");
   assert.equal(seen[1].headers["sec-fetch-mode"], "cors");
   assert.equal(seen[1].headers.referer, "https://app.example.com/");
+  assert.equal(seen[1].headers["upgrade-insecure-requests"], undefined);
+});
+
+test("v2 SW synthesizes Chrome Client Hints (low-entropy + Accept-CH high-entropy) on HTTPS and persists across restarts", async () => {
+  const proxyBase = "https://embedder.test/portal";
+  const savedSessions = new Map();
+  const sessionStore = {
+    get: async (k) => savedSessions.get(k) || null,
+    put: async (rec) => {
+      savedSessions.set(rec.key, structuredClone(rec));
+    },
+  };
+  const uaData = {
+    brands: [
+      { brand: "Google Chrome", version: "131" },
+      { brand: "Chromium", version: "131" },
+      { brand: "Not_A Brand", version: "24" },
+    ],
+    mobile: false,
+    platform: "Windows",
+    async getHighEntropyValues() {
+      return {
+        architecture: "x86",
+        bitness: "64",
+        formFactors: ["Desktop"],
+        fullVersionList: [
+          { brand: "Google Chrome", version: "131.0.6778.205" },
+          { brand: "Chromium", version: "131.0.6778.205" },
+          { brand: "Not_A Brand", version: "24.0.0.0" },
+        ],
+        model: "",
+        platformVersion: "15.0.0",
+        uaFullVersion: "131.0.6778.205",
+        wow64: false,
+      };
+    },
+  };
+  const runtime = createV2Runtime({
+    proxyBase,
+    sessionStore,
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    userAgentData: uaData,
+  });
+  const session = runtime.configureSession({ proxyBase, token: "ch_tok" });
+  const seen = [];
+  const attachMockClient = (s) => {
+    s.httpClient.fetch = async (target, opts) => {
+      const hdrMap = Object.fromEntries(
+        (opts.headers || []).map(([k, v]) => [String(k).toLowerCase(), String(v)]),
+      );
+      seen.push({ target, method: opts.method, headers: hdrMap });
+      return new Response("<html><head></head><body>ok</body></html>", {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "Accept-CH": "Sec-CH-UA-Arch, Sec-CH-UA-Bitness, Sec-CH-UA-Full-Version, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Model, Sec-CH-UA-Platform-Version, Sec-CH-UA-WoW64, Sec-CH-UA-Form-Factors",
+          "Cross-Origin-Resource-Policy": "same-site",
+        },
+      });
+    };
+  };
+  attachMockClient(session);
+
+  // 1. Initial HTTPS navigation sends low-entropy hints + Upgrade-Insecure-Requests, strips Accept-CH & CORP
+  const navRes = await runtime.handleRequest({
+    url: buildV2ProxyUrl(proxyBase, "ch_tok", "https://accounts.google.com/v3/signin/identifier").url,
+    method: "GET",
+    mode: "navigate",
+    destination: "iframe",
+    headers: new Headers(),
+  });
+  assert.equal(navRes.status, 200);
+  assert.equal(navRes.headers.get("accept-ch"), null);
+  assert.equal(navRes.headers.get("cross-origin-resource-policy"), null);
+  assert.equal(seen[0].headers["sec-ch-ua"], '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"');
+  assert.equal(seen[0].headers["sec-ch-ua-mobile"], "?0");
+  assert.equal(seen[0].headers["sec-ch-ua-platform"], '"Windows"');
+  assert.equal(seen[0].headers["sec-ch-ua-arch"], undefined);
+  assert.equal(seen[0].headers["upgrade-insecure-requests"], "1");
+
+  // 2. Subsequent request after SW restart sends persisted Accept-CH high-entropy hints
+  const restarted = createV2Runtime({
+    proxyBase,
+    sessionStore,
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    userAgentData: uaData,
+  });
+  const restoredSess = await restarted.restoreSession(proxyBase, "ch_tok");
+  assert.ok(restoredSess, "expected session to restore from sessionStore");
+  attachMockClient(restoredSess);
+  const batchRes = await restarted.handleRequest({
+    url: buildV2ProxyUrl(proxyBase, "ch_tok", "https://accounts.google.com/_/AccountsSignInUi/data/batchexecute").url,
+    method: "POST",
+    mode: "same-origin",
+    destination: "empty",
+    headers: new Headers({
+      referer: buildV2ProxyUrl(proxyBase, "ch_tok", "https://accounts.google.com/v3/signin/identifier").url,
+    }),
+    body: null,
+  });
+  assert.equal(batchRes.status, 200);
+  assert.equal(seen[1].headers["sec-ch-ua-arch"], '"x86"');
+  assert.equal(seen[1].headers["sec-ch-ua-bitness"], '"64"');
+  assert.equal(seen[1].headers["sec-ch-ua-full-version"], '"131.0.6778.205"');
+  assert.equal(seen[1].headers["sec-ch-ua-full-version-list"], '"Google Chrome";v="131.0.6778.205", "Chromium";v="131.0.6778.205", "Not_A Brand";v="24.0.0.0"');
+  assert.equal(seen[1].headers["sec-ch-ua-model"], '""');
+  assert.equal(seen[1].headers["sec-ch-ua-platform-version"], '"15.0.0"');
+  assert.equal(seen[1].headers["sec-ch-ua-wow64"], "?0");
+  assert.equal(seen[1].headers["sec-ch-ua-form-factors"], '"Desktop"');
+
+  // 3. Plain HTTP request never sends Sec-CH-UA* headers
+  await restarted.handleRequest({
+    url: buildV2ProxyUrl(proxyBase, "ch_tok", "http://example.com/login").url,
+    method: "GET",
+    mode: "navigate",
+    headers: new Headers(),
+  });
+  assert.equal(seen[2].headers["sec-ch-ua"], undefined);
+  assert.equal(seen[2].headers["sec-ch-ua-platform"], undefined);
+
+  // 4. Fallback without navigator.userAgentData derives Client Hints from Chrome userAgent
+  const uaOnlyRuntime = createV2Runtime({
+    proxyBase,
+    persistState: false,
+    userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    userAgentData: null,
+  });
+  const uaOnlySess = uaOnlyRuntime.configureSession({ proxyBase, token: "ua_only" });
+  attachMockClient(uaOnlySess);
+  await uaOnlyRuntime.handleRequest({
+    url: buildV2ProxyUrl(proxyBase, "ua_only", "https://accounts.google.com/").url,
+    method: "GET",
+    mode: "navigate",
+    headers: new Headers(),
+  });
+  assert.equal(seen[3].headers["sec-ch-ua"], '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"');
+  assert.equal(seen[3].headers["sec-ch-ua-mobile"], "?0");
+  assert.equal(seen[3].headers["sec-ch-ua-platform"], '"Windows"');
 });
 
 test("buildFrameNavigationUrl and initFrame route v2 via Service Worker and fall back cleanly to v1", async () => {

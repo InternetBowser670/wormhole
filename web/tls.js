@@ -40,20 +40,33 @@ const HS_SERVER_HELLO_DONE = 14;
 const HS_CERTIFICATE_VERIFY = 15;
 const HS_CLIENT_KEY_EXCHANGE = 16;
 const HS_FINISHED = 20;
+const HS_CERTIFICATE_STATUS = 22;
 const HS_KEY_UPDATE = 24;
 
 const EXT_SERVER_NAME = 0x0000;
+const EXT_STATUS_REQUEST = 0x0005;
 const EXT_SUPPORTED_GROUPS = 0x000a;
 const EXT_EC_POINT_FORMATS = 0x000b;
 const EXT_SIGNATURE_ALGORITHMS = 0x000d;
 const EXT_ALPN = 0x0010;
+const EXT_SIGNED_CERTIFICATE_TIMESTAMP = 0x0012;
+const EXT_PADDING = 0x0015;
 const EXT_EXTENDED_MASTER_SECRET = 0x0017;
+const EXT_SESSION_TICKET = 0x0023;
 const EXT_SUPPORTED_VERSIONS = 0x002b;
 const EXT_COOKIE = 0x002c;
 const EXT_PSK_KEY_EXCHANGE_MODES = 0x002d;
 const EXT_PRE_SHARED_KEY = 0x0029;
 const EXT_KEY_SHARE = 0x0033;
 const EXT_RENEGOTIATION_INFO = 0xff01;
+
+// RFC 8701 GREASE values
+const GREASE_VALUES = [
+  0x0a0a, 0x1a1a, 0x2a2a, 0x3a3a,
+  0x4a4a, 0x5a5a, 0x6a6a, 0x7a7a,
+  0x8a8a, 0x9a9a, 0xaaaa, 0xbaba,
+  0xcaca, 0xdada, 0xeaea, 0xfafa,
+];
 
 const GROUP_SECP256R1 = 0x0017;
 const GROUP_SECP384R1 = 0x0018;
@@ -781,6 +794,32 @@ function buildExtension(type, data) {
   return concatBytes(u16(type), u16(data.byteLength), data);
 }
 
+function pickDistinctGrease(count) {
+  const pool = GREASE_VALUES.slice();
+  const rand = randomBytes(count);
+  const chosen = [];
+  for (let i = 0; i < count; i += 1) {
+    const idx = i + (rand[i] % (pool.length - i));
+    const tmp = pool[i];
+    pool[i] = pool[idx];
+    pool[idx] = tmp;
+    chosen.push(pool[i]);
+  }
+  return chosen;
+}
+
+function shuffleInPlace(arr) {
+  if (arr.length <= 1) return arr;
+  const rand = randomBytes(arr.length);
+  for (let i = arr.length - 1; i > 0; i -= 1) {
+    const j = rand[i] % (i + 1);
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  return arr;
+}
+
 async function buildClientHello({
   sniHost,
   clientRandom,
@@ -792,6 +831,10 @@ async function buildClientHello({
   cookie,
   pskTicket,
   nowMs,
+  grease = null,
+  isHrr = false,
+  padTo512 = true,
+  permuteExtensions = true,
 }) {
   const suitesBuf = new Uint8Array(cipherSuites.length * 2);
   for (let i = 0; i < cipherSuites.length; i += 1) {
@@ -799,79 +842,115 @@ async function buildClientHello({
     suitesBuf[i * 2 + 1] = cipherSuites[i] & 0xff;
   }
 
-  const exts = [];
+  const offersTls13 = supportedVersions.includes(0x0304);
+  const middleExts = [];
 
   // SNI (RFC 6066 §3: DNS hostnames only, never IP literals)
   if (sniHost && !isIpLiteral(sniHost)) {
     const hostBytes = textEncoder.encode(sniHost.toLowerCase());
     const entry = concatBytes(new Uint8Array([0x00]), u16(hostBytes.byteLength), hostBytes);
-    exts.push(buildExtension(EXT_SERVER_NAME, vec16(entry)));
+    middleExts.push(buildExtension(EXT_SERVER_NAME, vec16(entry)));
   }
 
-  // supported_groups
-  const groups = [GROUP_X25519, GROUP_SECP256R1, GROUP_SECP384R1];
+  // Extended Master Secret & Renegotiation Info (TLS 1.2 security extensions)
+  middleExts.push(buildExtension(EXT_EXTENDED_MASTER_SECRET, EMPTY_BYTES));
+  middleExts.push(buildExtension(EXT_RENEGOTIATION_INFO, new Uint8Array([0x00])));
+
+  // supported_groups (with leading GREASE group per RFC 8701)
+  const groups = grease
+    ? [grease.group, GROUP_X25519, GROUP_SECP256R1, GROUP_SECP384R1]
+    : [GROUP_X25519, GROUP_SECP256R1, GROUP_SECP384R1];
   const groupsBuf = new Uint8Array(groups.length * 2);
   for (let i = 0; i < groups.length; i += 1) {
     groupsBuf[i * 2] = (groups[i] >> 8) & 0xff;
     groupsBuf[i * 2 + 1] = groups[i] & 0xff;
   }
-  exts.push(buildExtension(EXT_SUPPORTED_GROUPS, vec16(groupsBuf)));
+  middleExts.push(buildExtension(EXT_SUPPORTED_GROUPS, vec16(groupsBuf)));
 
   // ec_point_formats (for TLS 1.2)
-  exts.push(buildExtension(EXT_EC_POINT_FORMATS, new Uint8Array([0x01, 0x00])));
+  middleExts.push(buildExtension(EXT_EC_POINT_FORMATS, new Uint8Array([0x01, 0x00])));
 
-  // signature_algorithms
+  // session_ticket (RFC 5077 empty ticket advertisement)
+  middleExts.push(buildExtension(EXT_SESSION_TICKET, EMPTY_BYTES));
+
+  // ALPN
+  if (Array.isArray(alpnProtocols) && alpnProtocols.length > 0) {
+    const alpnParts = alpnProtocols.map((p) => vec8(textEncoder.encode(p)));
+    middleExts.push(buildExtension(EXT_ALPN, vec16(concatBytes(...alpnParts))));
+  }
+
+  // status_request (OCSP stapling, RFC 6066 §8)
+  middleExts.push(buildExtension(EXT_STATUS_REQUEST, new Uint8Array([0x01, 0x00, 0x00, 0x00, 0x00])));
+
+  // signature_algorithms (Chrome order)
   const sigAlgs = [
     0x0403, // ecdsa_secp256r1_sha256
-    0x0503, // ecdsa_secp384r1_sha384
-    0x0603, // ecdsa_secp521r1_sha512
     0x0804, // rsa_pss_rsae_sha256
-    0x0805, // rsa_pss_rsae_sha384
-    0x0806, // rsa_pss_rsae_sha512
     0x0401, // rsa_pkcs1_sha256
+    0x0503, // ecdsa_secp384r1_sha384
+    0x0805, // rsa_pss_rsae_sha384
     0x0501, // rsa_pkcs1_sha384
+    0x0806, // rsa_pss_rsae_sha512
     0x0601, // rsa_pkcs1_sha512
+    0x0603, // ecdsa_secp521r1_sha512
   ];
   const sigBuf = new Uint8Array(sigAlgs.length * 2);
   for (let i = 0; i < sigAlgs.length; i += 1) {
     sigBuf[i * 2] = (sigAlgs[i] >> 8) & 0xff;
     sigBuf[i * 2 + 1] = sigAlgs[i] & 0xff;
   }
-  exts.push(buildExtension(EXT_SIGNATURE_ALGORITHMS, vec16(sigBuf)));
+  middleExts.push(buildExtension(EXT_SIGNATURE_ALGORITHMS, vec16(sigBuf)));
 
-  // ALPN
-  if (Array.isArray(alpnProtocols) && alpnProtocols.length > 0) {
-    const alpnParts = alpnProtocols.map((p) => vec8(textEncoder.encode(p)));
-    exts.push(buildExtension(EXT_ALPN, vec16(concatBytes(...alpnParts))));
+  // signed_certificate_timestamp (RFC 6962)
+  middleExts.push(buildExtension(EXT_SIGNED_CERTIFICATE_TIMESTAMP, EMPTY_BYTES));
+
+  // supported_versions (with leading GREASE version when TLS 1.3 offered)
+  const wireVersions =
+    grease && offersTls13 ? [grease.version, ...supportedVersions] : supportedVersions;
+  const verBuf = new Uint8Array(wireVersions.length * 2);
+  for (let i = 0; i < wireVersions.length; i += 1) {
+    verBuf[i * 2] = (wireVersions[i] >> 8) & 0xff;
+    verBuf[i * 2 + 1] = wireVersions[i] & 0xff;
+  }
+  middleExts.push(buildExtension(EXT_SUPPORTED_VERSIONS, vec8(verBuf)));
+
+  // key_share (only when TLS 1.3 offered; include 1-byte GREASE key_share on initial CH)
+  if (offersTls13 && keyShares.length > 0) {
+    const ksEntries = [];
+    if (grease && !isHrr) {
+      ksEntries.push(concatBytes(u16(grease.group), vec16(new Uint8Array([0x00]))));
+    }
+    for (const kp of keyShares) {
+      ksEntries.push(concatBytes(u16(kp.group), vec16(kp.publicKey)));
+    }
+    middleExts.push(buildExtension(EXT_KEY_SHARE, vec16(concatBytes(...ksEntries))));
   }
 
-  // Extended Master Secret & Renegotiation Info (TLS 1.2 security extensions)
-  exts.push(buildExtension(EXT_EXTENDED_MASTER_SECRET, new Uint8Array(0)));
-  exts.push(buildExtension(EXT_RENEGOTIATION_INFO, new Uint8Array([0x00])));
-
-  // supported_versions
-  const verBuf = new Uint8Array(supportedVersions.length * 2);
-  for (let i = 0; i < supportedVersions.length; i += 1) {
-    verBuf[i * 2] = (supportedVersions[i] >> 8) & 0xff;
-    verBuf[i * 2 + 1] = supportedVersions[i] & 0xff;
-  }
-  exts.push(buildExtension(EXT_SUPPORTED_VERSIONS, vec8(verBuf)));
-
-  // key_share (only when TLS 1.3 offered)
-  if (supportedVersions.includes(0x0304) && keyShares.length > 0) {
-    const ksEntries = keyShares.map((kp) => concatBytes(u16(kp.group), vec16(kp.publicKey)));
-    exts.push(buildExtension(EXT_KEY_SHARE, vec16(concatBytes(...ksEntries))));
+  // psk_key_exchange_modes: always send psk_dhe_ke (1) whenever TLS 1.3 is offered
+  if (offersTls13) {
+    middleExts.push(buildExtension(EXT_PSK_KEY_EXCHANGE_MODES, new Uint8Array([0x01, 0x01])));
   }
 
   if (cookie && cookie.byteLength > 0) {
-    exts.push(buildExtension(EXT_COOKIE, vec16(cookie)));
+    middleExts.push(buildExtension(EXT_COOKIE, vec16(cookie)));
+  }
+
+  if (permuteExtensions) {
+    shuffleInPlace(middleExts);
+  }
+
+  const orderedExts = [];
+  if (grease) {
+    orderedExts.push(buildExtension(grease.ext1, EMPTY_BYTES));
+  }
+  orderedExts.push(...middleExts);
+  if (grease) {
+    orderedExts.push(buildExtension(grease.ext2, new Uint8Array([0x00])));
   }
 
   let bindersTotalLen = 0;
-  if (pskTicket && supportedVersions.includes(0x0304)) {
-    // psk_key_exchange_modes: psk_dhe_ke (1)
-    exts.push(buildExtension(EXT_PSK_KEY_EXCHANGE_MODES, new Uint8Array([0x01, 0x01])));
-
+  let pskExtBytes = EMPTY_BYTES;
+  if (pskTicket && offersTls13) {
     const ageMs = Math.max(0, Math.floor((nowMs || Date.now()) - pskTicket.receivedAt));
     const obfuscatedAge = (ageMs + (pskTicket.ticketAgeAdd >>> 0)) >>> 0;
     const ageBytes = new Uint8Array([
@@ -888,7 +967,29 @@ async function buildClientHello({
     placeholderBinders[1] = binderEntryLen & 0xff;
     placeholderBinders[2] = pskTicket.hashLen;
     // pre_shared_key MUST be the last extension in ClientHello (RFC 8446 §4.2.11)
-    exts.push(buildExtension(EXT_PRE_SHARED_KEY, concatBytes(identities, placeholderBinders)));
+    pskExtBytes = buildExtension(EXT_PRE_SHARED_KEY, concatBytes(identities, placeholderBinders));
+  }
+
+  const prePadExtsBytes = concatBytes(...orderedExts);
+  const unpaddedMsgLen =
+    4 +
+    2 +
+    clientRandom.byteLength +
+    1 +
+    sessionId.byteLength +
+    2 +
+    suitesBuf.byteLength +
+    2 +
+    2 +
+    prePadExtsBytes.byteLength +
+    pskExtBytes.byteLength;
+
+  if (padTo512 && unpaddedMsgLen < 512) {
+    const padDataLen = Math.max(0, 512 - 4 - unpaddedMsgLen);
+    orderedExts.push(buildExtension(EXT_PADDING, new Uint8Array(padDataLen)));
+  }
+  if (pskExtBytes.byteLength > 0) {
+    orderedExts.push(pskExtBytes);
   }
 
   const body = concatBytes(
@@ -897,7 +998,7 @@ async function buildClientHello({
     vec8(sessionId),
     vec16(suitesBuf),
     new Uint8Array([0x01, 0x00]), // legacy_compression_methods = [null]
-    vec16(concatBytes(...exts)),
+    vec16(concatBytes(...orderedExts)),
   );
   const chMsg = makeHandshakeMessage(HS_CLIENT_HELLO, body);
 
@@ -1285,8 +1386,19 @@ export class WormholeTlsStream {
     const allowTls13 = maxVersion === "TLSv1.3";
     const allowTls12 = minVersion === "TLSv1.2";
 
+    const useGrease = this._options.grease !== false;
+    const grease = useGrease
+      ? (() => {
+          const [cipher, group, version, ext1, ext2] = pickDistinctGrease(5);
+          return { cipher, group, version, ext1, ext2 };
+        })()
+      : null;
+
     const supportedVersions = [];
     const cipherSuites = [];
+    if (grease) {
+      cipherSuites.push(grease.cipher);
+    }
     if (allowTls13) {
       supportedVersions.push(0x0304);
       cipherSuites.push(CIPHER_TLS13_AES_128_GCM_SHA256, CIPHER_TLS13_AES_256_GCM_SHA384);
@@ -1295,8 +1407,8 @@ export class WormholeTlsStream {
       supportedVersions.push(0x0303);
       cipherSuites.push(
         CIPHER_TLS12_ECDHE_ECDSA_AES_128_GCM_SHA256,
-        CIPHER_TLS12_ECDHE_ECDSA_AES_256_GCM_SHA384,
         CIPHER_TLS12_ECDHE_RSA_AES_128_GCM_SHA256,
+        CIPHER_TLS12_ECDHE_ECDSA_AES_256_GCM_SHA384,
         CIPHER_TLS12_ECDHE_RSA_AES_256_GCM_SHA384,
       );
     }
@@ -1343,6 +1455,8 @@ export class WormholeTlsStream {
       }
     }
 
+    const padTo512 = this._options.padClientHello !== false;
+    const permuteExtensions = this._options.permuteExtensions !== false;
     let ch1 = await buildClientHello({
       sniHost: this.host,
       clientRandom,
@@ -1353,6 +1467,10 @@ export class WormholeTlsStream {
       alpnProtocols,
       pskTicket: offeredPsk,
       nowMs,
+      grease,
+      isHrr: false,
+      padTo512,
+      permuteExtensions,
     });
 
     const transcript = [ch1];
@@ -1406,6 +1524,10 @@ export class WormholeTlsStream {
         keyShares: [kp],
         alpnProtocols,
         cookie,
+        grease,
+        isHrr: true,
+        padTo512,
+        permuteExtensions,
       });
       transcript.push(ch2);
       await this._sendRaw(makeRecord(CONTENT_HANDSHAKE, 0x0303, ch2));
@@ -1709,8 +1831,12 @@ export class WormholeTlsStream {
     this.peerCertificate = verifyResult.leaf;
     this.peerCertificates = verifyResult.chain;
 
-    // 2. ServerKeyExchange (ECDHE)
-    const skeMsg = await this._readHandshakeMessage();
+    // 2. Optional CertificateStatus (RFC 6066), then ServerKeyExchange (ECDHE)
+    let skeMsg = await this._readHandshakeMessage();
+    if (skeMsg.type === HS_CERTIFICATE_STATUS) {
+      transcript.push(skeMsg.raw);
+      skeMsg = await this._readHandshakeMessage();
+    }
     if (skeMsg.type !== HS_SERVER_KEY_EXCHANGE) {
       throw new WormholeTlsError("UNEXPECTED_MESSAGE", `Expected ServerKeyExchange (12), got ${skeMsg.type}.`);
     }

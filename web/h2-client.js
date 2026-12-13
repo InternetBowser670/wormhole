@@ -26,9 +26,10 @@ const SETTINGS_ENABLE_PUSH = 2;
 const SETTINGS_MAX_STREAMS = 3;
 const SETTINGS_INITIAL_WINDOW = 4;
 const SETTINGS_MAX_FRAME = 5;
+const SETTINGS_MAX_HEADER_LIST = 6;
 
-const CONN_WINDOW_INCREMENT = 16711680;
-const STREAM_INITIAL_WINDOW = 16777215;
+const CONN_WINDOW_INCREMENT = 15663105;
+const STREAM_INITIAL_WINDOW = 6291456;
 const MAX_FRAME_WE_ACCEPT = 65536;
 
 const STATIC_TABLE = [
@@ -470,15 +471,14 @@ export class WormholeH2Session {
     this._bytesIn = 0;
     this._bytesOut = 0;
     this._queue(PREFACE);
-    const settings = new Uint8Array(6 * 5);
-    const view = new DataView(settings.buffer);
     const pairs = [
       [SETTINGS_HEADER_TABLE, 65536],
       [SETTINGS_ENABLE_PUSH, 0],
-      [SETTINGS_MAX_STREAMS, 256],
       [SETTINGS_INITIAL_WINDOW, STREAM_INITIAL_WINDOW],
-      [SETTINGS_MAX_FRAME, MAX_FRAME_WE_ACCEPT],
+      [SETTINGS_MAX_HEADER_LIST, 262144],
     ];
+    const settings = new Uint8Array(pairs.length * 6);
+    const view = new DataView(settings.buffer);
     for (let i = 0; i < pairs.length; i += 1) {
       view.setUint16(i * 6, pairs[i][0]);
       view.setUint32(i * 6 + 2, pairs[i][1]);
@@ -521,6 +521,7 @@ export class WormholeH2Session {
       pending: [],
       controller: null,
       sendWindow: this._peerInitWindow,
+      recvWindow: STREAM_INITIAL_WINDOW,
       maxBodyBytes: maxBodyBytes > 0 ? maxBodyBytes : 16 * 1024 * 1024,
       settled: false,
     };
@@ -545,8 +546,8 @@ export class WormholeH2Session {
     this._clearIdle();
     const list = [
       [":method", method || "GET"],
-      [":scheme", scheme || "https"],
       [":authority", authority || this.authority],
+      [":scheme", scheme || "https"],
       [":path", path || "/"],
     ];
     if (headers) {
@@ -884,6 +885,14 @@ export class WormholeH2Session {
         this._reject(stream, new WormholeH2Error("HTTP/2 response body exceeds the cap."));
         return;
       }
+      stream.recvWindow -= n;
+      if ((flags & FLAG_END_STREAM) === 0 && stream.recvWindow < STREAM_INITIAL_WINDOW / 2) {
+        const inc = STREAM_INITIAL_WINDOW - stream.recvWindow;
+        const sbump = new Uint8Array(4);
+        new DataView(sbump.buffer).setUint32(0, inc);
+        this._queueFrame(FRAME_WINDOW, 0, stream.id, sbump);
+        stream.recvWindow += inc;
+      }
       const copy = data.slice();
       if (stream.mode === "stream") {
         if (stream.controller) stream.controller.enqueue(copy);
@@ -927,6 +936,16 @@ export class WormholeH2Session {
     if (!stream) return;
     const decoded = this._decoder.decode(full);
     if (!stream.headersDone) {
+      let interimStatus = 0;
+      for (const [name, value] of decoded) {
+        if (name === ":status") {
+          interimStatus = Number(value) || 0;
+          break;
+        }
+      }
+      if (interimStatus >= 100 && interimStatus < 200 && (flags & FLAG_END_STREAM) === 0) {
+        return;
+      }
       stream.headers = decoded;
       stream.headersDone = true;
       if (stream.mode === "stream" && (flags & FLAG_END_STREAM) === 0) {

@@ -81,8 +81,12 @@ const STRIPPED_RESPONSE_HEADERS = new Set([
   "x-frame-options",
   "cross-origin-embedder-policy",
   "cross-origin-opener-policy",
+  "cross-origin-opener-policy-report-only",
+  "cross-origin-resource-policy",
   "referrer-policy",
   "clear-site-data",
+  "accept-ch",
+  "critical-ch",
 ]);
 
 function escapeHtml(text) {
@@ -112,6 +116,220 @@ function makeErrorResponse(status, message) {
 
 function sessionKey(proxyBase, token) {
   return `${String(proxyBase || "").replace(/\/+$/, "")}\0${String(token || "").trim()}`;
+}
+
+const HIGH_ENTROPY_CH_HINTS = [
+  "architecture",
+  "bitness",
+  "formFactors",
+  "fullVersionList",
+  "model",
+  "platformVersion",
+  "uaFullVersion",
+  "wow64",
+];
+
+const NAVIGATE_ACCEPT =
+  "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7";
+
+function escapeSfString(value) {
+  return String(value ?? "").replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+}
+
+function formatChString(value) {
+  return `"${escapeSfString(value)}"`;
+}
+
+function formatChBrandList(list) {
+  if (!Array.isArray(list)) return "";
+  const parts = [];
+  for (const item of list) {
+    if (!item || typeof item.brand !== "string" || !item.brand) continue;
+    const ver = item.version !== undefined && item.version !== null ? String(item.version) : "";
+    parts.push(`"${escapeSfString(item.brand)}";v="${escapeSfString(ver)}"`);
+  }
+  return parts.join(", ");
+}
+
+function deriveUserAgentDataFromUa(ua) {
+  if (typeof ua !== "string" || !ua) return null;
+  const chromeMatch = /Chrome\/(\d+)(?:\.(\d+\.\d+\.\d+))?/i.exec(ua);
+  if (!chromeMatch) return null;
+  const major = chromeMatch[1];
+  const fullVer = chromeMatch[2] ? `${major}.${chromeMatch[2]}` : `${major}.0.0.0`;
+  const edgMatch = /Edg(?:A|iOS)?\/(\d+)(?:\.(\d+\.\d+\.\d+))?/i.exec(ua);
+  const brands = edgMatch
+    ? [
+        { brand: "Microsoft Edge", version: edgMatch[1] },
+        { brand: "Chromium", version: major },
+        { brand: "Not_A Brand", version: "24" },
+      ]
+    : [
+        { brand: "Google Chrome", version: major },
+        { brand: "Chromium", version: major },
+        { brand: "Not_A Brand", version: "24" },
+      ];
+  const fullVersionList = edgMatch
+    ? [
+        { brand: "Microsoft Edge", version: edgMatch[2] ? `${edgMatch[1]}.${edgMatch[2]}` : `${edgMatch[1]}.0.0.0` },
+        { brand: "Chromium", version: fullVer },
+        { brand: "Not_A Brand", version: "24.0.0.0" },
+      ]
+    : [
+        { brand: "Google Chrome", version: fullVer },
+        { brand: "Chromium", version: fullVer },
+        { brand: "Not_A Brand", version: "24.0.0.0" },
+      ];
+  const mobile = /Mobile|Android/i.test(ua);
+  let platform = "";
+  let platformVersion = "";
+  if (/Windows/i.test(ua)) {
+    platform = "Windows";
+    platformVersion = /Windows NT 10\.0/i.test(ua) ? "15.0.0" : "";
+  } else if (/Android/i.test(ua)) {
+    platform = "Android";
+  } else if (/Macintosh|Mac OS X/i.test(ua)) {
+    platform = "macOS";
+  } else if (/CrOS/i.test(ua)) {
+    platform = "Chrome OS";
+  } else if (/Linux/i.test(ua)) {
+    platform = "Linux";
+  }
+  return {
+    brands,
+    mobile,
+    platform,
+    architecture: /arm64|aarch64/i.test(ua) ? "arm" : "x86",
+    bitness: /Win64|x64|amd64|x86_64|arm64/i.test(ua) ? "64" : "32",
+    formFactors: [mobile ? "Mobile" : "Desktop"],
+    fullVersionList,
+    model: "",
+    platformVersion,
+    uaFullVersion: fullVer,
+    wow64: false,
+  };
+}
+
+function createClientHintsResolver(uaData, userAgent) {
+  const source = uaData || deriveUserAgentDataFromUa(userAgent);
+  if (!source) return null;
+  let highEntropyPromise = null;
+  let highEntropyResolved = null;
+  const loadHighEntropy = () => {
+    if (highEntropyResolved) return Promise.resolve(highEntropyResolved);
+    if (!highEntropyPromise) {
+      if (typeof source.getHighEntropyValues === "function") {
+        highEntropyPromise = Promise.resolve()
+          .then(() => source.getHighEntropyValues(HIGH_ENTROPY_CH_HINTS))
+          .then((vals) => {
+            highEntropyResolved = vals && typeof vals === "object" ? vals : {};
+            return highEntropyResolved;
+          })
+          .catch(() => {
+            highEntropyResolved = {};
+            return highEntropyResolved;
+          });
+      } else {
+        highEntropyResolved = source;
+        highEntropyPromise = Promise.resolve(highEntropyResolved);
+      }
+    }
+    return highEntropyPromise;
+  };
+  // Warm up high-entropy hints immediately in the background when available.
+  if (typeof source.getHighEntropyValues === "function") {
+    loadHighEntropy();
+  }
+  return {
+    getLowEntropy() {
+      const out = [];
+      const brands = formatChBrandList(source.brands);
+      if (brands) out.push(["Sec-CH-UA", brands]);
+      if (typeof source.mobile === "boolean") {
+        out.push(["Sec-CH-UA-Mobile", source.mobile ? "?1" : "?0"]);
+      }
+      if (typeof source.platform === "string" && source.platform) {
+        out.push(["Sec-CH-UA-Platform", formatChString(source.platform)]);
+      }
+      return out;
+    },
+    async getHighEntropy(requestedHints) {
+      if (!requestedHints || requestedHints.size === 0) return [];
+      const vals = await loadHighEntropy();
+      const merged = {
+        architecture: vals.architecture ?? source.architecture,
+        bitness: vals.bitness ?? source.bitness,
+        formFactors: vals.formFactors ?? source.formFactors,
+        fullVersionList: vals.fullVersionList ?? source.fullVersionList,
+        model: vals.model ?? source.model,
+        platformVersion: vals.platformVersion ?? source.platformVersion,
+        uaFullVersion: vals.uaFullVersion ?? source.uaFullVersion,
+        wow64: vals.wow64 ?? source.wow64,
+      };
+      const out = [];
+      for (const token of requestedHints) {
+        switch (token) {
+          case "sec-ch-ua-arch":
+            if (typeof merged.architecture === "string") {
+              out.push(["Sec-CH-UA-Arch", formatChString(merged.architecture)]);
+            }
+            break;
+          case "sec-ch-ua-bitness":
+            if (typeof merged.bitness === "string") {
+              out.push(["Sec-CH-UA-Bitness", formatChString(merged.bitness)]);
+            }
+            break;
+          case "sec-ch-ua-full-version":
+            if (typeof merged.uaFullVersion === "string" && merged.uaFullVersion) {
+              out.push(["Sec-CH-UA-Full-Version", formatChString(merged.uaFullVersion)]);
+            }
+            break;
+          case "sec-ch-ua-full-version-list": {
+            const fvl = formatChBrandList(merged.fullVersionList);
+            if (fvl) out.push(["Sec-CH-UA-Full-Version-List", fvl]);
+            break;
+          }
+          case "sec-ch-ua-model":
+            if (typeof merged.model === "string") {
+              out.push(["Sec-CH-UA-Model", formatChString(merged.model)]);
+            }
+            break;
+          case "sec-ch-ua-platform-version":
+            if (typeof merged.platformVersion === "string") {
+              out.push(["Sec-CH-UA-Platform-Version", formatChString(merged.platformVersion)]);
+            }
+            break;
+          case "sec-ch-ua-wow64":
+            if (typeof merged.wow64 === "boolean") {
+              out.push(["Sec-CH-UA-WoW64", merged.wow64 ? "?1" : "?0"]);
+            }
+            break;
+          case "sec-ch-ua-form-factors":
+            if (Array.isArray(merged.formFactors) && merged.formFactors.length > 0) {
+              out.push([
+                "Sec-CH-UA-Form-Factors",
+                merged.formFactors.map((f) => formatChString(f)).join(", "),
+              ]);
+            }
+            break;
+          default:
+            break;
+        }
+      }
+      return out;
+    },
+  };
+}
+
+function parseAcceptChHeader(rawValues) {
+  const hints = new Set();
+  for (const raw of rawValues) {
+    for (const part of String(raw || "").split(",")) {
+      const tok = part.trim().toLowerCase();
+      if (tok) hints.add(tok);
+    }
+  }
+  return hints;
 }
 
 function buildAcceptLanguageFromNavigator() {
@@ -298,11 +516,29 @@ function htmlCharset(contentType) {
   return match ? match[1].trim().toLowerCase() : "utf-8";
 }
 
+function extractHeadBaseUrl(headHtml, documentUrl) {
+  const m = /<base\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(headHtml);
+  if (!m) return documentUrl;
+  const rawHref = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+  if (!rawHref) return documentUrl;
+  try {
+    const resolved = new URL(rawHref, documentUrl);
+    if (resolved.protocol === "http:" || resolved.protocol === "https:") {
+      resolved.hash = "";
+      return resolved.href;
+    }
+  } catch {
+    // Keep documentUrl on invalid <base href>.
+  }
+  return documentUrl;
+}
+
 function rewriteHtmlStream(byteStream, documentUrl, rewriteOptions) {
   const decoder = new TextDecoder("utf-8");
   const encoder = new TextEncoder();
   let pending = "";
   let flushedHead = false;
+  let bodyBaseUrl = documentUrl;
   return byteStream.pipeThrough(
     new TransformStream({
       transform(chunk, controller) {
@@ -315,6 +551,7 @@ function rewriteHtmlStream(byteStream, documentUrl, rewriteOptions) {
         const cut = start + idx + "</head>".length;
         const head = pending.slice(0, cut);
         pending = pending.slice(cut);
+        bodyBaseUrl = extractHeadBaseUrl(head, documentUrl);
         const rewritten = rewriteHtml(head, documentUrl, rewriteOptions);
         controller.enqueue(encoder.encode(rewritten));
         flushedHead = true;
@@ -323,7 +560,7 @@ function rewriteHtmlStream(byteStream, documentUrl, rewriteOptions) {
         pending += decoder.decode();
         if (!pending && flushedHead) return;
         const rewritten = flushedHead
-          ? rewriteHtml(pending, documentUrl, { ...rewriteOptions, bootstrapHtml: "" })
+          ? rewriteHtml(pending, bodyBaseUrl, { ...rewriteOptions, bootstrapHtml: "" })
           : rewriteHtml(pending, documentUrl, rewriteOptions);
         if (rewritten) controller.enqueue(encoder.encode(rewritten));
       },
@@ -385,6 +622,12 @@ export function createV2Runtime(defaultConfig = {}) {
         entry.cookieJar && typeof entry.cookieJar.toJSON === "function"
           ? entry.cookieJar.toJSON()
           : [],
+      acceptCh:
+        entry.acceptChByOrigin instanceof Map && entry.acceptChByOrigin.size > 0
+          ? Object.fromEntries(
+              Array.from(entry.acceptChByOrigin.entries(), ([orig, set]) => [orig, Array.from(set)]),
+            )
+          : {},
       updatedAt: Date.now(),
     };
     try {
@@ -434,6 +677,17 @@ export function createV2Runtime(defaultConfig = {}) {
           if (Array.isArray(saved.cookies) && typeof jar.fromJSON === "function") {
             jar.fromJSON(saved.cookies);
           }
+          const acceptChByOrigin = new Map();
+          if (saved.acceptCh && typeof saved.acceptCh === "object") {
+            for (const [orig, arr] of Object.entries(saved.acceptCh)) {
+              if (orig && Array.isArray(arr) && arr.length > 0) {
+                acceptChByOrigin.set(
+                  orig,
+                  new Set(arr.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean)),
+                );
+              }
+            }
+          }
           return configureSession(
             {
               proxyBase: cleanBase,
@@ -445,6 +699,7 @@ export function createV2Runtime(defaultConfig = {}) {
               trustedCerts: saved.trustedCerts !== undefined ? saved.trustedCerts : undefined,
               rejectUnauthorized: saved.rejectUnauthorized,
               cookieJar: jar,
+              acceptChByOrigin,
             },
             { skipPersist: true },
           );
@@ -615,6 +870,30 @@ export function createV2Runtime(defaultConfig = {}) {
             ? existing.acceptLanguage
             : buildAcceptLanguageFromNavigator();
 
+    const rawUserAgentData =
+      config.userAgentData !== undefined
+        ? config.userAgentData
+        : defaultConfig.userAgentData !== undefined
+          ? defaultConfig.userAgentData
+          : existing && existing.rawUserAgentData !== undefined
+            ? existing.rawUserAgentData
+            : typeof navigator !== "undefined" && navigator.userAgentData
+              ? navigator.userAgentData
+              : undefined;
+    const clientHints =
+      existing &&
+      existing.clientHints &&
+      existing.rawUserAgentData === rawUserAgentData &&
+      existing.userAgent === browserUserAgent
+        ? existing.clientHints
+        : createClientHintsResolver(rawUserAgentData, browserUserAgent);
+    const acceptChByOrigin =
+      config.acceptChByOrigin instanceof Map
+        ? config.acceptChByOrigin
+        : existing && existing.acceptChByOrigin instanceof Map
+          ? existing.acceptChByOrigin
+          : new Map();
+
     const sameClient =
       transport === (existing && existing.transport) &&
       existing.httpClient &&
@@ -663,6 +942,9 @@ export function createV2Runtime(defaultConfig = {}) {
       transport,
       httpClient,
       userAgent: browserUserAgent,
+      rawUserAgentData,
+      clientHints,
+      acceptChByOrigin,
       acceptLanguage: browserAcceptLanguage,
       maxConcurrentFetches,
       inFlightFetches: existing ? existing.inFlightFetches || 0 : 0,
@@ -900,6 +1182,8 @@ export function createV2Runtime(defaultConfig = {}) {
         if (sfs) reqHeaders.push(["sec-fetch-site", sfs]);
       } else if (rawSecFetchSite === "none" || request.mode === "navigate") {
         reqHeaders.push(["sec-fetch-site", "none"]);
+      } else if (request.mode === "same-origin") {
+        reqHeaders.push(["sec-fetch-site", "same-origin"]);
       }
 
       const rawSecFetchMode = request.headers.get("sec-fetch-mode");
@@ -987,6 +1271,47 @@ export function createV2Runtime(defaultConfig = {}) {
       }
     }
 
+    const hasReqHeader = (lowerName) =>
+      reqHeaders.some(([name]) => String(name).toLowerCase() === lowerName);
+
+    if (requestMode === "navigate") {
+      if (!hasReqHeader("upgrade-insecure-requests")) {
+        reqHeaders.push(["Upgrade-Insecure-Requests", "1"]);
+      }
+      const acceptIdx = reqHeaders.findIndex(([name]) => String(name).toLowerCase() === "accept");
+      if (acceptIdx === -1) {
+        reqHeaders.push(["Accept", NAVIGATE_ACCEPT]);
+      } else if (String(reqHeaders[acceptIdx][1] || "").trim() === "*/*") {
+        reqHeaders[acceptIdx][1] = NAVIGATE_ACCEPT;
+      }
+    }
+
+    let targetOrigin = "";
+    try {
+      targetOrigin = new URL(targetUrl).origin;
+    } catch {
+      targetOrigin = "";
+    }
+    if (targetUrl.startsWith("https://") && session.clientHints) {
+      for (const [chName, chVal] of session.clientHints.getLowEntropy()) {
+        if (!hasReqHeader(chName.toLowerCase())) {
+          reqHeaders.push([chName, chVal]);
+        }
+      }
+      const requestedCh =
+        targetOrigin && session.acceptChByOrigin instanceof Map
+          ? session.acceptChByOrigin.get(targetOrigin)
+          : null;
+      if (requestedCh && requestedCh.size > 0) {
+        const highHints = await session.clientHints.getHighEntropy(requestedCh);
+        for (const [chName, chVal] of highHints) {
+          if (!hasReqHeader(chName.toLowerCase())) {
+            reqHeaders.push([chName, chVal]);
+          }
+        }
+      }
+    }
+
     let reqBody = null;
     if (method !== "GET" && method !== "HEAD" && request.body !== null) {
       const buf = await request.arrayBuffer();
@@ -1036,16 +1361,44 @@ export function createV2Runtime(defaultConfig = {}) {
       return makeErrorResponse(502, err && err.message ? err.message : "Upstream tunnel request failed.");
     }
 
+    let acceptChUpdated = false;
+    if (targetUrl.startsWith("https://") && targetOrigin && upstream.headers && session.acceptChByOrigin instanceof Map) {
+      const acceptChHeaders =
+        typeof upstream.headers.getAll === "function"
+          ? upstream.headers.getAll("accept-ch")
+          : upstream.headers.get("accept-ch")
+            ? [upstream.headers.get("accept-ch")]
+            : [];
+      if (acceptChHeaders.length > 0) {
+        const parsedHints = parseAcceptChHeader(acceptChHeaders);
+        if (parsedHints.size === 0) {
+          if (session.acceptChByOrigin.delete(targetOrigin)) acceptChUpdated = true;
+        } else {
+          const prev = session.acceptChByOrigin.get(targetOrigin);
+          const same =
+            prev &&
+            prev.size === parsedHints.size &&
+            Array.from(parsedHints).every((h) => prev.has(h));
+          if (!same) {
+            session.acceptChByOrigin.set(targetOrigin, parsedHints);
+            acceptChUpdated = true;
+          }
+        }
+      }
+    }
+
     const setCookies =
       upstream.headers && typeof upstream.headers.getSetCookie === "function"
         ? upstream.headers.getSetCookie()
         : [];
-    if (setCookies.length > 0) {
+    if (setCookies.length > 0 || acceptChUpdated) {
       const saved = persistSession(session);
       // A callback can set the app's session on a final 200 document. The
       // next navigation may start in a new worker as soon as we return.
       if (requestMode === "navigate" || REDIRECT_STATUSES.has(upstream.status)) await saved;
-      broadcastCookieSync(parsed.proxyBase, parsed.token, targetUrl, setCookies);
+      if (setCookies.length > 0) {
+        broadcastCookieSync(parsed.proxyBase, parsed.token, targetUrl, setCookies);
+      }
     }
 
     const encodeTarget = session.encodeTarget || parsed.encodeTarget;
@@ -1501,9 +1854,7 @@ if (isServiceWorker) {
         data.type === "wormhole:v2-cookie-set" ||
         data.type === "wormhole:v2-ws-handshake-init") &&
       data.token &&
-      !runtime.sessions.has(
-        `${String(data.proxyBase || scopeBase).replace(/\/+$/, "")}|${String(data.token)}`,
-      ) &&
+      !runtime.sessions.has(sessionKey(data.proxyBase || scopeBase, data.token)) &&
       typeof runtime.restoreSession === "function"
     ) {
       const p = runtime

@@ -20,6 +20,7 @@ import {
   pathMatches,
   WormholeCookieJar,
 } from "./cookie-jar.js";
+import { WormholeH2Session } from "./h2-client.js";
 import { WormholeHttpClient, WormholeHttpError } from "./http-client.js";
 import { wasmAesGcmClose, wasmAesGcmDecrypt, wasmAesGcmEncrypt, wasmAesGcmOpen } from "./net-wasm.js";
 import { connectTls, WormholeByteLimitError, WormholeTlsError, x25519 } from "./tls.js";
@@ -1224,6 +1225,341 @@ test("HTTPS fetches to one origin share a single HTTP/2 connection", async () =>
     );
     assert.equal(streamedText, "/streamed");
     assert.equal(sessions, 1);
+  } finally {
+    await client.close();
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function isGreaseValue(v) {
+  return (v & 0x0f0f) === 0x0a0a && ((v >> 8) & 0xf0) === (v & 0xf0);
+}
+
+function parseClientHelloRecord(recordBytes) {
+  assert.equal(recordBytes[0], 22, "expected TLS Handshake record");
+  const recLen = (recordBytes[3] << 8) | recordBytes[4];
+  const hs = recordBytes.subarray(5, 5 + recLen);
+  assert.equal(hs[0], 1, "expected ClientHello handshake type");
+  const hsLen = (hs[1] << 16) | (hs[2] << 8) | hs[3];
+  assert.equal(hs.byteLength, 4 + hsLen);
+  let pos = 4;
+  const legacyVersion = (hs[pos] << 8) | hs[pos + 1];
+  pos += 2 + 32; // legacy_version + random
+  const sidLen = hs[pos++];
+  pos += sidLen;
+  const suitesLen = (hs[pos] << 8) | hs[pos + 1];
+  pos += 2;
+  const cipherSuites = [];
+  for (let i = 0; i < suitesLen; i += 2) {
+    cipherSuites.push((hs[pos + i] << 8) | hs[pos + i + 1]);
+  }
+  pos += suitesLen;
+  const compLen = hs[pos++];
+  pos += compLen;
+  const extsLen = (hs[pos] << 8) | hs[pos + 1];
+  pos += 2;
+  const extsEnd = pos + extsLen;
+  const extensions = [];
+  while (pos < extsEnd) {
+    const type = (hs[pos] << 8) | hs[pos + 1];
+    const len = (hs[pos + 2] << 8) | hs[pos + 3];
+    pos += 4;
+    extensions.push({ type, data: hs.subarray(pos, pos + len) });
+    pos += len;
+  }
+  assert.equal(pos, hs.byteLength);
+  return { hsLen: hs.byteLength, legacyVersion, cipherSuites, extensions };
+}
+
+test("WormholeTlsStream sends Chrome-style TLS 1.3 ClientHello (GREASE, extensions, 512B padding) and supports resumption", async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "wh-tls-fp-"));
+  const pki = generateTestPki(tmpDir);
+  const capturedClientHellos = [];
+
+  const tlsServer = tls.createServer(
+    {
+      key: pki.ecKeyPem,
+      cert: pki.ecCertPem + "\n" + pki.caPem,
+      minVersion: "TLSv1.2",
+      maxVersion: "TLSv1.3",
+      ALPNProtocols: ["h2", "http/1.1"],
+    },
+    (tlsSock) => {
+      tlsSock.on("error", () => {});
+      tlsSock.end("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+    },
+  );
+  const tcpServer = net.createServer((sock) => {
+    sock.once("data", (firstChunk) => {
+      capturedClientHellos.push(new Uint8Array(firstChunk));
+      sock.pause();
+      sock.unshift(firstChunk);
+      tlsServer.emit("connection", sock);
+    });
+    sock.on("error", () => {});
+  });
+  await new Promise((resolve) => tcpServer.listen(0, "127.0.0.1", resolve));
+  const port = tcpServer.address().port;
+
+  function openRawStream() {
+    return new Promise((resolve, reject) => {
+      const sock = net.connect(port, "127.0.0.1");
+      const queue = [];
+      const waiters = [];
+      let closed = false;
+      sock.on("data", (buf) => {
+        const copy = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength).slice();
+        if (waiters.length > 0) waiters.shift()(copy);
+        else queue.push(copy);
+      });
+      sock.on("error", (err) => {
+        if (!closed) reject(err);
+      });
+      sock.on("close", () => {
+        closed = true;
+        while (waiters.length > 0) waiters.shift()(null);
+      });
+      sock.once("connect", () => {
+        resolve({
+          get state() {
+            return closed || sock.destroyed ? "closed" : "open";
+          },
+          host: "fixture.local",
+          port,
+          bytesSent: 0,
+          bytesReceived: 0,
+          ready: Promise.resolve(),
+          send(data) {
+            const bytes = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+            sock.write(bytes);
+            return bytes.length;
+          },
+          read() {
+            if (queue.length > 0) return Promise.resolve(queue.shift());
+            if (closed) return Promise.resolve(null);
+            return new Promise((res) => waiters.push(res));
+          },
+          close() {
+            closed = true;
+            sock.end();
+          },
+        });
+      });
+    });
+  }
+
+  try {
+    const transport = { openStream: openRawStream };
+    const sessionCache = new Map();
+    const s1 = await connectTls(transport, {
+      host: "fixture.local",
+      port,
+      trustedCerts: pki.caPem,
+      alpnProtocols: ["h2", "http/1.1"],
+      sessionCache,
+    });
+    assert.equal(s1.version, "TLSv1.3");
+    assert.equal(s1.alpnProtocol, "h2");
+    for await (const _chunk of s1) {
+      // Drain response + NewSessionTicket post-handshake messages
+    }
+    await s1.close();
+
+    // Inspect initial ClientHello
+    assert.equal(capturedClientHellos.length, 1);
+    const ch1 = parseClientHelloRecord(capturedClientHellos[0]);
+    assert.equal(ch1.hsLen, 512, "ClientHello handshake message should be padded to 512 bytes");
+    assert.equal(isGreaseValue(ch1.cipherSuites[0]), true, "leading cipher suite should be GREASE");
+    assert.ok(ch1.cipherSuites.includes(0x1301));
+    assert.ok(ch1.cipherSuites.includes(0x1302));
+
+    const extTypes = ch1.extensions.map((e) => e.type);
+    assert.equal(isGreaseValue(extTypes[0]), true, "first extension should be GREASE");
+    assert.equal(ch1.extensions[0].data.byteLength, 0);
+
+    for (const requiredExt of [0x0000, 0x0005, 0x000a, 0x000b, 0x000d, 0x0010, 0x0012, 0x0015, 0x0017, 0x0023, 0x002b, 0x002d, 0x0033, 0xff01]) {
+      assert.ok(extTypes.includes(requiredExt), `missing extension 0x${requiredExt.toString(16)}`);
+    }
+
+    const greaseExts = ch1.extensions.filter((e) => isGreaseValue(e.type));
+    assert.equal(greaseExts.length, 2, "expected 2 distinct GREASE extensions");
+    assert.notEqual(greaseExts[0].type, greaseExts[1].type);
+    assert.deepEqual(Array.from(greaseExts[1].data), [0]);
+
+    const sgExt = ch1.extensions.find((e) => e.type === 0x000a);
+    const firstGroup = (sgExt.data[2] << 8) | sgExt.data[3];
+    assert.equal(isGreaseValue(firstGroup), true, "supported_groups should start with GREASE");
+
+    const ksExt = ch1.extensions.find((e) => e.type === 0x0033);
+    const firstKsGroup = (ksExt.data[2] << 8) | ksExt.data[3];
+    const firstKsLen = (ksExt.data[4] << 8) | ksExt.data[5];
+    assert.equal(firstKsGroup, firstGroup, "key_share GREASE group should match supported_groups");
+    assert.equal(firstKsLen, 1);
+
+    const svExt = ch1.extensions.find((e) => e.type === 0x002b);
+    const firstSv = (svExt.data[1] << 8) | svExt.data[2];
+    assert.equal(isGreaseValue(firstSv), true, "supported_versions should start with GREASE");
+
+    // Second connection should offer PSK if NewSessionTicket arrived, with pre_shared_key last
+    const s2 = await connectTls(transport, {
+      host: "fixture.local",
+      port,
+      trustedCerts: pki.caPem,
+      alpnProtocols: ["h2", "http/1.1"],
+      sessionCache,
+    });
+    assert.equal(s2.version, "TLSv1.3");
+    for await (const _chunk of s2) {
+      // Drain
+    }
+    await s2.close();
+    const ch2 = parseClientHelloRecord(capturedClientHellos[1]);
+    assert.ok(ch2.hsLen >= 512);
+    const pskIdx = ch2.extensions.findIndex((e) => e.type === 0x0029);
+    if (pskIdx !== -1) {
+      assert.equal(pskIdx, ch2.extensions.length - 1, "pre_shared_key must be the last extension");
+    }
+  } finally {
+    await new Promise((resolve) => tcpServer.close(resolve));
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("WormholeH2Session emits Chrome SETTINGS, WINDOW_UPDATE, and :method,:authority,:scheme,:path pseudo-header order", async () => {
+  const sentChunks = [];
+  let readClosed = false;
+  const readWaiters = [];
+  const io = {
+    send(bytes) {
+      sentChunks.push(new Uint8Array(bytes));
+    },
+    read() {
+      if (readClosed) return Promise.resolve(null);
+      return new Promise((resolve) => readWaiters.push(resolve));
+    },
+    close() {
+      readClosed = true;
+      while (readWaiters.length > 0) readWaiters.shift()(null);
+    },
+  };
+
+  const session = new WormholeH2Session(io, { authority: "accounts.google.com" });
+  const reqPromise = session.request({
+    method: "GET",
+    scheme: "https",
+    authority: "accounts.google.com",
+    path: "/v3/signin/identifier",
+    headers: [["accept", "text/html"]],
+  });
+  reqPromise.catch(() => {});
+  await new Promise((r) => queueMicrotask(r));
+
+  const wire = Buffer.concat(sentChunks.map((c) => Buffer.from(c)));
+  const preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+  assert.equal(wire.subarray(0, preface.length).toString("latin1"), preface);
+
+  let pos = preface.length;
+  const frames = [];
+  while (pos + 9 <= wire.length) {
+    const len = (wire[pos] << 16) | (wire[pos + 1] << 8) | wire[pos + 2];
+    const type = wire[pos + 3];
+    const flags = wire[pos + 4];
+    const streamId = wire.readUInt32BE(pos + 5) & 0x7fffffff;
+    const payload = wire.subarray(pos + 9, pos + 9 + len);
+    frames.push({ type, flags, streamId, payload });
+    pos += 9 + len;
+  }
+
+  // Frame 0: Chrome SETTINGS
+  assert.equal(frames[0].type, 4);
+  assert.equal(frames[0].streamId, 0);
+  const settings = [];
+  for (let i = 0; i < frames[0].payload.length; i += 6) {
+    settings.push([frames[0].payload.readUInt16BE(i), frames[0].payload.readUInt32BE(i + 2)]);
+  }
+  assert.deepEqual(settings, [
+    [1, 65536],
+    [2, 0],
+    [4, 6291456],
+    [6, 262144],
+  ]);
+
+  // Frame 1: Chrome connection WINDOW_UPDATE (15663105)
+  assert.equal(frames[1].type, 8);
+  assert.equal(frames[1].streamId, 0);
+  assert.equal(frames[1].payload.readUInt32BE(0) & 0x7fffffff, 15663105);
+
+  // Frame 2: HEADERS with Chrome pseudo-header order (:method, :authority, :scheme, :path)
+  assert.equal(frames[2].type, 1);
+  assert.equal(frames[2].streamId, 1);
+  const headerBlock = frames[2].payload;
+  // First 4 pseudo-headers:
+  // :method GET -> static index 2 (0x82)
+  // :authority accounts.google.com -> literal incremental name idx 1 (0x41)
+  // :scheme https -> static index 7 (0x87)
+  // :path /v3/signin/identifier -> literal incremental name idx 4 (0x44)
+  assert.equal(headerBlock[0], 0x82, "first pseudo-header must be :method GET (0x82)");
+  assert.equal(headerBlock[1], 0x41, "second pseudo-header must be :authority (0x41)");
+  const authLen = headerBlock[2] & 0x7f;
+  const schemePos = 3 + authLen;
+  assert.equal(headerBlock[schemePos], 0x87, "third pseudo-header must be :scheme https (0x87)");
+  assert.equal(headerBlock[schemePos + 1], 0x44, "fourth pseudo-header must be :path (0x44)");
+
+  session.close();
+});
+
+test("WormholeHttpClient handles HTTP/2 103 Early Hints before 200 response", async () => {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), "wh-h2-103-"));
+  const pki = generateTestPki(tmpDir);
+  const server = http2.createSecureServer(
+    { key: pki.ecKeyPem, cert: pki.ecCertPem },
+    (req, res) => {
+      if (typeof res.writeEarlyHints === "function") {
+        res.writeEarlyHints({ link: "</style.css>; rel=preload; as=style" });
+      }
+      res.writeHead(200, { "content-type": "text/plain" });
+      res.end("final-after-103");
+    },
+  );
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+
+  const client = new WormholeHttpClient({
+    transport: {
+      openStream() {
+        return new Promise((resolve, reject) => {
+          const sock = net.connect(port, "127.0.0.1");
+          const q = [];
+          const w = [];
+          let closed = false;
+          sock.on("data", (b) => {
+            const c = new Uint8Array(b.buffer, b.byteOffset, b.byteLength).slice();
+            if (w.length) w.shift()(c);
+            else q.push(c);
+          });
+          sock.on("error", (err) => { if (!closed) reject(err); });
+          sock.on("close", () => { closed = true; while (w.length) w.shift()(null); });
+          sock.once("connect", () => resolve({
+            get state() { return closed || sock.destroyed ? "closed" : "open"; },
+            bytesSent: 0,
+            bytesReceived: 0,
+            ready: Promise.resolve(),
+            send(d) { sock.write(Buffer.from(d.buffer, d.byteOffset, d.byteLength)); return d.byteLength; },
+            read() { return q.length ? Promise.resolve(q.shift()) : closed ? Promise.resolve(null) : new Promise((r) => w.push(r)); },
+            close() { closed = true; sock.end(); },
+          }));
+        });
+      },
+    },
+    trustedCerts: pki.caPem,
+    rejectUnauthorized: true,
+  });
+
+  try {
+    const res = await client.fetch(`https://fixture.local:${port}/hints`);
+    assert.equal(res.status, 200);
+    assert.equal(res.text(), "final-after-103");
   } finally {
     await client.close();
     await new Promise((resolve) => server.close(resolve));
