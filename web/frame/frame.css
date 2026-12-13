@@ -1,5 +1,6 @@
 :root {
   color-scheme: light dark;
+  overscroll-behavior: contain;
   --bg: #f3ecdf;
   --bg-raised: #fffaf3;
   --bg-sunken: #eae1d1;

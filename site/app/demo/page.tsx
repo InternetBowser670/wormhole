@@ -27,7 +27,7 @@ export default function DemoPage() {
           title="Local Wormhole browser"
           src={src.href}
           sandbox="allow-same-origin allow-scripts allow-forms allow-popups"
-          style={{ width: "100%", height: "85vh", border: 0 }}
+          style={{ width: "100%", height: "85vh", border: 0, overscrollBehavior: "contain" }}
         />
       </main>
     );

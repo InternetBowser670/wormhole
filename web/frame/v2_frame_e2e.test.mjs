@@ -12,11 +12,14 @@ import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { buildFrameNavigationUrl, ensureV2ServiceWorker, initFrame } from "./frame.js";
 import { installWormholeRuntime } from "../js-runtime.js";
+import { buildV2ProxyUrl } from "../url.js";
 import { createV2Runtime } from "./sw.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..", "..");
 const WEB_DIR = path.join(REPO_ROOT, "web");
+const GOOGLE_AUTH = "https://accounts.google.com/o/oauth2/v2/auth?client_id=fixture&scope=openid+email" +
+  "&redirect_uri=https%3A%2F%2Ffixture.local%2Foauth%2Fcallback&state=test%2Fstate&code_challenge=challenge";
 const WORMHOLE_BIN = path.join(
   REPO_ROOT,
   "server",
@@ -302,6 +305,15 @@ function createTlsHtmlFixture(pki) {
         return;
       }
 
+      if (req.url === "/oauth/google") {
+        res.writeHead(302, {
+          Location: GOOGLE_AUTH,
+          "Set-Cookie": "google_attempt=started; Path=/oauth/google; HttpOnly; Secure; SameSite=Lax",
+        });
+        res.end();
+        return;
+      }
+
       if (req.url === "/oauth/authorize") {
         res.writeHead(302, {
           Location: "/oauth/callback?code=a%2Bb&state=test%2Fstate",
@@ -313,12 +325,30 @@ function createTlsHtmlFixture(pki) {
 
       if (req.url?.startsWith("/oauth/callback?")) {
         const url = new URL(req.url, "https://fixture.local");
-        res.writeHead(200, { "Content-Type": "application/json" });
+        const authorized = url.searchParams.get("code") === "a+b" &&
+          url.searchParams.get("state") === "test/state" &&
+          (req.headers.cookie || "").includes("oauth_state=fixture");
+        if (!authorized) {
+          res.writeHead(403);
+          res.end();
+          return;
+        }
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          "Set-Cookie": "app_session=member; Path=/member; HttpOnly; Secure; SameSite=Lax",
+        });
         res.end(JSON.stringify({
           code: url.searchParams.get("code"),
           state: url.searchParams.get("state"),
           cookie: req.headers.cookie || "",
         }));
+        return;
+      }
+
+      if (req.url === "/member") {
+        const member = (req.headers.cookie || "").includes("app_session=member");
+        res.writeHead(member ? 200 : 401, { "Content-Type": "text/plain" });
+        res.end(member ? "Fixture member" : "Signed out");
         return;
       }
 
@@ -532,6 +562,7 @@ function createFakeDom(search) {
     pathname: "/frame/",
     search,
     assign: (url) => assignedUrls.push(url),
+    replace: (url) => assignedUrls.push(url),
   };
 
   const doc = {
@@ -571,6 +602,59 @@ function createMockServiceWorkerBridge(runtime) {
   };
   return { container, registrations, worker };
 }
+
+test("v2 normalizes embedded iframe navigations to sec-fetch-dest document and synthesizes cross-origin CORS GET Origin", async () => {
+  const proxyBase = "https://embedder.test/portal";
+  const runtime = createV2Runtime({ persistState: false });
+  const session = runtime.configureSession({ proxyBase, token: "browse", encodeTarget: false });
+  const seen = [];
+  session.httpClient.fetch = async (target, opts) => {
+    const hdrMap = Object.fromEntries(
+      (opts.headers || []).map(([k, v]) => [String(k).toLowerCase(), String(v)]),
+    );
+    seen.push({ target, method: opts.method, headers: hdrMap });
+    return new Response("ok", { status: 200, headers: { "Content-Type": "text/plain" } });
+  };
+
+  // 1. Embedded iframe navigation to accounts.google.com must send sec-fetch-dest: document
+  const navUrl = buildV2ProxyUrl(proxyBase, "browse", GOOGLE_AUTH).url;
+  const navRes = await runtime.handleRequest({
+    url: navUrl,
+    method: "GET",
+    mode: "navigate",
+    destination: "iframe",
+    headers: new Headers({
+      referer: buildV2ProxyUrl(proxyBase, "browse", "https://app.example.com/login?secret=1").url,
+      "sec-fetch-dest": "iframe",
+    }),
+  });
+  assert.equal(navRes.status, 200);
+  assert.equal(seen[0].target, GOOGLE_AUTH);
+  assert.equal(seen[0].headers["sec-fetch-dest"], "document");
+  assert.equal(seen[0].headers["sec-fetch-mode"], "navigate");
+  assert.equal(seen[0].headers["sec-fetch-site"], "cross-site");
+  assert.equal(seen[0].headers["sec-fetch-user"], "?1");
+  // Cross-origin Referer applies strict-origin-when-cross-origin (no path/query leak)
+  assert.equal(seen[0].headers.referer, "https://app.example.com/");
+
+  // 2. Cross-origin CORS GET (e.g. accounts.google.com/gsi/status) synthesizes Origin
+  const gsiUrl = "https://accounts.google.com/gsi/status?client_id=fixture";
+  const gsiRes = await runtime.handleRequest({
+    url: buildV2ProxyUrl(proxyBase, "browse", gsiUrl).url,
+    method: "GET",
+    mode: "cors",
+    destination: "",
+    headers: new Headers({
+      referer: buildV2ProxyUrl(proxyBase, "browse", "https://app.example.com/login").url,
+    }),
+  });
+  assert.equal(gsiRes.status, 200);
+  assert.equal(seen[1].target, gsiUrl);
+  assert.equal(seen[1].headers.origin, "https://app.example.com");
+  assert.equal(seen[1].headers["sec-fetch-site"], "cross-site");
+  assert.equal(seen[1].headers["sec-fetch-mode"], "cors");
+  assert.equal(seen[1].headers.referer, "https://app.example.com/");
+});
 
 test("buildFrameNavigationUrl and initFrame route v2 via Service Worker and fall back cleanly to v1", async () => {
   assert.deepEqual(
@@ -708,8 +792,19 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
   try {
     const proxyBase = `http://${server.host}:${server.port}`;
     let runtimeFetchCount = 0;
+    const savedSessions = new Map();
+    const sessionStore = {
+      get: (key) => savedSessions.get(key),
+      async put(record) {
+        const snapshot = structuredClone(record);
+        // Like IndexedDB, committing a response cookie takes another turn.
+        await new Promise((resolve) => setImmediate(resolve));
+        savedSessions.set(snapshot.key, snapshot);
+      },
+    };
     const runtime = createV2Runtime({
       proxyBase,
+      sessionStore,
       fetchImpl: async (url, init) => {
         runtimeFetchCount += 1;
         return fetch(url, init);
@@ -790,6 +885,22 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     const profileJson = await profileResp.json();
     assert.equal(profileJson.cookie, "v2_sid=secret_cookie_42");
 
+    // 6b. In-proxy Google OAuth redirect keeps Location inside /frame/v2/ (including /popup/)
+    const googleStart = new Request(`${proxyBase}/frame/v2/v2frame/popup/https://fixture.local/oauth/google`);
+    Object.defineProperty(googleStart, "mode", { value: "navigate" });
+    const googleResponse = await runtime.handleRequest(googleStart);
+    assert.equal(googleResponse.status, 302);
+    assert.equal(googleResponse.headers.get("set-cookie"), null);
+    assert.equal(
+      googleResponse.headers.get("location"),
+      `${proxyBase}/frame/v2/v2frame/popup/${GOOGLE_AUTH}`,
+    );
+    assert.match(runtime.getOrCreateSession(proxyBase, "v2frame").cookieJar.getCookieHeader(
+      "https://fixture.local/oauth/google"), /google_attempt=started/);
+
+    // 6c. In-proxy OAuth callback persists HttpOnly app session cookie across Service Worker restart
+    const member = new Request(`${proxyBase}/frame/v2/v2frame/https://fixture.local/member`);
+    assert.equal((await runtime.handleRequest(member)).status, 401);
     const authorize = new Request(`${proxyBase}/frame/v2/v2frame/popup/https://fixture.local/oauth/authorize`);
     Object.defineProperty(authorize, "mode", { value: "navigate" });
     const authRedirect = await runtime.handleRequest(authorize);
@@ -798,12 +909,22 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     const callback = authRedirect.headers.get("location");
     assert.equal(callback,
       `${proxyBase}/frame/v2/v2frame/popup/https://fixture.local/oauth/callback?code=a%2Bb&state=test%2Fstate`);
-    const authResult = await runtime.handleRequest(new Request(callback));
+    const callbackRequest = new Request(callback);
+    Object.defineProperty(callbackRequest, "mode", { value: "navigate" });
+    const authResult = await runtime.handleRequest(callbackRequest);
+    assert.equal(authResult.status, 200);
+    assert.equal(authResult.headers.get("set-cookie"), null);
+    const restarted = createV2Runtime({ proxyBase, sessionStore });
+    const memberResponse = await restarted.handleRequest(member);
+    assert.equal(memberResponse.status, 200);
+    assert.equal(await memberResponse.text(), "Fixture member");
     assert.deepEqual(await authResult.json(), {
       code: "a+b",
       state: "test/state",
       cookie: "oauth_state=fixture; v2_sid=secret_cookie_42",
     });
+    const jar = restarted.getOrCreateSession(proxyBase, "v2frame").cookieJar;
+    assert.doesNotMatch(jar.getCookieHeader("https://fixture.local/member", { includeHttpOnly: false }), /app_session/);
 
     // Confirm Wormhole server SQLite cookies table stored ZERO cookies for the v2 user
     const db = new DatabaseSync(dbPath, { readOnly: true });

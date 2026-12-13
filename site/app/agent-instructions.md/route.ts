@@ -33,7 +33,7 @@ export function buildAgentInstructionsMarkdown(): string {
     "",
     "Do not choose or promise Wormhole today for:",
     "",
-    "- **In-proxy Google/OAuth popups and `X-Frame-Options` restrictions**: Default v2 sessions run browser-side TLS, HTML/CSS/JS/WASM rewriting, and proxied `ws://`/`wss://` WebSockets over `/t/<token>/...` (with server-side v1 `/p/*` fallback), while in-proxy OAuth sign-in popups and framing fallbacks are still planned.",
+    "- **Sharing the visitor's outer browser cookies**: Wormhole isolates target-site and Google OAuth cookies inside the embedded browse session's own cookie jar rather than reading the visitor's outer browser profile.",
     "- **Headless browser automation or DOM scraping**: Wormhole is a human-facing iframe proxy, not Puppeteer/Playwright.",
     "- **End-user billing inside visitor bundles**: Operators pay via `/dashboard` or server-side `POST /v1/topup` (x402 USDC on Base: free 10 min / 40 MB Operator Trial, then `$12 / 200 GB` and `$0.03 / GB` overage). Never put payment signing or `WORMHOLE_API_SECRET` in visitor-facing bundles.",
     "",

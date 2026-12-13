@@ -14,6 +14,37 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.2.21",
+    date: "2026-12-12",
+    displayDate: "12 December 2026",
+    summary: "Run Google and third-party OAuth sign-in flows inside the embedded browser.",
+    notes: [
+      {
+        id: "v2-2-21-in-proxy-oauth",
+        title: "In-proxy Google and OAuth sign-in",
+        body: "Embedded top-level navigations normalize Sec-Fetch-Dest to document so IdPs like accounts.google.com do not reject framed sign-in with 401/403, cross-origin CORS GET requests synthesize Origin (enabling Google Identity Services /gsi/status), and OAuth popups run inside in-frame virtual popup modals sharing the same Service Worker and cookie jar.",
+      },
+      {
+        id: "v2-2-21-oauth-runtime-and-cookies",
+        title: "Popup postMessage, storage relays, and navigation cookie persistence",
+        body: "Preserves postMessage sender origin even when an OAuth popup closes immediately, virtualizes StorageEvent and BroadcastChannel by target origin (supporting storagerelay:// and popup auth relays), resolves Storage Access API checks in sandboxed iframes, and persists cookies before returning any navigation response including HTTP 200 callbacks.",
+      },
+    ],
+  },
+  {
+    version: "2.2.20",
+    date: "2026-12-12",
+    displayDate: "12 December 2026",
+    summary: "Keep embedded page scrolling inside the embedded browser instead of scrolling the host page.",
+    notes: [
+      {
+        id: "v2-2-20-embedded-scroll-containment",
+        title: "Scroll isolation for embedded frames",
+        body: "Embedded frames now contain wheel and touch overscroll inside the proxied document, scope scrollIntoView and focus scrolling to containers within the embedded browser, and handle same-document fragment links and hash updates without scrolling the embedding page.",
+      },
+    ],
+  },
+  {
     version: "2.2.19",
     date: "2026-12-12",
     displayDate: "12 December 2026",

@@ -5,7 +5,7 @@
 >
 > **Shipped (`2.0.0`):** Google OAuth embedder sign-in, hashed embedder API secrets (`whk_...`), `POST /v1/users`, `POST /v1/sessions` (returning `iframeUrl` and `tunnelUrl`), `POST /v1/topup` (x402 v2 billing, default-on for loopback or when `--x402-facilitator-url`/`--topup` is set) + once-per-account Operator Trial (`POST /dashboard/trial`), v2 encrypted byte tunnel (`/t/<token>/<host:port>` and `/t/<token>/e/<base64url>`), browser-side TLS 1.2/1.3 & HTTP/1.1 & RFC 6265 cookie jar, browser-side C++20/WASM HTML/CSS/URL/JS rewriting & runtime API virtualization (including proxied `ws://` and `wss://` WebSockets), egress IP rotation & HTTP/2 upstream transport, load-balancing graceful drain & `--trust-proxy` (SQLite WAL / PostgreSQL), **zero-code custom-domain serving** (path-rewrite prefixes and verified CNAME subdomains with `/internal/tls-check`), the live iframe browse shell (`web/frame/`), and the TypeScript `<WormholeFrame>` component.
 >
-> **Remaining v2 milestone:** In-proxy OAuth / Google sign-in popups and `X-Frame-Options` / `frame-ancestors` fallbacks.
+> **In-proxy Google & OAuth sign-in (`2.2.21`):** Full redirect and popup OAuth flows (including `accounts.google.com` and Google Identity Services) run directly inside the embedded iframe, sharing the same Service Worker and browser-side cookie jar without opening another browser window.
 
 ---
 
@@ -263,7 +263,7 @@ Embedders can serve the iframe shell and proxied resources on their own domain w
 Be aware of these boundaries before deploying to visitors:
 
 - **v1 (`/p/*`) leaves JavaScript untouched:** In v1 fallback mode, `<script>` contents, inline event handlers, and WebSockets are not proxied—use default v2 mode (`?transport=v2`) for SPAs, dynamic scripts, and proxied `ws://`/`wss://` WebSockets.
-- **In-proxy OAuth / Google sign-in and iframe framing restrictions:** In-proxy OAuth popups and fallbacks for target sites that send `X-Frame-Options` or restrictive CSP `frame-ancestors` are the remaining planned v2 work.
+- **In-proxy OAuth (`2.2.21`):** On v2, Google Accounts and third-party OAuth redirects and popups run inside the embedded iframe (using in-frame virtual popup modals that share the same Service Worker, `postMessage`/`StorageEvent`/`BroadcastChannel` relays, and browser-side cookie jar). Relying-party and Google cookies remain isolated inside the visitor's Wormhole browse session.
 
 ---
 
@@ -277,8 +277,8 @@ Be aware of these boundaries before deploying to visitors:
 4. **x402 v2 billing & Operator Trial (1.6.0 & 1.10.0):** `POST /v1/topup` (x402 v2 ERC-3009 USDC) and once-per-account 10-minute / 40 MB trial (`POST /dashboard/trial`).
 5. **v2 Encrypted tunnel & browser engine (1.7.0–2.0.0):** raw TCP byte tunnel (`/t/<token>/...`), browser-side TLS 1.2/1.3 & HTTP/1.1 & cookie jar, C++20/WASM HTML/CSS/URL/JS rewriter & Service Worker runtime, and proxied `ws://`/`wss://` WebSockets (`web/ws-client.js`).
 
-### Remaining v2 milestone
+### In-proxy Google & OAuth sign-in (2.2.21)
 
-- **In-proxy OAuth / Google sign-in:** Popup/redirect handling and framing fallbacks for `X-Frame-Options` / `frame-ancestors`.
+Embedded navigations normalize `Sec-Fetch-Dest: iframe` to `document`, cross-origin CORS `GET` fetches synthesize `Origin`, OAuth popups run inside in-frame virtual popup modals sharing the same Service Worker and cookie jar, `postMessage` sender origins survive immediate `window.close()`, `StorageEvent`/`BroadcastChannel` are scoped by virtual origin, and v2 awaits cookie persistence before returning any navigation response (including HTTP 200 callbacks).
 
 **Stable embed contract:** `<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />` stays the same across custom domains, load balancing, v1, and v2.

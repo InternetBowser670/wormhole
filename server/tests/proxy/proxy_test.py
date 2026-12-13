@@ -25,6 +25,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
     paths = []
     seen_cookies = []
     seen_user_agents = []
+    seen_sec_fetch = []
     lock = threading.Lock()
 
     def do_GET(self):
@@ -33,6 +34,11 @@ class FixtureHandler(BaseHTTPRequestHandler):
             FixtureHandler.paths.append(path)
             FixtureHandler.seen_cookies.append(self.headers.get("Cookie", ""))
             FixtureHandler.seen_user_agents.append(self.headers.get("User-Agent", ""))
+            FixtureHandler.seen_sec_fetch.append((
+                self.headers.get("Sec-Fetch-Mode", ""),
+                self.headers.get("Sec-Fetch-Dest", ""),
+                self.headers.get("Sec-Fetch-User", ""),
+            ))
         body = ("fixture-path:" + path).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
@@ -349,6 +355,54 @@ def test_cookie_jar_atomic_persist_and_user_agent(binary):
         fixture.shutdown()
 
 
+def test_embedded_navigate_sec_fetch_dest(binary):
+    with FixtureHandler.lock:
+        FixtureHandler.paths.clear()
+        FixtureHandler.seen_sec_fetch.clear()
+    fixture, fixture_port = start_fixture()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = base_args(os.path.join(tmp, "wormhole.sqlite"), [
+                "--allow", "https://accounts.google.com",
+                "--fixture-upstream", "http://127.0.0.1:%d" % fixture_port,
+                "--session", "browse,user,emb,5000000",
+            ])
+            proc, host, port = start_server(binary, args)
+            try:
+                conn = http.client.HTTPConnection(host, port, timeout=8)
+                try:
+                    conn.request(
+                        "GET",
+                        "/p/browse/https://accounts.google.com/ServiceLogin",
+                        headers={"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"},
+                    )
+                    resp = conn.getresponse()
+                    expect(resp.status == 200 and resp.read() == b"fixture-path:/ServiceLogin",
+                           "v1 Google navigate failed: %s" % resp.status)
+                    conn.request(
+                        "GET",
+                        "/p/browse/https://accounts.google.com/gsi/client",
+                        headers={"Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "script"},
+                    )
+                    resp2 = conn.getresponse()
+                    expect(resp2.status == 200 and resp2.read() == b"fixture-path:/gsi/client",
+                           "v1 script fetch failed: %s" % resp2.status)
+                finally:
+                    conn.close()
+                with FixtureHandler.lock:
+                    expect(
+                        FixtureHandler.seen_sec_fetch == [
+                            ("navigate", "document", "?1"),
+                            ("no-cors", "script", ""),
+                        ],
+                        "unexpected upstream Sec-Fetch headers: %r" % FixtureHandler.seen_sec_fetch,
+                    )
+            finally:
+                stop_process(proc)
+    finally:
+        fixture.shutdown()
+
+
 def main():
     if len(sys.argv) != 2:
         print("usage: proxy_test.py WORMHOLE", file=sys.stderr)
@@ -371,6 +425,8 @@ def main():
     print("sessions ok")
     test_cookie_jar_atomic_persist_and_user_agent(binary)
     print("cookie_jar_persist ok")
+    test_embedded_navigate_sec_fetch_dest(binary)
+    print("embedded_sec_fetch ok")
     print("ok")
     return 0
 

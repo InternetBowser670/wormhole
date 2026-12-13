@@ -76,6 +76,15 @@ Because `<WormholeFrame>` renders an unstyled `<iframe>`, give its wrapper an ex
    - Resolves the proxy origin from `location.origin` (with `backendOrigin` fallback) so custom-domain serving will work without changing the shell.
    - Normalizes bare domains (e.g. `example.com` → `https://example.com/`), rejects non-`http`/`https` schemes (`javascript:`, `data:`, `file:`, `blob:`, `mailto:`), and routes through the v2 Service Worker + encrypted byte tunnel `/t/<token>/...` by default (or `/p/<token>/<target-url>` when `transport=v1`).
 
+### In-proxy OAuth
+
+On v2, Google Accounts (`accounts.google.com`), Google Identity Services (`gsi/client`), and third-party OAuth redirect and popup flows run directly inside the embedded frame without leaving the proxy or opening another browser window:
+
+- Embedded top-level navigations normalize `Sec-Fetch-Dest: iframe` to `document` (with `Sec-Fetch-User: ?1`) so IdPs accept framed sign-in pages and redirect chains.
+- Cross-origin `GET` CORS fetches synthesize the caller's virtual `Origin` (and apply `strict-origin-when-cross-origin` `Referer`) so endpoints like `/gsi/status` succeed.
+- OAuth popups (`window.open` with popup features, named popups, blank popups navigated later, and `<form target>` submissions) open in an in-frame virtual popup modal that shares the same storage partition, Service Worker, and browser-side cookie jar as the opener.
+- `MessageEvent.origin` stays intact even when a popup calls `window.opener.postMessage()` immediately before `window.close()`, `StorageEvent` and `BroadcastChannel` are scoped by virtual origin, and the Service Worker awaits cookie persistence before returning any navigation response (including HTTP 200 callbacks).
+
 ### Pre-filling a starting URL (`?url=`)
 
 You can append an optional `url` query parameter to `session.iframeUrl` to pre-fill the iframe shell's address bar:

@@ -1089,6 +1089,25 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
         }
       }
     }
+    // Embedded Wormhole iframes arrive with sec-fetch-dest: iframe on top-level
+    // navigations; present them upstream as top-level document navigations so
+    // IdPs (such as Google Accounts) do not reject them with 401/403.
+    const std::string_view nav_mode = header_value_view(call.headers, "sec-fetch-mode");
+    if (ascii_iequal(nav_mode, "navigate")) {
+      bool rewrote_iframe_dest = false;
+      bool has_fetch_user = false;
+      for (auto& hdr : call.headers) {
+        if (hdr.first == "sec-fetch-dest" && ascii_iequal(hdr.second, "iframe")) {
+          hdr.second = "document";
+          rewrote_iframe_dest = true;
+        } else if (hdr.first == "sec-fetch-user") {
+          has_fetch_user = true;
+        }
+      }
+      if (rewrote_iframe_dest && !has_fetch_user) {
+        call.headers.emplace_back("sec-fetch-user", "?1");
+      }
+    }
     if (!cookie.empty()) call.headers.emplace_back("Cookie", std::move(cookie));
     upstream = fetch(call);
     if (!upstream.error.empty()) return page(502, upstream.error);

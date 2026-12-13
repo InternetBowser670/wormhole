@@ -1856,6 +1856,7 @@
     block-size: 100%;
     border: 0;
     background: var(--bg);
+    overscroll-behavior: contain;
   }
 
   .viewport-ready {
@@ -3218,6 +3219,7 @@
     block-size: 100%;
     border: 0;
     background: var(--bg);
+    overscroll-behavior: contain;
   }
 
   .browser-start-screen {
@@ -3227,6 +3229,7 @@
     inline-size: 100%;
     block-size: 100%;
     overflow: auto;
+    overscroll-behavior: contain;
     padding: 2rem 1.5rem;
     background-color: var(--bg-sunken);
     background-image:

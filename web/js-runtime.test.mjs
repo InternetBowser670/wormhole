@@ -577,8 +577,8 @@ function createMockDomEnvironment(options = {}) {
       if (!listeners.has(type)) listeners.set(type, []);
       listeners.get(type).push(fn);
     },
-    dispatchMockEvent(type) {
-      for (const fn of listeners.get(type) || []) fn();
+    dispatchMockEvent(type, event) {
+      for (const fn of listeners.get(type) || []) fn(event);
     },
   });
   win.window = win;
@@ -1455,7 +1455,8 @@ test("demo bridge mode emits wormhole:navigated, wormhole:loading, and wormhole:
   assert.equal(outerPosted.at(-1).msg.type, "wormhole:open-tab");
   assert.equal(outerPosted.at(-1).msg.url, "https://example.com/result");
 
-  // OAuth-style window.open(url, name, features) uses a real window when the browser allows it.
+  // OAuth-style window.open(url, name, features) inside an embedded frame uses an
+  // in-frame virtual popup modal so it stays in the same SW & cookie jar partition.
   const beforeOpens = openCalls.length;
   const beforePosted = outerPosted.length;
   const authPopup = win.open(
@@ -1465,15 +1466,156 @@ test("demo bridge mode emits wormhole:navigated, wormhole:loading, and wormhole:
   );
   assert.ok(authPopup);
   assert.equal(authPopup.closed, false);
-  assert.equal(openCalls.length, beforeOpens + 1);
-  assert.match(String(openCalls.at(-1).url), /\/frame\/v2\/tok_runtime_test\/https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth/);
-  assert.equal(openCalls.at(-1).target, "gsi_popup");
+  assert.equal(authPopup.opener, win);
+  assert.equal(authPopup.top, authPopup);
+  assert.equal(authPopup.parent, authPopup);
+  assert.equal(openCalls.length, beforeOpens);
+  const authFrame = win.document.created.find((el) => el.tagName === "IFRAME");
+  assert.ok(authFrame);
+  assert.match(
+    String(authFrame._attrs.get("src")),
+    /\/frame\/v2\/tok_runtime_test\/popup\/https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth\?client_id=abc$/,
+  );
   assert.equal(outerPosted.length, beforePosted);
+  authPopup.close();
+  assert.equal(authPopup.closed, true);
 
   // location navigation emits wormhole:loading
   rt.setLocHref(win.location, "https://example.com/next");
   assert.equal(outerPosted.at(-1).msg.type, "wormhole:loading");
   assert.equal(outerPosted.at(-1).msg.url, "https://example.com/next");
+});
+
+test("in-proxy OAuth popup preserves postMessage origin after close, supports form target, StorageEvent, BroadcastChannel, and storage access", async () => {
+  const outerHost = {
+    location: { href: "https://embedder.example/app" },
+    postMessage() {},
+  };
+  const { win, openCalls, postMessageCalls } = createMockDomEnvironment({
+    parent: outerHost,
+    top: outerHost,
+    realLocHref: proxyUrl("https://app.example.com/login"),
+  });
+  win.document.hasStorageAccess = () => Promise.resolve(false);
+  win.document.requestStorageAccess = () => Promise.reject(new Error("blocked"));
+  const channelsCreated = [];
+  class FakeBroadcastChannel {
+    constructor(name) {
+      this._rawName = name;
+      channelsCreated.push(name);
+    }
+    get name() {
+      return this._rawName;
+    }
+  }
+  win.BroadcastChannel = FakeBroadcastChannel;
+
+  class FakeStorageEvent {
+    constructor({ key, url, storageArea }) {
+      this._key = key;
+      this._url = url;
+      this._storageArea = storageArea;
+    }
+    get key() {
+      return this._key;
+    }
+    get url() {
+      return this._url;
+    }
+    get storageArea() {
+      return this._storageArea;
+    }
+  }
+  win.StorageEvent = FakeStorageEvent;
+  const rawLocalStorage = win.localStorage;
+
+  installWormholeRuntime(win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://app.example.com/login",
+    bridge: false,
+  });
+
+  // 1. Storage access API resolves cleanly inside Wormhole
+  assert.equal(await win.document.hasStorageAccess(), true);
+  await win.document.requestStorageAccess();
+
+  // 2. BroadcastChannel is origin-scoped while preserving unprefixed .name
+  const bc = new win.BroadcastChannel("oauth-sync");
+  assert.equal(bc.name, "oauth-sync");
+  assert.equal(channelsCreated.at(-1), "wh_v2:https://app.example.com:oauth-sync");
+
+  // 3. StorageEvent unprefixes matching origin keys, unwraps URLs, maps storageArea, and drops foreign origins
+  const receivedStorage = [];
+  win.addEventListener("storage", (ev) => {
+    receivedStorage.push({ key: ev.key, url: ev.url, sameArea: ev.storageArea === win.localStorage });
+  });
+  win.dispatchMockEvent(
+    "storage",
+    new FakeStorageEvent({
+      key: "wh_v2:https://accounts.google.com:relay_token",
+      url: proxyUrl("https://accounts.google.com/o/oauth2/iframe"),
+      storageArea: rawLocalStorage,
+    }),
+  );
+  assert.equal(receivedStorage.length, 0);
+  win.dispatchMockEvent(
+    "storage",
+    new FakeStorageEvent({
+      key: "wh_v2:https://app.example.com:oauth_done",
+      url: proxyUrl("https://app.example.com/oauth/callback"),
+      storageArea: rawLocalStorage,
+    }),
+  );
+  assert.deepEqual(receivedStorage, [
+    { key: "oauth_done", url: "https://app.example.com/oauth/callback", sameArea: true },
+  ]);
+
+  // 4. Embedded OAuth popup opens in-frame (never calling outer window.open) and form target gets /popup/
+  const popup = win.open("about:blank", "google_oauth", "width=500,height=650");
+  assert.ok(popup);
+  assert.equal(openCalls.length, 0);
+  assert.equal(popup.opener, win);
+
+  const form = win.document.createElement("form");
+  form.setAttribute("target", "google_oauth");
+  form.setAttribute("action", "https://accounts.google.com/o/oauth2/v2/auth?client_id=abc");
+  win.dispatchMockEvent("submit", { target: form });
+  assert.match(
+    String(form._attrs.get("action")),
+    /\/frame\/v2\/tok_runtime_test\/popup\/https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth\?client_id=abc$/,
+  );
+
+  // 5. Popup postMessage -> immediate window.close() preserves popup's virtual origin
+  const popupEnv = createMockDomEnvironment({
+    realLocHref: `${PROXY_BASE}/frame/v2/${TOKEN}/popup/https://accounts.google.com/gsi/select`,
+  });
+  const popupFrame = win.document.created.find((el) => el.tagName === "IFRAME");
+  const popupWin = popupEnv.win;
+  popupWin.frameElement = popupFrame;
+  popupWin.opener = null;
+  popupWin.close = () => {};
+  popupFrame._cw = popupWin;
+  installWormholeRuntime(popupWin, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://accounts.google.com/gsi/select",
+    realLocHref: `${PROXY_BASE}/frame/v2/${TOKEN}/popup/https://accounts.google.com/gsi/select`,
+  });
+  const beforePostCount = popupEnv.postMessageCalls.length;
+  popupWin.opener.postMessage({ credential: "jwt-123" }, "https://app.example.com");
+  popupWin.close();
+  assert.equal(popup.closed, true);
+  assert.equal(popupEnv.postMessageCalls.length, beforePostCount + 1);
+  assert.equal(popupEnv.postMessageCalls.at(-1).targetOrigin, PROXY_BASE);
+
+  // Simulate async MessageEvent delivery on opener after popup has closed (source === null)
+  const asyncEv = new win.MessageEvent("message", {
+    data: { credential: "jwt-123" },
+    origin: PROXY_BASE,
+    source: null,
+  });
+  assert.equal(asyncEv.origin, "https://accounts.google.com");
 });
 
 test("blocked OAuth window.open falls back to an in-page popup", () => {
@@ -1977,4 +2119,388 @@ test("framed Chromium transitions keep native animation and restore the viewport
   assert.equal(priority, "");
   assert.throws(() => doc.startViewTransition(() => { throw new Error("update failed"); }), /update failed/);
   assert.equal(width, "thin");
+});
+
+test("embedded frames contain overscroll, scrollIntoView, focus, and fragment navigation inside the embedded browser", () => {
+  const hostScrollCalls = [];
+  const hostMessages = [];
+  const outerHost = {
+    location: { href: "https://outer.host.test/demo" },
+    postMessage(message, targetOrigin) {
+      hostMessages.push({ message, targetOrigin });
+    },
+    scrollTo(opts) {
+      hostScrollCalls.push(opts);
+    },
+  };
+  outerHost.self = outerHost;
+  outerHost.window = outerHost;
+  outerHost.top = outerHost;
+  outerHost.parent = outerHost;
+
+  const env = createMockDomEnvironment({
+    parent: outerHost,
+    top: outerHost,
+    realLocHref: proxyUrl("https://example.com/article"),
+  });
+  const { win, navCalls, historyCalls } = env;
+  const doc = win.document;
+
+  const viewportScrolls = [];
+  win.scrollX = 0;
+  win.scrollY = 0;
+  win.innerWidth = 800;
+  win.innerHeight = 600;
+  win.scrollTo = (opts, y) => {
+    const next = typeof opts === "object" ? opts : { left: opts, top: y };
+    viewportScrolls.push(next);
+    if (typeof next.left === "number") win.scrollX = next.left;
+    if (typeof next.top === "number") win.scrollY = next.top;
+  };
+  win.CSSStyleSheet = class MockCSSStyleSheet {
+    replaceSync(text) {
+      this.cssText = text;
+    }
+  };
+  doc.adoptedStyleSheets = [];
+
+  const rootScroller = new win.Element("HTML");
+  rootScroller.clientWidth = 800;
+  rootScroller.clientHeight = 600;
+  rootScroller.scrollWidth = 800;
+  rootScroller.scrollHeight = 2400;
+  doc.documentElement = rootScroller;
+  doc.scrollingElement = rootScroller;
+
+  const nativeScrollIntoViewCalls = [];
+  win.Element.prototype.scrollIntoView = function (arg) {
+    nativeScrollIntoViewCalls.push({ el: this, arg });
+  };
+  win.Element.prototype.scrollIntoViewIfNeeded = function (center) {
+    nativeScrollIntoViewCalls.push({ el: this, center });
+  };
+
+  const nativeFocusCalls = [];
+  win.HTMLElement.prototype.focus = function (opts) {
+    nativeFocusCalls.push({ el: this, opts });
+    doc.activeElement = this;
+  };
+
+  const innerScroller = new win.Element("DIV");
+  innerScroller.ownerDocument = doc;
+  innerScroller.parentElement = doc.body;
+  doc.body.parentElement = rootScroller;
+  innerScroller.scrollLeft = 0;
+  innerScroller.scrollTop = 0;
+  innerScroller.clientWidth = 400;
+  innerScroller.clientHeight = 200;
+  innerScroller.scrollWidth = 400;
+  innerScroller.scrollHeight = 800;
+  innerScroller.getBoundingClientRect = () => ({ left: 20, top: 100, right: 420, bottom: 300, width: 400, height: 200 });
+  innerScroller.scrollTo = (opts) => {
+    innerScroller.scrollLeft = opts.left;
+    innerScroller.scrollTop = opts.top;
+  };
+
+  const targetEl = new win.HTMLElement("DIV");
+  targetEl.ownerDocument = doc;
+  targetEl.parentElement = innerScroller;
+  targetEl.getBoundingClientRect = () => ({
+    left: 40,
+    top: 720 - innerScroller.scrollTop - win.scrollY,
+    right: 240,
+    bottom: 760 - innerScroller.scrollTop - win.scrollY,
+    width: 200,
+    height: 40,
+  });
+
+  const sectionEl = new win.HTMLElement("SECTION");
+  sectionEl.ownerDocument = doc;
+  sectionEl.parentElement = doc.body;
+  sectionEl.getBoundingClientRect = () => ({
+    left: 0,
+    top: 1100 - win.scrollY,
+    right: 800,
+    bottom: 1200 - win.scrollY,
+    width: 800,
+    height: 100,
+  });
+
+  const inputEl = new win.HTMLElement("INPUT");
+  inputEl.ownerDocument = doc;
+  inputEl.parentElement = doc.body;
+  inputEl.getBoundingClientRect = () => ({
+    left: 20,
+    top: 1400 - win.scrollY,
+    right: 220,
+    bottom: 1440 - win.scrollY,
+    width: 200,
+    height: 40,
+  });
+
+  win.getComputedStyle = (el) => {
+    if (el === innerScroller) return { overflowX: "visible", overflowY: "auto" };
+    return { overflowX: "visible", overflowY: "visible" };
+  };
+  doc.getElementById = (id) => (id === "details" ? sectionEl : null);
+
+  const listeners = new Map();
+  win.addEventListener = (type, fn) => {
+    if (!listeners.has(type)) listeners.set(type, []);
+    listeners.get(type).push(fn);
+  };
+  const hashEvents = [];
+  win.Event = class MockEvent {
+    constructor(type) {
+      this.type = type;
+    }
+  };
+  win.dispatchEvent = (ev) => {
+    hashEvents.push(ev);
+  };
+
+  const rt = installWormholeRuntime(win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://example.com/article",
+    bridge: true,
+    bridgeOrigin: "https://outer.host.test",
+    rewriteJs: mockRewriteJs,
+  });
+
+  // 1. Overscroll containment stylesheet was installed via adoptedStyleSheets
+  assert.equal(doc.adoptedStyleSheets.length, 1);
+  assert.match(doc.adoptedStyleSheets[0].cssText, /overscroll-behavior:\s*contain/);
+
+  // 2. scrollIntoView scrolls inner container & embedded viewport, never native or host
+  targetEl.scrollIntoView({ block: "nearest" });
+  assert.equal(nativeScrollIntoViewCalls.length, 0);
+  assert.equal(hostScrollCalls.length, 0);
+  assert.equal(innerScroller.scrollTop, 460);
+  assert.equal(win.scrollY, 0);
+
+  // Aligning block: "start" aligns inside inner scroller (clamped to 600) and embedded viewport (120px down), never host
+  targetEl.scrollIntoView({ block: "start", behavior: "smooth" });
+  assert.equal(innerScroller.scrollTop, 600);
+  assert.equal(win.scrollY, 120);
+  assert.equal(hostScrollCalls.length, 0);
+  win.scrollY = 0;
+
+  // If element is still below embedded viewport after inner scroller hits bottom, scroll embedded viewport
+  const deepEl = new win.HTMLElement("DIV");
+  deepEl.ownerDocument = doc;
+  deepEl.parentElement = doc.body;
+  deepEl.getBoundingClientRect = () => ({
+    left: 0,
+    top: 900 - win.scrollY,
+    right: 200,
+    bottom: 950 - win.scrollY,
+    width: 200,
+    height: 50,
+  });
+  deepEl.scrollIntoView({ block: "start" });
+  assert.equal(win.scrollY, 900);
+  assert.equal(hostScrollCalls.length, 0);
+
+  // scrollIntoViewIfNeeded skips when already in viewport and centers when outside
+  win.scrollY = 0;
+  const visibleEl = new win.HTMLElement("DIV");
+  visibleEl.ownerDocument = doc;
+  visibleEl.parentElement = doc.body;
+  visibleEl.getBoundingClientRect = () => ({ left: 10, top: 100, right: 110, bottom: 140, width: 100, height: 40 });
+  visibleEl.scrollIntoViewIfNeeded(true);
+  assert.equal(win.scrollY, 0);
+  deepEl.scrollIntoViewIfNeeded(true);
+  assert.equal(win.scrollY, 625);
+
+  // 3. focus() passes preventScroll: true to native focus and scrolls embedded viewport only
+  win.scrollY = 0;
+  inputEl.focus();
+  assert.equal(nativeFocusCalls.at(-1).opts.preventScroll, true);
+  assert.equal(win.scrollY, 840);
+  assert.equal(hostScrollCalls.length, 0);
+
+  // focus({ preventScroll: true }) respects caller opt-out and does not scroll
+  win.scrollY = 0;
+  inputEl.focus({ preventScroll: true });
+  assert.equal(win.scrollY, 0);
+
+  // 4. Same-document fragment click and location.hash scroll embedded browser without realLoc.assign
+  win.scrollY = 0;
+  const navBefore = navCalls.length;
+  const link = doc.createElement("a");
+  link.nodeType = 1;
+  link.setAttribute("href", "#details");
+  link.closest = () => link;
+  let prevented = false;
+  for (const fn of listeners.get("click") || []) {
+    fn({
+      button: 0,
+      defaultPrevented: false,
+      target: link,
+      preventDefault() {
+        prevented = true;
+      },
+    });
+  }
+  assert.equal(prevented, true);
+  assert.equal(navCalls.length, navBefore);
+  assert.equal(win.scrollY, 1100);
+  assert.equal(rt.location.hash, "#details");
+  assert.equal(historyCalls.at(-1).op, "pushState");
+  assert.equal(hashEvents.length, 1);
+  assert.equal(hostMessages.at(-1).message.mode, "hash");
+
+  win.scrollY = 0;
+  rt.location.hash = "#top";
+  assert.equal(navCalls.length, navBefore);
+  assert.equal(win.scrollY, 0);
+  assert.equal(rt.location.hash, "#top");
+  assert.equal(hostScrollCalls.length, 0);
+});
+
+test("embedded frames fall back to style injection without adoptedStyleSheets and contain nested iframe scrollIntoView", () => {
+  const hostScrollCalls = [];
+  const outerHost = {
+    location: { href: "https://outer.host.test/demo" },
+    postMessage() {},
+    scrollTo(opts) {
+      hostScrollCalls.push(opts);
+    },
+  };
+  outerHost.self = outerHost;
+  outerHost.window = outerHost;
+  outerHost.top = outerHost;
+  outerHost.parent = outerHost;
+
+  const parentEnv = createMockDomEnvironment({
+    parent: outerHost,
+    top: outerHost,
+    realLocHref: proxyUrl("https://example.com/parent"),
+  });
+  const pWin = parentEnv.win;
+  const pDoc = pWin.document;
+  pWin.scrollX = 0;
+  pWin.scrollY = 0;
+  pWin.innerWidth = 800;
+  pWin.innerHeight = 600;
+  pWin.scrollTo = (opts, y) => {
+    const next = typeof opts === "object" ? opts : { left: opts, top: y };
+    if (typeof next.left === "number") pWin.scrollX = next.left;
+    if (typeof next.top === "number") pWin.scrollY = next.top;
+  };
+  const pRoot = new pWin.Element("HTML");
+  pRoot.clientWidth = 800;
+  pRoot.clientHeight = 600;
+  pRoot.scrollWidth = 800;
+  pRoot.scrollHeight = 2000;
+  pDoc.documentElement = pRoot;
+  pDoc.scrollingElement = pRoot;
+  pDoc.body.parentElement = pRoot;
+  pDoc.defaultView = pWin;
+
+  installWormholeRuntime(pWin, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://example.com/parent",
+    rewriteJs: mockRewriteJs,
+  });
+
+  // Fallback <style data-wormhole-scroll="1"> was mounted on documentElement when adoptedStyleSheets is absent
+  const injectedStyle = pDoc.documentElement.children.find(
+    (el) => el.tagName === "STYLE" && el.getAttribute("data-wormhole-scroll") === "1",
+  );
+  assert.ok(injectedStyle);
+  assert.match(injectedStyle.textContent, /overscroll-behavior:\s*contain/);
+
+  // Nested proxied iframe inside parentEnv scrolls itself + parentEnv, stopping at parentEnv (never outerHost)
+  const iframeEl = new pWin.HTMLIFrameElement();
+  iframeEl.ownerDocument = pDoc;
+  iframeEl.parentElement = pDoc.body;
+  iframeEl.clientWidth = 400;
+  iframeEl.clientHeight = 200;
+  iframeEl.getBoundingClientRect = () => ({
+    left: 20,
+    top: 700 - pWin.scrollY,
+    right: 420,
+    bottom: 900 - pWin.scrollY,
+    width: 400,
+    height: 200,
+  });
+
+  const childEnv = createMockDomEnvironment({
+    parent: pWin,
+    top: outerHost,
+    realLocHref: proxyUrl("https://example.com/child"),
+  });
+  const cWin = childEnv.win;
+  const cDoc = cWin.document;
+  Object.defineProperty(cWin, "frameElement", { get: () => iframeEl, configurable: true });
+  cWin.scrollX = 0;
+  cWin.scrollY = 0;
+  cWin.innerWidth = 400;
+  cWin.innerHeight = 200;
+  cWin.scrollTo = (opts, y) => {
+    const next = typeof opts === "object" ? opts : { left: opts, top: y };
+    if (typeof next.left === "number") cWin.scrollX = next.left;
+    if (typeof next.top === "number") cWin.scrollY = next.top;
+  };
+  const cRoot = new cWin.Element("HTML");
+  cRoot.clientWidth = 400;
+  cRoot.clientHeight = 200;
+  cRoot.scrollWidth = 400;
+  cRoot.scrollHeight = 900;
+  cDoc.documentElement = cRoot;
+  cDoc.scrollingElement = cRoot;
+  cDoc.body.parentElement = cRoot;
+  cDoc.defaultView = cWin;
+  cWin.Element.prototype.scrollIntoView = () => {};
+
+  installWormholeRuntime(cWin, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://example.com/child",
+    rewriteJs: mockRewriteJs,
+  });
+
+  const childEl = new cWin.HTMLElement("DIV");
+  childEl.ownerDocument = cDoc;
+  childEl.parentElement = cDoc.body;
+  childEl.getBoundingClientRect = () => ({
+    left: 10,
+    top: 500 - cWin.scrollY,
+    right: 110,
+    bottom: 540 - cWin.scrollY,
+    width: 100,
+    height: 40,
+  });
+
+  childEl.scrollIntoView({ block: "start" });
+  assert.equal(cWin.scrollY, 500);
+  assert.equal(pWin.scrollY, 700);
+  assert.equal(hostScrollCalls.length, 0);
+});
+
+test("top-level standalone tabs keep native scrollIntoView, focus, and overscroll behavior untouched", () => {
+  const env = createMockDomEnvironment({
+    realLocHref: proxyUrl("https://example.com/standalone"),
+  });
+  const { win } = env;
+  const doc = win.document;
+  doc.adoptedStyleSheets = [];
+  const origScrollIntoView = function () {};
+  const origFocus = function () {};
+  win.Element.prototype.scrollIntoView = origScrollIntoView;
+  win.HTMLElement.prototype.focus = origFocus;
+
+  installWormholeRuntime(win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://example.com/standalone",
+    rewriteJs: mockRewriteJs,
+  });
+
+  assert.equal(doc.adoptedStyleSheets.length, 0);
+  assert.equal(win.Element.prototype.scrollIntoView, origScrollIntoView);
+  assert.equal(win.HTMLElement.prototype.focus, origFocus);
 });

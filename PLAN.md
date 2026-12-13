@@ -68,7 +68,7 @@ The [open roadmap items](#later) include sign-in inside proxied pages and live p
 | Rewriter | The rewriter is ours. Scramjet is AGPL-3.0-only and is not part of the product. |
 | v1 rewrite | HTML, CSS, URLs, and redirect `Location` headers. Cookies stay on the server. The iframe requests the next hop. The server proxies `http` and `https` over HTTP/1.1, with OpenSSL TLS for `https`. |
 | Meter | Request bytes plus response bytes. A fetch already in flight can finish. User remaining bytes at 0 refuse the next fetch. Embedder balance at 0 refuses it when unlimited is off. Unlimited skips only the embedder check. A user at 0 is still refused. Unlimited does not delete usage counters. |
-| Full browser | WebSockets shipped in 2.0.0. Signing in with Google inside a proxied page is still open, and it is not the embedder dashboard's Google OAuth. |
+| Full browser | WebSockets shipped in 2.0.0 and in-proxy OAuth/Google sign-in shipped in 2.2.21. Google sign-in for the embedder dashboard remains separate. |
 | Where it runs | The server is C++. The proxy, rewriter, cookie jar, meter, sessions, and x402 checks run there. |
 
 ## v1
@@ -213,11 +213,15 @@ v1 does not implement these. The boundaries stay stable so later work extends th
 | --- | --- |
 | Transport | One interface. v1 is an HTTP fetch. WebSockets and longer streams plug in there. |
 | Rewrite | One interface. v1 rewrites documents and CSS. Script instrumentation plugs in there. |
-| Cookies and hops | Per end user and per target site. Every redirect hop is checked again. In-proxy OAuth, including Google, needs that store. |
+| Cookies and hops | Per end user and per target site. Every proxied redirect hop is checked again. In-proxy OAuth, including Google, uses that browser-side store inside the embed. |
 | Public base | The rewriter, redirect handler, iframe shell, and `session.iframeUrl` take origin plus path prefix as an input. Custom domains swap the base. `<WormholeFrame sessionUrl>` does not change. |
 | Component | `sessionUrl` does not change when the frame gains script rewriting, WebSockets, or a custom domain. |
 
-Google sign-in inside a proxied page is its own later project. It needs script rewriting, popup and redirect handling, and a cookie policy Google will accept. Many Google pages also refuse an iframe (`X-Frame-Options` or `frame-ancestors`). That is not dashboard Google OAuth, which signs the embedder into `/dashboard/`. v1 does not reach the in-proxy goal.
+### In-proxy Google and OAuth sign-in (2.2.21)
+
+Embedded browser navigations normalize `Sec-Fetch-Dest: iframe` to `document` (with `Sec-Fetch-User: ?1`) so identity providers such as `accounts.google.com` accept sign-in redirects and pages inside the iframe rather than rejecting them with HTTP 401/403. Cross-origin `GET` CORS fetches synthesize the caller's virtual `Origin` (and apply `strict-origin-when-cross-origin` `Referer`) so endpoints like Google Identity Services `/gsi/status` succeed.
+
+OAuth popups (`window.open` with popup features, named popups, blank popups navigated later, or `<form target>` submissions into named popups) open inside an in-frame virtual popup modal that shares the exact same storage partition, Service Worker, and browser-side cookie jar as the opener—without opening an external browser window. The JS runtime preserves `MessageEvent.origin` even when a popup calls `window.opener.postMessage()` immediately before `window.close()`, origin-scopes `StorageEvent` and `BroadcastChannel` for `storagerelay://` and popup relays, resolves `document.hasStorageAccess()`/`requestStorageAccess()`, and awaits cookie persistence before returning any navigation response (including HTTP 200 OAuth callbacks).
 
 ## Later
 
@@ -229,7 +233,7 @@ Google sign-in inside a proxied page is its own later project. It needs script r
 | [Encrypted byte tunnel](#encryption) | Shipped. This is the v2 transport. |
 | Script rewriting in the operator's page | Shipped in 1.11.0. `fetch`, `location`, and imports stay inside the proxy. |
 | WebSockets | Shipped in 2.0.0. The rest of a normal browser's network surface is still open. |
-| Google sign-in inside a proxied page, and other OAuth popups | Open. Not dashboard Google OAuth. |
+| In-proxy Google and OAuth sign-in | Shipped in 2.2.21. Redirects, GIS/OAuth popups, `postMessage`, `StorageEvent`/`BroadcastChannel` relays, and callback cookies stay inside the embed. |
 | Live chain settlement through a hosted facilitator | Open |
 | Reliability features still to be detailed | Open |
 
@@ -344,7 +348,8 @@ Plain browser ESM. Proxied modules, classic scripts, inline scripts, event handl
 - The tokenizer rewrites static `import` / `export ... from`, dynamic `import(...)`, `import.meta.url`, `import.meta.resolve`, direct `eval(...)`, and scope-safe `location` reads, assignments, member access, and destructuring (`location`, `window.location`, `document.location`, `self.location`, `globalThis.location`, `obj["location"]`), plus `top` and `parent`. It leaves strings, comments, regex versus division, nested templates, object keys, declarations, and shadowed parameters alone. `rewriteImportMap` covers `<script type="importmap">`.
 - The runtime virtualizes `WormholeLocation`, synchronous `document.cookie` backed by `WormholeCookieJar` (Service Worker sync for non-`HttpOnly` writes), `document.URL`, `documentURI`, `baseURI`, `referrer`, `domain`, `fetch`, `Request`, `Response.prototype.url`, `XMLHttpRequest.prototype.open` and `responseURL`, `navigator.sendBeacon`, `EventSource`, `Worker`, `SharedWorker`, `importScripts` (Wormhole's own `/frame/sw.js` is protected from `navigator.serviceWorker.register`), `window.open`, `history.pushState` / `replaceState`, `Window.prototype.postMessage`, `Function`, `eval`, `setTimeout`, `setInterval`, DOM URL and HTML setters (`setAttribute`, `innerHTML`, `outerHTML`, `insertAdjacentHTML`, `DOMParser`, `document.write`, anchor URL getters, `CSSStyleDeclaration`), SRI `integrity` stripping, and target-origin `localStorage` / `sessionStorage`.
 - The v2 runtime preserves native view transitions and animations. In framed Chromium 152–160 documents with a classic viewport scrollbar, it temporarily hides that scrollbar until the native document or scoped transition finishes. Scrolling stays enabled and overlapping transitions share the workaround. The demo also offers **Open in browser tab** to browse in a top-level document with the same proxy session.
-- From 2.2.19, a popup opened first at `about:blank` keeps the opener's browse session when a site assigns its destination. The v2 Service Worker saves cookies set by redirect responses before returning the redirect and restores saved cookies before initializing a session after a restart. These changes support standard login flows through the proxy. Live Google OAuth compatibility remains open.
+- From 2.2.20, embedded frames isolate scrolling inside the embedded browser: `:root` applies `overscroll-behavior: contain` (along with the frame shell and demo viewport containers), `Element.prototype.scrollIntoView` and `scrollIntoViewIfNeeded` scroll only containers up to the top-most proxied frame, `focus()` prevents native outer-frame scrolling and scrolls within the embedded browser when needed, and same-document `#fragment` clicks and `location.hash` updates scroll only within the embedded frame.
+- From 2.2.19, a popup opened first at `about:blank` keeps the opener's browse session when a site assigns its destination. The v2 Service Worker saves cookies set by redirect responses before returning the redirect and restores saved cookies before initializing a session after a restart. Google Accounts uses the [browser sign-in flow](#google-accounts-from-the-iframe-2221).
 - HTML integration rewrites JavaScript and module scripts, leaves `application/json` alone, rewrites import maps, strips `integrity` and `<meta http-equiv="Content-Security-Policy">`, rewrites `on*` handlers and `javascript:` URLs, and injects the runtime into documents and Worker scripts. Custom domains allow `/js-rewriter.js`, `/js-runtime.js`, and `/runtime-bundle.js`.
 
 </details>
@@ -497,4 +502,4 @@ Milestone 3 is complete as of 1.5.0.
 | 2 | Custom-domain serving: path-rewrite bases, encoded target segments, verified subdomains, `/internal/tls-check` | Shipped in 1.4.0 |
 | 3 | Egress rotation: `--egress-ip`, `--egress-peer`, sticky and per-request policy, cooldown failover | Shipped in 1.5.0 |
 | 4 | `POST /v1/topup`: EIP-712 and secp256k1, single-use nonce, verify then credit `amount * bytesPerUnit` then settle, with rollback | Shipped in 1.6.0 |
-| 5 | v2 browser engine | Tunnel 1.7.0. Browser TLS, HTTP, and cookies 1.8.0. HTML/CSS rewriter and Service Worker 1.9.0. Script rewriting 1.11.0. WebSockets 2.0.0. Engine cache and multiplexed tunnel 2.2.0. Top-level demo browsing and the framed Chromium workaround shipped in 2.2.15–2.2.16. **Left: in-proxy OAuth sign-in.** |
+| 5 | v2 browser engine | Tunnel 1.7.0. Browser TLS, HTTP, and cookies 1.8.0. HTML/CSS rewriter and Service Worker 1.9.0. Script rewriting 1.11.0. WebSockets 2.0.0. Engine cache and multiplexed tunnel 2.2.0. Top-level demo browsing and the framed Chromium workaround shipped in 2.2.15–2.2.16. Google Accounts opens in the browser from 2.2.21. Resuming third-party OAuth inside the iframe remains app-specific. |

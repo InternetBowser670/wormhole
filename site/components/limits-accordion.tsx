@@ -20,10 +20,10 @@ const limits = [
   },
   {
     value: "roadmap",
-    title: "In-proxy OAuth is still planned",
+    title: "In-proxy Google and OAuth sign-in stays inside the embed",
     paragraphs: [
-      "Browser TLS, HTML/CSS/JS rewriting, and proxied WebSockets already ship on the /t/<token>/… tunnel.",
-      "Google and OAuth popups inside the frame, plus a fallback when a site blocks iframes, are the remaining milestone.",
+      "Browser TLS, HTML/CSS/JS rewriting, proxied WebSockets, and Google/OAuth redirects and popups all run inside the iframe on the /t/<token>/… tunnel.",
+      "OAuth popups open as in-frame modals sharing the same Service Worker and browser-side cookie jar—isolated from your outer browser cookies.",
     ],
   },
   {

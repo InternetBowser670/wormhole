@@ -68,10 +68,10 @@ The meter counts upstream request bytes plus response bytes. On v2 those are cip
 | Unlimited is on | The embedder balance does not block |
 | User remaining bytes are 0 while unlimited is on | Still refused |
 
-## Still open
+## In-proxy OAuth
 
 > [!NOTE]
-> In-proxy OAuth and Google sign-in popups, and a fallback when the target sends `X-Frame-Options` or `frame-ancestors`. That sign-in is separate from the dashboard's Google sign-in. The React prop stays `sessionUrl`. The requirements are in [PLAN.md](PLAN.md).
+> From 2.2.21, v2 runs Google Accounts and third-party OAuth redirect and popup sign-in flows inside the embedded iframe—sharing the same Service Worker and browser-side cookie jar without opening another browser window. That sign-in is separate from the embedder dashboard's Google OAuth. The React prop stays `sessionUrl`. See [PLAN.md](PLAN.md).
 
 ## Run
 

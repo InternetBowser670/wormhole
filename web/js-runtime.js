@@ -545,6 +545,8 @@ export class WormholeLocation {
     this._onStateUpdate = typeof options.onStateUpdate === "function" ? options.onStateUpdate : null;
     this._getAncestorOrigins =
       typeof options.getAncestorOrigins === "function" ? options.getAncestorOrigins : null;
+    this._onSameDocumentHash =
+      typeof options.onSameDocumentHash === "function" ? options.onSameDocumentHash : null;
     this._ancestorOrigins = freezeOriginList([]);
   }
 
@@ -588,7 +590,7 @@ export class WormholeLocation {
     return { kind: "http", url: next };
   }
 
-  _navigateToUrl(nextUrl, mode) {
+  _navigateToUrl(nextUrl, mode, options = {}) {
     if (this._onBeforeNavigate) {
       try {
         this._onBeforeNavigate(nextUrl.href, mode);
@@ -596,8 +598,20 @@ export class WormholeLocation {
         // Ignore callback error.
       }
     }
+    const prevHref = this._url.href;
+    const isSameDocHash =
+      Boolean(this._onSameDocumentHash) &&
+      mode !== "reload" &&
+      urlsMatchIgnoringFragment(nextUrl.href, prevHref) &&
+      (Boolean(options.isHashChange) ||
+        nextUrl.hash !== "" ||
+        Boolean(options.hasHashSign));
     this._url = nextUrl;
     if (this._onStateUpdate) this._onStateUpdate(nextUrl.href);
+    if (isSameDocHash) {
+      this._onSameDocumentHash(nextUrl, prevHref, mode);
+      return;
+    }
     const proxyUrl = formatProxyUrl(
       this._proxyBase,
       this._proxyPrefix,
@@ -624,15 +638,17 @@ export class WormholeLocation {
   }
 
   assign(url) {
-    const resolved = this._resolveToTarget(url);
+    const raw = String(url ?? "");
+    const resolved = this._resolveToTarget(raw);
     if (resolved.kind === "javascript") return;
-    this._navigateToUrl(resolved.url, "assign");
+    this._navigateToUrl(resolved.url, "assign", { hasHashSign: raw.includes("#") });
   }
 
   replace(url) {
-    const resolved = this._resolveToTarget(url);
+    const raw = String(url ?? "");
+    const resolved = this._resolveToTarget(raw);
     if (resolved.kind === "javascript") return;
-    this._navigateToUrl(resolved.url, "replace");
+    this._navigateToUrl(resolved.url, "replace", { hasHashSign: raw.includes("#") });
   }
 
   _isPopupDocument() {
@@ -737,7 +753,7 @@ export class WormholeLocation {
   set hash(val) {
     const next = new URL(this._url.href);
     next.hash = String(val);
-    this._navigateToUrl(next, "assign");
+    this._navigateToUrl(next, "assign", { isHashChange: true });
   }
 
   get ancestorOrigins() {
@@ -1380,7 +1396,6 @@ export function createWormholeRuntime(rawConfig = {}) {
 
   function resolveSandboxedTop(val) {
     if (getWindowPopupMeta(globalObj)) return globalObj;
-    if (isProxiedWormholeWindow(val)) return val;
     let cur = globalObj;
     const seen = new Set();
     while (cur && !seen.has(cur)) {
@@ -1396,6 +1411,11 @@ export function createWormholeRuntime(rawConfig = {}) {
         break;
       }
       cur = p;
+    }
+    if (cur && cur !== globalObj) return cur;
+    if (cur === globalObj && isProxiedWormholeWindow(val) && !getWindowPopupMeta(globalObj)) {
+      // Only honor val when we didn't hit a popup boundary on our ancestor chain.
+      return cur;
     }
     return cur || globalObj;
   }
@@ -1965,8 +1985,10 @@ export function installWormholeRuntime(global, config = {}) {
       : null;
 
   const CROSS_WINDOW_TARGET = Symbol.for("wormhole.crossWindowTarget");
+  const POSTMESSAGE_ORIGIN_QUEUE = Symbol.for("wormhole.postMessageOriginQueue");
   const crossWindowCache = new WeakMap();
   const wrappedToRawWindow = new WeakMap();
+  const messageEventOriginCache = new WeakMap();
 
   function unwrapCrossWindow(win) {
     if (!win || (typeof win !== "object" && typeof win !== "function")) return win;
@@ -2054,6 +2076,20 @@ export function installWormholeRuntime(global, config = {}) {
         targetOrigin: resolved.targetOrigin,
       };
     }
+    try {
+      const targetProxyOrigin = getProxyOriginSafe();
+      if (targetProxyOrigin && rawTarget && (typeof rawTarget === "object" || typeof rawTarget === "function")) {
+        let q = rawTarget[POSTMESSAGE_ORIGIN_QUEUE];
+        if (!Array.isArray(q)) {
+          q = [];
+          defineNonEnumerable(rawTarget, POSTMESSAGE_ORIGIN_QUEUE, q);
+        }
+        if (q.length >= 256) q.splice(0, q.length - 128);
+        q.push({ origin: runtime.location.origin, source: g });
+      }
+    } catch {
+      // Target window is genuinely cross-origin; cannot stamp queue.
+    }
     if (argList.length >= 3) {
       return origPostMessage.call(rawTarget, message, nextTargetOrigin, argList[2]);
     }
@@ -2134,12 +2170,20 @@ export function installWormholeRuntime(global, config = {}) {
           return getBlankPopupLocation(t) || runtime.getLoc(t);
         }
         if (prop === "top") {
+          const popupMeta = getWindowPopupMeta(t);
+          if (popupMeta) return cachedProxy;
           return wrapCrossWindow(runtime.checkTop(Reflect.get(t, "top", t)));
         }
         if (prop === "parent") {
+          const popupMeta = getWindowPopupMeta(t);
+          if (popupMeta) return cachedProxy;
           return wrapCrossWindow(runtime.checkParent(Reflect.get(t, "parent", t)));
         }
         if (prop === "opener") {
+          const popupMeta = getWindowPopupMeta(t);
+          if (popupMeta) {
+            return popupMeta.opener ? wrapCrossWindow(popupMeta.opener) : null;
+          }
           return wrapCrossWindow(runtime.checkParent(Reflect.get(t, "opener", t)));
         }
         if (prop === "window" || prop === "self" || prop === "frames") {
@@ -2411,6 +2455,24 @@ export function installWormholeRuntime(global, config = {}) {
       "referrer",
       () => ({ get: () => initialReferrer }),
     );
+    // Wormhole's v2 cookie jar already grants full cookie access to every proxied
+    // origin regardless of host iframe sandboxing or third-party cookie blocking.
+    if (typeof doc.hasStorageAccess === "function" || (docProto && typeof docProto.hasStorageAccess === "function")) {
+      patchProperty(docTargets, "hasStorageAccess", () => ({
+        value: function hasStorageAccess() {
+          return Promise.resolve(true);
+        },
+        writable: true,
+      }));
+    }
+    if (typeof doc.requestStorageAccess === "function" || (docProto && typeof docProto.requestStorageAccess === "function")) {
+      patchProperty(docTargets, "requestStorageAccess", () => ({
+        value: function requestStorageAccess() {
+          return Promise.resolve();
+        },
+        writable: true,
+      }));
+    }
     patchProperty(
       Object.prototype.hasOwnProperty.call(doc, "domain") ? [doc] : docTargets,
       "domain",
@@ -3837,9 +3899,24 @@ export function installWormholeRuntime(global, config = {}) {
         hostWin.__wormholeOpenPopups.delete(namedKey);
       }
       try {
-        if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        if (overlay.style) overlay.style.display = "none";
       } catch {
-        // Ignore DOM removal errors.
+        // Ignore style errors.
+      }
+      const removeOverlay = () => {
+        try {
+          if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+        } catch {
+          // Ignore DOM removal errors.
+        }
+      };
+      // Keep the hidden iframe attached briefly so async window.opener.postMessage()
+      // calls made right before window.close() keep a live event.source during dispatch.
+      if (typeof g.setTimeout === "function") {
+        const timer = g.setTimeout(removeOverlay, 150);
+        if (timer && typeof timer.unref === "function") timer.unref();
+      } else {
+        removeOverlay();
       }
     };
     frameEl[POPUP_META] = meta;
@@ -3895,15 +3972,10 @@ export function installWormholeRuntime(global, config = {}) {
       );
       const rawUrlStr = url === undefined || url === null ? "" : String(url).trim();
       const isBlankTargetUrl = !rawUrlStr || /^about:blank$/i.test(rawUrlStr);
-      const isNamedPopup = Boolean(
-        targetStr &&
-          lowerTarget !== "_blank" &&
-          lowerTarget !== "_self" &&
-          lowerTarget !== "_top" &&
-          lowerTarget !== "_parent",
-      );
+      const inPlace = lowerTarget === "_self" || lowerTarget === "_top" || lowerTarget === "_parent";
+      const isNamedPopup = Boolean(targetStr && lowerTarget !== "_blank" && !inPlace);
       const wantsPopupWindow = Boolean(
-        featuresStr || isNamedPopup || (isBlankTargetUrl && lowerTarget !== "_self" && lowerTarget !== "_top" && lowerTarget !== "_parent"),
+        featuresStr || isNamedPopup || (isBlankTargetUrl && !inPlace),
       );
 
       let rewrittenUrl = isBlankTargetUrl ? "about:blank" : url;
@@ -3936,6 +4008,22 @@ export function installWormholeRuntime(global, config = {}) {
       if (lowerTarget === "_top" || lowerTarget === "_parent") {
         safeTarget = "_self";
       }
+      // Inside an embedded iframe, a real window.open() popup can cross browser
+      // storage partitions (losing the iframe's Service Worker and cookie jar)
+      // and leaves the embedded browser. Always host OAuth/login popups inside
+      // an in-frame virtual popup modal so they share the exact same SW & jar.
+      if (
+        embeddedInHost &&
+        (wantsPopupWindow || (!bridgeEnabled && lowerTarget === "_blank")) &&
+        !inPlace &&
+        !suppressOpener
+      ) {
+        return openVirtualPopup(
+          typeof rewrittenUrl === "string" ? rewrittenUrl : "about:blank",
+          targetStr,
+          g,
+        );
+      }
       let opened = null;
       if (!(bridgeEnabled && !wantsPopupWindow)) {
         try {
@@ -3961,7 +4049,8 @@ export function installWormholeRuntime(global, config = {}) {
     };
   }
 
-  // --- 8. History pushState / replaceState + popstate/hashchange sync ---
+  // --- 8. History pushState / replaceState + popstate/hashchange sync + embedded scroll containment ---
+  const origHistoryMethods = { pushState: null, replaceState: null };
   if (g.history && typeof g.history === "object") {
     const histProto = g.History && g.History.prototype;
     for (const methodName of ["pushState", "replaceState"]) {
@@ -3973,6 +4062,7 @@ export function installWormholeRuntime(global, config = {}) {
             ? g.history[methodName]
             : null;
       if (origFn) {
+        origHistoryMethods[methodName] = origFn;
         const target = Object.prototype.hasOwnProperty.call(g.history, methodName)
           ? g.history
           : histProto || g.history;
@@ -4019,8 +4109,663 @@ export function installWormholeRuntime(global, config = {}) {
     }
   }
 
+  function isEmbeddedInHostFrame() {
+    if (getWindowPopupMeta(g)) return true;
+    try {
+      const realTop = g.top;
+      if (!realTop || realTop === g) return false;
+      const topProxied = unwrapCrossWindow(runtime.checkTop());
+      if (!topProxied) return true;
+      const topParent = topProxied.parent;
+      return Boolean(topParent && topParent !== topProxied);
+    } catch {
+      return true;
+    }
+  }
+
+  const embeddedInHost = Boolean(doc && typeof doc === "object" && isEmbeddedInHostFrame());
+
+  function getRawFrameElementSafe(win) {
+    if (!win) return null;
+    try {
+      const rawFn = win[RAW_FRAME_ELEMENT_FN];
+      if (typeof rawFn === "function") return rawFn();
+      return win.frameElement || null;
+    } catch {
+      return null;
+    }
+  }
+
+  function parseCssPx(val) {
+    if (typeof val !== "string" || !val) return 0;
+    const n = parseFloat(val);
+    return Number.isFinite(n) ? n : 0;
+  }
+
+  function getComputedStyleSafe(win, el) {
+    if (!win || typeof win.getComputedStyle !== "function" || !el) return null;
+    try {
+      return win.getComputedStyle(el);
+    } catch {
+      return null;
+    }
+  }
+
+  function computeAxisScrollDelta(elStart, elEnd, viewStart, viewEnd, align) {
+    if (align === "start") return elStart - viewStart;
+    if (align === "end") return elEnd - viewEnd;
+    if (align === "center") return (elStart + elEnd) / 2 - (viewStart + viewEnd) / 2;
+    const elSize = elEnd - elStart;
+    const viewSize = viewEnd - viewStart;
+    if (elStart < viewStart && elEnd > viewEnd) return 0;
+    if (elStart < viewStart) {
+      return elSize <= viewSize ? elStart - viewStart : elEnd - viewEnd;
+    }
+    if (elEnd > viewEnd) {
+      return elSize <= viewSize ? elEnd - viewEnd : elStart - viewStart;
+    }
+    return 0;
+  }
+
+  function applyElementScroll(container, left, top, behavior) {
+    if (typeof container.scrollTo === "function") {
+      try {
+        container.scrollTo({ left, top, behavior });
+        return;
+      } catch {
+        try {
+          container.scrollTo(left, top);
+          return;
+        } catch {
+          // Fall through to scrollLeft/scrollTop.
+        }
+      }
+    }
+    if ("scrollLeft" in container) container.scrollLeft = left;
+    if ("scrollTop" in container) container.scrollTop = top;
+  }
+
+  function applyViewportScroll(win, rootScroller, left, top, behavior) {
+    if (win && typeof win.scrollTo === "function") {
+      try {
+        win.scrollTo({ left, top, behavior });
+        return;
+      } catch {
+        try {
+          win.scrollTo(left, top);
+          return;
+        } catch {
+          // Fall through to scrollingElement.
+        }
+      }
+    }
+    if (rootScroller) {
+      if ("scrollLeft" in rootScroller) rootScroller.scrollLeft = left;
+      if ("scrollTop" in rootScroller) rootScroller.scrollTop = top;
+    }
+  }
+
+  function getParentNodeOrHost(node) {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    const p = node.parentNode;
+    if (p && p.nodeType === 11 && p.host) return p.host;
+    return null;
+  }
+
+  function normalizeScrollIntoViewArgs(rawArg) {
+    if (rawArg === undefined || rawArg === null || rawArg === true) {
+      return { behavior: "auto", block: "start", inline: "nearest" };
+    }
+    if (rawArg === false) {
+      return { behavior: "auto", block: "end", inline: "nearest" };
+    }
+    if (typeof rawArg === "object") {
+      const b = rawArg.behavior;
+      const behavior = b === "smooth" || b === "instant" ? b : "auto";
+      const blk = rawArg.block;
+      const block =
+        blk === "start" || blk === "center" || blk === "end" || blk === "nearest"
+          ? blk
+          : "start";
+      const inl = rawArg.inline;
+      const inline =
+        inl === "start" || inl === "center" || inl === "end" || inl === "nearest"
+          ? inl
+          : "nearest";
+      return { behavior, block, inline };
+    }
+    return { behavior: "auto", block: "start", inline: "nearest" };
+  }
+
+  function isElementScrollNeededInEmbedded(el) {
+    if (!el || el.isConnected === false || typeof el.getBoundingClientRect !== "function") {
+      return false;
+    }
+    const boundaryWin = getWindowPopupMeta(g) ? g : unwrapCrossWindow(runtime.checkTop()) || g;
+    let curWin = g;
+    let curDoc = el.ownerDocument || doc;
+    if (!curDoc) return false;
+    const elRect = el.getBoundingClientRect();
+    const elStyle = getComputedStyleSafe(curWin, el);
+    const box = {
+      left: elRect.left - parseCssPx(elStyle && elStyle.scrollMarginLeft),
+      top: elRect.top - parseCssPx(elStyle && elStyle.scrollMarginTop),
+      right: elRect.right + parseCssPx(elStyle && elStyle.scrollMarginRight),
+      bottom: elRect.bottom + parseCssPx(elStyle && elStyle.scrollMarginBottom),
+    };
+    let node = getParentNodeOrHost(el);
+    while (curWin && curDoc) {
+      const rootEl = curDoc.documentElement;
+      const rootScroller = curDoc.scrollingElement || rootEl || curDoc.body;
+      let fixedToViewport = Boolean(elStyle && elStyle.position === "fixed");
+      while (node) {
+        if (node !== rootEl && node !== rootScroller) {
+          const style = getComputedStyleSafe(curWin, node);
+          if (
+            style &&
+            ((style.transform && style.transform !== "none") ||
+              (style.perspective && style.perspective !== "none") ||
+              (style.filter && style.filter !== "none") ||
+              (style.backdropFilter && style.backdropFilter !== "none"))
+          ) {
+            fixedToViewport = false;
+          }
+          if (!fixedToViewport && typeof node.getBoundingClientRect === "function") {
+            const ox = style ? style.overflowX : "";
+            const oy = style ? style.overflowY : "";
+            const canX =
+              (style ? ox === "auto" || ox === "scroll" || ox === "overlay" : true) &&
+              (node.scrollWidth || 0) > (node.clientWidth || 0);
+            const canY =
+              (style ? oy === "auto" || oy === "scroll" || oy === "overlay" : true) &&
+              (node.scrollHeight || 0) > (node.clientHeight || 0);
+            if (canX || canY) {
+              const r = node.getBoundingClientRect();
+              const cl = r.left + (node.clientLeft || 0);
+              const ct = r.top + (node.clientTop || 0);
+              const cr = cl + (node.clientWidth || 0);
+              const cb = ct + (node.clientHeight || 0);
+              const pl = parseCssPx(style && style.scrollPaddingLeft);
+              const pt = parseCssPx(style && style.scrollPaddingTop);
+              const pr = parseCssPx(style && style.scrollPaddingRight);
+              const pb = parseCssPx(style && style.scrollPaddingBottom);
+              if (
+                (canX && computeAxisScrollDelta(box.left, box.right, cl + pl, cr - pr, "nearest") !== 0) ||
+                (canY && computeAxisScrollDelta(box.top, box.bottom, ct + pt, cb - pb, "nearest") !== 0)
+              ) {
+                return true;
+              }
+            }
+          }
+        }
+        node = getParentNodeOrHost(node);
+      }
+      if (!fixedToViewport) {
+        const vpW = (rootEl && rootEl.clientWidth) || curWin.innerWidth || (rootScroller && rootScroller.clientWidth) || 0;
+        const vpH = (rootEl && rootEl.clientHeight) || curWin.innerHeight || (rootScroller && rootScroller.clientHeight) || 0;
+        const rStyle = getComputedStyleSafe(curWin, rootEl || rootScroller);
+        const pl = parseCssPx(rStyle && rStyle.scrollPaddingLeft);
+        const pt = parseCssPx(rStyle && rStyle.scrollPaddingTop);
+        const pr = parseCssPx(rStyle && rStyle.scrollPaddingRight);
+        const pb = parseCssPx(rStyle && rStyle.scrollPaddingBottom);
+        const maxX = rootScroller ? Math.max(0, (rootScroller.scrollWidth || 0) - vpW) : 0;
+        const maxY = rootScroller ? Math.max(0, (rootScroller.scrollHeight || 0) - vpH) : 0;
+        if (
+          (maxX > 0 && computeAxisScrollDelta(box.left, box.right, pl, vpW - pr, "nearest") !== 0) ||
+          (maxY > 0 && computeAxisScrollDelta(box.top, box.bottom, pt, vpH - pb, "nearest") !== 0)
+        ) {
+          return true;
+        }
+      }
+      if (curWin === boundaryWin) break;
+      const frameEl = getRawFrameElementSafe(curWin);
+      const rawParent = frameEl && frameEl.ownerDocument && frameEl.ownerDocument.defaultView;
+      const parentWin = rawParent ? unwrapCrossWindow(rawParent) : null;
+      if (!frameEl || !parentWin || !runtime._isProxiedWormholeWindow(parentWin)) break;
+      if (typeof frameEl.getBoundingClientRect !== "function") break;
+      const fr = frameEl.getBoundingClientRect();
+      const ox = fr.left + (frameEl.clientLeft || 0);
+      const oy = fr.top + (frameEl.clientTop || 0);
+      box.left += ox;
+      box.right += ox;
+      box.top += oy;
+      box.bottom += oy;
+      curWin = parentWin;
+      curDoc = frameEl.ownerDocument;
+      node = getParentNodeOrHost(frameEl);
+    }
+    return false;
+  }
+
+  function scrollIntoViewWithinEmbedded(el, rawArg) {
+    if (!el || el.isConnected === false || typeof el.getBoundingClientRect !== "function") {
+      return;
+    }
+    if (typeof el.getClientRects === "function" && el.getClientRects().length === 0) {
+      const st = getComputedStyleSafe(g, el);
+      if (st && st.display === "none") return;
+    }
+    const opts = normalizeScrollIntoViewArgs(rawArg);
+    const boundaryWin = getWindowPopupMeta(g) ? g : unwrapCrossWindow(runtime.checkTop()) || g;
+    let curWin = g;
+    let curDoc = el.ownerDocument || doc;
+    if (!curDoc) return;
+
+    const elRect = el.getBoundingClientRect();
+    const elStyle = getComputedStyleSafe(curWin, el);
+    const box = {
+      left: elRect.left - parseCssPx(elStyle && elStyle.scrollMarginLeft),
+      top: elRect.top - parseCssPx(elStyle && elStyle.scrollMarginTop),
+      right: elRect.right + parseCssPx(elStyle && elStyle.scrollMarginRight),
+      bottom: elRect.bottom + parseCssPx(elStyle && elStyle.scrollMarginBottom),
+    };
+
+    let node = getParentNodeOrHost(el);
+    let fixedToViewport = Boolean(elStyle && elStyle.position === "fixed");
+
+    while (curWin && curDoc) {
+      const rootEl = curDoc.documentElement;
+      const rootScroller = curDoc.scrollingElement || rootEl || curDoc.body;
+
+      while (node) {
+        if (node !== rootEl && node !== rootScroller) {
+          const style = getComputedStyleSafe(curWin, node);
+          if (
+            style &&
+            ((style.transform && style.transform !== "none") ||
+              (style.perspective && style.perspective !== "none") ||
+              (style.filter && style.filter !== "none") ||
+              (style.backdropFilter && style.backdropFilter !== "none"))
+          ) {
+            fixedToViewport = false;
+          }
+          if (!fixedToViewport && typeof node.getBoundingClientRect === "function") {
+            const ox = style ? style.overflowX : "";
+            const oy = style ? style.overflowY : "";
+            const canX =
+              (style ? ox === "auto" || ox === "scroll" || ox === "overlay" : true) &&
+              (node.scrollWidth || 0) > (node.clientWidth || 0);
+            const canY =
+              (style ? oy === "auto" || oy === "scroll" || oy === "overlay" : true) &&
+              (node.scrollHeight || 0) > (node.clientHeight || 0);
+            if (canX || canY) {
+              const cRect = node.getBoundingClientRect();
+              const cLeft = cRect.left + (node.clientLeft || 0);
+              const cTop = cRect.top + (node.clientTop || 0);
+              const cRight = cLeft + (node.clientWidth || 0);
+              const cBottom = cTop + (node.clientHeight || 0);
+              const padLeft = parseCssPx(style && style.scrollPaddingLeft);
+              const padTop = parseCssPx(style && style.scrollPaddingTop);
+              const padRight = parseCssPx(style && style.scrollPaddingRight);
+              const padBottom = parseCssPx(style && style.scrollPaddingBottom);
+              const dx = canX
+                ? computeAxisScrollDelta(box.left, box.right, cLeft + padLeft, cRight - padRight, opts.inline)
+                : 0;
+              const dy = canY
+                ? computeAxisScrollDelta(box.top, box.bottom, cTop + padTop, cBottom - padBottom, opts.block)
+                : 0;
+              const curLeft = node.scrollLeft || 0;
+              const curTop = node.scrollTop || 0;
+              const maxLeft = Math.max(0, (node.scrollWidth || 0) - (node.clientWidth || 0));
+              const maxTop = Math.max(0, (node.scrollHeight || 0) - (node.clientHeight || 0));
+              const nextLeft = Math.min(maxLeft, Math.max(0, curLeft + dx));
+              const nextTop = Math.min(maxTop, Math.max(0, curTop + dy));
+              const appliedDx = nextLeft - curLeft;
+              const appliedDy = nextTop - curTop;
+              if (appliedDx !== 0 || appliedDy !== 0) {
+                applyElementScroll(node, nextLeft, nextTop, opts.behavior);
+                box.left -= appliedDx;
+                box.right -= appliedDx;
+                box.top -= appliedDy;
+                box.bottom -= appliedDy;
+              }
+            }
+          }
+        }
+        node = getParentNodeOrHost(node);
+      }
+
+      if (!fixedToViewport) {
+        const vpWidth =
+          (rootEl && rootEl.clientWidth) ||
+          curWin.innerWidth ||
+          (rootScroller && rootScroller.clientWidth) ||
+          0;
+        const vpHeight =
+          (rootEl && rootEl.clientHeight) ||
+          curWin.innerHeight ||
+          (rootScroller && rootScroller.clientHeight) ||
+          0;
+        const rootStyle = getComputedStyleSafe(curWin, rootEl || rootScroller);
+        const padLeft = parseCssPx(rootStyle && rootStyle.scrollPaddingLeft);
+        const padTop = parseCssPx(rootStyle && rootStyle.scrollPaddingTop);
+        const padRight = parseCssPx(rootStyle && rootStyle.scrollPaddingRight);
+        const padBottom = parseCssPx(rootStyle && rootStyle.scrollPaddingBottom);
+        const curX =
+          curWin.scrollX !== undefined
+            ? curWin.scrollX
+            : curWin.pageXOffset !== undefined
+              ? curWin.pageXOffset
+              : rootScroller
+                ? rootScroller.scrollLeft || 0
+                : 0;
+        const curY =
+          curWin.scrollY !== undefined
+            ? curWin.scrollY
+            : curWin.pageYOffset !== undefined
+              ? curWin.pageYOffset
+              : rootScroller
+                ? rootScroller.scrollTop || 0
+                : 0;
+        const maxX = rootScroller ? Math.max(0, (rootScroller.scrollWidth || 0) - vpWidth) : 0;
+        const maxY = rootScroller ? Math.max(0, (rootScroller.scrollHeight || 0) - vpHeight) : 0;
+        const dx =
+          maxX > 0
+            ? computeAxisScrollDelta(box.left, box.right, padLeft, vpWidth - padRight, opts.inline)
+            : 0;
+        const dy =
+          maxY > 0
+            ? computeAxisScrollDelta(box.top, box.bottom, padTop, vpHeight - padBottom, opts.block)
+            : 0;
+        const nextX = Math.min(maxX, Math.max(0, curX + dx));
+        const nextY = Math.min(maxY, Math.max(0, curY + dy));
+        const appliedDx = nextX - curX;
+        const appliedDy = nextY - curY;
+        if (appliedDx !== 0 || appliedDy !== 0) {
+          applyViewportScroll(curWin, rootScroller, nextX, nextY, opts.behavior);
+          box.left -= appliedDx;
+          box.right -= appliedDx;
+          box.top -= appliedDy;
+          box.bottom -= appliedDy;
+        }
+      }
+
+      if (curWin === boundaryWin) break;
+      const frameEl = getRawFrameElementSafe(curWin);
+      const rawParent = frameEl && frameEl.ownerDocument && frameEl.ownerDocument.defaultView;
+      const parentWin = rawParent ? unwrapCrossWindow(rawParent) : null;
+      if (!frameEl || !parentWin || !runtime._isProxiedWormholeWindow(parentWin)) break;
+      if (typeof frameEl.getBoundingClientRect !== "function") break;
+      const fRect = frameEl.getBoundingClientRect();
+      const cLeft = fRect.left + (frameEl.clientLeft || 0);
+      const cTop = fRect.top + (frameEl.clientTop || 0);
+      const cRight = cLeft + (frameEl.clientWidth || fRect.width || 0);
+      const cBottom = cTop + (frameEl.clientHeight || fRect.height || 0);
+      box.left += cLeft;
+      box.right += cLeft;
+      box.top += cTop;
+      box.bottom += cTop;
+      if (cRight > cLeft && box.right > cLeft && box.left < cRight) {
+        box.left = Math.max(box.left, cLeft);
+        box.right = Math.min(box.right, cRight);
+      }
+      if (cBottom > cTop && box.bottom > cTop && box.top < cBottom) {
+        box.top = Math.max(box.top, cTop);
+        box.bottom = Math.min(box.bottom, cBottom);
+      }
+      curWin = parentWin;
+      curDoc = frameEl.ownerDocument;
+      node = getParentNodeOrHost(frameEl);
+      const fStyle = getComputedStyleSafe(curWin, frameEl);
+      fixedToViewport = Boolean(fStyle && fStyle.position === "fixed");
+    }
+  }
+
+  function findFragmentTarget(documentObj, hash) {
+    if (!documentObj || !hash || hash === "#") return null;
+    const rawId = hash.slice(1);
+    if (!rawId) return null;
+    const candidates = [rawId];
+    try {
+      const decoded = decodeURIComponent(rawId);
+      if (decoded && decoded !== rawId) candidates.unshift(decoded);
+    } catch {
+      // Keep rawId on malformed percent-encoding.
+    }
+    if (typeof documentObj.getElementById === "function") {
+      for (const id of candidates) {
+        const byId = documentObj.getElementById(id);
+        if (byId) return byId;
+      }
+    }
+    if (typeof documentObj.getElementsByName === "function") {
+      for (const id of candidates) {
+        const named = documentObj.getElementsByName(id);
+        if (named && named.length > 0) {
+          for (let i = 0; i < named.length; i += 1) {
+            const el = named[i];
+            if (el && String(el.tagName || "").toUpperCase() === "A") return el;
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  function scrollToFragmentWithinEmbedded(hash) {
+    if (!doc) return;
+    const targetEl = findFragmentTarget(doc, hash);
+    if (targetEl) {
+      scrollIntoViewWithinEmbedded(targetEl, {
+        block: "start",
+        inline: "nearest",
+        behavior: "auto",
+      });
+      return;
+    }
+    const rawId = typeof hash === "string" && hash.startsWith("#") ? hash.slice(1) : "";
+    if (!hash || hash === "#" || rawId.toLowerCase() === "top") {
+      const rootScroller = doc.scrollingElement || doc.documentElement || doc.body;
+      applyViewportScroll(g, rootScroller, 0, 0, "auto");
+    }
+  }
+
+  function navigateToSameDocumentFragment(nextHref, mode = "assign", prevHrefOverride = null) {
+    const oldHref = prevHrefOverride !== null ? prevHrefOverride : runtime.targetUrl;
+    let oldHash = "";
+    try {
+      oldHash = new URL(oldHref).hash;
+    } catch {
+      oldHash = "";
+    }
+    let nextUrl;
+    try {
+      nextUrl = new URL(nextHref, runtime.targetUrl);
+    } catch {
+      return;
+    }
+    const nextHash = nextUrl.hash;
+    const hashChanged = oldHash !== nextHash;
+    const proxiedHref = formatProxyUrl(
+      runtime.proxyBase,
+      runtime.proxyPrefix,
+      runtime.token,
+      nextUrl.href,
+      runtime.encodeTarget,
+      runtime.location._isPopupDocument(),
+    );
+    if (g.history && typeof g.history === "object") {
+      const histFn =
+        mode === "replace"
+          ? origHistoryMethods.replaceState
+          : hashChanged
+            ? origHistoryMethods.pushState
+            : null;
+      if (typeof histFn === "function") {
+        try {
+          histFn.call(g.history, null, "", proxiedHref);
+        } catch {
+          // Ignore restricted history state updates.
+        }
+      }
+    }
+    runtime._updateTargetUrl(nextUrl.href);
+    scrollToFragmentWithinEmbedded(nextHash);
+    if (hashChanged) {
+      if (typeof g.dispatchEvent === "function") {
+        try {
+          const ev =
+            typeof g.HashChangeEvent === "function"
+              ? new g.HashChangeEvent("hashchange", { oldURL: oldHref, newURL: nextUrl.href })
+              : typeof g.Event === "function"
+                ? new g.Event("hashchange")
+                : null;
+          if (ev) g.dispatchEvent(ev);
+        } catch {
+          // Ignore dispatchEvent failures.
+        }
+      }
+      if (bridgeEnabled) {
+        notifyDemoBridgeNavigated(mode === "replace" ? "replace" : "hash", nextUrl.href);
+      }
+    }
+  }
+
+  if (embeddedInHost) {
+    // Contain wheel/touch scroll chaining inside the embedded document root.
+    const rule = ":root{overscroll-behavior:contain!important;}";
+    let installedSheet = false;
+    try {
+      if (
+        typeof g.CSSStyleSheet === "function" &&
+        doc.adoptedStyleSheets &&
+        typeof doc.adoptedStyleSheets[Symbol.iterator] === "function"
+      ) {
+        const sheet = new g.CSSStyleSheet();
+        if (typeof sheet.replaceSync === "function") {
+          sheet.replaceSync(rule);
+          doc.adoptedStyleSheets = [...doc.adoptedStyleSheets, sheet];
+          installedSheet = true;
+        }
+      }
+    } catch {
+      installedSheet = false;
+    }
+    if (!installedSheet) {
+      try {
+        const existing =
+          typeof doc.querySelector === "function"
+            ? doc.querySelector("style[data-wormhole-scroll]")
+            : null;
+        if (!existing && typeof doc.createElement === "function") {
+          const mountTarget = doc.head || doc.documentElement;
+          if (mountTarget && typeof mountTarget.appendChild === "function") {
+            const styleEl = doc.createElement("style");
+            styleEl.setAttribute("data-wormhole-scroll", "1");
+            styleEl.textContent = rule;
+            mountTarget.appendChild(styleEl);
+          }
+        }
+      } catch {
+        // Ignore in partial DOM mocks.
+      }
+    }
+
+    if (typeof g.Element === "function" && g.Element.prototype) {
+      const elProto = g.Element.prototype;
+      if (typeof elProto.scrollIntoView === "function" || "scrollIntoView" in elProto) {
+        try {
+          Object.defineProperty(elProto, "scrollIntoView", {
+            value(arg) {
+              scrollIntoViewWithinEmbedded(this, arg);
+            },
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } catch {
+          // Ignore non-configurable scrollIntoView.
+        }
+      }
+      if (typeof elProto.scrollIntoViewIfNeeded === "function") {
+        try {
+          Object.defineProperty(elProto, "scrollIntoViewIfNeeded", {
+            value(centerIfNeeded = true) {
+              if (!isElementScrollNeededInEmbedded(this)) return;
+              const center = arguments.length === 0 || Boolean(centerIfNeeded);
+              scrollIntoViewWithinEmbedded(this, {
+                behavior: "auto",
+                block: center ? "center" : "nearest",
+                inline: center ? "center" : "nearest",
+              });
+            },
+            writable: true,
+            enumerable: true,
+            configurable: true,
+          });
+        } catch {
+          // Ignore non-configurable scrollIntoViewIfNeeded.
+        }
+      }
+    }
+
+    const patchedFocusOwners = new Set();
+    for (const Ctor of [g.HTMLElement, g.SVGElement, g.Element]) {
+      const proto = Ctor && Ctor.prototype;
+      if (!proto) continue;
+      const focusDesc = getPropDescriptor(proto, "focus");
+      if (
+        !focusDesc ||
+        !focusDesc.desc ||
+        typeof focusDesc.desc.value !== "function" ||
+        !focusDesc.desc.configurable ||
+        patchedFocusOwners.has(focusDesc.owner)
+      ) {
+        continue;
+      }
+      patchedFocusOwners.add(focusDesc.owner);
+      const origFocus = focusDesc.desc.value;
+      try {
+        Object.defineProperty(focusDesc.owner, "focus", {
+          ...focusDesc.desc,
+          value(options) {
+            const wantsScroll = !(options && typeof options === "object" && options.preventScroll);
+            const nextOpts =
+              options && typeof options === "object"
+                ? { ...options, preventScroll: true }
+                : { preventScroll: true };
+            const res = origFocus.call(this, nextOpts);
+            if (wantsScroll && this && this.isConnected !== false) {
+              const ownerDoc = this.ownerDocument || doc;
+              const root = typeof this.getRootNode === "function" ? this.getRootNode() : null;
+              const isFocused =
+                !ownerDoc ||
+                !("activeElement" in ownerDoc) ||
+                ownerDoc.activeElement === this ||
+                (root && root !== ownerDoc && root.activeElement === this);
+              if (isFocused) {
+                scrollIntoViewWithinEmbedded(this, {
+                  block: "nearest",
+                  inline: "nearest",
+                  behavior: "auto",
+                });
+              }
+            }
+            return res;
+          },
+        });
+      } catch {
+        // Ignore non-configurable focus.
+      }
+    }
+
+    if (typeof doc.getElementById === "function" && typeof g.scrollTo === "function") {
+      runtime.location._onSameDocumentHash = (nextUrl, prevHref, mode) => {
+        navigateToSameDocumentFragment(nextUrl.href, mode, prevHref);
+      };
+    }
+  }
+
   if (typeof g.addEventListener === "function") {
     const syncFromRealLoc = (ev) => {
+      const prevTargetUrl = runtime.targetUrl;
+      let prevHash = "";
+      try {
+        prevHash = new URL(prevTargetUrl).hash;
+      } catch {
+        prevHash = "";
+      }
       try {
         const href = runtime.realLoc && runtime.realLoc.href;
         if (typeof href === "string" && href) {
@@ -4031,6 +4776,18 @@ export function installWormholeRuntime(global, config = {}) {
         }
       } catch {
         // Ignore.
+      }
+      if (embeddedInHost && ev && ev.type === "popstate") {
+        try {
+          if (urlsMatchIgnoringFragment(prevTargetUrl, runtime.targetUrl)) {
+            const nextHash = new URL(runtime.targetUrl).hash;
+            if (nextHash !== prevHash) {
+              scrollToFragmentWithinEmbedded(nextHash);
+            }
+          }
+        } catch {
+          // Ignore.
+        }
       }
       if (bridgeEnabled && ev && ev.type) {
         notifyDemoBridgeNavigated(ev.type === "hashchange" ? "hash" : "popstate");
@@ -4043,7 +4800,7 @@ export function installWormholeRuntime(global, config = {}) {
       // Ignore if addEventListener rejects in restricted contexts.
     }
 
-    if (bridgeEnabled) {
+    if (bridgeEnabled || embeddedInHost) {
       const unwrapBridgeHref = (rawHref) => {
         if (typeof rawHref !== "string") return null;
         const trimmed = rawHref.trim();
@@ -4081,105 +4838,133 @@ export function installWormholeRuntime(global, config = {}) {
         }
         return t;
       };
+      const openTab = (e, link, activate, fallbackCurrentTab) => {
+        if (!bridgeEnabled) return;
+        const targetUrl = unwrapBridgeHref(link.getAttribute("href"));
+        if (!targetUrl) return;
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        postDemoBridge({
+          type: "wormhole:open-tab",
+          url: targetUrl,
+          title: linkTitle(link),
+          activate,
+          fallbackCurrentTab,
+        });
+      };
       try {
-        g.addEventListener(
-          "auxclick",
-          (e) => {
-            if (!e || e.button !== 1) return;
-            const link = closestLink(e.target);
-            if (!link) return;
-            const targetUrl = unwrapBridgeHref(link.getAttribute("href"));
-            if (!targetUrl) return;
-            if (typeof e.preventDefault === "function") e.preventDefault();
-            if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
-            postDemoBridge({
-              type: "wormhole:open-tab",
-              url: targetUrl,
-              title: linkTitle(link),
-              activate: false,
-              fallbackCurrentTab: false,
-            });
-          },
-          true,
-        );
+        g.addEventListener("auxclick", (e) => {
+          if (!e || e.defaultPrevented || e.button !== 1) return;
+          const link = closestLink(e.target);
+          if (link) openTab(e, link, false, false);
+        }, true);
         g.addEventListener(
           "click",
           (e) => {
             if (!e || e.defaultPrevented || e.button !== 0) return;
             const link = closestLink(e.target);
             if (!link) return;
-            const targetUrl = unwrapBridgeHref(link.getAttribute("href"));
-            if (!targetUrl) return;
+            const rawHref = typeof link.getAttribute === "function" ? link.getAttribute("href") : "";
+            const trimmedHref = typeof rawHref === "string" ? rawHref.trim() : "";
             const modBg = Boolean(e.ctrlKey || e.metaKey);
             const modFg = Boolean(e.shiftKey);
             const tgt = effectiveLinkTarget(link);
-            const wantsNewTab = modBg || modFg || (tgt !== "" && tgt !== "_self" && tgt !== "_top" && tgt !== "_parent");
-            if (wantsNewTab) {
-              if (typeof e.preventDefault === "function") e.preventDefault();
-              if (typeof e.stopImmediatePropagation === "function") e.stopImmediatePropagation();
-              postDemoBridge({
-                type: "wormhole:open-tab",
-                url: targetUrl,
-                title: linkTitle(link),
-                activate: !modBg,
-                fallbackCurrentTab: !modBg && !modFg,
-              });
+
+            if (modBg || modFg || (tgt && tgt !== "_self" && tgt !== "_top" && tgt !== "_parent")) {
+              openTab(e, link, !modBg, !modBg && !modFg);
               return;
             }
-            if (targetUrl.split("#")[0] !== runtime.targetUrl.split("#")[0]) {
-              postDemoBridge({
-                type: "wormhole:loading",
-                url: targetUrl,
-                title: linkTitle(link),
-                docId: bridgeDocId,
-              });
-            }
-          },
-          false,
-        );
-        g.addEventListener(
-          "submit",
-          (e) => {
-            if (!e || e.defaultPrevented) return;
-            const form = e.target;
-            if (!form || !form.tagName || String(form.tagName).toLowerCase() !== "form") return;
-            const sub = e.submitter || null;
-            const rawTarget =
-              (sub && sub.getAttribute && sub.getAttribute("formtarget")) ||
-              (form.getAttribute && form.getAttribute("target")) ||
-              "";
-            if (rawTarget && rawTarget.trim().toLowerCase() !== "_self") {
-              if (sub && sub.hasAttribute && sub.hasAttribute("formtarget")) {
-                sub.setAttribute("formtarget", "_self");
-              } else if (form.setAttribute) {
-                form.setAttribute("target", "_self");
+
+            if (
+              embeddedInHost &&
+              !modBg &&
+              !modFg &&
+              !e.altKey &&
+              (!tgt || tgt === "_self" || tgt === "_top" || tgt === "_parent") &&
+              trimmedHref &&
+              !isLeftAloneScheme(trimmedHref) &&
+              !isJavaScriptUrl(trimmedHref)
+            ) {
+              try {
+                const unwrapped = runtime.unwrapUrl(trimmedHref);
+                const resolved = new URL(unwrapped, runtime.baseUrl);
+                const hasExplicitHash =
+                  trimmedHref.startsWith("#") ||
+                  resolved.hash !== "" ||
+                  trimmedHref.includes("#");
+                if (
+                  (resolved.protocol === "http:" || resolved.protocol === "https:") &&
+                  hasExplicitHash &&
+                  urlsMatchIgnoringFragment(resolved.href, runtime.targetUrl)
+                ) {
+                  if (typeof e.preventDefault === "function") e.preventDefault();
+                  navigateToSameDocumentFragment(resolved.href, "assign");
+                  return;
+                }
+              } catch {
+                // Ignore invalid fragment hrefs.
               }
             }
-            const rawAction =
-              (sub && sub.getAttribute && sub.getAttribute("formaction")) ||
-              (form.getAttribute && form.getAttribute("action")) ||
-              runtime.targetUrl;
-            const nextUrl = unwrapBridgeHref(rawAction) || runtime.targetUrl;
-            postDemoBridge({
-              type: "wormhole:loading",
-              url: nextUrl,
-              title: "",
-              docId: bridgeDocId,
-            });
+
+            if (bridgeEnabled) {
+              const targetUrl = unwrapBridgeHref(rawHref);
+              if (targetUrl && targetUrl.split("#")[0] !== runtime.targetUrl.split("#")[0]) {
+                postDemoBridge({
+                  type: "wormhole:loading",
+                  url: targetUrl,
+                  title: linkTitle(link),
+                  docId: bridgeDocId,
+                });
+              }
+            }
           },
           false,
         );
-        if (doc && doc.readyState !== "loading") {
-          notifyDemoBridgeNavigated("load");
-        } else if (doc && typeof doc.addEventListener === "function") {
-          doc.addEventListener("DOMContentLoaded", () => notifyDemoBridgeNavigated("load"), { once: true });
+        g.addEventListener("submit", (e) => {
+          if (!e || e.defaultPrevented) return;
+          const form = e.target;
+          if (String(form?.tagName).toLowerCase() !== "form") return;
+          const sub = e.submitter;
+          const targetAttr = (sub?.getAttribute?.("formtarget") || effectiveLinkTarget(form) || "").trim();
+          // If a form submits into an open named virtual popup iframe, mark its
+          // action URL with /popup/ so the Service Worker sends sec-fetch-dest: document.
+          if (targetAttr) {
+            try {
+              const hostWin = unwrapCrossWindow(runtime.checkTop()) || g;
+              const openMap = hostWin && hostWin.__wormholeOpenPopups;
+              const popupMeta = openMap && openMap.get(targetAttr);
+              if (popupMeta && !popupMeta.closed) {
+                if (sub && typeof sub.getAttribute === "function" && sub.getAttribute("formaction")) {
+                  const marked = markPopupProxyUrl(runtime.rewriteUrl(sub.getAttribute("formaction")));
+                  withDomHookGuard(() => sub.setAttribute("formaction", marked));
+                } else if (typeof form.getAttribute === "function") {
+                  const rawFormAct = form.getAttribute("action") || runtime.targetUrl;
+                  const marked = markPopupProxyUrl(runtime.rewriteUrl(rawFormAct));
+                  withDomHookGuard(() => form.setAttribute("action", marked));
+                }
+              }
+            } catch {
+              // Ignore form target lookup errors.
+            }
+          }
+          const rawAction = sub?.getAttribute("formaction") || form.getAttribute("action") || runtime.targetUrl;
+          const nextUrl = unwrapBridgeHref(rawAction) || runtime.targetUrl;
+          if (!bridgeEnabled) return;
+          postDemoBridge({ type: "wormhole:loading", url: nextUrl, title: "", docId: bridgeDocId });
+        });
+        if (bridgeEnabled) {
+          if (doc && doc.readyState !== "loading") {
+            notifyDemoBridgeNavigated("load");
+          } else if (doc && typeof doc.addEventListener === "function") {
+            doc.addEventListener("DOMContentLoaded", () => notifyDemoBridgeNavigated("load"), { once: true });
+          }
+          g.addEventListener("load", () => notifyDemoBridgeNavigated("update"));
+          g.addEventListener("pageshow", (e) =>
+            notifyDemoBridgeNavigated(e && e.persisted ? "popstate" : "update"),
+          );
         }
-        g.addEventListener("load", () => notifyDemoBridgeNavigated("update"));
-        g.addEventListener("pageshow", (e) =>
-          notifyDemoBridgeNavigated(e && e.persisted ? "popstate" : "update"),
-        );
       } catch {
-        // Ignore bridge listener errors.
+        // Ignore bridge/scroll listener errors.
       }
     }
   }
@@ -4224,6 +5009,8 @@ export function installWormholeRuntime(global, config = {}) {
       const origGet = origOriginDesc.desc.get;
       patchProperty([g.MessageEvent.prototype], "origin", () => ({
         get() {
+          const cached = messageEventOriginCache.get(this);
+          if (cached !== undefined) return cached;
           const rawOrigin = origGet.call(this);
           try {
             if (isInternalWormholeMessage(this.data)) {
@@ -4231,6 +5018,38 @@ export function installWormholeRuntime(global, config = {}) {
             }
           } catch {
             // Ignore getter error on data.
+          }
+          const proxyOrigin = getProxyOriginSafe();
+          let rawSrc = null;
+          try {
+            rawSrc = origSourceDesc && origSourceDesc.desc && typeof origSourceDesc.desc.get === "function"
+              ? origSourceDesc.desc.get.call(this)
+              : this.source;
+          } catch {
+            rawSrc = null;
+          }
+          const isWindowMessage = !this.target || this.target === g || this.currentTarget === g;
+          if (proxyOrigin && rawOrigin === proxyOrigin && isWindowMessage) {
+            try {
+              const q = g[POSTMESSAGE_ORIGIN_QUEUE];
+              if (Array.isArray(q) && q.length > 0) {
+                let idx = -1;
+                if (rawSrc) {
+                  idx = q.findIndex((entry) => entry && entry.source === rawSrc);
+                } else {
+                  idx = 0;
+                }
+                if (idx !== -1) {
+                  const [entry] = q.splice(idx, 1);
+                  if (entry && typeof entry.origin === "string" && entry.origin) {
+                    messageEventOriginCache.set(this, entry.origin);
+                    return entry.origin;
+                  }
+                }
+              }
+            } catch {
+              // Fall through to live source inspection.
+            }
           }
           let src = null;
           try {
@@ -4242,12 +5061,15 @@ export function installWormholeRuntime(global, config = {}) {
             try {
               const srcRt = runtime._getRuntimeForWindow(src);
               if (srcRt && srcRt.location) {
+                messageEventOriginCache.set(this, srcRt.location.origin);
                 return srcRt.location.origin;
               }
               if (src.location && typeof src.location.href === "string") {
                 const parsed = parseV2ProxyUrl(src.location.href, runtime.proxyBase);
                 if (parsed && parsed.ok && parsed.target) {
-                  return new URL(parsed.target).origin;
+                  const resolvedOrigin = new URL(parsed.target).origin;
+                  messageEventOriginCache.set(this, resolvedOrigin);
+                  return resolvedOrigin;
                 }
               }
             } catch {
@@ -4255,8 +5077,8 @@ export function installWormholeRuntime(global, config = {}) {
             }
             return rawOrigin;
           }
-          const proxyOrigin = getProxyOriginSafe();
           if (proxyOrigin && rawOrigin === proxyOrigin) {
+            messageEventOriginCache.set(this, runtime.location.origin);
             return runtime.location.origin;
           }
           return rawOrigin;
@@ -4799,6 +5621,30 @@ export function installWormholeRuntime(global, config = {}) {
   }
 
   hookUrlProp("HTMLFormElement", "action", "action");
+  if (g.HTMLFormElement && g.HTMLFormElement.prototype && typeof g.HTMLFormElement.prototype.submit === "function") {
+    const formProto = g.HTMLFormElement.prototype;
+    const origFormSubmit = formProto.submit;
+    formProto.submit = function submit() {
+      try {
+        const rawTarget = typeof this.getAttribute === "function" ? String(this.getAttribute("target") || "").trim() : "";
+        const lowerTarget = rawTarget.toLowerCase();
+        if (lowerTarget === "_top" || lowerTarget === "_parent") {
+          withDomHookGuard(() => this.setAttribute("target", "_self"));
+        } else if (rawTarget && lowerTarget !== "_self" && lowerTarget !== "_blank") {
+          const hostWin = unwrapCrossWindow(runtime.checkTop()) || g;
+          const openMap = hostWin && hostWin.__wormholeOpenPopups;
+          const popupMeta = openMap && openMap.get(rawTarget);
+          if (popupMeta && !popupMeta.closed && typeof this.getAttribute === "function") {
+            const rawAct = this.getAttribute("action") || runtime.targetUrl;
+            withDomHookGuard(() => this.setAttribute("action", markPopupProxyUrl(runtime.rewriteUrl(rawAct))));
+          }
+        }
+      } catch {
+        // Ignore form target normalization errors.
+      }
+      return origFormSubmit.call(this);
+    };
+  }
   hookUrlProp("HTMLButtonElement", "formAction", "formaction");
   hookUrlProp("HTMLInputElement", "formAction", "formaction");
   hookUrlProp("HTMLInputElement", "src", "src");
@@ -4841,8 +5687,9 @@ export function installWormholeRuntime(global, config = {}) {
     });
   }
 
-  // --- 12. Target-origin-scoped localStorage & sessionStorage ---
+  // --- 12. Target-origin-scoped localStorage, sessionStorage, StorageEvent, and BroadcastChannel ---
   const getStoragePrefix = () => STORAGE_KEY_PREFIX + runtime.location.origin + ":";
+  const realToScopedStorage = new Map();
   for (const storageName of ["localStorage", "sessionStorage"]) {
     let realStorage = null;
     try {
@@ -4857,6 +5704,7 @@ export function installWormholeRuntime(global, config = {}) {
       typeof realStorage.removeItem === "function"
     ) {
       const scoped = createScopedStorage(realStorage, getStoragePrefix);
+      realToScopedStorage.set(realStorage, scoped);
       try {
         Object.defineProperty(g, storageName, {
           get: () => scoped,
@@ -4866,6 +5714,120 @@ export function installWormholeRuntime(global, config = {}) {
       } catch {
         // Ignore if storage property is non-configurable.
       }
+    }
+  }
+
+  // Virtualize StorageEvent (key, url, storageArea) and filter cross-origin storage
+  // events so Google's storagerelay:// and popup-to-opener OAuth storage relays work.
+  if (typeof g.StorageEvent === "function" && g.StorageEvent.prototype) {
+    const seProto = g.StorageEvent.prototype;
+    const origKeyDesc = getPropDescriptor(seProto, "key");
+    const origKeyGet = origKeyDesc && origKeyDesc.desc && typeof origKeyDesc.desc.get === "function"
+      ? origKeyDesc.desc.get
+      : null;
+    if (origKeyGet) {
+      patchProperty([seProto], "key", () => ({
+        get() {
+          const rawKey = origKeyGet.call(this);
+          if (typeof rawKey !== "string") return rawKey;
+          const prefix = getStoragePrefix();
+          return rawKey.startsWith(prefix) ? rawKey.slice(prefix.length) : rawKey;
+        },
+      }));
+    }
+    const origUrlDesc = getPropDescriptor(seProto, "url");
+    if (origUrlDesc && origUrlDesc.desc && typeof origUrlDesc.desc.get === "function") {
+      const origUrlGet = origUrlDesc.desc.get;
+      patchProperty([seProto], "url", () => ({
+        get() {
+          const rawUrl = origUrlGet.call(this);
+          return typeof rawUrl === "string" && rawUrl ? runtime.unwrapUrl(rawUrl) : rawUrl;
+        },
+      }));
+    }
+    const origAreaDesc = getPropDescriptor(seProto, "storageArea");
+    if (origAreaDesc && origAreaDesc.desc && typeof origAreaDesc.desc.get === "function") {
+      const origAreaGet = origAreaDesc.desc.get;
+      patchProperty([seProto], "storageArea", () => ({
+        get() {
+          const rawArea = origAreaGet.call(this);
+          return realToScopedStorage.get(rawArea) || rawArea;
+        },
+      }));
+    }
+
+    const storageEventMatchesOrigin = (ev) => {
+      if (!ev || !origKeyGet) return true;
+      let rawKey = null;
+      try {
+        rawKey = origKeyGet.call(ev);
+      } catch {
+        return true;
+      }
+      if (rawKey === null || rawKey === undefined) return true;
+      const keyStr = String(rawKey);
+      if (!keyStr.startsWith(STORAGE_KEY_PREFIX)) return true;
+      return keyStr.startsWith(getStoragePrefix());
+    };
+
+    if (typeof g.addEventListener === "function") {
+      const origAdd = g.addEventListener;
+      const origRemove = typeof g.removeEventListener === "function" ? g.removeEventListener : null;
+      const wrappedStorageListeners = new WeakMap();
+      const wrapStorageListener = (listener) => {
+        if (!listener || (typeof listener !== "function" && typeof listener !== "object")) {
+          return listener;
+        }
+        let wrapped = wrappedStorageListeners.get(listener);
+        if (!wrapped) {
+          wrapped = function storageFilter(ev) {
+            if (!storageEventMatchesOrigin(ev)) return;
+            if (typeof listener === "function") return listener.call(this, ev);
+            if (typeof listener.handleEvent === "function") return listener.handleEvent(ev);
+          };
+          wrappedStorageListeners.set(listener, wrapped);
+        }
+        return wrapped;
+      };
+      try {
+        g.addEventListener = function addEventListener(type, listener, options) {
+          if (type === "storage") {
+            return origAdd.call(this, type, wrapStorageListener(listener), options);
+          }
+          return origAdd.call(this, type, listener, options);
+        };
+        if (origRemove) {
+          g.removeEventListener = function removeEventListener(type, listener, options) {
+            if (type === "storage" && listener && wrappedStorageListeners.has(listener)) {
+              return origRemove.call(this, type, wrappedStorageListeners.get(listener), options);
+            }
+            return origRemove.call(this, type, listener, options);
+          };
+        }
+      } catch {
+        // Ignore if addEventListener is non-writable.
+      }
+    }
+  }
+
+  // Scope BroadcastChannel names by target virtual origin so popup/opener auth
+  // channels stay isolated per target site.
+  if (typeof g.BroadcastChannel === "function") {
+    const OrigBroadcastChannel = g.BroadcastChannel;
+    try {
+      class WormholeBroadcastChannel extends OrigBroadcastChannel {
+        constructor(name) {
+          const cleanName = String(name ?? "");
+          super(getStoragePrefix() + cleanName);
+          defineNonEnumerable(this, "__wormholeChannelName", cleanName);
+        }
+        get name() {
+          return this.__wormholeChannelName !== undefined ? this.__wormholeChannelName : super.name;
+        }
+      }
+      defineNonEnumerable(g, "BroadcastChannel", WormholeBroadcastChannel);
+    } catch {
+      // Ignore if BroadcastChannel cannot be subclassed or reassigned.
     }
   }
 

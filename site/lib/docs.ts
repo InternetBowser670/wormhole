@@ -877,7 +877,7 @@ export async function buildLlmsTxt(): Promise<string> {
     "",
     "When **not** to use Wormhole today:",
     "",
-    "- Do not rely on in-proxy Google/OAuth popups or bypassing `X-Frame-Options` / `frame-ancestors` restrictions yet (that is the remaining planned v2 milestone).",
+    "- Do not expect target sites inside Wormhole to share your visitor's outer browser cookies (OAuth and site cookies stay isolated in the browse session's own cookie jar).",
     "- Do not use Wormhole for headless browser scraping or automated DOM extraction (it is a human-facing iframe proxy).",
     "- Do not place operator x402 billing (`POST /v1/topup`) or `WORMHOLE_API_SECRET` in visitor-facing bundles (operators top up in `/dashboard` or server scripts; end users never pay).",
     "",
@@ -951,7 +951,8 @@ export async function buildLlmsFullTxt(): Promise<string> {
     "",
     "- Use Wormhole when embedding third-party http/https pages inside an isolated iframe (`<WormholeFrame sessionUrl={session.iframeUrl} title=\"Browse\" />`) with the v2 encrypted byte tunnel (`/t/<token>/...`), browser-side TLS 1.2/1.3, HTML/CSS/JS/WASM rewriting, proxied `ws://`/`wss://` WebSockets, SSRF protection (pinned DNS IPs), per-user cookie jars, and atomic byte metering (plus v1 `/p/*` fallback).",
     "- Call `POST /v1/users` then `POST /v1/sessions` from your backend using `Authorization: Bearer <WORMHOLE_API_SECRET>`, or script with `wormhole` CLI (`cli/bin/wormhole.mjs`).",
-    "- Do not use Wormhole for in-proxy OAuth/Google sign-in popups yet, headless DOM scraping, or putting `WORMHOLE_API_SECRET` / x402 `POST /v1/topup` signing in visitor-facing bundles.",
+    "- In-proxy Google & OAuth redirects and popups run inside the embedded frame (2.2.21), sharing the browse session's own Service Worker and browser-side cookie jar rather than outer browser cookies.",
+    "- Avoid headless DOM scraping. Keep `WORMHOLE_API_SECRET` and x402 `POST /v1/topup` signing out of visitor-facing bundles.",
     "",
   ];
 

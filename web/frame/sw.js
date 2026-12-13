@@ -353,6 +353,15 @@ export function createV2Runtime(defaultConfig = {}) {
   let memoryRuntime = null;
   const popupClients = new Set();
 
+  function addBoundedClient(set, id) {
+    if (!id) return;
+    if (set.size >= 500) {
+      const oldest = set.values().next().value;
+      if (oldest !== undefined) set.delete(oldest);
+    }
+    set.add(id);
+  }
+
   function persistSession(entry) {
     if (!sessionStore || !entry || typeof sessionStore.put !== "function") return;
     const key = sessionKey(entry.proxyBase, entry.token);
@@ -807,22 +816,25 @@ export function createV2Runtime(defaultConfig = {}) {
     const replacesClientId = typeof nav.replacesClientId === "string" ? nav.replacesClientId : "";
     const resultingClientId = typeof nav.resultingClientId === "string" ? nav.resultingClientId : "";
     const requestMode = String(request.mode || "");
-    let popupNav = false;
-    if (requestMode === "navigate") {
-      if (parsed.popupNav) popupNav = true;
-      if (replacesClientId && popupClients.has(replacesClientId)) popupNav = true;
-    }
-    if (popupNav) {
-      if (replacesClientId) popupClients.delete(replacesClientId);
-      if (resultingClientId) popupClients.add(resultingClientId);
-    }
-
     const method = String(request.method || "GET").toUpperCase();
+
     const reqHeaders = [];
     const rawReferer =
       (request.headers && request.headers.get("referer")) ||
       (typeof request.referrer === "string" ? request.referrer : "");
     const refParsed = rawReferer ? parseV2ProxyUrl(rawReferer, parsed.proxyBase) : { ok: false };
+    const initialSecFetchDest =
+      (request.headers && request.headers.get("sec-fetch-dest")) ||
+      (typeof request.destination === "string" ? request.destination : "");
+    let popupNav = false;
+    if (requestMode === "navigate") {
+      if (parsed.popupNav) popupNav = true;
+      if (resultingClientId && popupClients.has(resultingClientId)) popupNav = true;
+      if (replacesClientId && popupClients.has(replacesClientId)) popupNav = true;
+    }
+    if (popupNav) {
+      addBoundedClient(popupClients, resultingClientId);
+    }
 
     let hasAcceptLanguage = false;
     if (request.headers) {
@@ -866,6 +878,19 @@ export function createV2Runtime(defaultConfig = {}) {
           } catch {
             // Ignore invalid target URL.
           }
+        }
+      } else if (refParsed.ok && request.mode === "cors") {
+        // Because all /frame/v2/ URLs share the proxy origin, Chromium omits the
+        // Origin header on cross-origin GET/HEAD CORS fetches (such as Google
+        // Identity Services /gsi/status). Synthesize the caller's target origin.
+        try {
+          const refOrigin = new URL(refParsed.targetWithoutFragment).origin;
+          const targetOrigin = new URL(targetUrl).origin;
+          if (refOrigin && targetOrigin && refOrigin !== targetOrigin) {
+            reqHeaders.push(["Origin", refOrigin]);
+          }
+        } catch {
+          // Ignore invalid URL.
         }
       }
 
@@ -912,7 +937,19 @@ export function createV2Runtime(defaultConfig = {}) {
       reqHeaders.push(["Accept-Language", session.acceptLanguage]);
     }
     if (refParsed.ok) {
-      reqHeaders.push(["Referer", refParsed.targetWithoutFragment]);
+      try {
+        const refUrlObj = new URL(refParsed.targetWithoutFragment);
+        const targetUrlObj = new URL(targetUrl);
+        if (refUrlObj.origin === targetUrlObj.origin) {
+          reqHeaders.push(["Referer", refParsed.targetWithoutFragment]);
+        } else if (!(refUrlObj.protocol === "https:" && targetUrlObj.protocol === "http:")) {
+          // Default browser strict-origin-when-cross-origin: send origin + "/"
+          // across origins instead of leaking full paths/query strings (e.g. OAuth codes).
+          reqHeaders.push(["Referer", refUrlObj.origin + "/"]);
+        }
+      } catch {
+        reqHeaders.push(["Referer", refParsed.targetWithoutFragment]);
+      }
     }
     if (popupNav) {
       for (let i = reqHeaders.length - 1; i >= 0; i -= 1) {
@@ -924,6 +961,30 @@ export function createV2Runtime(defaultConfig = {}) {
       reqHeaders.push(["sec-fetch-dest", "document"]);
       reqHeaders.push(["sec-fetch-mode", "navigate"]);
       reqHeaders.push(["sec-fetch-user", "?1"]);
+    } else if (requestMode === "navigate") {
+      // The Wormhole browser itself is embedded in an <iframe>, so Chromium marks
+      // navigations inside the embedded browser with destination="iframe".
+      // Present embedded navigations as normal top-level documents upstream so
+      // IdPs (such as Google OAuth / ServiceLogin) do not reject them with 401/403.
+      let hasDest = false;
+      let hasUser = false;
+      for (let i = 0; i < reqHeaders.length; i += 1) {
+        const lower = String(reqHeaders[i][0] || "").toLowerCase();
+        if (lower === "sec-fetch-dest") {
+          hasDest = true;
+          if (String(reqHeaders[i][1] || "").toLowerCase() === "iframe") {
+            reqHeaders[i][1] = "document";
+          }
+        } else if (lower === "sec-fetch-user") {
+          hasUser = true;
+        }
+      }
+      if (!hasDest) {
+        reqHeaders.push(["sec-fetch-dest", "document"]);
+      }
+      if (!hasUser && initialSecFetchDest === "iframe") {
+        reqHeaders.push(["sec-fetch-user", "?1"]);
+      }
     }
 
     let reqBody = null;
@@ -981,7 +1042,9 @@ export function createV2Runtime(defaultConfig = {}) {
         : [];
     if (setCookies.length > 0) {
       const saved = persistSession(session);
-      if (REDIRECT_STATUSES.has(upstream.status)) await saved;
+      // A callback can set the app's session on a final 200 document. The
+      // next navigation may start in a new worker as soon as we return.
+      if (requestMode === "navigate" || REDIRECT_STATUSES.has(upstream.status)) await saved;
       broadcastCookieSync(parsed.proxyBase, parsed.token, targetUrl, setCookies);
     }
 

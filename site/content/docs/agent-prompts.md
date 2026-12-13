@@ -48,7 +48,7 @@ Follow the exact Wormhole contract strictly:
   - Headers: `Authorization: Bearer <secret>`, `Content-Type: application/json`
   - Body: `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, 60..86400)
   - Response: HTTP 201 JSON `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<public-base>/frame/?token=<token>[&enc=1]"}` (treat `iframeUrl` as opaque: if the embedder verifies a custom domain in `/dashboard`, Wormhole automatically switches `iframeUrl` to their custom subdomain or path-rewrite base without code changes)
-- `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, Service Worker, and proxied WebSockets; append `&transport=v1` for server-side HTML/CSS fallback). In-proxy OAuth popups are still planned.
+- `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, Service Worker, proxied WebSockets, and in-proxy Google/OAuth redirects and popups; append `&transport=v1` for server-side HTML/CSS fallback).
 - Operator billing (free 10 min / 40 MB Operator Trial, then $12 / 200 GB and $0.03 / GB overage via x402 `POST /v1/topup`) is handled by the operator in `/dashboard` or server scripts—do not put payment signing in visitor UI.
 
 Tasks:
@@ -78,7 +78,7 @@ Wormhole contract (follow strictly):
   - Headers: `Authorization: Bearer <secret>`, `Content-Type: application/json`
   - Body: `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, 60..86400)
   - Response: HTTP 201 JSON `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<public-base>/frame/?token=<token>[&enc=1]"}` (treat `iframeUrl` as opaque: if the embedder verifies a custom domain in `/dashboard`, Wormhole automatically switches `iframeUrl` to their custom subdomain or path-rewrite base without code changes)
-- `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, Service Worker, and proxied WebSockets; pass `?transport=v1` for server-side HTML/CSS fallback). In-proxy OAuth popups are still planned.
+- `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, Service Worker, proxied WebSockets, and in-proxy Google/OAuth redirects and popups; pass `?transport=v1` for server-side HTML/CSS fallback).
 - Do not put operator x402 top-up (`POST /v1/topup`) or payment signing in visitor-facing bundles—top-ups happen in `/dashboard` or backend ops.
 
 Tasks:
@@ -142,7 +142,7 @@ Check every item and report concrete file:line findings (fix any issues you find
 3. User persistence: verify each visitor reuses their `usr_...` ID across sessions instead of leaking a brand-new Wormhole user on every page load (which would lose server-side cookies and bypass per-user byte caps).
 4. Cross-user isolation: verify one visitor cannot pass another visitor's `userId` to our session-minting endpoint.
 5. Session expiry & error UX: verify the UI handles expired 1-hour tokens, HTTP 403 byte-limit responses, HTTP 503 per-session concurrency responses, and network errors cleanly.
-6. Scope & billing hygiene: verify visitor bundles never call `POST /v1/topup` or import payment signers, and verify docs/UI do not promise unshipped features (in-proxy OAuth/Google sign-in popups).
+6. Scope & billing hygiene: verify visitor bundles never call `POST /v1/topup` or import payment signers, and verify `<WormholeFrame />` keeps target-site and OAuth cookies isolated inside the browse session.
 7. Custom-domain hygiene (if configured): verify `session.iframeUrl` is passed verbatim to `<WormholeFrame />` (never rewriting its origin in client code), verify app auth cookies are host-only (not scoped to `.embedder.com`) when using a dedicated subdomain, verify same-domain path rewrites use a neutral prefix (not `/proxy`) with encoded targets enabled and iframe sandboxing warnings reviewed, and verify `/v1/*` API calls still target Wormhole's primary API origin (not the custom domain).
 :::
 
