@@ -464,4 +464,34 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.equal(instPostRes.status, 405);
     assertStructuredErrorJson(await instPostRes.json(), 405);
   });
+
+  test("8. /demo renders the sign-in prompt before the built-in fixture demo in both HTML and Markdown", async () => {
+    const htmlRes = await fetch(`${baseUrl}/demo`, {
+      headers: { Accept: "text/html" },
+    });
+    assert.equal(htmlRes.status, 200);
+    const html = await htmlRes.text();
+    const gateIdx = html.indexOf('id="demo-gate-heading"');
+    const fixtureIdx = html.indexOf('id="fixture-demo-title"');
+    assert.ok(gateIdx !== -1, "/demo HTML missing demo-gate-heading");
+    assert.ok(fixtureIdx !== -1, "/demo HTML missing fixture-demo-title");
+    assert.ok(
+      gateIdx < fixtureIdx,
+      `/demo HTML should show sign-in prompt (${gateIdx}) before fixture demo (${fixtureIdx})`,
+    );
+
+    const mdRes = await fetch(`${baseUrl}/demo`, {
+      headers: { Accept: "text/markdown" },
+    });
+    assert.equal(mdRes.status, 200);
+    const md = await mdRes.text();
+    const mdGateIdx = md.indexOf("## Account-Gated Free-Tier Browser Demo");
+    const mdFixtureIdx = md.indexOf("## Built-in Fixture Demo");
+    assert.ok(mdGateIdx !== -1, "/demo Markdown missing Account-Gated Free-Tier Browser Demo");
+    assert.ok(mdFixtureIdx !== -1, "/demo Markdown missing Built-in Fixture Demo");
+    assert.ok(
+      mdGateIdx < mdFixtureIdx,
+      `/demo Markdown should show account-gated demo (${mdGateIdx}) before fixture demo (${mdFixtureIdx})`,
+    );
+  });
 });

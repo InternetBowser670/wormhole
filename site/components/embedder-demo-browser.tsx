@@ -741,7 +741,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
               ? "Signed in as an admin. Browse with DuckDuckGo or Google search, unlimited tabs, a unified search & address bar, and live HTML/CSS rewriting with all usage limits waived."
               : status?.signedIn
                 ? "An interactive multi-tab browser inside Wormhole for signed-in embed accounts, with DuckDuckGo & Google search, a unified search & address bar, and live HTML/CSS rewriting."
-                : "Try the original built-in fixture demo immediately below, or sign in with your Google embed account to unlock the multi-tab browser demo."}
+                : "Sign in with your Google embed account to unlock the multi-tab browser demo, or try the original built-in fixture demo below."}
           </p>
         </header>
 
@@ -798,10 +798,6 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
           </section>
         ) : loading || !status || !status.signedIn ? (
           <>
-            <FixtureDemo embeddedOnDemoPage />
-
-            <hr className="section-rule" />
-
             <section
               className="surface-card demo-gate-card"
               aria-labelledby="demo-gate-heading"
@@ -874,6 +870,10 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                 />
               </div>
             </section>
+
+            <hr className="section-rule" />
+
+            <FixtureDemo embeddedOnDemoPage />
           </>
         ) : status && status.signedIn && usage ? (
           <section className="demo-workspace" aria-label="Free-tier browser workspace">
