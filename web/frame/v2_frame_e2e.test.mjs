@@ -12,6 +12,7 @@ import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { buildFrameNavigationUrl, ensureV2ServiceWorker, initFrame } from "./frame.js";
 import { installWormholeRuntime } from "../js-runtime.js";
+import { encodeRemoteFramePacket, REMOTE_FRAME_FORMAT_JPEG, REMOTE_SUBPROTOCOL } from "../remote-client.js";
 import { buildV2ProxyUrl, encodeTargetUrl } from "../url.js";
 import { createV2Runtime } from "./sw.js";
 
@@ -585,7 +586,11 @@ function createMockServiceWorkerBridge(runtime) {
         return;
       }
       const reply = runtime.handleMessage(msg);
-      if (reply && ports && ports[0]) {
+      if (reply && typeof reply.then === "function") {
+        reply.then((resolved) => {
+          if (resolved && ports && ports[0]) ports[0].postMessage(resolved);
+        });
+      } else if (reply && ports && ports[0]) {
         ports[0].postMessage(reply);
       }
     },
@@ -1527,5 +1532,370 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
   } finally {
     await Promise.all([stopProc(server.proc), tlsFixture.close()]);
     rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+function encodeWsServerFrame(opcode, payloadBuf) {
+  const len = payloadBuf.length;
+  let hdr;
+  if (len < 126) {
+    hdr = Buffer.from([0x80 | opcode, len]);
+  } else if (len < 65536) {
+    hdr = Buffer.alloc(4);
+    hdr[0] = 0x80 | opcode;
+    hdr[1] = 126;
+    hdr.writeUInt16BE(len, 2);
+  } else {
+    throw new Error("payload too large for test helper");
+  }
+  return Buffer.concat([hdr, payloadBuf]);
+}
+
+function attachMockWsFrameReader(socket, onMessage, onClose) {
+  let buf = Buffer.alloc(0);
+  socket.on("data", (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length >= 2) {
+      const op = buf[0] & 0x0f;
+      const masked = (buf[1] & 0x80) !== 0;
+      let len = buf[1] & 0x7f;
+      let off = 2;
+      if (len === 126) {
+        if (buf.length < 4) return;
+        len = buf.readUInt16BE(2);
+        off = 4;
+      }
+      const maskLen = masked ? 4 : 0;
+      if (buf.length < off + maskLen + len) return;
+      let payload = buf.subarray(off + maskLen, off + maskLen + len);
+      if (masked) {
+        const mask = buf.subarray(off, off + 4);
+        const unmasked = Buffer.alloc(len);
+        for (let i = 0; i < len; i += 1) unmasked[i] = payload[i] ^ mask[i & 3];
+        payload = unmasked;
+      }
+      buf = buf.subarray(off + maskLen + len);
+      if (op === 0x8) {
+        socket.write(encodeWsServerFrame(0x8, payload.subarray(0, 2)));
+        socket.end();
+        onClose?.();
+        return;
+      }
+      if (op === 0x1) {
+        onMessage(payload.toString("utf8"));
+      }
+    }
+  });
+}
+
+test("Hybrid Remote Chromium: capabilities routing, js-runtime popup routing, real WS frame/ack/handoff, and persisted SW cookie import", async () => {
+  const seenCapabilitiesCalls = [];
+  const receivedWsMessages = [];
+  let activeWsSocket = null;
+  let capabilitiesEnabled = true;
+
+  const mockRemoteServer = http.createServer((req, res) => {
+    if (req.url === "/r/rc_tok/capabilities") {
+      seenCapabilitiesCalls.push(req.url);
+      if (!capabilitiesEnabled) {
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "not enabled" }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        enabled: true,
+        origins: ["accounts.google.com", "auth.example.test"],
+        stayOrigins: ["accounts.google.com"],
+        wsPath: "/r/rc_tok/ws",
+        maxWidth: 1920,
+        maxHeight: 1080,
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  mockRemoteServer.on("upgrade", (req, socket) => {
+    if (req.url !== "/r/rc_tok/ws" || req.headers["sec-websocket-protocol"] !== REMOTE_SUBPROTOCOL) {
+      socket.destroy();
+      return;
+    }
+    const accept = createHash("sha1")
+      .update(String(req.headers["sec-websocket-key"]) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+      .digest("base64");
+    socket.write([
+      "HTTP/1.1 101 Switching Protocols",
+      "Upgrade: websocket",
+      "Connection: Upgrade",
+      `Sec-WebSocket-Accept: ${accept}`,
+      `Sec-WebSocket-Protocol: ${REMOTE_SUBPROTOCOL}`,
+      "",
+      "",
+    ].join("\r\n"));
+    activeWsSocket = socket;
+    attachMockWsFrameReader(socket, (text) => {
+      const msg = JSON.parse(text);
+      receivedWsMessages.push(msg);
+      if (msg.type === "init") {
+        socket.write(encodeWsServerFrame(0x1, Buffer.from(JSON.stringify({
+          type: "ready",
+          url: msg.url,
+          width: msg.width,
+          height: msg.height,
+        }))));
+        const pkt = encodeRemoteFramePacket({
+          format: REMOTE_FRAME_FORMAT_JPEG,
+          frameId: 11,
+          width: 1280,
+          height: 720,
+          payload: new Uint8Array([0xff, 0xd8, 0xff, 0xd9]),
+        });
+        socket.write(encodeWsServerFrame(0x2, Buffer.from(pkt)));
+        socket.write(encodeWsServerFrame(0x1, Buffer.from(JSON.stringify({
+          type: "nav",
+          url: msg.url,
+          title: "Sign in - Google Accounts",
+          canGoBack: false,
+          canGoForward: false,
+        }))));
+      } else if (msg.type === "ack" && msg.frameId === 11) {
+        socket.write(encodeWsServerFrame(0x1, Buffer.from(JSON.stringify({
+          type: "handoff",
+          url: "https://app.example.test/oauth/done?code=ok",
+          title: "App Home",
+          cookies: [
+            {
+              name: "app_auth_session",
+              value: "rc_secret_session_1",
+              domain: "app.example.test",
+              path: "/",
+              secure: true,
+              httpOnly: true,
+              sameSite: "Lax",
+              expires: Math.floor(Date.now() / 1000) + 3600,
+            },
+            {
+              name: "app_vis",
+              value: "visible_user_1",
+              domain: ".example.test",
+              path: "/",
+              secure: true,
+              httpOnly: false,
+              sameSite: "Lax",
+              expires: 0,
+            },
+          ],
+        }))));
+      }
+    });
+  });
+
+  await new Promise((resolve) => mockRemoteServer.listen(0, "127.0.0.1", resolve));
+  const port = mockRemoteServer.address().port;
+  const proxyBase = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. When capabilities return 404 / disabled, sw.js preserves #google= fallback
+    capabilitiesEnabled = false;
+    const disabledSw = createV2Runtime({ proxyBase, persistState: false });
+    disabledSw.configureSession({ proxyBase, token: "rc_tok", bridge: true, encodeTarget: true });
+    const fallbackRes = await disabledSw.handleRequest({
+      url: buildV2ProxyUrl(proxyBase, "rc_tok", GOOGLE_AUTH, { encodeTarget: true }).url,
+      method: "GET",
+      mode: "navigate",
+      headers: new Headers(),
+    });
+    assert.equal(fallbackRes.status, 303);
+    assert.equal(
+      fallbackRes.headers.get("location"),
+      `${proxyBase}/frame/?token=rc_tok#google=${encodeTargetUrl(GOOGLE_AUTH)}`,
+    );
+
+    // 2. When capabilities return enabled=true, sw.js caches capabilities and redirects to #remote=
+    capabilitiesEnabled = true;
+    const savedSessions = new Map();
+    const sessionStore = {
+      get: async (k) => savedSessions.get(k) || null,
+      put: async (rec) => {
+        await new Promise((r) => setImmediate(r));
+        savedSessions.set(rec.key, structuredClone(rec));
+      },
+    };
+    const sw = createV2Runtime({ proxyBase, sessionStore });
+    const sess = sw.configureSession({ proxyBase, token: "rc_tok", bridge: true, encodeTarget: true });
+    sess.cookieJar.setCookie("https://app.example.test/login", "pre_auth=tok_before; Path=/; HttpOnly; Secure");
+
+    seenCapabilitiesCalls.length = 0;
+    const remoteAuthRes = await sw.handleRequest({
+      url: buildV2ProxyUrl(proxyBase, "rc_tok", GOOGLE_AUTH, { encodeTarget: true }).url,
+      method: "GET",
+      mode: "navigate",
+      headers: new Headers(),
+    });
+    assert.equal(remoteAuthRes.status, 303);
+    assert.equal(
+      remoteAuthRes.headers.get("location"),
+      `${proxyBase}/frame/?token=rc_tok&bridge=1&enc=1#remote=${encodeTargetUrl(GOOGLE_AUTH)}`,
+    );
+
+    // Custom remote origin also redirects to #remote= and caches capabilities per runtime instance
+    const customAuthRes = await sw.handleRequest({
+      url: buildV2ProxyUrl(proxyBase, "rc_tok", "https://auth.example.test/sso", { encodeTarget: true }).url,
+      method: "GET",
+      mode: "navigate",
+      headers: new Headers(),
+    });
+    assert.equal(customAuthRes.status, 303);
+    assert.equal(
+      customAuthRes.headers.get("location"),
+      `${proxyBase}/frame/?token=rc_tok&bridge=1&enc=1#remote=${encodeTargetUrl("https://auth.example.test/sso")}`,
+    );
+    assert.equal(seenCapabilitiesCalls.length, 1);
+
+    // 3. js-runtime window.open routes remote origins into #remote= when enabled, #google= when disabled
+    const popupSources = [];
+    function makeMockDomForPopup() {
+      const makeNode = (tag) => {
+        const attrs = new Map();
+        const children = [];
+        return {
+          tagName: tag.toUpperCase(),
+          nodeType: 1,
+          children,
+          isConnected: true,
+          contentWindow: { location: { href: "about:blank" }, postMessage() {} },
+          setAttribute(k, v) {
+            attrs.set(k, String(v));
+            if (tag === "iframe" && k === "src") popupSources.push(String(v));
+          },
+          getAttribute: (k) => attrs.get(k) || null,
+          appendChild: (c) => children.push(c),
+          addEventListener() {},
+          style: {},
+        };
+      };
+      const body = makeNode("body");
+      return { body, documentElement: body, createElement: makeNode, querySelector: () => null };
+    }
+
+    const remoteWin = {
+      location: { href: `${proxyBase}/frame/v2/rc_tok/https://app.example.test/`, origin: proxyBase },
+      navigator: { userAgent: "Test" },
+      document: makeMockDomForPopup(),
+      open: () => null,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    remoteWin.self = remoteWin;
+    remoteWin.window = remoteWin;
+    installWormholeRuntime(remoteWin, {
+      proxyBase,
+      token: "rc_tok",
+      encodeTarget: true,
+      documentUrl: "https://app.example.test/",
+      remoteChromium: { enabled: true, origins: ["accounts.google.com", "auth.example.test"] },
+    });
+    remoteWin.open("https://auth.example.test/sso?p=1", "ssoPopup", "width=500,height=600");
+    assert.equal(popupSources.length, 1);
+    assert.equal(
+      popupSources[0],
+      `${proxyBase}/frame/?token=rc_tok&enc=1&popup=1#remote=${encodeTargetUrl("https://auth.example.test/sso?p=1")}`,
+    );
+
+    // 4. Full frame.js -> SW cookie export -> real WS Remote Chromium -> frame/ack -> handoff -> SW cookie import -> v2 navigation
+    const swBridge = createMockServiceWorkerBridge(sw);
+    const parentMsgs = [];
+    const frameNavs = [];
+    const makeRemoteDomEl = (id) => {
+      const listeners = new Map();
+      return {
+        id,
+        hidden: true,
+        disabled: false,
+        textContent: "",
+        title: "",
+        value: "",
+        width: 1280,
+        height: 720,
+        clientWidth: 1280,
+        clientHeight: 720,
+        getBoundingClientRect: () => ({ left: 0, top: 0, width: 1280, height: 720 }),
+        getContext: () => ({ drawImage() {} }),
+        addEventListener(t, fn) {
+          if (!listeners.has(t)) listeners.set(t, []);
+          listeners.get(t).push(fn);
+        },
+        removeEventListener() {},
+        removeAttribute(k) { delete this[k]; },
+      };
+    };
+    const els = Object.fromEntries([
+      "#demo-mode", "#session-mode", "#result", "#browse-form", "#target-url",
+      "#google-accounts", "#google-link", "#open-fixture", "#remote-viewport",
+      "#remote-back", "#remote-forward", "#remote-reload", "#remote-return",
+      "#remote-status", "#remote-url", "#remote-banner", "#remote-canvas",
+    ].map((id) => [id, makeRemoteDomEl(id)]));
+
+    let handoffNavResolve;
+    const handoffNavPromise = new Promise((r) => { handoffNavResolve = r; });
+
+    const remoteFrameState = initFrame({
+      doc: {
+        title: "Browse | Wormhole",
+        documentElement: { dataset: {} },
+        querySelector: (s) => els[s] || null,
+      },
+      loc: {
+        protocol: "http:",
+        origin: `http://127.0.0.1:${port}`,
+        pathname: "/frame/",
+        search: "?token=rc_tok&bridge=1&enc=1",
+        hash: "#remote=" + encodeTargetUrl(GOOGLE_AUTH),
+        assign: (u) => { frameNavs.push(u); handoffNavResolve(u); },
+        replace: (u) => { frameNavs.push(u); handoffNavResolve(u); },
+      },
+      win: {
+        innerWidth: 1280,
+        innerHeight: 720,
+        devicePixelRatio: 1,
+        parent: { postMessage: (m) => parentMsgs.push(m) },
+        addEventListener() {},
+        removeEventListener() {},
+      },
+      nav: { serviceWorker: swBridge.container },
+      WebSocketImpl: globalThis.WebSocket,
+    });
+
+    await remoteFrameState.remotePromise;
+    const handoffUrl = await handoffNavPromise;
+    assert.equal(
+      handoffUrl,
+      `${proxyBase}/frame/v2/rc_tok/e/${encodeTargetUrl("https://app.example.test/oauth/done?code=ok")}`,
+    );
+
+    // Verify init received pre_auth HttpOnly cookie and ack was sent for binary frameId 11
+    const initMsg = receivedWsMessages.find((m) => m.type === "init");
+    assert.ok(initMsg);
+    assert.equal(initMsg.url, GOOGLE_AUTH);
+    assert.equal(initMsg.cookies.some((c) => c.name === "pre_auth" && c.value === "tok_before" && c.httpOnly === true), true);
+    assert.equal(receivedWsMessages.some((m) => m.type === "ack" && m.frameId === 11), true);
+    assert.equal(parentMsgs.some((m) => m.type === "wormhole:navigated" && m.title === "Sign in - Google Accounts"), true);
+
+    // Verify persisted cookie import across a fresh Service Worker runtime instance
+    const restartedSw = createV2Runtime({ proxyBase, sessionStore });
+    const restoredSession = await restartedSw.restoreSession(proxyBase, "rc_tok", true);
+    const cookieHeader = restoredSession.cookieJar.getCookieHeader("https://app.example.test/oauth/done", { includeHttpOnly: true });
+    assert.match(cookieHeader, /pre_auth=tok_before/);
+    assert.match(cookieHeader, /app_auth_session=rc_secret_session_1/);
+    assert.match(cookieHeader, /app_vis=visible_user_1/);
+    assert.doesNotMatch(
+      restoredSession.cookieJar.getCookieHeader("https://app.example.test/oauth/done", { includeHttpOnly: false }),
+      /app_auth_session/,
+    );
+  } finally {
+    activeWsSocket?.destroy();
+    await new Promise((resolve) => mockRemoteServer.close(resolve));
   }
 });
