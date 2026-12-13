@@ -484,7 +484,7 @@ test("rewriteJs and WASM rewriteDocument handle deeply chained ternaries, assign
   assert.equal(docAssign.passthrough, false);
   assert.ok(docAssign.body.includes("__wh$.checkLoc(location).href"));
 
-  // Excessively nested parens exceed kMaxParseDepth and fail safely without crashing WASM.
+  // Excessively nested parens exceed kMaxParseDepth and fail safely without crashing WASM or JS.
   const docParens = rewriteDocument({
     body: deepParens,
     contentType: "application/javascript",
@@ -496,4 +496,236 @@ test("rewriteJs and WASM rewriteDocument handle deeply chained ternaries, assign
   });
   assert.equal(docParens.passthrough, false);
   assert.equal(typeof docParens.body, "string");
+  assert.equal(rewriteJs(deepParens, { ...BASE_OPTS, noWasm: true }), deepParens);
+});
+
+function assertWasmAndJsParity(code, opts = BASE_OPTS) {
+  assert.equal(isRewriterWasmReady(), true);
+  const wasmOut = rewriteJs(code, opts);
+  const jsOut = rewriteJs(code, { ...opts, noWasm: true });
+  assert.equal(wasmOut, jsOut, `WASM/JS parity mismatch for:\n${code}`);
+  return wasmOut;
+}
+
+test("dynamic computed member reads, static literal skips, calls, constructors, and WASM/JS parity", () => {
+  const cases = [
+    ["obj[k];", "__wh$.getProp(obj, k);"],
+    ["obj?.[k];", "__wh$.getPropOpt(obj, k);"],
+    ["obj[a + b];", "__wh$.getProp(obj, a + b);"],
+    ["obj[a, b];", "__wh$.getProp(obj, (a, b));"],
+    ["obj[(a, b)];", "__wh$.getProp(obj, (a, b));"],
+    ["obj[`loc${x}`];", "__wh$.getProp(obj, `loc${x}`);"],
+    ["arr[0]; arr[123]; arr[0xff]; obj['foo']; obj[`bar`];", "arr[0]; arr[123]; arr[0xff]; obj['foo']; obj[`bar`];"],
+    ["obj['location']; obj[`top`]; obj?.['parent'];", "__wh$.getLoc(obj); __wh$.getTop(obj); __wh$.getParentOpt(obj);"],
+    ["obj[0, 'location'];", "__wh$.getProp(obj, (0, 'location'));"],
+    ["obj[k1][k2];", "__wh$.getProp(__wh$.getProp(obj, k1), k2);"],
+    ["obj[k].location;", "__wh$.getLoc(__wh$.getProp(obj, k));"],
+    ["obj.location[k];", "__wh$.getProp(__wh$.getLoc(obj), k);"],
+    ["obj[k](a, b);", "__wh$.callProp(obj, k, a, b);"],
+    ["obj[k](a, ...rest);", "__wh$.callProp(obj, k, a, ...rest);"],
+    ["obj?.[k](a, b);", "__wh$.callPropOpt(obj, k, a, b);"],
+    ["obj[k]?.(a, b);", "__wh$.callPropMaybe(obj, k, a, b);"],
+    ["obj?.[k]?.(a, b);", "__wh$.callPropOptMaybe(obj, k, a, b);"],
+    ["(obj[k])(a);", "(__wh$.getProp(obj, k))(a);"],
+    ["(0, obj[k])(a);", "(0, __wh$.getProp(obj, k))(a);"],
+    ["new obj[k](a);", "new (__wh$.getProp(obj, k))(a);"],
+    ["new (window)[k](a);", "new (__wh$.getProp((window), k))(a);"],
+    ["new obj[k];", "new (__wh$.getProp(obj, k));"],
+    ["new obj[k](x).foo();", "new (__wh$.getProp(obj, k))(x).foo();"],
+    ["class C extends obj[k] {}", "class C extends __wh$.getProp(obj, k) {}"],
+    ["const C = class extends obj[k] {};", "const C = class extends __wh$.getProp(obj, k) {};"],
+    ["class Sub extends Base { m() { return super[k] + super[k](1); } s() { super[k] = 2; } }", "class Sub extends Base { m() { return super[k] + super[k](1); } s() { super[k] = 2; } }"],
+    ["super[k][k2];", "__wh$.getProp(super[k], k2);"],
+    ["import.meta[k];", "__wh$.getProp(import.meta, k);"],
+  ];
+
+  for (const [input, expected] of cases) {
+    assert.equal(assertWasmAndJsParity(input), expected);
+  }
+  // Ensure scripts without "location"/"top"/"parent" still trigger WASM on "["!
+  assert.equal(rewriteJs("const k = 'loc' + 'ation'; window[k];", BASE_OPTS), "const k = 'loc' + 'ation'; __wh$.getProp(window, k);");
+});
+
+test("dynamic computed member writes, updates, deletes, destructuring, for-of, and optional chaining", () => {
+  const cases = [
+    ["obj[k] = val;", "__wh$.setProp(obj, k, val);"],
+    ["obj[k] += val;", "__wh$.addProp(obj, k, val);"],
+    ["a = obj[k] = val;", "a = __wh$.setProp(obj, k, val);"],
+    ["obj[a, b] = val;", "__wh$.setProp(obj, (a, b), val);"],
+    ["obj[k]++; ++obj[k]; obj[k]--; --obj[k];", "obj[k]++; ++obj[k]; obj[k]--; --obj[k];"],
+    ["win.top[a[b]]++;", "__wh$.getTop(win)[__wh$.getProp(a, b)]++;"],
+    ["obj[k] -= 1; obj[k] ^= 1; obj[k] ||= x; obj[k] &&= x; obj[k] ??= x;", "obj[k] -= 1; obj[k] ^= 1; obj[k] ||= x; obj[k] &&= x; obj[k] ??= x;"],
+    ["win.top[a[b]] ||= x;", "__wh$.getTop(win)[__wh$.getProp(a, b)] ||= x;"],
+    ["delete obj[k]; delete obj?.[k]; delete a[b][k];", "delete obj[k]; delete obj?.[k]; delete __wh$.getProp(a, b)[k];"],
+    ["for (obj[k] of list) {} for (win.top[k] in map) {}", "for (obj[k] of list) {} for (__wh$.getTop(win)[k] in map) {}"],
+    ["[obj[k]] = arr;", "[obj[k]] = arr;"],
+    ["[win.top[k]] = arr;", "[__wh$.getTop(win)[k]] = arr;"],
+    ["[obj[k] = 1] = arr;", "[obj[k] = 1] = arr;"],
+    ["({ x: obj[k] } = src);", "({ x: obj[k] } = src);"],
+    ["({ x: win.top[k] } = src);", "({ x: __wh$.getTop(win)[k] } = src);"],
+    ["({ x: { y: obj[k] } } = src);", "({ x: { y: obj[k] } } = src);"],
+    ["[[obj[k]]] = arr;", "[[obj[k]]] = arr;"],
+    ["const { [k]: v } = obj; const o = { [k]: v };", "const { [k]: v } = obj; const o = { [k]: v };"],
+    ["a?.b[k];", "__wh$.getPropOpt(a?.b, k);"],
+    ["a?.b[k](1);", "__wh$.callPropOpt(a?.b, k, 1);"],
+    ["a?.[k].href;", "__wh$.getPropOpt(a, k)?.href;"],
+    ["a?.[k](1).href;", "__wh$.callPropOpt(a, k, 1)?.href;"],
+    ["a?.[k](1)(2);", "__wh$.callPropOpt(a, k, 1)?.(2);"],
+    ["a?.[k][0].href;", "__wh$.getPropOpt(a, k)?.[0].href;"],
+    ["a?.b.location;", "__wh$.getLocOpt(a?.b);"],
+    ["(a?.b)[k];", "__wh$.getProp((a?.b), k);"],
+  ];
+
+  for (const [input, expected] of cases) {
+    const out = assertWasmAndJsParity(input);
+    assert.equal(out, expected);
+    assert.doesNotThrow(() => new vm.Script(out));
+  }
+});
+
+test("dynamic computed member traps execute accurately in node:vm (BotGuard-style dynamic keys, this-binding, symbols, optional chains)", () => {
+  const calls = [];
+  const realLoc = { href: "https://wormhole.test/frame/v2/tok123/https://example.com/" };
+  const virtLoc = {
+    href: "https://example.com/dir/page.html",
+    pathname: "/dir/page.html",
+  };
+  const win = { location: realLoc, top: {}, parent: {} };
+  win.window = win;
+
+  const toPropKey = (p) => (typeof p === "symbol" ? p : String(p));
+  const getLoc = (o) => (o === win ? virtLoc : o.location);
+  const getTop = (o) => (o === win ? win : o.top);
+  const getParent = (o) => (o === win ? win : o.parent);
+  const setLoc = (o, rhs) => {
+    if (o === win) calls.push(["setLoc", rhs]);
+    else o.location = rhs;
+    return rhs;
+  };
+  const addLoc = (o, rhs) => {
+    if (o === win) calls.push(["addLoc", rhs]);
+    else o.location += rhs;
+    return rhs;
+  };
+  const getProp = (o, prop) => {
+    const k = toPropKey(prop);
+    if (k === "location") return getLoc(o);
+    if (k === "top") return getTop(o);
+    if (k === "parent") return getParent(o);
+    return o[k];
+  };
+  const getPropOpt = (o, prop) => (o == null ? undefined : getProp(o, prop));
+  const setProp = (o, prop, val) => {
+    const k = toPropKey(prop);
+    if (k === "location") return setLoc(o, val);
+    return (o[k] = val);
+  };
+  const addProp = (o, prop, val) => {
+    const k = toPropKey(prop);
+    if (k === "location") return addLoc(o, val);
+    return (o[k] += val);
+  };
+  const callProp = (o, prop, ...args) => {
+    const fn = getProp(o, prop);
+    return Reflect.apply(fn, o, args);
+  };
+  const callPropOpt = (o, prop, ...args) => (o == null ? undefined : callProp(o, prop, ...args));
+  const callPropMaybe = (o, prop, ...args) => {
+    const fn = getProp(o, prop);
+    return fn == null ? undefined : Reflect.apply(fn, o, args);
+  };
+  const callPropOptMaybe = (o, prop, ...args) => {
+    if (o == null) return undefined;
+    const fn = getProp(o, prop);
+    return fn == null ? undefined : Reflect.apply(fn, o, args);
+  };
+
+  const rt = {
+    realLoc,
+    checkLoc: (v) => (v === realLoc ? virtLoc : v),
+    getLoc,
+    getLocOpt: (o) => (o == null ? undefined : getLoc(o)),
+    setLoc,
+    addLoc,
+    getTop,
+    getParent,
+    getProp,
+    getPropOpt,
+    setProp,
+    addProp,
+    callProp,
+    callPropOpt,
+    callPropMaybe,
+    callPropOptMaybe,
+  };
+
+  const script = [
+    "const lk = 'loc' + 'ation';",
+    "const tk = ['t', 'op'].join('');",
+    "const pk = 'par' + 'ent';",
+    "const dynLocPath = window[lk].pathname;",
+    "const dynTopSelf = window[tk] === window;",
+    "const dynParentSelf = window[pk] === window;",
+    "window[lk] = 'https://next.example/';",
+    "window[lk] += '#h';",
+    "let toStrCount = 0;",
+    "const keyObj = { toString() { toStrCount++; return 'x'; } };",
+    "const bag = { x: 10, count: 0, inc(d) { return this === bag ? (this.count += d) : -1; } };",
+    "bag[keyObj] += 5;",
+    "const incName = 'i' + 'nc';",
+    "const boundCall = bag[incName](7);",
+    "const detachedCall = (bag[incName])(7);",
+    "const sym = Symbol('s');",
+    "bag[sym] = 99;",
+    "const symRead = bag[sym];",
+    "const nullObj = null;",
+    "const opt1 = nullObj?.[lk].href;",
+    "const opt2 = nullObj?.b[lk];",
+    "const opt3 = nullObj?.[incName](1).foo;",
+    "const missingKey = 'missing';",
+    "const opt4 = bag[missingKey]?.(1);",
+    "const opt5 = nullObj?.[missingKey]?.(1);",
+    "let shortHit = false;",
+    "bag['x'] ||= (shortHit = true, 999);",
+    "bag['x']++;",
+    "const [d0] = [0];",
+    "let target = {};",
+    "const tKey = 'destr';",
+    "[target[tKey]] = [42];",
+    "result = { dynLocPath, dynTopSelf, dynParentSelf, toStrCount, x: bag.x, boundCall, detachedCall, symRead, opt1, opt2, opt3, opt4, opt5, shortHit, d0, destr: target.destr };",
+  ].join("\n");
+
+  const wasmOut = assertWasmAndJsParity(script);
+  const sandbox = {
+    __wh$: rt,
+    location: realLoc,
+    window: win,
+    top: win.top,
+    parent: win.parent,
+    result: null,
+  };
+  vm.runInNewContext(wasmOut, sandbox);
+
+  assert.deepEqual(JSON.parse(JSON.stringify(sandbox.result)), {
+    dynLocPath: "/dir/page.html",
+    dynTopSelf: true,
+    dynParentSelf: true,
+    toStrCount: 1,
+    x: 16,
+    boundCall: 7,
+    detachedCall: -1,
+    symRead: 99,
+    shortHit: false,
+    d0: 0,
+    destr: 42,
+  });
+  assert.equal(sandbox.result.opt1, undefined);
+  assert.equal(sandbox.result.opt2, undefined);
+  assert.equal(sandbox.result.opt3, undefined);
+  assert.equal(sandbox.result.opt4, undefined);
+  assert.equal(sandbox.result.opt5, undefined);
+  assert.deepEqual(calls, [
+    ["setLoc", "https://next.example/"],
+    ["addLoc", "#h"],
+  ]);
 });
