@@ -91,6 +91,153 @@ export function googleAccountsShellUrl(proxyBase, token, destination) {
   return proxyBase + "/frame/?token=" + encodeURIComponent(token) + "#google=" + encodeTargetUrl(destination);
 }
 
+export const DEFAULT_REMOTE_ORIGINS = ["accounts.google.com"];
+
+export function normalizeRemoteOrigins(origins) {
+  if (origins === undefined || origins === null) {
+    return DEFAULT_REMOTE_ORIGINS.slice();
+  }
+  if (!Array.isArray(origins)) return [];
+  const out = [];
+  const seen = new Set();
+  for (const item of origins) {
+    const trimmed = String(item || "").trim().toLowerCase().replace(/\/+$/, "");
+    if (!trimmed) continue;
+    let normalized = trimmed;
+    if (!trimmed.includes("://")) {
+      normalized = trimmed.replace(/\.+$/, "");
+    } else {
+      try {
+        const u = new URL(trimmed);
+        if (u.protocol !== "http:" && u.protocol !== "https:") continue;
+        normalized = u.origin.toLowerCase();
+      } catch {
+        continue;
+      }
+    }
+    if (normalized && !seen.has(normalized)) {
+      seen.add(normalized);
+      out.push(normalized);
+    }
+  }
+  return out;
+}
+
+export function remoteNavigationDestination(raw, origins = DEFAULT_REMOTE_ORIGINS) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  const host = url.hostname.replace(/\.$/, "").toLowerCase();
+  if (!host) return null;
+
+  const normalizedOrigins = normalizeRemoteOrigins(origins);
+  for (const entry of normalizedOrigins) {
+    if (entry.includes("://")) {
+      let entryUrl;
+      try {
+        entryUrl = new URL(entry);
+      } catch {
+        continue;
+      }
+      if (host !== entryUrl.hostname.replace(/\.$/, "").toLowerCase()) continue;
+      if (url.origin !== entryUrl.origin || url.username || url.password) return "";
+      if (host === "accounts.google.com" && /^\/(?:v\d+\/)?signin\/rejected\/?$/i.test(url.pathname)) {
+        return url.origin + "/";
+      }
+      return url.href;
+    }
+
+    if (entry.includes(":") && !entry.startsWith("[")) {
+      const idx = entry.lastIndexOf(":");
+      const entryHost = entry.slice(0, idx);
+      const entryPort = entry.slice(idx + 1);
+      if (host !== entryHost) continue;
+      const effectivePort = url.port || (url.protocol === "https:" ? "443" : url.protocol === "http:" ? "80" : "");
+      if ((url.protocol !== "http:" && url.protocol !== "https:") || effectivePort !== entryPort || url.username || url.password) {
+        return "";
+      }
+      return url.href;
+    }
+
+    if (host !== entry) continue;
+    if (url.username || url.password) return "";
+    if (host === "accounts.google.com") {
+      if (url.origin !== "https://accounts.google.com") return "";
+      if (/^\/(?:v\d+\/)?signin\/rejected\/?$/i.test(url.pathname)) return url.origin + "/";
+      return url.href;
+    }
+    if (url.protocol !== "https:" && url.protocol !== "http:") return "";
+    return url.href;
+  }
+  return null;
+}
+
+export function remoteShellUrl(proxyBase, token, destination, options = {}) {
+  const cleanBase = (typeof proxyBase === "string" ? proxyBase.trim() : "").replace(/\/+$/, "");
+  let url = cleanBase + "/frame/?token=" + encodeURIComponent(String(token || "").trim());
+  if (options && options.bridge) {
+    url += "&bridge=1";
+    if (typeof options.bridgeOrigin === "string" && options.bridgeOrigin) {
+      url += "&bridge_origin=" + encodeURIComponent(options.bridgeOrigin);
+    }
+  }
+  if (options && options.encodeTarget) {
+    url += "&enc=1";
+  }
+  if (options && options.popup) {
+    url += "&popup=1";
+  }
+  return url + "#remote=" + encodeTargetUrl(destination);
+}
+
+export function parseRemoteFragment(hash) {
+  const raw = typeof hash === "string" ? hash : "";
+  if (!raw.startsWith("#remote=")) return null;
+  const decoded = decodeTargetUrl(raw.slice("#remote=".length));
+  if (!decoded) return null;
+  try {
+    const parsed = new URL(decoded);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (!parsed.hostname || parsed.username || parsed.password) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+export function buildRemoteWsUrl(frameOrigin, token, options = {}) {
+  const origin = (typeof frameOrigin === "string" ? frameOrigin.trim() : "").replace(/\/+$/, "");
+  if (!origin) return { ok: false, reason: "missing-origin" };
+  let wsBase;
+  if (/^https:\/\//i.test(origin)) wsBase = "wss://" + origin.slice(8);
+  else if (/^http:\/\//i.test(origin)) wsBase = "ws://" + origin.slice(7);
+  else if (/^wss?:\/\//i.test(origin)) wsBase = origin;
+  else return { ok: false, reason: "missing-origin" };
+  const cleanToken = typeof token === "string" ? token.trim() : "";
+  if (!cleanToken) return { ok: false, reason: "missing-token" };
+  const wsPath = options && typeof options.wsPath === "string" && options.wsPath.trim()
+    ? (options.wsPath.trim().startsWith("/") ? options.wsPath.trim() : "/" + options.wsPath.trim())
+    : "/r/" + encodeURIComponent(cleanToken) + "/ws";
+  return {
+    ok: true,
+    url: wsBase + wsPath,
+  };
+}
+
+export function buildRemoteCapabilitiesUrl(frameOrigin, token) {
+  const origin = (typeof frameOrigin === "string" ? frameOrigin.trim() : "").replace(/\/+$/, "");
+  if (!origin) return { ok: false, reason: "missing-origin" };
+  const cleanToken = typeof token === "string" ? token.trim() : "";
+  if (!cleanToken) return { ok: false, reason: "missing-token" };
+  return {
+    ok: true,
+    url: origin + "/r/" + encodeURIComponent(cleanToken) + "/capabilities",
+  };
+}
+
 function buildPrefixedProxyUrl(frameOrigin, proxyPrefix, token, rawInput, options = {}) {
   const trimmed = typeof rawInput === "string" ? rawInput.trim() : "";
   if (!trimmed) {

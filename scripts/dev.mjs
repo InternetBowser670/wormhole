@@ -51,11 +51,16 @@ try {
   temp = mkdtempSync(join(tmpdir(), "wormhole-dev-"));
   dbPath = join(temp, "dev.sqlite");
   const token = randomBytes(24).toString("hex");
-  const proxy = start(join(root, "server", "src", "http", windows ? "wormhole.exe" : "wormhole"), [
+  const proxyArgs = [
     "--demo", "--listen", "127.0.0.1:0", "--public-origin", "http://127.0.0.1:0",
     "--dashboard-origin", "http://127.0.0.1:3000", "--db", dbPath, "--web", "web",
     "--session", `${token},local-dev,local-dev,536870912`, "--no-topup",
-  ], { stdio: ["ignore", "pipe", "inherit"], env: { ...env, GOOGLE_CLIENT_ID: "", GOOGLE_CLIENT_SECRET: "" } });
+  ];
+  if (env.WORMHOLE_DEV_REMOTE_CHROMIUM !== "0") proxyArgs.push("--remote-chromium");
+  const proxy = start(join(root, "server", "src", "http", windows ? "wormhole.exe" : "wormhole"), proxyArgs, {
+    stdio: ["ignore", "pipe", "inherit"],
+    env: { ...env, GOOGLE_CLIENT_ID: "", GOOGLE_CLIENT_SECRET: "" },
+  });
 
   const lines = createInterface({ input: proxy.child.stdout });
   let port;

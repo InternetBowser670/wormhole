@@ -3,6 +3,8 @@
 #include "dashboard_http.hpp"
 #include "egress.hpp"
 #include "http_wire.hpp"
+#include "remote_chromium.hpp"
+#include "remote_http.hpp"
 #include "tunnel_http.hpp"
 #include "upstream.hpp"
 #include "version.hpp"
@@ -13,6 +15,7 @@
 #include "proxy/custom_domain.hpp"
 #include "proxy/forwarded.hpp"
 #include "proxy/proxy.hpp"
+#include "proxy/remote_browser.hpp"
 #include "store/db.hpp"
 
 #include <algorithm>
@@ -609,7 +612,17 @@ void usage() {
       << "  --trial-duration-seconds SEC      trial duration cap in seconds (default 600 = 10 min)\n"
       << "  --trial-bytes BYTES               trial byte cap (default 40000000 = 40 MB)\n"
       << "  --trial-media-blocked             block audio/video content types on v1 during trial (default)\n"
-      << "  --no-trial-media-blocked          allow audio/video content types on v1 during trial\n";
+      << "  --no-trial-media-blocked          allow audio/video content types on v1 during trial\n"
+      << "  --remote-chromium                 enable on-demand Hybrid Remote Chromium viewport\n"
+      << "  --remote-chromium-bin PATH        Chromium/Chrome executable path or 'auto' (env WORMHOLE_REMOTE_CHROMIUM_BIN)\n"
+      << "  --remote-chromium-cdp-url URL     optional pre-launched/test CDP endpoint (http:// or ws://)\n"
+      << "  --remote-chromium-origin HOST     repeatable/comma-separated auto-handoff trigger host (default accounts.google.com)\n"
+      << "  --remote-chromium-stay-origin H   repeatable/comma-separated host kept in Remote Chromium\n"
+      << "  --remote-chromium-max-sessions N  max concurrent Remote Chromium sessions (default 8)\n"
+      << "  --remote-chromium-idle-seconds N  idle timeout seconds per Remote Chromium session (default 120)\n"
+      << "  --remote-chromium-fps N           screencast target FPS (default 20)\n"
+      << "  --remote-chromium-arg ARG         repeatable extra CLI flag passed to Chromium\n"
+      << "  --no-remote-chromium-headless     disable --headless=new when launching Chromium\n";
 }
 
 bool parse_host_port(std::string_view spec, std::string& host, int& port) {
@@ -679,6 +692,20 @@ Options parse_args(int argc, char** argv) {
   }
   bool saw_google_client_id = false;
   bool saw_google_client_secret = false;
+  bool saw_remote_origin = false;
+  bool saw_remote_stay_origin = false;
+  auto append_csv = [](std::vector<std::string>& dst, std::string_view spec) {
+    std::size_t pos = 0;
+    while (pos <= spec.size()) {
+      const auto comma = spec.find(',', pos);
+      std::string_view part = comma == std::string_view::npos ? spec.substr(pos) : spec.substr(pos, comma - pos);
+      while (!part.empty() && (part.front() == ' ' || part.front() == '\t')) part.remove_prefix(1);
+      while (!part.empty() && (part.back() == ' ' || part.back() == '\t')) part.remove_suffix(1);
+      if (!part.empty()) dst.emplace_back(part);
+      if (comma == std::string_view::npos) break;
+      pos = comma + 1;
+    }
+  };
   for (int i = 1; i < argc; ++i) {
     const std::string_view arg = argv[i];
     auto need = [&](std::string_view flag) {
@@ -900,6 +927,48 @@ Options parse_args(int argc, char** argv) {
       options.billing.trial_media_blocked = true;
     } else if (arg == "--no-trial-media-blocked") {
       options.billing.trial_media_blocked = false;
+    } else if (arg == "--remote-chromium") {
+      options.remote_chromium.enabled = true;
+    } else if (arg == "--no-remote-chromium") {
+      options.remote_chromium.enabled = false;
+    } else if (arg == "--remote-chromium-bin") {
+      options.remote_chromium.binary_path = need(arg);
+    } else if (arg == "--remote-chromium-cdp-url") {
+      options.remote_chromium.cdp_url = need(arg);
+    } else if (arg == "--remote-chromium-origin") {
+      if (!saw_remote_origin) {
+        options.remote_chromium.origins.clear();
+        saw_remote_origin = true;
+      }
+      append_csv(options.remote_chromium.origins, need(arg));
+    } else if (arg == "--remote-chromium-stay-origin") {
+      if (!saw_remote_stay_origin) {
+        options.remote_chromium.stay_origins.clear();
+        saw_remote_stay_origin = true;
+      }
+      append_csv(options.remote_chromium.stay_origins, need(arg));
+    } else if (arg == "--remote-chromium-max-sessions") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value) || value < 1 || value > 1024) {
+        fail("--remote-chromium-max-sessions must be 1..1024");
+      }
+      options.remote_chromium.max_sessions = static_cast<int>(value);
+    } else if (arg == "--remote-chromium-idle-seconds") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value) || value < 1 || value > 86400) {
+        fail("--remote-chromium-idle-seconds must be 1..86400");
+      }
+      options.remote_chromium.idle_seconds = static_cast<int>(value);
+    } else if (arg == "--remote-chromium-fps") {
+      std::int64_t value = 0;
+      if (!parse_i64(need(arg), value) || value < 1 || value > 60) {
+        fail("--remote-chromium-fps must be 1..60");
+      }
+      options.remote_chromium.fps = static_cast<int>(value);
+    } else if (arg == "--remote-chromium-arg") {
+      options.remote_chromium.extra_args.push_back(need(arg));
+    } else if (arg == "--no-remote-chromium-headless") {
+      options.remote_chromium.headless = false;
     } else if (arg == "--demo") {
       options.demo = true;
     } else {
@@ -950,6 +1019,12 @@ Options parse_args(int argc, char** argv) {
   };
   fill_oauth(options.google_client_id, "GOOGLE_CLIENT_ID");
   fill_oauth(options.google_client_secret, "GOOGLE_CLIENT_SECRET");
+  if (options.remote_chromium.binary_path.empty()) {
+    if (const char* env_rc_bin = std::getenv("WORMHOLE_REMOTE_CHROMIUM_BIN");
+        env_rc_bin != nullptr && *env_rc_bin != '\0') {
+      options.remote_chromium.binary_path = env_rc_bin;
+    }
+  }
   if (saw_google_client_id && options.google_client_id.empty()) {
     fail("--google-client-id needs a value, or set GOOGLE_CLIENT_ID. Do not put an empty ${GOOGLE_CLIENT_ID} on a systemd ExecStart line; the next flag is sent to Google as client_id.");
   }
@@ -1274,6 +1349,7 @@ struct ServerResources {
   EgressPool* egress = nullptr;
   std::string tls_profile = "browser";
   bool http2_enabled = true;
+  RemoteChromiumManager* remote_chromium = nullptr;
 };
 
 HttpResponse make_simple_response(int status, std::string content_type, proxy::Headers extra, std::string body,
@@ -1351,7 +1427,7 @@ bool is_custom_domain_static_path(std::string_view path) {
          path == "/frame/clients.js" || path == "/frame/v2-runtime.js" ||
          path == "/url.js" || path == "/rewriter.js" || path == "/js-rewriter.js" ||
          path == "/js-runtime.js" || path == "/runtime-bundle.js" || path == "/tunnel.js" ||
-         path == "/ws-client.js" ||
+         path == "/ws-client.js" || path == "/remote-client.js" ||
          path == "/x509.js" || path == "/ca-roots.pem" || path == "/tls.js" || path == "/cookie-jar.js" || path == "/http-client.js" || path == "/h2-client.js" ||
          path == "/rewriter-wasm.js" || path == "/rewriter-wasm.wasm" ||
          path == "/mux.js" ||
@@ -1484,8 +1560,8 @@ std::optional<HttpResponse> try_fast_path(const Incoming& incoming, const Server
     return make_simple_response(200, "text/javascript; charset=utf-8", {},
                                 "export const backendOrigin = " + js_quote(origin) + ";\n", head);
   }
-  if (path.rfind("/p/", 0) == 0 || path.rfind("/t/", 0) == 0 || path.rfind("/auth/", 0) == 0 ||
-      path == "/frame" || path == "/frame/" ||
+  if (path.rfind("/p/", 0) == 0 || path.rfind("/t/", 0) == 0 || path.rfind("/r/", 0) == 0 ||
+      path.rfind("/auth/", 0) == 0 || path == "/frame" || path == "/frame/" ||
       path == "/frame/index.html" || path == "/internal/tls-check" || api_v1_path(path) ||
       dashboard_path(path) || dashboard_api_path(path)) {
     return std::nullopt;
@@ -1567,6 +1643,10 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
     if (path.rfind("/p/", 0) == 0) {
       return dispatch_proxy(std::move(incoming), res, res.primary_host, head);
     }
+    if (std::string remote_tok;
+        res.remote_chromium != nullptr && proxy::parse_remote_capabilities_target(path, remote_tok)) {
+      return handle_remote_capabilities(incoming, res.service, *res.remote_chromium, cd.prefix, head);
+    }
     if (path == "/frame") {
       if (!read_method) {
         return make_simple_response(405, "text/html; charset=utf-8", {}, html_page("Method not allowed."), false);
@@ -1645,6 +1725,10 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
 
   if (path.rfind("/p/", 0) == 0) {
     return dispatch_proxy(std::move(incoming), res, effective_primary_host, head);
+  }
+  if (std::string remote_tok;
+      res.remote_chromium != nullptr && proxy::parse_remote_capabilities_target(path, remote_tok)) {
+    return handle_remote_capabilities(incoming, res.service, *res.remote_chromium, "", head);
   }
 
   if (auth != nullptr && api_v1_path(path)) {
@@ -2005,6 +2089,9 @@ class Reactor {
 
   ~Reactor() {
     stop_tunnels_.store(true, std::memory_order_release);
+    if (resources_.remote_chromium != nullptr) {
+      resources_.remote_chromium->request_shutdown();
+    }
     pool_.shutdown();
     for (auto& [fd, conn] : conns_) {
       close_socket(fd);
@@ -2014,6 +2101,9 @@ class Reactor {
     while (active_tunnels_.load(std::memory_order_acquire) > 0 &&
            std::chrono::steady_clock::now() < wait_deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (resources_.remote_chromium != nullptr) {
+      resources_.remote_chromium->wait_until_empty(2000);
     }
 #ifndef _WIN32
     g_signal_wake_fd = -1;
@@ -2427,6 +2517,26 @@ class Reactor {
         return;
       }
 
+      if (resources_.remote_chromium != nullptr &&
+          is_remote_ws_path(req.target, resources_.auth, req.request_host, resources_.primary_host)) {
+        std::string initial_bytes =
+            conn.read_off < conn.read_buf.size() ? conn.read_buf.substr(conn.read_off) : std::string();
+        conn.read_buf.clear();
+        conn.read_off = 0;
+#ifndef _WIN32
+        epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
+#endif
+        conns_.erase(fd);
+        active_tunnels_.fetch_add(1, std::memory_order_acq_rel);
+        std::thread([this, fd, req = std::move(req), initial = std::move(initial_bytes)]() mutable {
+          serve_remote_ws_connection(static_cast<std::intptr_t>(fd), std::move(req), std::move(initial),
+                                     resources_.service, resources_.auth, *resources_.remote_chromium,
+                                     resources_.public_origin, resources_.primary_host, active_tunnels_,
+                                     stop_tunnels_);
+        }).detach();
+        return;
+      }
+
       if (auto fast = try_fast_path(req, resources_)) {
         begin_write(conn, std::move(*fast));
         continue;
@@ -2735,6 +2845,29 @@ int run(int argc, char** argv) {
       }
     }
 
+    RemoteChromiumOptions remote_opts;
+    remote_opts.enabled = options.remote_chromium.enabled;
+    remote_opts.binary_path = options.remote_chromium.binary_path;
+    remote_opts.cdp_url = options.remote_chromium.cdp_url;
+    remote_opts.origins = options.remote_chromium.origins;
+    remote_opts.stay_origins = options.remote_chromium.stay_origins;
+    remote_opts.max_sessions = options.remote_chromium.max_sessions;
+    remote_opts.idle_seconds = options.remote_chromium.idle_seconds;
+    remote_opts.max_width = options.remote_chromium.max_width;
+    remote_opts.max_height = options.remote_chromium.max_height;
+    remote_opts.fps = options.remote_chromium.fps;
+    remote_opts.jpeg_quality = options.remote_chromium.jpeg_quality;
+    remote_opts.headless = options.remote_chromium.headless;
+    remote_opts.extra_args = options.remote_chromium.extra_args;
+    remote_opts.service = &service;
+    remote_opts.egress = &egress_pool;
+    remote_opts.resolver = resolve_name;
+    remote_opts.allow = options.allow;
+    remote_opts.fixture_upstream = options.fixture_upstream;
+    RemoteChromiumManager remote_chromium_manager(std::move(remote_opts));
+    const bool remote_chromium_status =
+        remote_chromium_manager.options().enabled && remote_chromium_manager.is_available();
+
     ServerResources resources{
         service,
         static_cache,
@@ -2744,11 +2877,14 @@ int run(int argc, char** argv) {
         options.dashboard_origin,
         options.dashboard_origin_set,
         options.trusted_proxies,
-        "{\"ok\":true,\"version\":" + js_quote(server_version()) + "}\n",
-        "{\"ok\":false,\"status\":\"draining\",\"version\":" + js_quote(server_version()) + "}\n",
+        "{\"ok\":true,\"version\":" + js_quote(server_version()) +
+            ",\"remoteChromium\":" + (remote_chromium_status ? "true" : "false") + "}\n",
+        "{\"ok\":false,\"status\":\"draining\",\"version\":" + js_quote(server_version()) +
+            ",\"remoteChromium\":" + (remote_chromium_status ? "true" : "false") + "}\n",
         &egress_pool,
         options.tls_profile,
         options.http2_enabled,
+        &remote_chromium_manager,
     };
 
     // Optional in-process C++20 egress peer feed sync & prober (no Python runtime required).

@@ -2,6 +2,7 @@
 
 #include "guard/guard.hpp"
 #include "proxy/custom_domain.hpp"
+#include "proxy/remote_browser.hpp"
 #include "proxy/tunnel.hpp"
 #include "rewriter/rewriter.hpp"
 #include "rewriter/url.hpp"
@@ -1466,22 +1467,12 @@ TunnelGrant Service::authorize_tunnel(const Request& request) {
   return grant;
 }
 
-TunnelGrant Service::authorize_mux(const Request& request) {
-  std::string token;
-  if (!parse_mux_request_target(request.target, token)) {
-    return deny_tunnel(400, "BAD_TARGET", "The multiplexed tunnel URL must be /t/<token>/mux.");
-  }
-
-  const std::string method = request.method.empty() ? std::string("GET") : upper_copy(request.method);
-  if (method != "GET") {
-    return deny_tunnel(405, "METHOD_NOT_ALLOWED", "Tunnel upgrade requires HTTP GET.");
-  }
-
-  std::string ws_accept;
-  std::string ws_protocol;
-  if (!validate_websocket_upgrade(request.headers, ws_accept, ws_protocol, k_mux_subprotocol)) {
-    return deny_tunnel(426, "UPGRADE_REQUIRED",
-                       "WebSocket upgrade required (Sec-WebSocket-Protocol: wormhole-tunnel-mux-v1).");
+bool Service::authorize_session_core(const Request& request, std::string_view token, bool deny_demo_token,
+                                     bool check_free_rpm, TunnelGrant& out_grant) {
+  out_grant = TunnelGrant{};
+  if (token.empty()) {
+    out_grant = deny_tunnel(401, "SESSION_INVALID", "session");
+    return false;
   }
 
   std::string embedder;
@@ -1510,7 +1501,8 @@ TunnelGrant Service::authorize_mux(const Request& request) {
     } else {
       const auto demo_found = db_.lookup_free_demo_session(token, now);
       if (!demo_found) {
-        return deny_tunnel(401, "SESSION_INVALID", "session");
+        out_grant = deny_tunnel(401, "SESSION_INVALID", "session");
+        return false;
       }
       free_demo = true;
       unrestricted = true;
@@ -1539,8 +1531,15 @@ TunnelGrant Service::authorize_mux(const Request& request) {
         use_custom_domain ? canonical_host(request.request_host, custom_domain.scheme)
                           : canonical_host(request.request_host);
     if (actual_host != expected_host) {
-      return deny_tunnel(403, "HOST_MISMATCH", "Host does not match this browse session.");
+      out_grant = deny_tunnel(403, "HOST_MISMATCH", "Host does not match this browse session.");
+      return false;
     }
+  }
+
+  if (deny_demo_token && token == "demo") {
+    out_grant = deny_tunnel(403, "DEMO_RESTRICTED",
+                            "Remote browser is disabled for the anonymous demo fixture token.");
+    return false;
   }
 
   bool active_trial = false;
@@ -1548,14 +1547,22 @@ TunnelGrant Service::authorize_mux(const Request& request) {
   if (!is_admin) {
     if (free_demo) {
       if (demo_quota.bytes_used >= limits.daily_bytes) {
-        return deny_tunnel(403, "BYTE_LIMIT", "Free-tier daily byte limit reached.");
+        out_grant = deny_tunnel(403, "BYTE_LIMIT", "Free-tier daily byte limit reached.");
+        return false;
       }
       if (demo_quota.requests_used >= limits.daily_requests) {
-        return deny_tunnel(403, "BYTE_LIMIT", "Free-tier daily request limit reached.");
+        out_grant = deny_tunnel(403, "BYTE_LIMIT", "Free-tier daily request limit reached.");
+        return false;
+      }
+      if (check_free_rpm && free_demo_requests_last_minute(embedder) >= limits.requests_per_minute) {
+        out_grant = deny_tunnel(429, "RATE_LIMIT",
+                                "Free-tier rate limit reached. Wait a moment and try again.");
+        return false;
       }
     } else {
       if (budgets.user_remaining <= 0) {
-        return deny_tunnel(403, "BYTE_LIMIT", "byte limit");
+        out_grant = deny_tunnel(403, "BYTE_LIMIT", "byte limit");
+        return false;
       }
       if (!budgets.embedder_unlimited && budgets.embedder_remaining <= 0) {
         const auto phase = meter::evaluate_trial(budgets, settings_.trial_duration_seconds, now);
@@ -1568,46 +1575,158 @@ TunnelGrant Service::authorize_mux(const Request& request) {
         } else if (phase == meter::TrialPhase::expired) {
           std::lock_guard lock(db_mu_);
           db_.expire_embedder_trial_if_needed(embedder, settings_.trial_duration_seconds, now);
-          return deny_tunnel(403, "TRIAL_EXPIRED", "Trial time limit expired. Top up to continue.");
+          out_grant = deny_tunnel(403, "TRIAL_EXPIRED", "Trial time limit expired. Top up to continue.");
+          return false;
         } else if (phase == meter::TrialPhase::exhausted && budgets.trial_started_ns > 0) {
           std::lock_guard lock(db_mu_);
           db_.expire_embedder_trial_if_needed(embedder, settings_.trial_duration_seconds, now);
-          return deny_tunnel(403, "BYTE_LIMIT", "Trial byte limit reached. Top up to continue.");
+          out_grant = deny_tunnel(403, "BYTE_LIMIT", "Trial byte limit reached. Top up to continue.");
+          return false;
         } else {
-          return deny_tunnel(403, "BYTE_LIMIT", "byte limit");
+          out_grant = deny_tunnel(403, "BYTE_LIMIT", "byte limit");
+          return false;
         }
       }
     }
   }
 
+  out_grant.ok = true;
+  out_grant.embedder_id = std::move(embedder);
+  out_grant.user_id = std::move(user);
+  out_grant.session_key = std::move(session_key);
+  out_grant.is_admin = is_admin;
+  out_grant.is_free_demo = free_demo;
+  out_grant.embedder_unlimited = budgets.embedder_unlimited;
+  out_grant.unrestricted = unrestricted;
+  out_grant.using_trial = active_trial;
+  out_grant.trial_expires_at = trial_expires_at;
+  out_grant.effective_origin = effective_origin;
+  out_grant.dashboard_origin = dashboard_origin;
+  out_grant.expected_host = expected_host;
+  if (is_admin) {
+    out_grant.remaining_budget = -1;
+  } else if (free_demo) {
+    out_grant.remaining_budget = std::max<std::int64_t>(0, limits.daily_bytes - demo_quota.bytes_used);
+  } else if (budgets.embedder_unlimited) {
+    out_grant.remaining_budget = budgets.user_remaining;
+  } else if (active_trial) {
+    out_grant.remaining_budget = std::min(budgets.user_remaining, budgets.trial_remaining_bytes);
+  } else {
+    out_grant.remaining_budget = std::min(budgets.user_remaining, budgets.embedder_remaining);
+  }
+  return true;
+}
+
+TunnelGrant Service::authorize_mux(const Request& request) {
+  std::string token;
+  if (!parse_mux_request_target(request.target, token)) {
+    return deny_tunnel(400, "BAD_TARGET", "The multiplexed tunnel URL must be /t/<token>/mux.");
+  }
+
+  const std::string method = request.method.empty() ? std::string("GET") : upper_copy(request.method);
+  if (method != "GET") {
+    return deny_tunnel(405, "METHOD_NOT_ALLOWED", "Tunnel upgrade requires HTTP GET.");
+  }
+
+  std::string ws_accept;
+  std::string ws_protocol;
+  if (!validate_websocket_upgrade(request.headers, ws_accept, ws_protocol, k_mux_subprotocol)) {
+    return deny_tunnel(426, "UPGRADE_REQUIRED",
+                       "WebSocket upgrade required (Sec-WebSocket-Protocol: wormhole-tunnel-mux-v1).");
+  }
+
   TunnelGrant grant;
-  grant.ok = true;
+  if (!authorize_session_core(request, token, /*deny_demo_token=*/false, /*check_free_rpm=*/false, grant)) {
+    return grant;
+  }
   grant.ws_accept = std::move(ws_accept);
   grant.ws_protocol = std::move(ws_protocol);
-  grant.embedder_id = std::move(embedder);
-  grant.user_id = std::move(user);
-  grant.session_key = std::move(session_key);
-  grant.is_admin = is_admin;
-  grant.is_free_demo = free_demo;
-  grant.embedder_unlimited = budgets.embedder_unlimited;
-  grant.unrestricted = unrestricted;
-  grant.using_trial = active_trial;
-  grant.trial_expires_at = trial_expires_at;
-  grant.effective_origin = effective_origin;
-  grant.dashboard_origin = dashboard_origin;
-  grant.expected_host = expected_host;
-  if (is_admin) {
-    grant.remaining_budget = -1;
-  } else if (free_demo) {
-    grant.remaining_budget = std::max<std::int64_t>(0, limits.daily_bytes - demo_quota.bytes_used);
-  } else if (budgets.embedder_unlimited) {
-    grant.remaining_budget = budgets.user_remaining;
-  } else if (active_trial) {
-    grant.remaining_budget = std::min(budgets.user_remaining, budgets.trial_remaining_bytes);
-  } else {
-    grant.remaining_budget = std::min(budgets.user_remaining, budgets.embedder_remaining);
-  }
   return grant;
+}
+
+bool Service::authorize_remote_browser(const Request& req, std::string_view token,
+                                       bool require_ws_upgrade, TunnelGrant& out_grant) {
+  out_grant = TunnelGrant{};
+
+  const std::string method = req.method.empty() ? std::string("GET") : upper_copy(req.method);
+  if (method != "GET") {
+    out_grant = deny_tunnel(405, "METHOD_NOT_ALLOWED", "Remote browser endpoint requires HTTP GET.");
+    return false;
+  }
+
+  if (!authorize_session_core(req, token, /*deny_demo_token=*/true, /*check_free_rpm=*/true, out_grant)) {
+    return false;
+  }
+
+  if (require_ws_upgrade) {
+    std::string ws_accept;
+    std::string ws_protocol;
+    if (!validate_websocket_upgrade(req.headers, ws_accept, ws_protocol, k_remote_subprotocol)) {
+      out_grant = deny_tunnel(
+          426, "UPGRADE_REQUIRED",
+          "WebSocket upgrade required (Sec-WebSocket-Protocol: wormhole-remote-v1).");
+      return false;
+    }
+
+    if (!out_grant.is_admin) {
+      if (out_grant.is_free_demo) {
+        const FreeDemoLimits& limits = settings_.free_demo;
+        {
+          std::lock_guard lock(free_mu_);
+          const auto steady_now = std::chrono::steady_clock::now();
+          auto& dq = free_rpm_[out_grant.embedder_id];
+          const auto cutoff = steady_now - std::chrono::seconds(60);
+          while (!dq.empty() && dq.front() <= cutoff) {
+            dq.pop_front();
+          }
+          if (static_cast<int>(dq.size()) >= limits.requests_per_minute) {
+            out_grant = deny_tunnel(429, "RATE_LIMIT",
+                                    "Free-tier rate limit reached. Wait a moment and try again.");
+            return false;
+          }
+          dq.push_back(steady_now);
+        }
+        {
+          std::lock_guard lock(db_mu_);
+          db_.record_free_demo_usage(out_grant.embedder_id, 0, 0, std::chrono::system_clock::now(),
+                                     std::chrono::seconds(limits.window_seconds), 1);
+        }
+      }
+
+      const int session_inflight_cap =
+          out_grant.is_free_demo
+              ? std::max(settings_.free_demo.inflight_cap, 6)
+              : (settings_.demo_mode && !out_grant.unrestricted && !settings_.inflight_set)
+                    ? settings_.demo_inflight_cap
+                    : settings_.inflight_cap;
+      if (!inflight_.try_acquire(out_grant.session_key, session_inflight_cap)) {
+        out_grant = deny_tunnel(503, "BUSY", "busy");
+        return false;
+      }
+      out_grant.slot = TunnelSlot(&inflight_, out_grant.session_key);
+    }
+
+    out_grant.ws_accept = std::move(ws_accept);
+    out_grant.ws_protocol = std::move(ws_protocol);
+  }
+
+  return true;
+}
+
+bool Service::record_remote_bytes(const TunnelGrant& grant, std::int64_t bytes,
+                                  std::int64_t* remaining_out) {
+  if (!grant.ok) {
+    if (remaining_out != nullptr) *remaining_out = 0;
+    return false;
+  }
+  std::int64_t remaining = 0;
+  const std::int64_t safe_bytes = bytes > 0 ? bytes : 0;
+  const bool funded =
+      grant.is_free_demo
+          ? record_free_demo_tunnel_bytes(grant.embedder_id, 0, safe_bytes, 0, grant.is_admin, remaining)
+          : record_tunnel_bytes(grant.user_id, grant.embedder_id, 0, safe_bytes, grant.is_admin, remaining);
+  if (remaining_out != nullptr) *remaining_out = remaining;
+  return funded;
 }
 
 TunnelGrant Service::authorize_mux_stream(const TunnelGrant& session, std::string host, int port) {

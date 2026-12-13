@@ -7,12 +7,17 @@
   <title>Browse | Wormhole</title>
   <link rel="modulepreload" href="../url.js">
   <link rel="modulepreload" href="../backend.js">
+  <link rel="modulepreload" href="../remote-client.js">
   <script>
     try {
       var p = new URLSearchParams(location.search || "");
       var a = (p.get("autonav") || "").trim().toLowerCase();
       if ((a === "1" || a === "true" || a === "yes") && (p.get("url") || "").trim()) {
         document.documentElement.dataset.autonav = "1";
+      }
+      var m = (p.get("transport") || p.get("mode") || "").trim().toLowerCase();
+      if (String(location.hash || "").indexOf("#remote=") === 0 || m === "remote") {
+        document.documentElement.dataset.remote = "1";
       }
     } catch (_) {}
   </script>
@@ -54,6 +59,24 @@
       <p>Google can block sign-in inside an embedded browser. Open <strong>accounts.google.com</strong> in a new tab to continue.</p>
       <p>Signing in there won’t sign you in here. If you came from another site, open that site directly in your browser and start sign-in there.</p>
       <a id="google-link" target="_blank" rel="noopener noreferrer" referrerpolicy="no-referrer">Open Google in a new tab ↗</a>
+    </section>
+    <section id="remote-viewport" hidden aria-label="Remote browser viewport">
+      <div class="remote-toolbar">
+        <div class="remote-nav-buttons">
+          <button type="button" id="remote-back" aria-label="Back" disabled>Back</button>
+          <button type="button" id="remote-forward" aria-label="Forward" disabled>Forward</button>
+          <button type="button" id="remote-reload" aria-label="Reload">Reload</button>
+        </div>
+        <div class="remote-location">
+          <span id="remote-status" class="remote-status">Connecting…</span>
+          <span id="remote-url" class="remote-url"></span>
+        </div>
+        <button type="button" id="remote-return">Return to v2</button>
+      </div>
+      <div id="remote-banner" class="remote-banner" role="alert" hidden></div>
+      <div class="remote-canvas-wrap">
+        <canvas id="remote-canvas" tabindex="0"></canvas>
+      </div>
     </section>
     <output id="result" role="status" aria-live="polite" for="open-fixture target-url"></output>
   </main>

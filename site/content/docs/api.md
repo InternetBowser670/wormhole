@@ -143,7 +143,28 @@ In encoded mode (`/p/<token>/e/<base64url>[#fragment]`), the target URL without 
 
 ## `GET /t/<token>/<host:port>` (and `/t/<token>/e/<base64url>`) — v2 encrypted tunnel
 
-WebSocket (`Sec-WebSocket-Protocol: wormhole-tunnel-v2`) byte tunnel used by the `?transport=v2` browser engine (`web/frame/sw.js`, `web/tls.js`, `web/http-client.js`, `web/ws-client.js`, `web/rewriter.js`, `web/js-rewriter.js`, `web/js-runtime.js`). Validates the token (`401`), session host (`403`), byte budgets (`403`), SSRF IP-pinned `host:port` (`403`), and in-flight cap (`503`) before opening an outbound TCP socket and relaying raw ciphertext frames without terminating target TLS. When budgets reach `0`, the server closes the stream with WebSocket Close `1008` (`byte limit`).
+WebSocket (`Sec-WebSocket-Protocol: wormhole-tunnel-v2`, or multiplexed `GET /t/<token>/mux` with `wormhole-tunnel-mux-v1`) byte tunnel used by the `?transport=v2` browser engine (`web/frame/sw.js`, `web/tls.js`, `web/http-client.js`, `web/ws-client.js`, `web/rewriter.js`, `web/js-rewriter.js`, `web/js-runtime.js`). Validates the token (`401`), session host (`403`), byte budgets (`403`), SSRF IP-pinned `host:port` (`403`), and in-flight cap (`503`) before opening an outbound TCP socket and relaying raw ciphertext frames without terminating target TLS. When budgets reach `0`, the server closes the stream with WebSocket Close `1008` (`byte limit`).
+
+## `GET /r/<token>/capabilities` & `GET /r/<token>/ws` — Hybrid Remote Chromium (`2.3.0`)
+
+On-demand isolated Chromium streaming endpoints (also reachable under verified custom-domain prefixes):
+
+- **`GET /r/<token>/capabilities`:** Authenticates the browse token (`401`), session host (`403`), and anonymous `--demo` fixture lock (`403`), returning `Cache-Control: no-store` JSON:
+  ```json title="200 OK"
+  {
+    "enabled": true,
+    "origins": ["accounts.google.com"],
+    "stayOrigins": ["accounts.google.com", "myaccount.google.com", "mail.google.com", "drive.google.com", "docs.google.com", "calendar.google.com"],
+    "wsPath": "/r/<token>/ws",
+    "maxWidth": 1920,
+    "maxHeight": 1080
+  }
+  ```
+- **`GET /r/<token>/ws`:** Upgrades to a WebSocket (`Sec-WebSocket-Protocol: wormhole-remote-v1`; `426` if missing/invalid) after checking token auth (`401`), session host (`403`), anonymous `--demo` fixture lock (`403`), user/embedder/free-demo byte budgets & rate limits (`403`/`429`), and `maxSessions` concurrency.
+  - **Client → Server JSON:** `init` (`url`, `width`, `height`, `dpr`, `returnMode`, `cookies`), `ack` (`frameId`), `mouse`, `wheel`, `key`, `text`, `resize`, `navigate`, `back`, `forward`, `reload`, `handoff_request`.
+  - **Server → Client JSON:** `ready` (`url`, `width`, `height`), `nav` (`url`, `title`, `canGoBack`, `canGoForward`), `handoff` (`url`, `title`, `cookies` filtered to non-Google app cookies), `error` (`code`, `message`).
+  - **Server → Client binary frames:** 12-byte big-endian header `['W','H', 0x01, format(1=jpeg,2=png,3=webp), u32 frameId, u16 width, u16 height]` followed by the encoded frame payload.
+  - **Metering & close:** Both Chromium's proxied HTTP/CONNECT traffic (routed through Wormhole's loopback SSRF egress proxy) and streamed WebSocket frames/messages debit budgets atomically via `Service::record_remote_bytes`; budget exhaustion closes the socket with WebSocket Close `1008` (`byte limit`).
 
 ## `GET | HEAD /internal/tls-check?domain=<host>`
 
@@ -156,7 +177,8 @@ Public health and version probe with `Cache-Control: no-store` and `Access-Contr
 ```json title="200 OK"
 {
   "ok": true,
-  "version": "{{VERSION}}"
+  "version": "{{VERSION}}",
+  "remoteChromium": false
 }
 ```
 

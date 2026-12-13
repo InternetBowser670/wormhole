@@ -17,8 +17,9 @@ import { initProtoWasm } from "../proto-wasm.js";
 import { WormholeByteLimitError, WormholeTlsError } from "../tls.js";
 import { WormholeTransport } from "../tunnel.js";
 import {
-  collapseProxyTarget, googleAccountsDestination, googleAccountsShellUrl,
-  parseV2ProxyUrl, V2_PROXY_PREFIX,
+  buildRemoteCapabilitiesUrl, collapseProxyTarget, DEFAULT_REMOTE_ORIGINS,
+  googleAccountsDestination, googleAccountsShellUrl, normalizeRemoteOrigins,
+  parseV2ProxyUrl, remoteNavigationDestination, remoteShellUrl, V2_PROXY_PREFIX,
 } from "../url.js";
 import { initDefaultTrustedCerts } from "../x509.js";
 
@@ -584,6 +585,7 @@ function isJsMediaType(mediaType) {
 export function createV2Runtime(defaultConfig = {}) {
   const sessions = new Map();
   const restorePromises = new Map();
+  const capabilitiesCache = new Map();
   const sessionStore =
     defaultConfig.sessionStore !== undefined
       ? defaultConfig.sessionStore
@@ -1064,6 +1066,137 @@ export function createV2Runtime(defaultConfig = {}) {
     ]);
   }
 
+  async function getRemoteCapabilities(proxyBase, token) {
+    const cleanBase = String(proxyBase || defaultConfig.proxyBase || "").trim().replace(/\/+$/, "");
+    const cleanTok = String(token || "").trim();
+    const fallback = { enabled: false, origins: DEFAULT_REMOTE_ORIGINS.slice() };
+    if (!cleanBase || !cleanTok || cleanTok === "demo") {
+      return fallback;
+    }
+    if (defaultConfig.remoteCapabilities !== undefined) {
+      const rc = defaultConfig.remoteCapabilities;
+      return {
+        enabled: Boolean(rc && rc.enabled),
+        origins:
+          rc && Array.isArray(rc.origins)
+            ? normalizeRemoteOrigins(rc.origins)
+            : DEFAULT_REMOTE_ORIGINS.slice(),
+        stayOrigins: rc && Array.isArray(rc.stayOrigins) ? rc.stayOrigins : [],
+      };
+    }
+    const key = sessionKey(cleanBase, cleanTok);
+    if (capabilitiesCache.has(key)) {
+      return capabilitiesCache.get(key);
+    }
+    const fetchFn =
+      typeof defaultConfig.capabilitiesFetchImpl === "function"
+        ? defaultConfig.capabilitiesFetchImpl
+        : typeof fetch === "function"
+          ? fetch
+          : null;
+    if (!fetchFn) {
+      return fallback;
+    }
+    const capUrlRes = buildRemoteCapabilitiesUrl(cleanBase, cleanTok);
+    if (!capUrlRes.ok) {
+      return fallback;
+    }
+    const pending = (async () => {
+      try {
+        const opts = { credentials: "omit" };
+        if (typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function") {
+          opts.signal = AbortSignal.timeout(1500);
+        }
+        const res = await fetchFn(capUrlRes.url, opts);
+        if (!res || !res.ok) return fallback;
+        const data = await res.json();
+        if (!data || typeof data !== "object") return fallback;
+        return {
+          enabled: Boolean(data.enabled),
+          origins: Array.isArray(data.origins)
+            ? normalizeRemoteOrigins(data.origins)
+            : DEFAULT_REMOTE_ORIGINS.slice(),
+          stayOrigins: Array.isArray(data.stayOrigins) ? data.stayOrigins : [],
+        };
+      } catch {
+        return fallback;
+      }
+    })();
+    capabilitiesCache.set(key, pending);
+    return pending;
+  }
+
+  function exportSessionCookies(session) {
+    if (!session || !session.cookieJar || typeof session.cookieJar.toJSON !== "function") {
+      return [];
+    }
+    const entries = session.cookieJar.toJSON();
+    if (!Array.isArray(entries)) return [];
+    return entries
+      .map((c) => {
+        const rawDomain = String(c.domain || "").replace(/^\.+/, "").toLowerCase();
+        const domain = c.hostOnly ? rawDomain : rawDomain ? "." + rawDomain : "";
+        const expires =
+          typeof c.expiresAt === "number" && Number.isFinite(c.expiresAt) && c.expiresAt > 0
+            ? Math.floor(c.expiresAt / 1000)
+            : 0;
+        return {
+          name: String(c.name || ""),
+          value: String(c.value ?? ""),
+          domain,
+          path: typeof c.path === "string" && c.path.startsWith("/") ? c.path : "/",
+          secure: Boolean(c.secure),
+          httpOnly: Boolean(c.httpOnly),
+          sameSite: c.sameSite || "Lax",
+          expires,
+        };
+      })
+      .filter((c) => c.name && c.domain);
+  }
+
+  function importSessionCookies(session, cookies) {
+    if (!session || !session.cookieJar || !Array.isArray(cookies)) return 0;
+    let count = 0;
+    for (const c of cookies) {
+      if (!c || typeof c !== "object") continue;
+      const name = typeof c.name === "string" ? c.name.trim() : "";
+      const rawDomain = typeof c.domain === "string" ? c.domain.trim() : "";
+      const bareDomain = rawDomain.replace(/^\.+/, "").toLowerCase();
+      if (!name || !bareDomain) continue;
+      const hostOnly =
+        c.hostOnly !== undefined ? Boolean(c.hostOnly) : !rawDomain.startsWith(".");
+      const path = typeof c.path === "string" && c.path.startsWith("/") ? c.path : "/";
+      const secure = Boolean(c.secure);
+      const httpOnly = Boolean(c.httpOnly);
+      const rawSameSite = typeof c.sameSite === "string" ? c.sameSite.trim().toLowerCase() : "";
+      const sameSite =
+        rawSameSite === "strict"
+          ? "Strict"
+          : rawSameSite === "none"
+            ? "None"
+            : rawSameSite === "lax"
+              ? "Lax"
+              : "";
+      let expiresMs = null;
+      if (typeof c.expiresAt === "number" && Number.isFinite(c.expiresAt) && c.expiresAt > 0) {
+        expiresMs = c.expiresAt;
+      } else if (typeof c.expires === "number" && Number.isFinite(c.expires) && c.expires > 0) {
+        expiresMs = c.expires > 1e12 ? c.expires : c.expires * 1000;
+      }
+      const reqUrl = `${secure ? "https" : "http"}://${bareDomain}${path}`;
+      let line = `${name}=${String(c.value ?? "")}; Path=${path}`;
+      if (!hostOnly) line += `; Domain=${bareDomain}`;
+      if (secure) line += "; Secure";
+      if (httpOnly) line += "; HttpOnly";
+      if (sameSite) line += `; SameSite=${sameSite}`;
+      if (expiresMs !== null) line += `; Expires=${new Date(expiresMs).toUTCString()}`;
+      if (session.cookieJar.setCookie(reqUrl, line)) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   async function handleRequest(request, navInfo) {
     let reqUrlObj = null;
     try {
@@ -1102,9 +1235,40 @@ export function createV2Runtime(defaultConfig = {}) {
     const resultingClientId = typeof nav.resultingClientId === "string" ? nav.resultingClientId : "";
     const requestMode = String(request.mode || "");
     const method = String(request.method || "GET").toUpperCase();
+    const encodeTarget = session.encodeTarget || parsed.encodeTarget;
+    let remoteCaps = null;
+    if (requestMode === "navigate") {
+      remoteCaps = await getRemoteCapabilities(parsed.proxyBase, parsed.token);
+    }
+
+    let popupNav = false;
+    if (requestMode === "navigate") {
+      if (parsed.popupNav) popupNav = true;
+      if (resultingClientId && popupClients.has(resultingClientId)) popupNav = true;
+      if (replacesClientId && popupClients.has(replacesClientId)) popupNav = true;
+    }
 
     function accountNavigation(url) {
       if (requestMode !== "navigate") return null;
+      if (remoteCaps && remoteCaps.enabled) {
+        const destination = remoteNavigationDestination(url, remoteCaps.origins);
+        if (destination === null) return null;
+        if (!destination || parsed.token === "demo") {
+          return makeErrorResponse(403, "Remote browser navigation unavailable.");
+        }
+        return new Response(null, {
+          status: 303,
+          headers: {
+            Location: remoteShellUrl(parsed.proxyBase, parsed.token, destination, {
+              bridge: Boolean(session.bridge) && !popupNav,
+              bridgeOrigin: !popupNav ? session.bridgeOrigin : "",
+              encodeTarget,
+            }),
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+          },
+        });
+      }
       const destination = googleAccountsDestination(url);
       if (destination === null) return null;
       if (!destination || parsed.token === "demo") {
@@ -1130,12 +1294,6 @@ export function createV2Runtime(defaultConfig = {}) {
     const initialSecFetchDest =
       (request.headers && request.headers.get("sec-fetch-dest")) ||
       (typeof request.destination === "string" ? request.destination : "");
-    let popupNav = false;
-    if (requestMode === "navigate") {
-      if (parsed.popupNav) popupNav = true;
-      if (resultingClientId && popupClients.has(resultingClientId)) popupNav = true;
-      if (replacesClientId && popupClients.has(replacesClientId)) popupNav = true;
-    }
     if (popupNav) {
       addBoundedClient(popupClients, resultingClientId);
     }
@@ -1423,7 +1581,7 @@ export function createV2Runtime(defaultConfig = {}) {
       }
     }
 
-    const encodeTarget = session.encodeTarget || parsed.encodeTarget;
+    const contentType = upstream.headers.get("content-type") || "";
     const outHeaders = new Headers();
     for (const [name, value] of upstream.headers) {
       const lower = name.toLowerCase();
@@ -1480,7 +1638,6 @@ export function createV2Runtime(defaultConfig = {}) {
       });
     }
 
-    const contentType = upstream.headers.get("content-type") || "";
     const dest = request && typeof request.destination === "string" ? request.destination : "";
     const isWorkerRequest = dest === "worker" || dest === "sharedworker";
 
@@ -1508,6 +1665,12 @@ export function createV2Runtime(defaultConfig = {}) {
         if (session.bridgeOrigin) {
           configPayload.bridgeOrigin = session.bridgeOrigin;
         }
+      }
+      if (remoteCaps && remoteCaps.enabled) {
+        configPayload.remoteChromium = {
+          enabled: true,
+          origins: remoteCaps.origins,
+        };
       }
       if (isHtml) {
         bootstrapHtml = buildHtmlBootstrap(parsed.proxyBase, configPayload);
@@ -1679,6 +1842,39 @@ export function createV2Runtime(defaultConfig = {}) {
         userAgent: session.userAgent,
       };
     }
+    if (data.type === "wormhole:v2-cookies-export") {
+      const proxyBase = data.proxyBase || defaultConfig.proxyBase || "";
+      if (!proxyBase || !data.token) {
+        return { type: "wormhole:v2-cookies-exported", ok: false, cookies: [] };
+      }
+      const session = getOrCreateSession(proxyBase, data.token, Boolean(data.encodeTarget));
+      if (!session) {
+        return { type: "wormhole:v2-cookies-exported", ok: false, cookies: [] };
+      }
+      return {
+        type: "wormhole:v2-cookies-exported",
+        ok: true,
+        cookies: exportSessionCookies(session),
+      };
+    }
+    if (data.type === "wormhole:v2-cookies-import") {
+      const proxyBase = data.proxyBase || defaultConfig.proxyBase || "";
+      if (!proxyBase || !data.token) {
+        return Promise.resolve({ type: "wormhole:v2-cookies-imported", ok: false, imported: 0 });
+      }
+      const session = getOrCreateSession(proxyBase, data.token, Boolean(data.encodeTarget));
+      if (!session) {
+        return Promise.resolve({ type: "wormhole:v2-cookies-imported", ok: false, imported: 0 });
+      }
+      const imported = importSessionCookies(session, data.cookies);
+      return Promise.resolve(persistSession(session))
+        .catch(() => {})
+        .then(() => ({
+          type: "wormhole:v2-cookies-imported",
+          ok: true,
+          imported,
+        }));
+    }
     if (data.type === "wormhole:v2-mux-open") {
       return null;
     }
@@ -1815,6 +2011,7 @@ export function createV2Runtime(defaultConfig = {}) {
     configureSession,
     getOrCreateSession,
     restoreSession,
+    getRemoteCapabilities,
     handleRequest,
     handleMessage,
     attachMuxPort,
@@ -1860,23 +2057,36 @@ if (isServiceWorker) {
     }
     const replyOrHandle = () => {
       const reply = runtime.handleMessage(data);
-      if (
-        reply &&
-        (data.type === "wormhole:v2-init" ||
-          data.type === "wormhole:v2-ws-handshake-init" ||
-          (event.ports && event.ports[0]))
-      ) {
-        if (event.ports && event.ports[0]) {
-          event.ports[0].postMessage(reply);
-        } else if (event.source && typeof event.source.postMessage === "function") {
-          event.source.postMessage(reply);
+      const sendReply = (res) => {
+        if (
+          res &&
+          (data.type === "wormhole:v2-init" ||
+            data.type === "wormhole:v2-ws-handshake-init" ||
+            data.type === "wormhole:v2-cookies-export" ||
+            data.type === "wormhole:v2-cookies-import" ||
+            (event.ports && event.ports[0]))
+        ) {
+          if (event.ports && event.ports[0]) {
+            event.ports[0].postMessage(res);
+          } else if (event.source && typeof event.source.postMessage === "function") {
+            event.source.postMessage(res);
+          }
         }
+      };
+      if (reply && typeof reply.then === "function") {
+        const p = reply.then(sendReply);
+        if (typeof event.waitUntil === "function") event.waitUntil(p);
+        return p;
       }
+      sendReply(reply);
+      return null;
     };
     if (
       (data.type === "wormhole:v2-init" ||
         data.type === "wormhole:v2-cookie-set" ||
-        data.type === "wormhole:v2-ws-handshake-init") &&
+        data.type === "wormhole:v2-ws-handshake-init" ||
+        data.type === "wormhole:v2-cookies-export" ||
+        data.type === "wormhole:v2-cookies-import") &&
       data.token &&
       !runtime.sessions.has(sessionKey(data.proxyBase || scopeBase, data.token)) &&
       typeof runtime.restoreSession === "function"

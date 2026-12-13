@@ -1,11 +1,11 @@
 # Wormhole Embedder Guide (v2)
 
 > [!IMPORTANT]
-> **v2 & v1 scope (`2.0.0`):** Wormhole ships the **v2 encrypted byte tunnel & browser engine** (`?transport=v2` default on `/frame/?token=<token>`) alongside the free **v1 server-side HTML/CSS proxy** (`/p/<token>/...` fallback).
+> **v2, Hybrid Remote Chromium & v1 scope (`2.3.0`):** Wormhole ships the **v2 encrypted byte tunnel & browser engine** (`?transport=v2` default on `/frame/?token=<token>`) alongside the free **v1 server-side HTML/CSS proxy** (`/p/<token>/...` fallback) and optional **Hybrid Remote Chromium** (`/r/<token>/ws`) for interactive Google Accounts and configured auth origins.
 >
-> **Shipped (`2.0.0`):** Google OAuth embedder sign-in, hashed embedder API secrets (`whk_...`), `POST /v1/users`, `POST /v1/sessions` (returning `iframeUrl` and `tunnelUrl`), `POST /v1/topup` (x402 v2 billing, default-on for loopback or when `--x402-facilitator-url`/`--topup` is set) + once-per-account Operator Trial (`POST /dashboard/trial`), v2 encrypted byte tunnel (`/t/<token>/<host:port>` and `/t/<token>/e/<base64url>`), browser-side TLS 1.2/1.3 & HTTP/1.1 & RFC 6265 cookie jar, browser-side C++20/WASM HTML/CSS/URL/JS rewriting & runtime API virtualization (including proxied `ws://` and `wss://` WebSockets), egress IP rotation & HTTP/2 upstream transport, load-balancing graceful drain & `--trust-proxy` (SQLite WAL / PostgreSQL), **zero-code custom-domain serving** (path-rewrite prefixes and verified CNAME subdomains with `/internal/tls-check`), the live iframe browse shell (`web/frame/`), and the TypeScript `<WormholeFrame>` component.
+> **Shipped (`2.3.0`):** Google OAuth embedder sign-in, hashed embedder API secrets (`whk_...`), `POST /v1/users`, `POST /v1/sessions` (returning `iframeUrl` and `tunnelUrl`), `POST /v1/topup` (x402 v2 billing, default-on for loopback or when `--x402-facilitator-url`/`--topup` is set) + once-per-account Operator Trial (`POST /dashboard/trial`), v2 encrypted byte tunnel (`/t/<token>/<host:port>`, `/t/<token>/e/<base64url>`, and `/t/<token>/mux`), browser-side TLS 1.2/1.3 & HTTP/1.1 & RFC 6265 cookie jar, browser-side C++20/WASM HTML/CSS/URL/JS rewriting & runtime API virtualization (including proxied `ws://` and `wss://` WebSockets), **Hybrid Remote Chromium** (`/r/<token>/capabilities` and `/r/<token>/ws` with two-way v2 cookie sync, loopback SSRF egress proxy, and atomic byte metering), egress IP rotation & HTTP/2 upstream transport, load-balancing graceful drain & `--trust-proxy` (SQLite WAL / PostgreSQL), **zero-code custom-domain serving** (path-rewrite prefixes and verified CNAME subdomains with `/internal/tls-check`), the live iframe browse shell (`web/frame/`), and the TypeScript `<WormholeFrame>` component.
 >
-> **In-proxy Google & OAuth sign-in (`2.2.21`):** Full redirect and popup OAuth flows (including `accounts.google.com` and Google Identity Services) run directly inside the embedded iframe, sharing the same Service Worker and browser-side cookie jar without opening another browser window.
+> **In-proxy OAuth & Hybrid Remote Chromium (`2.2.21` / `2.3.0`):** Standard OAuth popups run inside the embedded iframe via virtual popup modals sharing the Service Worker and `WormholeCookieJar`. For `accounts.google.com` and configured `--remote-chromium-origin` hosts (or `?mode=remote`), when `--remote-chromium` is enabled the frame transitions on-demand to an isolated per-session Chromium viewport streamed over `/r/<token>/ws` (`wormhole-remote-v1`), hydrating v2 cookies on entry and auto-returning to v2 with non-Google app cookies on post-auth redirect; when disabled, it falls back cleanly to the `#google=` external browser tab link.
 
 ---
 
@@ -254,7 +254,7 @@ Embedders can serve the iframe shell and proxied resources on their own domain w
 **Isolation guarantees:**
 - Once verified, `POST /v1/sessions` automatically emits `iframeUrl` under your custom proxy base (with `&enc=1` when target encoding is on). Keep calling `/v1/*` on Wormhole's primary API origin.
 - Every `/p/<token>/*` and `/frame/?token=<token>` request enforces `Host` / trusted `X-Forwarded-Host` against the session embedder's expected host (`403` on mismatch).
-- Custom domains serve only `/frame/*`, `/url.js`, `/backend.js`, `/p/*`, `/t/*`, and the v2 browser engine modules (`/rewriter.js`, `/js-rewriter.js`, `/js-runtime.js`, `/runtime-bundle.js`, `/tunnel.js`, `/mux.js`, `/ws-client.js`, `/x509.js`, `/ca-roots.pem`, `/tls.js`, `/cookie-jar.js`, `/http-client.js`, `/h2-client.js`, `/rewriter-wasm.*`, `/net-wasm.js`, `/net-wasm.wasm`, `/net-wasm-simd.wasm`, `/proto-wasm.*`); `/dashboard*`, `/admin*`, `/auth/*`, `/v1/*`, and `/internal/*` stay strictly on Wormhole's primary origin (`403` on custom domains).
+- Custom domains serve only `/frame/*`, `/url.js`, `/backend.js`, `/remote-client.js`, `/p/*`, `/t/*`, `/r/*`, and the v2 browser engine modules (`/rewriter.js`, `/js-rewriter.js`, `/js-runtime.js`, `/runtime-bundle.js`, `/tunnel.js`, `/mux.js`, `/ws-client.js`, `/x509.js`, `/ca-roots.pem`, `/tls.js`, `/cookie-jar.js`, `/http-client.js`, `/h2-client.js`, `/rewriter-wasm.*`, `/net-wasm.js`, `/net-wasm.wasm`, `/net-wasm-simd.wasm`, `/proto-wasm.*`); `/dashboard*`, `/admin*`, `/auth/*`, `/v1/*`, and `/internal/*` stay strictly on Wormhole's primary origin (`403` on custom domains).
 
 ---
 
@@ -263,22 +263,18 @@ Embedders can serve the iframe shell and proxied resources on their own domain w
 Be aware of these boundaries before deploying to visitors:
 
 - **v1 (`/p/*`) leaves JavaScript untouched:** In v1 fallback mode, `<script>` contents, inline event handlers, and WebSockets are not proxied—use default v2 mode (`?transport=v2`) for SPAs, dynamic scripts, and proxied `ws://`/`wss://` WebSockets.
-- **In-proxy OAuth (`2.2.21`):** On v2, Google Accounts and third-party OAuth redirects and popups run inside the embedded iframe (using in-frame virtual popup modals that share the same Service Worker, `postMessage`/`StorageEvent`/`BroadcastChannel` relays, and browser-side cookie jar). Relying-party and Google cookies remain isolated inside the visitor's Wormhole browse session.
+- **In-proxy OAuth & Hybrid Remote Chromium (`2.2.21`–`2.3.0`):** On v2, standard OAuth redirects and popups run inside the embedded iframe (using in-frame virtual popup modals that share the same Service Worker, `postMessage`/`StorageEvent`/`BroadcastChannel` relays, and browser-side cookie jar). For `accounts.google.com` and configured `--remote-chromium-origin` hosts (or explicit `?mode=remote` / `?transport=remote`), enabling `--remote-chromium` transitions on-demand to an isolated per-session Chromium viewport streamed over `/r/<token>/ws` (`wormhole-remote-v1`), routing all Chromium traffic through Wormhole's loopback SSRF + `EgressPool` proxy with atomic byte metering (including streamed frames, closing with `1008` on exhaustion) and anonymous `--demo` fixture lock, hydrating v2 cookies on entry and auto-returning to v2 with non-Google app cookies on post-auth redirects (while keeping Google cookies isolated inside Chromium). When `--remote-chromium` is disabled, interactive Google Accounts navigations fall back to opening the validated HTTPS link in an external browser tab (`#google=`).
 
 ---
 
 ## Release summary
 
-### Shipped (`2.0.0`)
+### Shipped (`2.3.0`)
 
 1. **v1 load balancing and shared state (1.1.0–1.3.0):** `/status` graceful drain (`503` on `SIGTERM`/`SIGINT`), hosted PostgreSQL ledger (`--db postgres://...` / `WORMHOLE_DB_URL`), SQLite WAL with busy timeout, shared `cookies` table across instances, and `--trust-proxy` forwarded-header handling.
 2. **Custom-domain serving (1.4.0):** zero-code path-rewrite bases with neutral prefixes and base64url-encoded target segments, verified CNAME subdomains, strict host enforcement, primary-origin dashboard isolation, and Caddy `/internal/tls-check`.
 3. **Egress IP rotation (1.5.0):** configurable IPv4/IPv6/subnet and HTTP/`CONNECT`/`SOCKS5` outbound pools with `sticky`/`per-request`/`per-host` rotation and HTTP/2 + browser TLS.
 4. **x402 v2 billing & Operator Trial (1.6.0 & 1.10.0):** `POST /v1/topup` (x402 v2 ERC-3009 USDC) and once-per-account 10-minute / 40 MB trial (`POST /dashboard/trial`).
-5. **v2 Encrypted tunnel & browser engine (1.7.0–2.0.0):** raw TCP byte tunnel (`/t/<token>/...`), browser-side TLS 1.2/1.3 & HTTP/1.1 & cookie jar, C++20/WASM HTML/CSS/URL/JS rewriter & Service Worker runtime, and proxied `ws://`/`wss://` WebSockets (`web/ws-client.js`).
+5. **v2 Encrypted tunnel, browser engine, & Hybrid Remote Chromium (1.7.0–2.3.0):** raw TCP byte tunnel (`/t/<token>/...`, `/t/<token>/mux`), browser-side TLS 1.2/1.3 & HTTP/1.1 & cookie jar, C++20/WASM HTML/CSS/URL/JS rewriter & Service Worker runtime, proxied `ws://`/`wss://` WebSockets (`web/ws-client.js`), in-frame OAuth popups, and on-demand Hybrid Remote Chromium (`/r/<token>/capabilities`, `/r/<token>/ws`) with two-way v2 cookie sync and loopback SSRF/egress metering.
 
-### In-proxy Google & OAuth sign-in (2.2.21)
-
-Embedded navigations normalize `Sec-Fetch-Dest: iframe` to `document`, cross-origin CORS `GET` fetches synthesize `Origin`, OAuth popups run inside in-frame virtual popup modals sharing the same Service Worker and cookie jar, `postMessage` sender origins survive immediate `window.close()`, `StorageEvent`/`BroadcastChannel` are scoped by virtual origin, and v2 awaits cookie persistence before returning any navigation response (including HTTP 200 callbacks).
-
-**Stable embed contract:** `<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />` stays the same across custom domains, load balancing, v1, and v2.
+**Stable embed contract:** `<WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />` stays the same across custom domains, load balancing, v1, v2, and Hybrid Remote Chromium.

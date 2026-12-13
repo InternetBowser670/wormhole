@@ -3,7 +3,16 @@
 // document.cookie backed by RFC 6265 subset + SW sync, network/navigation/eval/DOM/storage
 // virtualization, all with zero external dependencies and safe guards for Worker/Node scopes.
 
-import { V2_PROXY_PREFIX, googleAccountsDestination, googleAccountsShellUrl, parseV2ProxyUrl } from "./url.js";
+import {
+  DEFAULT_REMOTE_ORIGINS,
+  V2_PROXY_PREFIX,
+  googleAccountsDestination,
+  googleAccountsShellUrl,
+  normalizeRemoteOrigins,
+  parseV2ProxyUrl,
+  remoteNavigationDestination,
+  remoteShellUrl,
+} from "./url.js";
 import {
   formatProxyUrl,
   formatResolvedTarget,
@@ -1186,6 +1195,9 @@ export function createWormholeRuntime(rawConfig = {}) {
       baseUrl: getActiveBaseUrl(),
       cookies: getCookieString(),
     };
+    if (cfg.remoteChromium) {
+      payload.remoteChromium = cfg.remoteChromium;
+    }
     const safeJson = encodeSafeConfigJson(payload);
     const escBase = escapeBootstrapAttr(cfg.proxyBase);
     return (
@@ -2493,7 +2505,14 @@ export function installWormholeRuntime(global, config = {}) {
       else win.location[mode](next);
     };
     const rewrite = (url) => {
-      const rewritten = runtime.rewriteUrl(new URL(String(url), runtime.baseUrl).href);
+      const resolved = new URL(String(url), runtime.baseUrl).href;
+      if (virtual) {
+        const dest = getRemoteDestination(resolved);
+        if (dest !== null) {
+          return buildRemoteShell(dest, true);
+        }
+      }
+      const rewritten = runtime.rewriteUrl(resolved);
       return virtual ? markPopupProxyUrl(rewritten) : rewritten;
     };
     pendingPopupLocations.set(win, {
@@ -2679,10 +2698,32 @@ export function installWormholeRuntime(global, config = {}) {
   const bridgeDocId = bridgeEnabled
     ? `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
     : "";
+  const remoteEnabled = Boolean(config.remoteChromium && config.remoteChromium.enabled);
+  const remoteOrigins =
+    config.remoteChromium && Array.isArray(config.remoteChromium.origins)
+      ? normalizeRemoteOrigins(config.remoteChromium.origins)
+      : DEFAULT_REMOTE_ORIGINS.slice();
+  function getRemoteDestination(rawUrl) {
+    return remoteEnabled
+      ? remoteNavigationDestination(rawUrl, remoteOrigins)
+      : googleAccountsDestination(rawUrl);
+  }
+  function buildRemoteShell(destination, isPopup = false) {
+    if (remoteEnabled) {
+      return remoteShellUrl(runtime.proxyBase, runtime.token, destination, {
+        bridge: Boolean(bridgeEnabled) && !isPopup,
+        bridgeOrigin: !isPopup ? config.bridgeOrigin : "",
+        encodeTarget: runtime.encodeTarget,
+        popup: Boolean(isPopup),
+      });
+    }
+    return googleAccountsShellUrl(runtime.proxyBase, runtime.token, destination);
+  }
+
   function postDemoBridge(payload) {
     if (!bridgeEnabled) return;
     // Keep authorization URLs in the frame. The worker serves the handoff.
-    if (googleAccountsDestination(payload.url) !== null) return;
+    if (getRemoteDestination(payload.url) !== null) return;
     try {
       rawParentPostMessage.call(realParentWin, payload, config.bridgeOrigin || "*");
     } catch {
@@ -4280,9 +4321,9 @@ export function installWormholeRuntime(global, config = {}) {
   }
 
   function setPopupSource(frame, src) {
-    const destination = googleAccountsDestination(runtime.unwrapUrl(src));
+    const destination = getRemoteDestination(runtime.unwrapUrl(src));
     if (destination !== null) {
-      const shell = googleAccountsShellUrl(runtime.proxyBase, runtime.token, destination);
+      const shell = buildRemoteShell(destination, true);
       withDomHookGuard(() => frame.setAttribute("src", shell));
     } else {
       frame.setAttribute("src", markPopupProxyUrl(src));
@@ -4471,7 +4512,7 @@ export function installWormholeRuntime(global, config = {}) {
                 try {
                   const unwrapped = runtime.unwrapUrl(rawUrlStr);
                   const resolved = new URL(unwrapped, runtime.targetUrl);
-                  if (googleAccountsDestination(resolved.href) !== null) {
+                  if (getRemoteDestination(resolved.href) !== null) {
                     return openVirtualPopup(rewrittenUrl, targetStr, g);
                   }
                   if (resolved.protocol === "http:" || resolved.protocol === "https:") {
@@ -4498,6 +4539,38 @@ export function installWormholeRuntime(global, config = {}) {
             // storage partitions (losing the iframe's Service Worker and cookie jar)
             // and leaves the embedded browser. Always host OAuth/login popups inside
             // an in-frame virtual popup modal so they share the exact same SW & jar.
+            if (
+              remoteEnabled &&
+              !inPlace &&
+              !suppressOpener &&
+              url !== undefined &&
+              url !== null &&
+              rawUrlStr &&
+              !/^about:blank$/i.test(rawUrlStr) &&
+              !isLeftAloneScheme(rawUrlStr) &&
+              !isJavaScriptUrl(rawUrlStr)
+            ) {
+              try {
+                const unwrapped = runtime.unwrapUrl(rawUrlStr);
+                const resolved = new URL(unwrapped, runtime.targetUrl);
+                const dest = getRemoteDestination(resolved.href);
+                if (dest !== null) {
+                  const popupWin = openVirtualPopup(rewrittenUrl, targetStr, g);
+                  if (popupWin) return popupWin;
+                  if (dest && origOpen) {
+                    const remoteWin = origOpen.call(
+                      this === undefined ? g : this,
+                      buildRemoteShell(dest, true),
+                      safeTarget,
+                      features,
+                    );
+                    return remoteWin ? wrapCrossWindow(remoteWin) : remoteWin;
+                  }
+                }
+              } catch {
+                // Fall through to standard popup handling.
+              }
+            }
             if (
               embeddedInHost &&
               (wantsPopupWindow || (!bridgeEnabled && lowerTarget === "_blank")) &&
@@ -5335,7 +5408,7 @@ export function installWormholeRuntime(global, config = {}) {
         if (!targetUrl) return;
         e.preventDefault();
         e.stopImmediatePropagation();
-        if (googleAccountsDestination(targetUrl) !== null) {
+        if (getRemoteDestination(targetUrl) !== null) {
           openVirtualPopup(runtime._rewriteAttrUrlOrJs(targetUrl), "_blank", g);
           return;
         }
@@ -6126,6 +6199,7 @@ export function installWormholeRuntime(global, config = {}) {
             baseUrl: runtime.baseUrl,
             referrer: runtime.targetUrl,
             cookies: runtime.getCookieString(),
+            remoteChromium: runtime.config.remoteChromium,
             realLoc: cwLoc,
             serviceWorkerContainer:
               runtime.config.serviceWorkerContainer ||

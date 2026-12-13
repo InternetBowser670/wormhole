@@ -2,12 +2,19 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
+  buildRemoteCapabilitiesUrl,
+  buildRemoteWsUrl,
   buildSessionProxyUrl,
   buildTunnelUrl,
   decodeTargetUrl,
   encodeTargetUrl,
+  normalizeRemoteOrigins,
   normalizeTunnelTarget,
+  parseRemoteFragment,
+  remoteNavigationDestination,
+  remoteShellUrl,
 } from "../url.js";
+import { REMOTE_SUBPROTOCOL } from "../remote-client.js";
 import {
   attachTunnelBridge,
   TUNNEL_SUBPROTOCOL,
@@ -518,4 +525,325 @@ test("WormholeTransport, WormholeTunnelStream, and attachTunnelBridge relay bina
 
   detach();
   assert.equal(transport.activeStreamCount, 0);
+});
+
+test("remote URL helpers normalize origins, validate destinations, and build #remote= / WS / capabilities URLs", () => {
+  assert.deepEqual(normalizeRemoteOrigins(undefined), ["accounts.google.com"]);
+  assert.deepEqual(
+    normalizeRemoteOrigins(["Accounts.Google.com.", "https://auth.example.com/", "auth.example.com:8443"]),
+    ["accounts.google.com", "https://auth.example.com", "auth.example.com:8443"],
+  );
+
+  assert.equal(
+    remoteNavigationDestination("https://accounts.google.com/o/oauth2/v2/auth?client_id=1"),
+    "https://accounts.google.com/o/oauth2/v2/auth?client_id=1",
+  );
+  assert.equal(
+    remoteNavigationDestination("https://accounts.google.com/v3/signin/rejected?idnf=secret"),
+    "https://accounts.google.com/",
+  );
+  assert.equal(remoteNavigationDestination("http://accounts.google.com/"), "");
+  assert.equal(remoteNavigationDestination("https://user@accounts.google.com/"), "");
+  assert.equal(remoteNavigationDestination("https://accounts.google.com:8888/"), "");
+  assert.equal(remoteNavigationDestination("https://accounts.google.com.evil.test/"), null);
+
+  assert.equal(
+    remoteNavigationDestination("https://auth.example.com/login", ["auth.example.com"]),
+    "https://auth.example.com/login",
+  );
+  assert.equal(remoteNavigationDestination("https://example.com/", ["auth.example.com"]), null);
+
+  const auth = "https://accounts.google.com/ServiceLogin?continue=https://app.example";
+  const shell = remoteShellUrl("https://embedder.example/portal/", "tok 1", auth, {
+    bridge: true,
+    encodeTarget: true,
+  });
+  assert.equal(
+    shell,
+    `https://embedder.example/portal/frame/?token=tok%201&bridge=1&enc=1#remote=${encodeTargetUrl(auth)}`,
+  );
+  assert.equal(parseRemoteFragment(`#remote=${encodeTargetUrl(auth)}`), auth);
+  assert.equal(parseRemoteFragment("#remote=" + encodeTargetUrl("javascript:alert(1)")), null);
+  assert.equal(parseRemoteFragment("#google=" + encodeTargetUrl(auth)), null);
+
+  assert.deepEqual(buildRemoteWsUrl("https://embedder.example/portal", "tok_1"), {
+    ok: true,
+    url: "wss://embedder.example/portal/r/tok_1/ws",
+  });
+  assert.deepEqual(buildRemoteCapabilitiesUrl("http://127.0.0.1:8080/", "tok_1"), {
+    ok: true,
+    url: "http://127.0.0.1:8080/r/tok_1/capabilities",
+  });
+});
+
+test("parseTransportMode supports mode=remote and transport=remote and frame shell exposes #remote-viewport", () => {
+  assert.equal(parseTransportMode("?token=abc&mode=remote"), "remote");
+  assert.equal(parseTransportMode("?token=abc&transport=remote"), "remote");
+  const html = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const css = readFileSync(new URL("./frame.css", import.meta.url), "utf8");
+  for (const id of [
+    "remote-viewport",
+    "remote-back",
+    "remote-forward",
+    "remote-reload",
+    "remote-return",
+    "remote-status",
+    "remote-url",
+    "remote-banner",
+    "remote-canvas",
+  ]) {
+    assert.match(html, new RegExp(`id="${id}"`));
+  }
+  assert.match(css, /:root\[data-remote="1"\]/);
+  assert.match(css, /#remote-canvas/);
+});
+
+test("initFrame #remote= connects RemoteClient, syncs cookies/bridge, handles 1008, and hands off back to v2", async () => {
+  class FakeWs {
+    constructor(url, protocol) {
+      this.url = url;
+      this.protocol = protocol;
+      this.binaryType = "";
+      this.readyState = 0;
+      this.sent = [];
+      this.listeners = new Map();
+      FakeWs.instances.push(this);
+      queueMicrotask(() => {
+        if (this.readyState === 0) {
+          this.readyState = 1;
+          this._emit("open", {});
+        }
+      });
+    }
+    addEventListener(t, fn) {
+      if (!this.listeners.has(t)) this.listeners.set(t, new Set());
+      this.listeners.get(t).add(fn);
+    }
+    removeEventListener(t, fn) {
+      this.listeners.get(t)?.delete(fn);
+    }
+    send(d) {
+      this.sent.push(JSON.parse(d));
+    }
+    close(code = 1000, reason = "") {
+      if (this.readyState === 3) return;
+      this.readyState = 3;
+      this._emit("close", { code, reason });
+    }
+    _emit(t, ev) {
+      for (const fn of this.listeners.get(t) || []) fn(ev);
+    }
+  }
+  FakeWs.instances = [];
+
+  function makeInteractiveEl(id) {
+    const handlers = new Map();
+    return {
+      id,
+      hidden: true,
+      disabled: false,
+      textContent: "",
+      title: "",
+      value: "",
+      width: 1200,
+      height: 800,
+      clientWidth: 1200,
+      clientHeight: 800,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1200, height: 800 }),
+      getContext: () => ({ drawImage() {} }),
+      addEventListener(type, fn) {
+        if (!handlers.has(type)) handlers.set(type, []);
+        handlers.get(type).push(fn);
+      },
+      removeEventListener(type, fn) {
+        const arr = handlers.get(type);
+        if (!arr) return;
+        const idx = arr.indexOf(fn);
+        if (idx !== -1) arr.splice(idx, 1);
+      },
+      click() {
+        for (const fn of handlers.get("click") || []) fn();
+      },
+      removeAttribute(name) {
+        delete this[name];
+      },
+    };
+  }
+
+  function setupFrame(search, hash, { isPopup = false, remoteCapabilities } = {}) {
+    const ids = [
+      "#demo-mode",
+      "#session-mode",
+      "#result",
+      "#browse-form",
+      "#target-url",
+      "#google-accounts",
+      "#google-link",
+      "#open-fixture",
+      "#remote-viewport",
+      "#remote-back",
+      "#remote-forward",
+      "#remote-reload",
+      "#remote-return",
+      "#remote-status",
+      "#remote-url",
+      "#remote-banner",
+      "#remote-canvas",
+    ];
+    const els = Object.fromEntries(ids.map((id) => [id, makeInteractiveEl(id)]));
+    const parentMessages = [];
+    const navHistory = [];
+    const swMessages = [];
+    let importSettled = false;
+
+    const swWorker = {
+      postMessage(msg, ports = []) {
+        swMessages.push(msg);
+        if (msg.type === "wormhole:v2-init") {
+          ports[0]?.postMessage({ type: "wormhole:v2-ready", ok: true });
+        } else if (msg.type === "wormhole:v2-cookies-export") {
+          ports[0]?.postMessage({
+            type: "wormhole:v2-cookies-exported",
+            ok: true,
+            cookies: [{ name: "pre_oauth", value: "xyz", domain: "app.example", path: "/", secure: true, httpOnly: true, sameSite: "Lax", expires: 0 }],
+          });
+        } else if (msg.type === "wormhole:v2-cookies-import") {
+          setTimeout(() => {
+            importSettled = true;
+            ports[0]?.postMessage({ type: "wormhole:v2-cookies-imported", ok: true, imported: msg.cookies.length });
+          }, 15);
+        }
+      },
+    };
+
+    const swContainer = {
+      controller: swWorker,
+      ready: Promise.resolve({ active: swWorker }),
+      register: async () => ({ active: swWorker }),
+      addEventListener() {},
+      removeEventListener() {},
+    };
+
+    const doc = {
+      title: "Browse | Wormhole",
+      documentElement: { dataset: {} },
+      querySelector: (s) => els[s] || null,
+    };
+    const loc = {
+      protocol: "https:",
+      origin: "https://wormhole.test",
+      pathname: "/frame/",
+      search,
+      hash,
+      assign: (u) => navHistory.push(["assign", u, importSettled]),
+      replace: (u) => navHistory.push(["replace", u, importSettled]),
+    };
+    const win = {
+      innerWidth: 1200,
+      innerHeight: 800,
+      devicePixelRatio: 1,
+      parent: { postMessage: (m) => parentMessages.push(m) },
+      frameElement: isPopup ? { getAttribute: (a) => (a === "data-wormhole-popup" ? "1" : null) } : null,
+      addEventListener() {},
+      removeEventListener() {},
+    };
+    const state = initFrame({
+      doc,
+      loc,
+      win,
+      nav: { serviceWorker: swContainer },
+      WebSocketImpl: FakeWs,
+      remoteCapabilities,
+    });
+    return { els, doc, loc, win, state, parentMessages, navHistory, swMessages };
+  }
+
+  const target = "https://accounts.google.com/o/oauth2/v2/auth?client_id=test";
+  const f = setupFrame("?token=tok_rc&bridge=1&enc=1", "#remote=" + encodeTargetUrl(target));
+  await f.state.remotePromise;
+
+  assert.equal(f.els["#remote-viewport"].hidden, false);
+  assert.equal(f.els["#session-mode"].hidden, true);
+  assert.equal(f.doc.documentElement.dataset.remote, "1");
+  assert.equal(FakeWs.instances.length, 1);
+  const ws = FakeWs.instances[0];
+  assert.equal(ws.url, "wss://wormhole.test/r/tok_rc/ws");
+  assert.equal(ws.protocol, REMOTE_SUBPROTOCOL);
+  assert.equal(ws.sent[0].type, "init");
+  assert.equal(ws.sent[0].url, target);
+  assert.equal(ws.sent[0].cookies.length, 1);
+  assert.equal(ws.sent[0].cookies[0].name, "pre_oauth");
+
+  ws._emit("message", { data: JSON.stringify({ type: "ready", url: target, width: 1200, height: 800 }) });
+  assert.equal(f.els["#remote-status"].textContent, "Remote");
+
+  ws._emit("message", {
+    data: JSON.stringify({
+      type: "nav",
+      url: "https://accounts.google.com/signin/v2/challenge",
+      title: "Sign in - Google Accounts",
+      canGoBack: true,
+      canGoForward: false,
+    }),
+  });
+  assert.equal(f.els["#remote-back"].disabled, false);
+  assert.equal(f.els["#remote-forward"].disabled, true);
+  assert.equal(f.els["#remote-url"].textContent, "https://accounts.google.com/signin/v2/challenge");
+  assert.equal(f.doc.title, "Sign in - Google Accounts | Wormhole");
+  assert.equal(f.parentMessages[0].type, "wormhole:loading");
+  assert.equal(f.parentMessages[1].type, "wormhole:navigated");
+  assert.equal(f.parentMessages[1].title, "Sign in - Google Accounts");
+
+  f.els["#remote-back"].click();
+  f.els["#remote-reload"].click();
+  f.els["#remote-return"].click();
+  assert.equal(ws.sent.at(-3).type, "back");
+  assert.equal(ws.sent.at(-2).type, "reload");
+  assert.equal(ws.sent.at(-1).type, "handoff_request");
+
+  // Handoff awaits SW cookie import persistence BEFORE closing/navigating to /frame/v2/...
+  const callbackUrl = "https://app.example/oauth/callback?code=ok";
+  ws._emit("message", {
+    data: JSON.stringify({
+      type: "handoff",
+      url: callbackUrl,
+      title: "Dashboard",
+      cookies: [{ name: "app_sid", value: "logged_in", domain: "app.example", path: "/", secure: true, httpOnly: true, sameSite: "Lax", expires: 1800000000 }],
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 40));
+
+  assert.equal(f.navHistory.length, 1);
+  assert.equal(f.navHistory[0][0], "replace");
+  assert.equal(f.navHistory[0][1], `https://wormhole.test/frame/v2/tok_rc/e/${encodeTargetUrl(callbackUrl)}`);
+  assert.equal(f.navHistory[0][2], true, "SW cookie import must settle before navigation");
+
+  // Virtual popup handoff navigates to /frame/v2/<token>/popup/... and 1008 surfaces byte-limit banner
+  FakeWs.instances = [];
+  const p = setupFrame("?token=tok_pop&mode=remote&url=" + encodeURIComponent(target), "", { isPopup: true });
+  await p.state.autoNavPromise;
+  const wsPop = FakeWs.instances[0];
+  wsPop._emit("message", {
+    data: JSON.stringify({
+      type: "handoff",
+      url: "https://app.example/popup-done",
+      title: "Popup Done",
+      cookies: [],
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(p.navHistory[0][1], "https://wormhole.test/frame/v2/tok_pop/popup/https://app.example/popup-done");
+
+  FakeWs.instances = [];
+  const pErr = setupFrame("?token=tok_err&transport=remote&url=" + encodeURIComponent("https://example.com/"), "");
+  await pErr.state.autoNavPromise;
+  FakeWs.instances[0]._emit("close", { code: 1008, reason: "byte limit" });
+  assert.equal(pErr.els["#remote-banner"].hidden, false);
+  assert.match(pErr.els["#remote-banner"].textContent, /byte limit/i);
+
+  // Invalid #remote= fragment surfaces error without opening WebSocket
+  FakeWs.instances = [];
+  const bad = setupFrame("?token=tok_bad", "#remote=" + encodeTargetUrl("javascript:alert(1)"));
+  assert.equal(FakeWs.instances.length, 0);
+  assert.match(bad.els["#result"].textContent, /Invalid/);
 });
