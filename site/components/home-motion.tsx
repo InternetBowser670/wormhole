@@ -21,15 +21,44 @@ export function HomeMotion({ children }: { children: ReactNode }) {
       });
 
       const cover = home.querySelector<HTMLElement>(`.${styles.cover}`)!;
+      const coverTop = Math.round(cover.getBoundingClientRect().top + window.scrollY);
+      const coverOffset: [`start ${number}px`, "end start"] = [`start ${coverTop}px`, "end start"];
       scroll(
-        animate(`.${styles.sky}`, {
-          transform: ["translateY(0) scale(1)", "translateY(17%) scale(1.12)"],
+        animate(`.${styles.stars}`, {
+          transform: ["translateY(0) scale(1)", "translateY(40%) scale(1.03)"],
         }, { ease: "linear" }),
-        { target: cover, offset: ["start start", "end start"] },
+        { target: cover, offset: coverOffset },
       );
       scroll(
-        animate("#hero-title", { opacity: [1, 0], transform: ["translateY(0)", "translateY(28%)"] }),
-        { target: cover, offset: ["start start", "0.48 start"] },
+        animate(`.${styles.sky}`, {
+          transform: ["translateY(0) scale(1)", "translateY(25%) scale(1.12)"],
+        }, { ease: "linear" }),
+        { target: cover, offset: coverOffset },
+      );
+      scroll(
+        animate(`.${styles.ridgeBack}`, {
+          transform: ["translateY(0)", "translateY(15%)"],
+        }, { ease: "linear" }),
+        { target: cover, offset: coverOffset },
+      );
+      scroll(
+        animate(`.${styles.ridgeMid}`, {
+          transform: ["translateY(0)", "translateY(5%)"],
+        }, { ease: "linear" }),
+        { target: cover, offset: coverOffset },
+      );
+      scroll(
+        animate(`.${styles.ridgeFront}`, {
+          transform: ["translateY(0)", "translateY(-6%)"],
+        }, { ease: "linear" }),
+        { target: cover, offset: coverOffset },
+      );
+      scroll(
+        animate("#hero-title", {
+          opacity: [1, 0],
+          transform: ["translateY(0)", "translateY(34%)"],
+        }, { ease: "linear" }),
+        { target: cover, offset: [`start ${coverTop}px`, "0.52 start"] },
       );
 
       inView("[data-reveal]", (group) => {
