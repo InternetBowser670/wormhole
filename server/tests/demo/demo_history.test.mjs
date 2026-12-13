@@ -534,6 +534,17 @@ test("Default DuckDuckGo search uses duckduckgo.com and navigated URL detection 
   });
 });
 
+test("Google Accounts keeps OAuth parameters in the fragment and discards rejected flow details", () => {
+  const auth = "https://accounts.google.com/o/oauth2/v2/auth?scope=openid+email&state=a%2Fb";
+  const shell = new URL(buildProxiedTabUrl(PROXY_BASE, auth));
+  assert.equal(shell.search, "?token=tok123");
+  assert.equal(shell.hash, "#google=" + Buffer.from(auth).toString("base64url"));
+  const rejected = "https://accounts.google.com/v3/signin/rejected?idnf=private&continue=https://other.example";
+  assert.equal(resolveOmniboxInput(rejected).url, "https://accounts.google.com/");
+  assert.equal(resolveNavigatedUrl(rejected).url, "https://accounts.google.com/");
+  assert.doesNotMatch(buildProxiedTabUrl(PROXY_BASE, "https://accounts.google.com.example/signin"), /#google=/);
+});
+
 test("buildProxiedTabUrl routes public sites through v2 /frame/ with bridge and keeps fixture.local on v1 /p/", () => {
   assert.equal(
     buildProxiedTabUrl(PROXY_BASE, "https://www.google.com/search?q=wormhole"),

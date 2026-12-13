@@ -16,7 +16,10 @@ import { initNetWasm } from "../net-wasm.js";
 import { initProtoWasm } from "../proto-wasm.js";
 import { WormholeByteLimitError, WormholeTlsError } from "../tls.js";
 import { WormholeTransport } from "../tunnel.js";
-import { collapseProxyTarget, parseV2ProxyUrl, V2_PROXY_PREFIX } from "../url.js";
+import {
+  collapseProxyTarget, googleAccountsDestination, googleAccountsShellUrl,
+  parseV2ProxyUrl, V2_PROXY_PREFIX,
+} from "../url.js";
 import { initDefaultTrustedCerts } from "../x509.js";
 
 const textEncoder = new TextEncoder();
@@ -1100,6 +1103,25 @@ export function createV2Runtime(defaultConfig = {}) {
     const requestMode = String(request.mode || "");
     const method = String(request.method || "GET").toUpperCase();
 
+    function accountNavigation(url) {
+      if (requestMode !== "navigate") return null;
+      const destination = googleAccountsDestination(url);
+      if (destination === null) return null;
+      if (!destination || parsed.token === "demo") {
+        return makeErrorResponse(403, "Google Accounts navigation unavailable.");
+      }
+      return new Response(null, {
+        status: 303,
+        headers: {
+          Location: googleAccountsShellUrl(parsed.proxyBase, parsed.token, destination),
+          "Cache-Control": "no-store",
+          "Referrer-Policy": "no-referrer",
+        },
+      });
+    }
+    const handoff = accountNavigation(targetUrl);
+    if (handoff) return handoff;
+
     const reqHeaders = [];
     const rawReferer =
       (request.headers && request.headers.get("referer")) ||
@@ -1431,6 +1453,8 @@ export function createV2Runtime(defaultConfig = {}) {
         if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
           return makeErrorResponse(403, "Redirect to unsupported scheme.");
         }
+        const redirectHandoff = accountNavigation(nextUrl.href);
+        if (redirectHandoff) return redirectHandoff;
         const rewrittenLocation = formatProxyUrl(
           parsed.proxyBase,
           V2_PROXY_PREFIX,

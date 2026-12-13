@@ -48,7 +48,7 @@ Follow the exact Wormhole contract strictly:
   - Headers: `Authorization: Bearer <secret>`, `Content-Type: application/json`
   - Body: `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, 60..86400)
   - Response: HTTP 201 JSON `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<public-base>/frame/?token=<token>[&enc=1]"}` (treat `iframeUrl` as opaque: if the embedder verifies a custom domain in `/dashboard`, Wormhole automatically switches `iframeUrl` to their custom subdomain or path-rewrite base without code changes)
-- `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, Service Worker, proxied WebSockets, and in-proxy Google/OAuth redirects and popups; append `&transport=v1` for server-side HTML/CSS fallback).
+- `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, Service Worker, proxied WebSockets, and OAuth popups and external Google sign-in; append `&transport=v1` for server-side HTML/CSS fallback).
 - Operator billing (free 10 min / 40 MB Operator Trial, then $12 / 200 GB and $0.03 / GB overage via x402 `POST /v1/topup`) is handled by the operator in `/dashboard` or server scripts—do not put payment signing in visitor UI.
 
 Tasks:
@@ -78,7 +78,7 @@ Wormhole contract (follow strictly):
   - Headers: `Authorization: Bearer <secret>`, `Content-Type: application/json`
   - Body: `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, 60..86400)
   - Response: HTTP 201 JSON `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<public-base>/frame/?token=<token>[&enc=1]"}` (treat `iframeUrl` as opaque: if the embedder verifies a custom domain in `/dashboard`, Wormhole automatically switches `iframeUrl` to their custom subdomain or path-rewrite base without code changes)
-- `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, Service Worker, proxied WebSockets, and in-proxy Google/OAuth redirects and popups; pass `?transport=v1` for server-side HTML/CSS fallback).
+- `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, Service Worker, proxied WebSockets, and OAuth popups and external Google sign-in; pass `?transport=v1` for server-side HTML/CSS fallback).
 - Do not put operator x402 top-up (`POST /v1/topup`) or payment signing in visitor-facing bundles—top-ups happen in `/dashboard` or backend ops.
 
 Tasks:

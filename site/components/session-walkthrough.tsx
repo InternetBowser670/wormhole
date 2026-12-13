@@ -52,8 +52,10 @@ function Tunnel() {
       </g>
       <path strokeDasharray="3 5" d="M26 140H414" />
       <g data-part="">
-        <rect className={styles.lit} x="201" y="125" width="38" height="32" rx="6" />
-        <path className={styles.detail} d="M209 125v-7a11 11 0 0 1 22 0v7m-11 13v7" strokeWidth="3" />
+        <rect className={styles.lockBackdrop} x="188" y="102" width="64" height="76" rx="15" />
+        <path className={styles.lockShackle} d="M207 134v-6a13 13 0 0 1 26 0v6" />
+        <rect className={styles.lockBody} x="200" y="132" width="40" height="32" rx="7" />
+        <path className={styles.lockKeyhole} d="M218 150a4 4 0 1 1 4 0v6h-4z" />
       </g>
       <text x="88" y="267">Browser</text>
       <text x="352" y="267">Target</text>

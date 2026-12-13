@@ -7,7 +7,7 @@ eyebrow: Getting Started
 :::info Wormhole v2 ({{VERSION}}) scope
 You are reading documentation for **Wormhole `{{VERSION}}`**. By default, `/frame/?token=<token>` runs the **v2 encrypted byte tunnel & browser engine** (`/t/<token>/...`) with browser-side TLS 1.2/1.3, HTML/CSS/URL/JS/WASM rewriting, runtime API virtualization, proxied `ws://`/`wss://` WebSockets, browser-side cookie jar, Operator Trial, and x402 v2 billing (`POST /v1/topup`). When Service Workers are unavailable (or `?transport=v1` is passed), it falls back cleanly to the free **v1** server-side HTML/CSS proxy (`/p/<token>/...`).
 
-Google Accounts and third-party OAuth redirects and popups run directly inside the embedded frame on v2, sharing the session's Service Worker and browser-side cookie jar. See [In-proxy OAuth & Google sign-in](/docs/react-embed#in-proxy-oauth).
+Google Accounts opens in a separate browser tab. Other providers may support sign-in inside the frame. See [OAuth and Google sign-in](/docs/react-embed#in-proxy-oauth).
 :::
 
 Wormhole is a hosted **C++20 web proxy** built for site operators running browser-in-a-page experiences (similar in shape to CroxyProxy or PeteZah). You authenticate your backend with a hashed API secret, mint short-lived browse sessions for your visitors, and render one iframe component on your page:
@@ -36,7 +36,7 @@ Otherwise follow the exact Wormhole contract below:
 - API secret env var: `WORMHOLE_API_SECRET` (format `whk_...`). SERVER-ONLY — never expose in client bundles, `NEXT_PUBLIC_*` / `VITE_*`, static HTML, or git.
 - Create end user: `POST <origin>/v1/users` with `Authorization: Bearer <secret>` and JSON `{"remainingBytes": 10485760}` -> HTTP 201 `{"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}`.
 - Mint browse session: `POST <origin>/v1/sessions` with `Authorization: Bearer <secret>` and JSON `{"userId":"usr_...","ttlSeconds":3600}` (`ttlSeconds` 60..86400) -> HTTP 201 `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<origin>/frame/?token=<token>","tunnelUrl":"wss://<host>/t/<token>"}`.
-- `iframeUrl` defaults to Wormhole v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, proxied `ws://`/`wss://` WebSockets, in-proxy Google/OAuth redirects and popups, and Service Worker; append `&transport=v1` for server-side HTML/CSS fallback). Operator billing (free trial + x402 `POST /v1/topup`) stays in `/dashboard` or server ops—never in visitor bundles.
+- `iframeUrl` defaults to Wormhole v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, proxied `ws://`/`wss://` WebSockets, OAuth popups and external Google sign-in, and Service Worker; append `&transport=v1` for server-side HTML/CSS fallback). Operator billing (free trial + x402 `POST /v1/topup`) stays in `/dashboard` or server ops—never in visitor bundles.
 
 Tasks:
 1. Inspect this repo's stack (Next.js, Express, FastAPI/Flask/Django, Go, or static site needing a serverless Worker/Function) and follow its existing conventions.
@@ -94,7 +94,7 @@ Visitor Browser                  Your Backend Server                 Wormhole C+
 | Operator x402 v2 billing (`POST /v1/topup`) & Operator Trial (`POST /dashboard/trial`) | **Live (1.6.0 / 1.10.0)** |
 | v2 encrypted byte tunnel (`/t/<token>/...`), browser TLS/HTTP/cookie jar, HTML/CSS/JS/WASM rewriter & runtime (`?transport=v2`) | **Live** |
 | Proxied `ws://` and `wss://` WebSockets over `/t/<token>/...` (`web/ws-client.js`) | **Live** |
-| In-proxy Google & OAuth sign-in (redirects, popups, GIS, cookies) | **Live (2.2.21)** |
+| Google Accounts link to a new browser tab | **Live (2.2.26)** |
 
 ## Where to go next
 

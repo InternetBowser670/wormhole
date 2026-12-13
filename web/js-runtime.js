@@ -3,7 +3,7 @@
 // document.cookie backed by RFC 6265 subset + SW sync, network/navigation/eval/DOM/storage
 // virtualization, all with zero external dependencies and safe guards for Worker/Node scopes.
 
-import { V2_PROXY_PREFIX, parseV2ProxyUrl } from "./url.js";
+import { V2_PROXY_PREFIX, googleAccountsDestination, googleAccountsShellUrl, parseV2ProxyUrl } from "./url.js";
 import {
   formatProxyUrl,
   formatResolvedTarget,
@@ -2609,6 +2609,8 @@ export function installWormholeRuntime(global, config = {}) {
     : "";
   function postDemoBridge(payload) {
     if (!bridgeEnabled) return;
+    // Keep authorization URLs in the frame. The worker serves the handoff.
+    if (googleAccountsDestination(payload.url) !== null) return;
     try {
       rawParentPostMessage.call(realParentWin, payload, config.bridgeOrigin || "*");
     } catch {
@@ -4205,6 +4207,16 @@ export function installWormholeRuntime(global, config = {}) {
     return parsed.href;
   }
 
+  function setPopupSource(frame, src) {
+    const destination = googleAccountsDestination(runtime.unwrapUrl(src));
+    if (destination !== null) {
+      const shell = googleAccountsShellUrl(runtime.proxyBase, runtime.token, destination);
+      withDomHookGuard(() => frame.setAttribute("src", shell));
+    } else {
+      frame.setAttribute("src", markPopupProxyUrl(src));
+    }
+  }
+
   function openVirtualPopup(finalSrc, targetName, openerWin) {
     const hostWin = unwrapCrossWindow(runtime.checkTop()) || g;
     const hostDoc = hostWin && hostWin.document ? hostWin.document : doc;
@@ -4226,7 +4238,7 @@ export function installWormholeRuntime(global, config = {}) {
         existingMeta.frameEl.isConnected
       ) {
         if (finalSrc && !/^about:blank$/i.test(finalSrc)) {
-          existingMeta.frameEl.setAttribute("src", markPopupProxyUrl(finalSrc));
+          setPopupSource(existingMeta.frameEl, finalSrc);
         }
         return wrapCrossWindow(existingMeta.frameEl.contentWindow);
       }
@@ -4346,9 +4358,8 @@ export function installWormholeRuntime(global, config = {}) {
       hostWin.__wormholeOpenPopups.set(namedKey, meta);
     }
     mountPoint.appendChild(overlay);
-    const popupSrc =
-      finalSrc && !/^about:blank$/i.test(finalSrc) ? markPopupProxyUrl(finalSrc) : finalSrc || "about:blank";
-    frameEl.setAttribute("src", popupSrc);
+    const popupSrc = finalSrc || "about:blank";
+    setPopupSource(frameEl, popupSrc);
 
     const cw = unwrapCrossWindow(frameEl.contentWindow);
     if (cw && popupSrc === "about:blank") trackBlankPopup(cw, true);
@@ -4388,6 +4399,9 @@ export function installWormholeRuntime(global, config = {}) {
                 try {
                   const unwrapped = runtime.unwrapUrl(rawUrlStr);
                   const resolved = new URL(unwrapped, runtime.targetUrl);
+                  if (googleAccountsDestination(resolved.href) !== null) {
+                    return openVirtualPopup(rewrittenUrl, targetStr, g);
+                  }
                   if (resolved.protocol === "http:" || resolved.protocol === "https:") {
                     postDemoBridge({
                       type: "wormhole:open-tab",
@@ -5249,6 +5263,10 @@ export function installWormholeRuntime(global, config = {}) {
         if (!targetUrl) return;
         e.preventDefault();
         e.stopImmediatePropagation();
+        if (googleAccountsDestination(targetUrl) !== null) {
+          openVirtualPopup(runtime._rewriteAttrUrlOrJs(targetUrl), "_blank", g);
+          return;
+        }
         postDemoBridge({
           type: "wormhole:open-tab",
           url: targetUrl,

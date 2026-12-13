@@ -1,5 +1,5 @@
 import { backendOrigin } from "../backend.js";
-import { buildSessionProxyUrl, buildV2ProxyUrl, proxyCall } from "../url.js";
+import { buildSessionProxyUrl, buildV2ProxyUrl, decodeTargetUrl, googleAccountsDestination, proxyCall } from "../url.js";
 
 export function parseFrameParams(search) {
   const params = new URLSearchParams(search || "");
@@ -238,7 +238,8 @@ export function initFrame(options = {}) {
     return { isLiveSession: false, token };
   }
 
-  const hideFormForAutoNav = Boolean(autoNav && initialUrl);
+  const handoff = (loc.hash || "").startsWith("#google=");
+  const hideFormForAutoNav = handoff || Boolean(autoNav && initialUrl);
   if (demoSection) demoSection.hidden = true;
   if (sessionSection) sessionSection.hidden = hideFormForAutoNav;
   if (doc.documentElement) {
@@ -247,6 +248,29 @@ export function initFrame(options = {}) {
   }
 
   const proxyBase = resolveProxyBase(loc, backendOrigin);
+  const accounts = doc.querySelector("#google-accounts");
+  const link = doc.querySelector("#google-link");
+  function showGoogle(destination) {
+    if (!destination || !accounts || !link) {
+      if (accounts) accounts.hidden = true;
+      link?.removeAttribute("href");
+      if (result) result.textContent = "Invalid Google Accounts destination.";
+      return;
+    }
+    if (result) result.textContent = "";
+    link.href = destination;
+    accounts.hidden = false;
+  }
+  if (handoff) {
+    // A reused frame can receive a different OAuth request without reloading.
+    function renderHandoff() {
+      const encoded = loc.hash.startsWith("#google=") ? loc.hash.slice("#google=".length) : "";
+      showGoogle(googleAccountsDestination(decodeTargetUrl(encoded)));
+    }
+    renderHandoff();
+    win?.addEventListener?.("hashchange", renderHandoff);
+    return { isLiveSession: true, token, proxyBase };
+  }
   const rawTransportParam = (() => {
     const params = new URLSearchParams(loc.search || "");
     return (params.get("transport") || params.get("mode") || "").trim().toLowerCase();
@@ -312,6 +336,11 @@ export function initFrame(options = {}) {
   const input = doc.querySelector("#target-url");
 
   async function navigate(call, replace) {
+    const destination = googleAccountsDestination(call.target);
+    if (destination !== null) {
+      showGoogle(destination);
+      return;
+    }
     let navUrl = call.url;
     if (transportMode === "v2") {
       try {
@@ -351,6 +380,7 @@ export function initFrame(options = {}) {
   if (form && input) {
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+      if (accounts) accounts.hidden = true;
       const call = buildUrl(input.value);
       if (!call.ok) {
         if (result) result.textContent = formatSessionError(call.reason);
@@ -378,7 +408,7 @@ export function initFrame(options = {}) {
 // Keep synchronous initFrame() and the client API for interactive/programmatic callers.
 const inFrame = typeof document !== "undefined" && typeof location !== "undefined";
 const params = inFrame ? parseFrameParams(location.search) : null;
-const clientModule = params && (!params.isLiveSession || (params.autoNav && params.initialUrl))
+const clientModule = params && (!params.isLiveSession || location.hash.startsWith("#google=") || (params.autoNav && params.initialUrl))
   ? null
   : await import("./clients.js");
 if (inFrame) initFrame();

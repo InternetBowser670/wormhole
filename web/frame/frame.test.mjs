@@ -318,6 +318,57 @@ test("initFrame keeps #demo-mode and #session-mode hidden when autonav=1 has an 
   assert.equal(manual.doc.documentElement.dataset.autonav, undefined);
 });
 
+test("Google Accounts uses a validated external link without posting OAuth data or navigating automatically", async () => {
+  const auth = "https://accounts.google.com/o/oauth2/v2/auth?scope=openid+email&state=a%2Fb";
+  function setup(search, hash = "") {
+    const handlers = {};
+    const els = Object.fromEntries(["#demo-mode", "#session-mode", "#result", "#browse-form",
+      "#target-url", "#google-accounts", "#google-link", "#open-fixture"].map((id) => [id, {
+        hidden: true, addEventListener(name, fn) { handlers[name] = fn; },
+        removeAttribute(name) { delete this[name]; },
+      }]));
+    const calls = [];
+    const record = (value) => calls.push(value);
+    const loc = { origin, pathname: "/portal/frame/", search, hash, assign: record, replace: record };
+    const state = initFrame({
+      doc: { documentElement: { dataset: {} }, querySelector: (id) => els[id] },
+      loc, win: { parent: { postMessage: record }, addEventListener(name, fn) { handlers[name] = fn; } }, nav: {},
+    });
+    return { els, calls, state, handlers, loc };
+  }
+  const auto = setup("?token=live&bridge=1&autonav=1&url=" + encodeURIComponent(auth));
+  await auto.state.autoNavPromise;
+  assert.equal(auto.els["#google-link"].href, auth);
+  assert.equal(auto.els["#google-accounts"].hidden, false);
+  assert.deepEqual(auto.calls, [{
+    type: "wormhole:tunnel-ready", mode: "v1", proxyBase: auto.state.proxyBase,
+    encodeTarget: false, subprotocol: TUNNEL_SUBPROTOCOL,
+  }]);
+  const manual = setup("?token=live&transport=v1");
+  manual.els["#target-url"].value = "accounts.google.com/v3/signin/rejected?idnf=private&continue=https://other.example";
+  await manual.handlers.submit({ preventDefault() {} });
+  assert.equal(manual.els["#google-link"].href, "https://accounts.google.com/");
+  assert.deepEqual(manual.calls, auto.calls);
+  const fragment = "#google=" + encodeTargetUrl(auth);
+  const popup = setup("?token=live", fragment);
+  assert.equal(popup.els["#google-link"].href, auth);
+  popup.loc.hash = "#google=" + encodeTargetUrl(auth + "&prompt=consent");
+  popup.handlers.hashchange();
+  assert.equal(popup.els["#google-link"].href, auth + "&prompt=consent");
+  popup.loc.hash = "#other";
+  popup.handlers.hashchange();
+  assert.equal(popup.els["#google-link"].href, undefined);
+  assert.equal(popup.els["#google-accounts"].hidden, true);
+  assert.equal(setup("?token=demo", fragment).els["#google-accounts"].hidden, true);
+  for (const bad of ["", "https://accounts.google.com.evil.example/", "https://evil@accounts.google.com/",
+    "https://accounts.google.com:8888/", "http://accounts.google.com/", "javascript:alert(1)"]) {
+    const invalid = setup("?token=live", "#google=" + encodeTargetUrl(bad));
+    assert.equal(invalid.els["#google-link"].href, undefined);
+    assert.match(invalid.els["#result"].textContent, /Invalid/);
+    assert.deepEqual(invalid.calls, []);
+  }
+});
+
 test("buildTunnelUrl and normalizeTunnelTarget support cleartext, encoded, IPv6, and URL inputs", () => {
   assert.deepEqual(buildTunnelUrl("https://wormhole.test", token, "example.com:443"), {
     ok: true,

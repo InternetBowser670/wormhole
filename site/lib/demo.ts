@@ -144,6 +144,16 @@ function looksLikeHostPath(input: string): boolean {
   return TLD_RE.test(tld);
 }
 
+// A rejected sign-in URL can include the user's email and transient flow IDs.
+// Start fresh instead of saving those values in the demo's history.
+function demoNavigationUrl(url: URL): string {
+  if (url.origin === "https://accounts.google.com" && !url.username && !url.password &&
+      /^\/(?:v\d+\/)?signin\/rejected\/?$/i.test(url.pathname)) {
+    return url.origin + "/";
+  }
+  return url.href;
+}
+
 export function resolveOmniboxInput(
   raw: string,
   engine: SearchEngine = "ddg",
@@ -161,7 +171,7 @@ export function resolveOmniboxInput(
         ) {
           return {
             kind: "url",
-            url: parsed.toString(),
+            url: demoNavigationUrl(parsed),
             label: parsed.hostname,
           };
         }
@@ -178,7 +188,7 @@ export function resolveOmniboxInput(
       if (parsed.hostname.length > 0) {
         return {
           kind: "url",
-          url: parsed.toString(),
+          url: demoNavigationUrl(parsed),
           label: parsed.hostname,
         };
       }
@@ -200,13 +210,18 @@ export function buildProxiedTabUrl(
   if (match) {
     const origin = match[1];
     const token = match[2];
-    let isFixture = false;
+    let target: URL | null = null;
     try {
-      isFixture = new URL(targetUrl).hostname.toLowerCase() === "fixture.local";
+      target = new URL(targetUrl);
     } catch {
-      isFixture = false;
+      // Let the frame report invalid input.
     }
-    if (!isFixture) {
+    if (target?.hostname === "accounts.google.com") {
+      // The fragment stays local. The shell revalidates the destination.
+      const encoded = btoa(demoNavigationUrl(target)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+      return `${origin}/frame/?token=${encodeURIComponent(token)}#google=${encoded}`;
+    }
+    if (target?.hostname !== "fixture.local") {
       return `${origin}/frame/?token=${encodeURIComponent(token)}&url=${encodeURIComponent(targetUrl)}&autonav=1${bridge ? "&bridge=1" : ""}`;
     }
   }
@@ -320,7 +335,7 @@ export function resolveNavigatedUrl(
     }
     return {
       kind: "url",
-      url: parsed.toString(),
+      url: demoNavigationUrl(parsed),
       label: cleanTitle || parsed.hostname,
     };
   } catch {

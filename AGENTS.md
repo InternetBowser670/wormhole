@@ -59,6 +59,7 @@ web/frame/              Document loaded inside the iframe (fixture demo and live
 web/dashboard/          Google sign-in, synced identity, admin account directory.
 site/app/dashboard/     Live embedder and admin dashboard on the main Next.js site.
 site/app/page.tsx       Server-rendered v2 product page. Keep /#demo as a direct link to /demo. Use Motion for the scroll-driven horizontal session walkthrough and artwork, with homepage-only wheel smoothing. Stack steps without scripting, for reduced motion or if the pinned view would clip content. Render pricing and limits in a responsive grid.
+site/components/session-walkthrough.*  Homepage walkthrough and artwork. Include the gutter in the horizontal slide width so slides have space during transitions and align at rest. Use theme colors and an opaque backdrop to keep the padlock clear of the tunnel rings.
 site/app/globals.css    Shared site typography, layout, and theme colors. Keep the dark default, saved light preference, and docs code highlighting in sync. Share the sky gradient and ridge filter across the homepage and compact headers. Apply inversion only to the foreground ridges.
 site/app/docs/          Markdown + Shiki documentation system (/docs, /llms.txt, /llms-full.txt). Size request-flow cards to the diagram's available width.
 site/content/docs/      Source Markdown docs, code examples, and AI agent prompts.
@@ -241,9 +242,10 @@ Implement full browser-side JavaScript rewriting and runtime API virtualization 
   - In `web/frame/sw.js`, wire `rewriteJs` by default in `createV2Runtime`, serve `/frame/v2-runtime.js` synchronously using `buildClassicRuntimeBundle`, inject the config + runtime `<script>` tags + non-`HttpOnly` cookie snapshot into HTML responses, instrument classic/module Worker scripts, and handle `wormhole:v2-cookie-set` messages to update `WormholeCookieJar`.
   - Allowlist `/js-rewriter.js`, `/js-runtime.js`, and `/runtime-bundle.js` on verified custom domains in `server/src/http/main.cpp`.
 
-## Google Accounts from the live iframe (2.2.21–2.2.22)
+## Google Accounts from the live iframe (2.2.26)
 
 - Handle interactive `accounts.google.com` navigation in the frame shell, v2 Service Worker and popup runtime. The v1 fallback sends document requests back to the shell after the session and host checks. Keep the anonymous fixture locked. Leave ordinary Google Search and non-document resources alone.
+- For a Google `/v3/signin/rejected` URL, discard the failed flow parameters and start at `https://accounts.google.com/`. Only accept HTTPS on the exact Google Accounts origin without userinfo. Reject malformed handoff fragments. Use a local 303 for document requests so POST bodies are dropped.
 - Present a user-activated link to the real HTTPS Google origin. Validate the destination again in the shell, preserve the original OAuth query, and keep it out of parent messages. Use a local URL fragment when carrying the destination to the shell. Do not forward form bodies, Wormhole tokens or referrers to Google, rewrite Google's login document, or import browser cookies. Keep dashboard OAuth and the two React props unchanged.
 - Wait for the v2 cookie store on navigations and redirects with `Set-Cookie`. Check that a fixture app's own session cookie survives an immediate worker restart after an HTTP 200 callback, stays out of JavaScript when `HttpOnly` is set, and stays scoped to that app.
 - Exercise address entry, automatic navigation, popups, redirects, encoded targets, custom prefixes and invalid destinations. Check the real Google sign-in screen from the local demo without entering credentials. Use a controlled fixture for callback and cookie tests.

@@ -1,6 +1,7 @@
 .story {
   position: relative;
   --gap: clamp(1.1rem, 3vw, 2.25rem);
+  --slide-gap: clamp(1rem, 2vw, 2rem);
 }
 
 .content {
@@ -149,6 +150,27 @@
   stroke: var(--accent-fill);
 }
 
+.lockBackdrop {
+  fill: var(--bg-raised);
+  stroke: var(--line-strong);
+}
+
+.lockShackle {
+  fill: none;
+  stroke: var(--ink);
+  stroke-width: 4;
+}
+
+.lockBody {
+  fill: var(--ink);
+  stroke: none;
+}
+
+.lockKeyhole {
+  fill: var(--bg-raised);
+  stroke: none;
+}
+
 .story[data-pinned] {
   block-size: 280svh;
   margin-block: calc(-1 * var(--header-height)) -3rem;
@@ -172,9 +194,15 @@
 }
 
 .story[data-pinned] .track {
+  /* Include the gutter in the slide width so each 100% translation still aligns. */
+  inline-size: calc(100% + var(--slide-gap));
   grid-auto-flow: column;
   grid-auto-columns: 100%;
   gap: 0;
+}
+
+.story[data-pinned] .track article {
+  padding-inline-end: var(--slide-gap);
 }
 
 @media (width >= 46rem) and (height < 45rem) {

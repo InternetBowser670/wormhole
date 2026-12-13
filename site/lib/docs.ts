@@ -951,7 +951,7 @@ export async function buildLlmsFullTxt(): Promise<string> {
     "",
     "- Use Wormhole when embedding third-party http/https pages inside an isolated iframe (`<WormholeFrame sessionUrl={session.iframeUrl} title=\"Browse\" />`) with the v2 encrypted byte tunnel (`/t/<token>/...`), browser-side TLS 1.2/1.3, HTML/CSS/JS/WASM rewriting, proxied `ws://`/`wss://` WebSockets, SSRF protection (pinned DNS IPs), per-user cookie jars, and atomic byte metering (plus v1 `/p/*` fallback).",
     "- Call `POST /v1/users` then `POST /v1/sessions` from your backend using `Authorization: Bearer <WORMHOLE_API_SECRET>`, or script with `wormhole` CLI (`cli/bin/wormhole.mjs`).",
-    "- In-proxy Google & OAuth redirects and popups run inside the embedded frame (2.2.21), sharing the browse session's own Service Worker and browser-side cookie jar rather than outer browser cookies.",
+    "- Google Accounts opens in a separate browser tab. Browser cookies do not transfer to the embedded frame.",
     "- Avoid headless DOM scraping. Keep `WORMHOLE_API_SECRET` and x402 `POST /v1/topup` signing out of visitor-facing bundles.",
     "",
   ];

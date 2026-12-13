@@ -12,7 +12,7 @@ import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import { buildFrameNavigationUrl, ensureV2ServiceWorker, initFrame } from "./frame.js";
 import { installWormholeRuntime } from "../js-runtime.js";
-import { buildV2ProxyUrl } from "../url.js";
+import { buildV2ProxyUrl, encodeTargetUrl } from "../url.js";
 import { createV2Runtime } from "./sw.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -616,8 +616,22 @@ test("v2 normalizes embedded iframe navigations to sec-fetch-dest document and s
     return new Response("ok", { status: 200, headers: { "Content-Type": "text/plain" } });
   };
 
-  // 1. Embedded iframe navigation to accounts.google.com must send sec-fetch-dest: document
-  const navUrl = buildV2ProxyUrl(proxyBase, "browse", GOOGLE_AUTH).url;
+  // Account documents stop before any HTTP client call, even in encoded popups.
+  for (const encodeTarget of [false, true]) {
+    const accountUrl = buildV2ProxyUrl(proxyBase, "browse", GOOGLE_AUTH, { encodeTarget }).url;
+    const response = await runtime.handleRequest({
+      url: accountUrl.replace("/browse/", "/browse/popup/"),
+      method: "POST", mode: "navigate", destination: "iframe", headers: new Headers(),
+      get body() { throw new Error("Sign-in body must not be read"); },
+    });
+    assert.equal(response.status, 303);
+    assert.equal(response.headers.get("location"), proxyBase + "/frame/?token=browse#google=" + encodeTargetUrl(GOOGLE_AUTH));
+    assert.equal(response.headers.get("referrer-policy"), "no-referrer");
+  }
+  assert.equal(seen.length, 0);
+
+  const search = "https://www.google.com/search?q=fixture";
+  const navUrl = buildV2ProxyUrl(proxyBase, "browse", search).url;
   const navRes = await runtime.handleRequest({
     url: navUrl,
     method: "GET",
@@ -629,7 +643,7 @@ test("v2 normalizes embedded iframe navigations to sec-fetch-dest document and s
     }),
   });
   assert.equal(navRes.status, 200);
-  assert.equal(seen[0].target, GOOGLE_AUTH);
+  assert.equal(seen[0].target, search);
   assert.equal(seen[0].headers["sec-fetch-dest"], "document");
   assert.equal(seen[0].headers["sec-fetch-mode"], "navigate");
   assert.equal(seen[0].headers["sec-fetch-site"], "cross-site");
@@ -721,7 +735,7 @@ test("v2 SW synthesizes Chrome Client Hints (low-entropy + Accept-CH high-entrop
 
   // 1. Initial HTTPS navigation sends low-entropy hints + Upgrade-Insecure-Requests, strips Accept-CH & CORP
   const navRes = await runtime.handleRequest({
-    url: buildV2ProxyUrl(proxyBase, "ch_tok", "https://accounts.google.com/v3/signin/identifier").url,
+    url: buildV2ProxyUrl(proxyBase, "ch_tok", "https://fixture.example/page").url,
     method: "GET",
     mode: "navigate",
     destination: "iframe",
@@ -747,12 +761,12 @@ test("v2 SW synthesizes Chrome Client Hints (low-entropy + Accept-CH high-entrop
   assert.ok(restoredSess, "expected session to restore from sessionStore");
   attachMockClient(restoredSess);
   const batchRes = await restarted.handleRequest({
-    url: buildV2ProxyUrl(proxyBase, "ch_tok", "https://accounts.google.com/_/AccountsSignInUi/data/batchexecute").url,
+    url: buildV2ProxyUrl(proxyBase, "ch_tok", "https://fixture.example/api").url,
     method: "POST",
     mode: "same-origin",
     destination: "empty",
     headers: new Headers({
-      referer: buildV2ProxyUrl(proxyBase, "ch_tok", "https://accounts.google.com/v3/signin/identifier").url,
+      referer: buildV2ProxyUrl(proxyBase, "ch_tok", "https://fixture.example/page").url,
     }),
     body: null,
   });
@@ -786,7 +800,7 @@ test("v2 SW synthesizes Chrome Client Hints (low-entropy + Accept-CH high-entrop
   const uaOnlySess = uaOnlyRuntime.configureSession({ proxyBase, token: "ua_only" });
   attachMockClient(uaOnlySess);
   await uaOnlyRuntime.handleRequest({
-    url: buildV2ProxyUrl(proxyBase, "ua_only", "https://accounts.google.com/").url,
+    url: buildV2ProxyUrl(proxyBase, "ua_only", "https://fixture.example/").url,
     method: "GET",
     mode: "navigate",
     headers: new Headers(),
@@ -1025,15 +1039,15 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     const profileJson = await profileResp.json();
     assert.equal(profileJson.cookie, "v2_sid=secret_cookie_42");
 
-    // 6b. In-proxy Google OAuth redirect keeps Location inside /frame/v2/ (including /popup/)
+    // 6b. Persist the app cookie, then send the popup to the local handoff.
     const googleStart = new Request(`${proxyBase}/frame/v2/v2frame/popup/https://fixture.local/oauth/google`);
     Object.defineProperty(googleStart, "mode", { value: "navigate" });
     const googleResponse = await runtime.handleRequest(googleStart);
-    assert.equal(googleResponse.status, 302);
+    assert.equal(googleResponse.status, 303);
     assert.equal(googleResponse.headers.get("set-cookie"), null);
     assert.equal(
       googleResponse.headers.get("location"),
-      `${proxyBase}/frame/v2/v2frame/popup/${GOOGLE_AUTH}`,
+      `${proxyBase}/frame/?token=v2frame#google=${encodeTargetUrl(GOOGLE_AUTH)}`,
     );
     assert.match(runtime.getOrCreateSession(proxyBase, "v2frame").cookieJar.getCookieHeader(
       "https://fixture.local/oauth/google"), /google_attempt=started/);
@@ -1065,6 +1079,7 @@ test("v2 frame end-to-end navigation, subresource CSS, redirects, and cookie jar
     });
     const jar = restarted.getOrCreateSession(proxyBase, "v2frame").cookieJar;
     assert.doesNotMatch(jar.getCookieHeader("https://fixture.local/member", { includeHttpOnly: false }), /app_session/);
+    assert.doesNotMatch(jar.getCookieHeader("https://other.example/member"), /app_session/);
 
     // Confirm Wormhole server SQLite cookies table stored ZERO cookies for the v2 user
     const db = new DatabaseSync(dbPath, { readOnly: true });

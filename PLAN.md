@@ -15,7 +15,7 @@
 
 The Wormhole v2 product page links directly to `/demo` from the `/#demo` anchor. Signed-out visitors can try the built-in fixture below the sign-in prompt on `/demo`. The free-tier browser requires sign-in.
 
-On the homepage, smooth wheel scrolling moves the session walkthrough horizontally through Embed, Tunnel and Rewrite. Visitors can also jump to a step. Without JavaScript, with reduced motion or when the walkthrough cannot fit the viewport, the steps stack vertically. The pricing grid shows the Operator Trial, monthly rate, overage, metering and sign-in boundaries without expanding any panels.
+On the homepage, smooth wheel scrolling moves the session walkthrough horizontally through Embed, Tunnel and Rewrite, with visible space between slides during transitions. Visitors can also jump to a step. Without JavaScript, with reduced motion or when the walkthrough cannot fit the viewport, the steps stack vertically. The Tunnel illustration keeps the padlock visually distinct from the tunnel rings in both themes. The pricing grid shows the Operator Trial, monthly rate, overage, metering and sign-in boundaries without expanding any panels.
 
 The Next.js site defaults to the homepage's dark theme. Visitors can switch between light and dark from the shared navigation or with the D shortcut. Their choice persists across pages and applies to navigation and horizon artwork. In light mode the black hole keeps its dark center and glowing rim while the sky and ridges fade into the cream page background. Decorative animations respect reduced-motion preferences.
 
@@ -70,7 +70,7 @@ The [open roadmap items](#later) include sign-in inside proxied pages and live p
 | Rewriter | The rewriter is ours. Scramjet is AGPL-3.0-only and is not part of the product. |
 | v1 rewrite | HTML, CSS, URLs, and redirect `Location` headers. Cookies stay on the server. The iframe requests the next hop. The server proxies `http` and `https` over HTTP/1.1, with OpenSSL TLS for `https`. |
 | Meter | Request bytes plus response bytes. A fetch already in flight can finish. User remaining bytes at 0 refuse the next fetch. Embedder balance at 0 refuses it when unlimited is off. Unlimited skips only the embedder check. A user at 0 is still refused. Unlimited does not delete usage counters. |
-| Full browser | WebSockets shipped in 2.0.0 and in-proxy OAuth/Google sign-in shipped in 2.2.21–2.2.22. Google sign-in for the embedder dashboard remains separate. |
+| Full browser | WebSockets and OAuth popups are supported. Google Accounts opens directly in a browser tab. Dashboard sign-in remains separate. |
 | Where it runs | The server is C++. The proxy, rewriter, cookie jar, meter, sessions, and x402 checks run there. |
 
 ## v1
@@ -215,15 +215,15 @@ v1 does not implement these. The boundaries stay stable so later work extends th
 | --- | --- |
 | Transport | One interface. v1 is an HTTP fetch. WebSockets and longer streams plug in there. |
 | Rewrite | One interface. v1 rewrites documents and CSS. Script instrumentation plugs in there. |
-| Cookies and hops | Per end user and per target site. Every proxied redirect hop is checked again. In-proxy OAuth, including Google, uses that browser-side store inside the embed. |
+| Cookies and hops | Per end user and per target site. Every proxied redirect hop is checked again. Embedded OAuth uses the frame’s cookie jar. External Google sign-in uses the browser’s cookie jar. |
 | Public base | The rewriter, redirect handler, iframe shell, and `session.iframeUrl` take origin plus path prefix as an input. Custom domains swap the base. `<WormholeFrame sessionUrl>` does not change. |
 | Component | `sessionUrl` does not change when the frame gains script rewriting, WebSockets, or a custom domain. |
 
-### In-proxy Google and OAuth sign-in (2.2.21–2.2.22)
+### Google Accounts and OAuth sign-in (2.2.26)
 
-Embedded browser navigations normalize `Sec-Fetch-Dest: iframe` to `document` (with `Sec-Fetch-User: ?1`) so identity providers such as `accounts.google.com` accept sign-in redirects and pages inside the iframe rather than rejecting them with HTTP 401/403. Cross-origin `GET` CORS fetches synthesize the caller's virtual `Origin` (and apply `strict-origin-when-cross-origin` `Referer`) so endpoints like Google Identity Services `/gsi/status` succeed.
+Google can reject sign-in in embedded browsers. Interactive Google Accounts navigations, including redirects and popups, show a link to the validated Google HTTPS URL. The user opens that link in a separate browser tab. OAuth queries stay in the local handoff fragment and out of parent messages. Rejected sign-in URLs restart at the Google Accounts home page without the failed flow parameters. No forms, proxy credentials or referrers are forwarded by the handoff. Browser cookies stay outside Wormhole, so visitors may need to open the original site directly and start sign-in there. Ordinary Google Search, resource requests and dashboard OAuth are unchanged.
 
-OAuth popups (`window.open` with popup features, named popups, blank popups navigated later, or `<form target>` submissions into named popups) open inside an in-frame virtual popup modal that shares the exact same storage partition, Service Worker, and browser-side cookie jar as the opener—without opening an external browser window. The JS runtime preserves `MessageEvent.origin` even when a popup calls `window.opener.postMessage()` immediately before `window.close()`, origin-scopes `StorageEvent` and `BroadcastChannel` for `storagerelay://` and popup relays, resolves `document.hasStorageAccess()`/`requestStorageAccess()`, and awaits cookie persistence before returning any navigation response (including HTTP 200 OAuth callbacks).
+Other OAuth popups (`window.open` with popup features, named popups, blank popups navigated later, or `<form target>` submissions into named popups) open inside an in-frame virtual popup modal that shares the exact same storage partition, Service Worker, and browser-side cookie jar as the opener—without opening an external browser window. The JS runtime preserves `MessageEvent.origin` even when a popup calls `window.opener.postMessage()` immediately before `window.close()`, origin-scopes `StorageEvent` and `BroadcastChannel` for `storagerelay://` and popup relays, resolves `document.hasStorageAccess()`/`requestStorageAccess()`, and awaits cookie persistence before returning any navigation response (including HTTP 200 OAuth callbacks).
 
 From 2.2.22, the v2 browser engine aligns its TLS 1.3 ClientHello (RFC 8701 GREASE, Chrome extensions, and padding), HTTP/2 transport (`SETTINGS`, `WINDOW_UPDATE`, and `:method`, `:authority`, `:scheme`, `:path` pseudo-header ordering), and Service Worker `Sec-CH-UA*` Client Hints (with per-origin `Accept-CH` persistence) with Chrome. Both the JS and WASM rewriters trap dynamic computed member access (`obj[key]`), while the JS runtime masks `Function.prototype.toString` across patched natives and descriptors, rewrites `TrustedScript` eval payloads, scrubs proxy URLs and engine frames from `Performance` entries and `Error.stack`, and removes bootstrap DOM/global markers after installation.
 
@@ -237,7 +237,7 @@ From 2.2.22, the v2 browser engine aligns its TLS 1.3 ClientHello (RFC 8701 GREA
 | [Encrypted byte tunnel](#encryption) | Shipped. This is the v2 transport. |
 | Script rewriting in the operator's page | Shipped in 1.11.0. `fetch`, `location`, and imports stay inside the proxy. |
 | WebSockets | Shipped in 2.0.0. The rest of a normal browser's network surface is still open. |
-| In-proxy Google and OAuth sign-in | Shipped in 2.2.21–2.2.22. Redirects, GIS/OAuth popups, `postMessage`, `StorageEvent`/`BroadcastChannel` relays, callback cookies, Chrome TLS/H2/Client Hints alignment, computed-member JS/WASM rewriting, and runtime stealth stay inside the embed. |
+| OAuth sign-in | In-frame popup support shipped in 2.2.21. Google Accounts uses a separate browser tab from 2.2.26. |
 | Live chain settlement through a hosted facilitator | Open |
 | Reliability features still to be detailed | Open |
 

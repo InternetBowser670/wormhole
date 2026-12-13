@@ -1455,8 +1455,7 @@ test("demo bridge mode emits wormhole:navigated, wormhole:loading, and wormhole:
   assert.equal(outerPosted.at(-1).msg.type, "wormhole:open-tab");
   assert.equal(outerPosted.at(-1).msg.url, "https://example.com/result");
 
-  // OAuth-style window.open(url, name, features) inside an embedded frame uses an
-  // in-frame virtual popup modal so it stays in the same SW & cookie jar partition.
+  // The Google popup contains only the local handoff, with no parent notification.
   const beforeOpens = openCalls.length;
   const beforePosted = outerPosted.length;
   const authPopup = win.open(
@@ -1472,10 +1471,8 @@ test("demo bridge mode emits wormhole:navigated, wormhole:loading, and wormhole:
   assert.equal(openCalls.length, beforeOpens);
   const authFrame = win.document.created.find((el) => el.tagName === "IFRAME");
   assert.ok(authFrame);
-  assert.match(
-    String(authFrame._attrs.get("src")),
-    /\/frame\/v2\/tok_runtime_test\/popup\/https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth\?client_id=abc$/,
-  );
+  const encoded = Buffer.from("https://accounts.google.com/o/oauth2/v2/auth?client_id=abc").toString("base64url");
+  assert.equal(authFrame._attrs.get("src"), `${PROXY_BASE}/frame/?token=${TOKEN}#google=${encoded}`);
   assert.equal(outerPosted.length, beforePosted);
   authPopup.close();
   assert.equal(authPopup.closed, true);
@@ -1645,7 +1642,7 @@ test("blocked OAuth window.open falls back to an in-page popup", () => {
   assert.equal(popup.opener, win);
   const popupFrame = win.document.created.find((el) => el.tagName === "IFRAME");
   assert.ok(popupFrame);
-  assert.match(popupFrame._attrs.get("src"), /\/popup\/https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth/);
+  assert.match(popupFrame._attrs.get("src"), /\/frame\/\?token=tok_runtime_test#google=/);
   popup.close();
   assert.equal(popup.closed, true);
 });

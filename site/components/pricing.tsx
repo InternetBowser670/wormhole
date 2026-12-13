@@ -83,8 +83,8 @@ export function Pricing() {
             </g>
           </svg>
           <div>
-            <h3>Sign-in stays inside the frame</h3>
-            <p>Google and OAuth popups share the frame’s Service Worker and cookie jar. Your browser’s other cookies stay separate.</p>
+            <h3>Separate sign-in sessions</h3>
+            <p>Google sign-in opens in a new browser tab. The frame has its own cookies and stays signed out.</p>
           </div>
         </article>
       </div>

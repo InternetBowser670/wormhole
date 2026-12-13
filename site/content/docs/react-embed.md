@@ -78,10 +78,12 @@ Because `<WormholeFrame>` renders an unstyled `<iframe>`, give its wrapper an ex
 
 ### In-proxy OAuth
 
-On v2, Google Accounts (`accounts.google.com`), Google Identity Services (`gsi/client`), and third-party OAuth redirect and popup flows run directly inside the embedded frame without leaving the proxy or opening another browser window:
+Google can [reject sign-in in an embedded browser](https://support.google.com/accounts/answer/7675428). For Google Accounts, Wormhole shows an **Open Google in a new tab** link. The browser opens the original Google authorization URL directly. A rejected sign-in URL starts fresh without its parameters.
 
-- Embedded top-level navigations normalize `Sec-Fetch-Dest: iframe` to `document` (with `Sec-Fetch-User: ?1`) so IdPs accept framed sign-in pages and redirect chains.
-- Cross-origin `GET` CORS fetches synthesize the caller's virtual `Origin` (and apply `strict-origin-when-cross-origin` `Referer`) so endpoints like `/gsi/status` succeed.
+The external tab uses your regular browser cookies. It cannot sign you into the embedded page. For a third-party login, open the original site directly in your browser and start sign-in there. This is separate from signing into the Wormhole dashboard.
+
+Other providers can use embedded sign-in on v2 if they allow it.
+
 - OAuth popups (`window.open` with popup features, named popups, blank popups navigated later, and `<form target>` submissions) open in an in-frame virtual popup modal that shares the same storage partition, Service Worker, and browser-side cookie jar as the opener.
 - `MessageEvent.origin` stays intact even when a popup calls `window.opener.postMessage()` immediately before `window.close()`, `StorageEvent` and `BroadcastChannel` are scoped by virtual origin, and the Service Worker awaits cookie persistence before returning any navigation response (including HTTP 200 callbacks).
 

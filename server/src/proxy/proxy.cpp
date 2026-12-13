@@ -464,7 +464,8 @@ std::string build_free_demo_bridge_script(std::string_view proxy_base, std::stri
       "var currentDocUrl=stripHash(DOC_URL);"
       "var inFrame=false;try{inFrame=!!(window.parent&&window.parent!==window);}catch(e){}"
       "var saved=typeof WeakMap==='function'?new WeakMap():null;"
-      "function post(m){if(!inFrame)return;try{window.parent.postMessage(m,TARGET_ORIGIN);}catch(e){}}"
+      "function accounts(u){try{return new URL(u).hostname==='accounts.google.com';}catch(e){return false;}}"
+      "function post(m){if(!inFrame||accounts(m.url))return;try{window.parent.postMessage(m,TARGET_ORIGIN);}catch(e){}}"
       "function restoreSlash(u){if(/^https:\\/[^/]/i.test(u))return 'https://'+u.slice(7);"
       "if(/^http:\\/[^/]/i.test(u))return 'http://'+u.slice(6);return u;}"
       "function currentFullUrl(){return currentDocUrl+(window.location.hash||'');}"
@@ -550,7 +551,7 @@ std::string build_free_demo_bridge_script(std::string_view proxy_base, std::stri
       "function linkTitle(el){var t=(el.getAttribute('title')||el.textContent||'').replace(/\\s+/g,' ').trim();"
       "return t.length>80?t.slice(0,80):t;}"
       "function openNewTab(res,title,activate,fallbackCurrent){"
-      "if(inFrame){post({type:'wormhole:open-tab',url:res.targetUrl,title:title||'',"
+      "if(inFrame&&!accounts(res.targetUrl)){post({type:'wormhole:open-tab',url:res.targetUrl,title:title||'',"
       "activate:!!activate,fallbackCurrentTab:!!fallbackCurrent});}"
       "else{window.location.assign(res.proxiedUrl);}}"
       "function navigateCurrent(res,title){var hi=res.targetUrl.indexOf('#');"
@@ -834,6 +835,29 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
 
   const std::string_view bare_target = without_fragment_view(target);
   const bool is_allowed = allowed(settings_, target);
+  const auto dest = header_value_view(request.headers, "sec-fetch-dest");
+  const bool navigation = ascii_iequal(header_value_view(request.headers, "sec-fetch-mode"), "navigate") ||
+                          ascii_iequal(dest, "document") || ascii_iequal(dest, "iframe") || ascii_iequal(dest, "frame");
+  // Keep the sign-in request out of the upstream dialer. Only a user click
+  // in the local shell can leave Wormhole. A 303 drops any submitted body.
+  auto google_handoff = [&](std::string_view url) -> std::optional<Response> {
+    if (!navigation || token == "demo") return std::nullopt;
+    UrlParts parts;
+    if (!split_url(url, parts)) return std::nullopt;
+    if (ascii_iequal(parts.host, "accounts.google.com.")) return page(403, "Invalid Google Accounts destination.");
+    if (!ascii_iequal(parts.host, "accounts.google.com")) return std::nullopt;
+    if (parts.scheme != "https" || parts.port != 443) return page(403, "Invalid Google Accounts destination.");
+    Response handoff;
+    handoff.status = 303;
+    handoff.headers.emplace_back("Cache-Control", "no-store");
+    handoff.headers.emplace_back("Referrer-Policy", "no-referrer");
+    handoff.headers.emplace_back("Location", effective_base + "/frame/?token=" + std::string(token) +
+                                 "#google=" + rewriter::encode_target_url(url));
+    return handoff;
+  };
+  if (free_demo || unrestricted || is_allowed) {
+    if (auto handoff = google_handoff(bare_target)) return *handoff;
+  }
   const bool operator_upstream = is_allowed && !settings_.fixture_upstream.empty();
   const bool no_custom_upstream = (free_demo || is_allowed) && settings_.fixture_upstream.empty();
   const bool builtin_page = no_custom_upstream && bare_target == "https://fixture.local/page";
@@ -1157,7 +1181,11 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
         record_usage(static_cast<std::int64_t>(request.body.size()), upstream.bytes_read);
         return page(403, "address refused");
       }
-      response.headers.emplace_back("Location", proxy_url(effective_base, token, absolute, encode_targets));
+      if (auto handoff = google_handoff(absolute)) {
+        response = std::move(*handoff);
+      } else {
+        response.headers.emplace_back("Location", proxy_url(effective_base, token, absolute, encode_targets));
+      }
     }
   } else {
     const std::string_view content_type = header_value_view(upstream.headers, "content-type");

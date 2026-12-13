@@ -1,5 +1,6 @@
 """Boot the wormhole binary. This file does not reimplement the server."""
 
+import base64
 import http.client
 import json
 import os
@@ -364,6 +365,7 @@ def test_embedded_navigate_sec_fetch_dest(binary):
         with tempfile.TemporaryDirectory() as tmp:
             args = base_args(os.path.join(tmp, "wormhole.sqlite"), [
                 "--allow", "https://accounts.google.com",
+                "--allow", "https://fixture.test",
                 "--fixture-upstream", "http://127.0.0.1:%d" % fixture_port,
                 "--session", "browse,user,emb,5000000",
             ])
@@ -377,8 +379,17 @@ def test_embedded_navigate_sec_fetch_dest(binary):
                         headers={"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"},
                     )
                     resp = conn.getresponse()
-                    expect(resp.status == 200 and resp.read() == b"fixture-path:/ServiceLogin",
-                           "v1 Google navigate failed: %s" % resp.status)
+                    resp.read()
+                    expect(resp.status == 303, "v1 Google handoff failed: %s" % resp.status)
+                    location = resp.getheader("Location")
+                    expected = base64.urlsafe_b64encode(b"https://accounts.google.com/ServiceLogin").decode().rstrip("=")
+                    expect(location.endswith("/frame/?token=browse#google=" + expected), location)
+                    expect(resp.getheader("Referrer-Policy") == "no-referrer", "handoff must suppress referrer")
+                    conn.request("GET", "/p/browse/https://fixture.test/page",
+                                 headers={"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "iframe"})
+                    doc = conn.getresponse()
+                    doc.read()
+                    expect(doc.status == 200, "ordinary document failed: %s" % doc.status)
                     conn.request(
                         "GET",
                         "/p/browse/https://accounts.google.com/gsi/client",

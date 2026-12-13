@@ -102,6 +102,10 @@ p {
   display: none !important;
 }
 
+#session-mode:not([hidden]) + #google-accounts {
+  margin-block-start: 1.5rem;
+}
+
 .sr-only {
   position: absolute;
   inline-size: 1px;
@@ -159,7 +163,8 @@ code {
   font: 0.8rem/1.3 ui-monospace, "Cascadia Code", monospace;
 }
 
-button {
+button,
+#google-link {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -169,16 +174,18 @@ button {
   border-radius: 999px;
   background: var(--accent-fill);
   color: var(--accent-ink);
-  font: 600 0.92rem/1.2 inherit;
+  font: 600 0.92rem/1.3 system-ui, sans-serif;
+  text-decoration: none;
   cursor: pointer;
 }
 
-button:hover {
+button:hover,
+#google-link:hover {
   border-color: var(--accent-hover);
   background: var(--accent-hover);
 }
 
-:where(button, input):focus-visible {
+:where(button, input, a):focus-visible {
   outline: 2.5px solid var(--focus);
   outline-offset: 2px;
 }

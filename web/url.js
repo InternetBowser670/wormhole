@@ -71,6 +71,26 @@ export function decodeTargetUrl(encoded) {
 
 export const V2_PROXY_PREFIX = "/frame/v2";
 
+// null means ordinary navigation. An empty string is an Accounts URL that
+// must neither be proxied nor offered as an external sign-in link.
+export function googleAccountsDestination(raw) {
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (url.hostname.replace(/\.$/, "") !== "accounts.google.com") return null;
+  if (url.origin !== "https://accounts.google.com" || url.username || url.password) return "";
+  // A rejection page includes a user identifier and stale flow parameters.
+  if (/^\/(?:v\d+\/)?signin\/rejected\/?$/i.test(url.pathname)) return url.origin + "/";
+  return url.href;
+}
+
+export function googleAccountsShellUrl(proxyBase, token, destination) {
+  return proxyBase + "/frame/?token=" + encodeURIComponent(token) + "#google=" + encodeTargetUrl(destination);
+}
+
 function buildPrefixedProxyUrl(frameOrigin, proxyPrefix, token, rawInput, options = {}) {
   const trimmed = typeof rawInput === "string" ? rawInput.trim() : "";
   if (!trimmed) {

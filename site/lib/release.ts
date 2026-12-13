@@ -14,6 +14,37 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.2.26",
+    date: "2026-12-13",
+    displayDate: "13 December 2026",
+    summary: "Open Google Accounts sign-in directly in your browser.",
+    notes: [
+      {
+        id: "v2-2-26-google-accounts",
+        title: "Google sign-in opens outside Wormhole",
+        body: "When a page asks you to sign in with Google, the frame offers a link to accounts.google.com in a new tab. Your browser keeps that session separate from Wormhole. Google Search and dashboard sign-in are unchanged.",
+      },
+    ],
+  },
+  {
+    version: "2.2.25",
+    date: "2026-12-13",
+    displayDate: "13 December 2026",
+    summary: "Clarify the Tunnel illustration and space out homepage walkthrough transitions.",
+    notes: [
+      {
+        id: "v2-2-25-tunnel-padlock",
+        title: "Clearer padlock in the Tunnel illustration",
+        body: "A solid padlock and an opaque backdrop separate the icon from the tunnel rings in both themes.",
+      },
+      {
+        id: "v2-2-25-walkthrough-spacing",
+        title: "Space between walkthrough slides",
+        body: "A gutter separates adjacent steps as they slide across the homepage.",
+      },
+    ],
+  },
+  {
     version: "2.2.24",
     date: "2026-12-12",
     displayDate: "12 December 2026",
