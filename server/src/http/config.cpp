@@ -556,11 +556,11 @@ bool load_server_config_json(std::string_view json_text, ServerConfig& out, std:
     if (!get_string(*rc, "cdpUrl", out.remote_chromium.cdp_url, seen, error)) return false;
     if (!get_string_list(*rc, "origins", out.remote_chromium.origins, error, true)) return false;
     if (!get_string_list(*rc, "stayOrigins", out.remote_chromium.stay_origins, error, true)) return false;
-    if (!get_int(*rc, "maxSessions", 0, 1024, out.remote_chromium.max_sessions, seen, error)) return false;
+    if (!get_int(*rc, "maxSessions", 1, 1024, out.remote_chromium.max_sessions, seen, error)) return false;
     if (!get_int(*rc, "idleSeconds", 1, 86400, out.remote_chromium.idle_seconds, seen, error)) return false;
     if (!get_int(*rc, "maxWidth", 1, 7680, out.remote_chromium.max_width, seen, error)) return false;
     if (!get_int(*rc, "maxHeight", 1, 7680, out.remote_chromium.max_height, seen, error)) return false;
-    if (!get_int(*rc, "fps", 1, 120, out.remote_chromium.fps, seen, error)) return false;
+    if (!get_int(*rc, "fps", 1, 60, out.remote_chromium.fps, seen, error)) return false;
     if (!get_int(*rc, "jpegQuality", 1, 100, out.remote_chromium.jpeg_quality, seen, error)) return false;
     if (!get_bool(*rc, "headless", out.remote_chromium.headless, seen, error)) return false;
     if (!get_string_list(*rc, "extraArgs", out.remote_chromium.extra_args, error, true)) return false;
