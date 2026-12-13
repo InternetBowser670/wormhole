@@ -85,6 +85,8 @@ bool might_need_js_rewrite(std::string_view src) {
   for (std::size_t i = 0; i < n; ++i) {
     const char c = p[i];
     switch (c) {
+      case '[':
+        return true;
       case 'l':
         if (i + 8 <= n && std::memcmp(p + i, "location", 8) == 0) return true;
         break;
@@ -941,12 +943,15 @@ enum class EditKind : std::uint8_t {
   BareTrap,
   ParenWrap,
   TrappedMember,
+  ComputedMember,
   ImportUrl,
   MetaResolve,
   RewriteEval,
   TypeofTrap,
   SetLocMember,
   SetLocBare,
+  SetPropMember,
+  CallProp,
 };
 
 struct EditSpan {
@@ -1010,18 +1015,28 @@ struct ExprInfo {
   bool is_import_kw = false;
   bool is_super = false;
   bool is_call_result = false;
+  bool is_numeric_literal = false;
+  bool has_comma = false;
+  bool in_optional_chain = false;
+  bool opt_chain_replaced = false;
+  bool is_aggregate = false;
   bool has_literal_string = false;
   std::string literal_string;
   std::uint8_t bare_ident = TRAP_NONE;  // TRAP_LOCATION / TOP / PARENT / EVAL
   std::uint32_t bare_scope = 0;
 
-  // Trapped member fields
+  // Trapped member & computed member fields
   bool is_trapped_member = false;
+  bool is_computed_member = false;
   std::uint8_t trapped_prop = TRAP_NONE;
   bool optional = false;
   std::uint32_t base_start = 0;
   std::uint32_t base_end = 0;
   EditSpan base_edits;
+  std::uint32_t idx_start = 0;
+  std::uint32_t idx_end = 0;
+  EditSpan idx_edits;
+  bool idx_has_comma = false;
 };
 
 struct PatInfo {
@@ -1039,6 +1054,7 @@ struct ObjPropRecord {
   EditSpan edits;
   std::uint8_t shorthand_trap = TRAP_NONE;
   std::uint32_t shorthand_scope = 0;
+  bool val_is_aggregate = false;
 };
 
 int binary_precedence(TokType type, std::string_view v) {
@@ -1072,7 +1088,7 @@ bool is_update_op(std::string_view v) { return v == "++" || v == "--"; }
 bool is_unary_kw(std::string_view v) { return v == "delete" || v == "void" || v == "typeof"; }
 
 bool is_unary_punct(std::string_view v) {
-  return v == "+" || v == "-" || v == "!" || v == "~" || v == "++" || v == "--";
+  return v == "+" || v == "-" || v == "!" || v == "~";
 }
 
 bool is_regex_prev_kw(std::string_view v) {
@@ -1131,7 +1147,7 @@ class JsRewriter {
   }
 
  private:
-  static constexpr std::uint32_t kMaxParseDepth = 1500;
+  static constexpr std::uint32_t kMaxParseDepth = 750;
 
   struct DepthGuard {
     explicit DepthGuard(JsRewriter* self) : self_(self) {
@@ -1542,7 +1558,7 @@ class JsRewriter {
         const ExprInfo val_span = parse_assignment_expression(true);
         const EditSpan val_edits = pop_edit_list();
         props.push_back(ObjPropRecord{ObjPropRecord::Kv, val_span.start, val_span.end, val_edits,
-                                      TRAP_NONE, 0});
+                                      TRAP_NONE, 0, val_span.is_aggregate});
         if (!match_punct(",", true) && !is_punct("}")) {
           next(true);
         }
@@ -1586,12 +1602,16 @@ class JsRewriter {
       append_edits(inner_edits);
       for (const auto& p : props) {
         if (p.kind == ObjPropRecord::Default) append_edits(p.edits);
+        else if (p.kind == ObjPropRecord::Kv && !p.val_is_aggregate) {
+          append_unwrapped_destruct_edits(p.edits, p.span_start, p.span_end);
+        }
       }
       ExprInfo res;
       res.start = start;
       res.end = end;
       res.is_destruct_obj = true;
       res.has_location_key = has_location_key;
+      res.is_aggregate = true;
       return res;
     }
 
@@ -1612,7 +1632,51 @@ class JsRewriter {
     ExprInfo res;
     res.start = start;
     res.end = end;
+    res.is_aggregate = true;
     return res;
+  }
+
+  void append_unwrapped_destruct_edits(const EditSpan& span, std::uint32_t span_start,
+                                       std::uint32_t span_end) {
+    std::int32_t idx = span.head;
+    while (idx != -1) {
+      const std::int32_t nxt = edits_[idx].next;
+      const EditNode& e = edits_[idx];
+      if (e.start == span_start && e.end == span_end) {
+        if (e.kind == EditKind::BareTrap) {
+          idx = nxt;
+          continue;
+        }
+        if (e.kind == EditKind::TrappedMember || e.kind == EditKind::SetLocBare) {
+          const EditSpan inner = e.children;
+          append_unwrapped_destruct_edits(inner, span_start, span_end);
+          idx = nxt;
+          continue;
+        }
+        if (e.kind == EditKind::ComputedMember || e.kind == EditKind::SetLocMember) {
+          const std::uint32_t off = e.extra_off;
+          const EditSpan s0 = extra_args_[off].edits;
+          const EditSpan s1 = extra_args_[off + 1].edits;
+          append_unwrapped_destruct_edits(s0, span_start, span_end);
+          append_unwrapped_destruct_edits(s1, span_start, span_end);
+          idx = nxt;
+          continue;
+        }
+        if (e.kind == EditKind::SetPropMember) {
+          const std::uint32_t off = e.extra_off;
+          const EditSpan s0 = extra_args_[off].edits;
+          const EditSpan s1 = extra_args_[off + 1].edits;
+          const EditSpan s2 = extra_args_[off + 2].edits;
+          append_unwrapped_destruct_edits(s0, span_start, span_end);
+          append_unwrapped_destruct_edits(s1, span_start, span_end);
+          append_unwrapped_destruct_edits(s2, span_start, span_end);
+          idx = nxt;
+          continue;
+        }
+      }
+      append_edit_idx(edit_stack_.back(), idx);
+      idx = nxt;
+    }
   }
 
   ExprInfo parse_array_literal_or_destruct_pattern(bool in_for_header = false) {
@@ -1621,6 +1685,7 @@ class JsRewriter {
     struct ElemRec {
       std::uint32_t start;
       std::uint32_t end;
+      bool is_aggregate;
       EditSpan edits;
     };
     std::vector<ElemRec> records;
@@ -1635,7 +1700,7 @@ class JsRewriter {
       push_edit_list();
       const ExprInfo span = parse_assignment_expression(true);
       const EditSpan elem_edits = pop_edit_list();
-      records.push_back(ElemRec{span.start, span.end, elem_edits});
+      records.push_back(ElemRec{span.start, span.end, span.is_aggregate, elem_edits});
       if (!match_punct(",", true) && !is_punct("]")) {
         next(true);
       }
@@ -1648,21 +1713,15 @@ class JsRewriter {
       for (const auto& r : records) append_edits(r.edits);
     } else {
       for (const auto& r : records) {
-        std::int32_t idx = r.edits.head;
-        while (idx != -1) {
-          const std::int32_t nxt = edits_[idx].next;
-          if (!(edits_[idx].kind == EditKind::BareTrap && edits_[idx].start == r.start &&
-                edits_[idx].end == r.end)) {
-            append_edit_idx(edit_stack_.back(), idx);
-          }
-          idx = nxt;
-        }
+        if (r.is_aggregate) continue;
+        append_unwrapped_destruct_edits(r.edits, r.start, r.end);
       }
     }
     ExprInfo res;
     res.start = start;
     res.end = end;
     res.is_destruct_arr = is_destruct_assign_target;
+    res.is_aggregate = true;
     return res;
   }
 
@@ -1765,7 +1824,7 @@ class JsRewriter {
     }
     if (is_kw("extends")) {
       next(true);
-      parse_left_hand_side_expression(true);
+      commit_read_if_needed(parse_left_hand_side_expression(true));
     }
     enter_scope(SCOPE_BLOCK);
     if (cls_bit != TRAP_NONE) declare_binding_bit(cls_bit, DeclKind::Let);
@@ -1941,6 +2000,8 @@ class JsRewriter {
       if (tok.type == TokType::String) {
         res.has_literal_string = true;
         res.literal_string.assign(val(tok));
+      } else if (tok.type == TokType::Number) {
+        res.is_numeric_literal = true;
       }
       return res;
     }
@@ -1984,6 +2045,16 @@ class JsRewriter {
     return res;
   }
 
+  void add_text_edit(std::uint32_t start, std::uint32_t end, std::string_view txt) {
+    EditNode n;
+    n.kind = EditKind::Text;
+    n.start = start;
+    n.end = end;
+    n.text_off = intern_text(txt);
+    n.text_len = static_cast<std::uint32_t>(txt.size());
+    add_edit(n);
+  }
+
   bool commit_read_if_needed(const ExprInfo& node, bool wrap_in_new = false) {
     if (node.is_trapped_member) {
       EditNode n;
@@ -1995,6 +2066,21 @@ class JsRewriter {
       n.children = node.base_edits;
       n.trap_bit = node.trapped_prop;
       n.flags = (node.optional ? 1u : 0u) | (wrap_in_new ? 2u : 0u);
+      add_edit(n);
+      return true;
+    }
+    if (node.is_computed_member) {
+      const std::uint32_t pair_off = static_cast<std::uint32_t>(extra_args_.size());
+      extra_args_.push_back(ArgSpan{node.base_start, node.base_end, false, node.base_edits});
+      extra_args_.push_back(ArgSpan{node.idx_start, node.idx_end, false, node.idx_edits});
+      EditNode n;
+      n.kind = EditKind::ComputedMember;
+      n.start = node.start;
+      n.end = node.end;
+      n.extra_off = pair_off;
+      n.extra_count = 2;
+      n.flags = (node.optional ? 1u : 0u) | (wrap_in_new ? 2u : 0u) |
+                (node.idx_has_comma ? 4u : 0u);
       add_edit(n);
       return true;
     }
@@ -2010,6 +2096,91 @@ class JsRewriter {
       return true;
     }
     return false;
+  }
+
+  void add_call_prop_edit(const ExprInfo& cm, bool call_optional,
+                          const std::vector<ArgSpan>& args, std::uint32_t end) {
+    const std::uint32_t off = static_cast<std::uint32_t>(extra_args_.size());
+    extra_args_.push_back(ArgSpan{cm.base_start, cm.base_end, false, cm.base_edits});
+    extra_args_.push_back(ArgSpan{cm.idx_start, cm.idx_end, false, cm.idx_edits});
+    for (const auto& a : args) {
+      extra_args_.push_back(a);
+    }
+    EditNode n;
+    n.kind = EditKind::CallProp;
+    n.start = cm.start;
+    n.end = end;
+    n.extra_off = off;
+    n.extra_count = static_cast<std::uint32_t>(2 + args.size());
+    n.flags = (cm.optional ? 1u : 0u) | (call_optional ? 2u : 0u) |
+              (cm.idx_has_comma ? 4u : 0u);
+    add_edit(n);
+  }
+
+  ExprInfo handle_subscript(const ExprInfo& cur_expr, bool has_opt_punct,
+                            std::uint32_t lbrack_start) {
+    push_edit_list();
+    const bool committed = commit_read_if_needed(cur_expr);
+    const bool opt_replaced_after_base =
+        committed ? cur_expr.in_optional_chain : cur_expr.opt_chain_replaced;
+    const EditSpan base_edits = pop_edit_list();
+
+    next(true);  // '['
+    bool has_idx = false;
+    ExprInfo idx_expr{};
+    EditSpan idx_edits{};
+    if (!is_punct("]")) {
+      push_edit_list();
+      idx_expr = parse_expression(true);
+      idx_edits = pop_edit_list();
+      has_idx = true;
+    }
+    Token close;
+    const std::uint32_t end = match_punct("]", false, &close) ? close.end : cur_.start;
+    const bool chain_opt = has_opt_punct || cur_expr.in_optional_chain;
+
+    const std::uint8_t tb =
+        (has_idx && idx_expr.has_literal_string)
+            ? trapped_member_bit(idx_expr.literal_string)
+            : TRAP_NONE;
+    if (has_idx && idx_edits.head == -1 && tb != TRAP_NONE && !cur_expr.is_super) {
+      ExprInfo next_expr;
+      next_expr.start = cur_expr.start;
+      next_expr.end = end;
+      next_expr.is_trapped_member = true;
+      next_expr.trapped_prop = tb;
+      next_expr.optional = chain_opt;
+      next_expr.in_optional_chain = chain_opt;
+      next_expr.base_start = cur_expr.start;
+      next_expr.base_end = cur_expr.end;
+      next_expr.base_edits = base_edits;
+      return next_expr;
+    }
+    if (!has_idx || cur_expr.is_super ||
+        (idx_edits.head == -1 && (idx_expr.has_literal_string || idx_expr.is_numeric_literal))) {
+      append_edits(base_edits);
+      if (!has_opt_punct && opt_replaced_after_base) {
+        add_text_edit(lbrack_start, lbrack_start, "?.");
+      }
+      append_edits(idx_edits);
+      ExprInfo res{cur_expr.start, end};
+      res.in_optional_chain = chain_opt;
+      return res;
+    }
+    ExprInfo next_expr;
+    next_expr.start = cur_expr.start;
+    next_expr.end = end;
+    next_expr.is_computed_member = true;
+    next_expr.optional = chain_opt;
+    next_expr.in_optional_chain = chain_opt;
+    next_expr.base_start = cur_expr.start;
+    next_expr.base_end = cur_expr.end;
+    next_expr.base_edits = base_edits;
+    next_expr.idx_start = idx_expr.start;
+    next_expr.idx_end = idx_expr.end;
+    next_expr.idx_edits = idx_edits;
+    next_expr.idx_has_comma = idx_expr.has_comma;
+    return next_expr;
   }
 
   ExprInfo parse_member_or_call_chain(ExprInfo cur_expr, bool allow_calls) {
@@ -2040,14 +2211,8 @@ class JsRewriter {
             if (tok_.tok_is_kw(after_meta_dot, "url")) {
               next(false);
               const Token url_tok = next(false);
-              EditNode n;
-              n.kind = EditKind::Text;
-              n.start = cur_expr.start;
-              n.end = url_tok.end;
               const std::string repl = std::string(rt_) + ".metaUrl(import.meta.url)";
-              n.text_off = intern_text(repl);
-              n.text_len = static_cast<std::uint32_t>(repl.size());
-              add_edit(n);
+              add_text_edit(cur_expr.start, url_tok.end, repl);
               cur_expr = ExprInfo{cur_expr.start, url_tok.end};
               continue;
             }
@@ -2091,47 +2256,32 @@ class JsRewriter {
       if (is_punct(".") || is_punct("?.")) {
         const Token op = next(false);
         const bool optional = (val(op) == "?.");
+        const bool chain_opt = optional || cur_expr.in_optional_chain;
 
         if (optional && is_punct("(")) {
           if (!allow_calls) break;
+          if (cur_expr.is_computed_member) {
+            std::vector<ArgSpan> args;
+            const std::uint32_t end = parse_arguments(args);
+            add_call_prop_edit(cur_expr, true, args, end);
+            cur_expr = ExprInfo{cur_expr.start, end};
+            cur_expr.is_call_result = true;
+            cur_expr.in_optional_chain = true;
+            cur_expr.opt_chain_replaced = true;
+            continue;
+          }
           commit_read_if_needed(cur_expr, false);
           std::vector<ArgSpan> args;
           const std::uint32_t end = parse_arguments(args);
           for (const auto& a : args) append_edits(a.edits);
           cur_expr = ExprInfo{cur_expr.start, end};
           cur_expr.is_call_result = true;
+          cur_expr.in_optional_chain = true;
           continue;
         }
 
         if (optional && is_punct("[")) {
-          push_edit_list();
-          commit_read_if_needed(cur_expr);
-          const EditSpan base_edits = pop_edit_list();
-          next(true);  // '['
-          push_edit_list();
-          const ExprInfo idx_expr = parse_expression(true);
-          const EditSpan idx_edits = pop_edit_list();
-          Token close;
-          const std::uint32_t end = match_punct("]", false, &close) ? close.end : cur_.start;
-
-          const std::uint8_t tb =
-              idx_expr.has_literal_string ? trapped_member_bit(idx_expr.literal_string) : TRAP_NONE;
-          if (idx_edits.head == -1 && tb != TRAP_NONE && !cur_expr.is_super) {
-            ExprInfo next_expr;
-            next_expr.start = cur_expr.start;
-            next_expr.end = end;
-            next_expr.is_trapped_member = true;
-            next_expr.trapped_prop = tb;
-            next_expr.optional = true;
-            next_expr.base_start = cur_expr.start;
-            next_expr.base_end = cur_expr.end;
-            next_expr.base_edits = base_edits;
-            cur_expr = std::move(next_expr);
-          } else {
-            append_edits(base_edits);
-            append_edits(idx_edits);
-            cur_expr = ExprInfo{cur_expr.start, end};
-          }
+          cur_expr = handle_subscript(cur_expr, true, cur_.start);
           continue;
         }
 
@@ -2141,21 +2291,31 @@ class JsRewriter {
               (prop_tok.type == TokType::Ident) ? trapped_member_bit(val(prop_tok)) : TRAP_NONE;
           if (tb != TRAP_NONE && !cur_expr.is_super) {
             push_edit_list();
-            commit_read_if_needed(cur_expr);
+            const bool committed = commit_read_if_needed(cur_expr);
+            if (!optional && !committed && cur_expr.opt_chain_replaced) {
+              add_text_edit(op.start, op.end, "?.");
+            }
             const EditSpan base_edits = pop_edit_list();
             ExprInfo next_expr;
             next_expr.start = cur_expr.start;
             next_expr.end = prop_tok.end;
             next_expr.is_trapped_member = true;
             next_expr.trapped_prop = tb;
-            next_expr.optional = optional;
+            next_expr.optional = chain_opt;
+            next_expr.in_optional_chain = chain_opt;
             next_expr.base_start = cur_expr.start;
             next_expr.base_end = cur_expr.end;
             next_expr.base_edits = base_edits;
             cur_expr = std::move(next_expr);
           } else {
-            commit_read_if_needed(cur_expr);
+            const bool committed = commit_read_if_needed(cur_expr);
+            const bool opt_replaced =
+                committed ? cur_expr.in_optional_chain : cur_expr.opt_chain_replaced;
+            if (!optional && opt_replaced) {
+              add_text_edit(op.start, op.end, "?.");
+            }
             cur_expr = ExprInfo{cur_expr.start, prop_tok.end};
+            cur_expr.in_optional_chain = chain_opt;
           }
           continue;
         }
@@ -2163,34 +2323,7 @@ class JsRewriter {
       }
 
       if (is_punct("[")) {
-        push_edit_list();
-        commit_read_if_needed(cur_expr);
-        const EditSpan base_edits = pop_edit_list();
-        next(true);  // '['
-        push_edit_list();
-        const ExprInfo idx_expr = parse_expression(true);
-        const EditSpan idx_edits = pop_edit_list();
-        Token close;
-        const std::uint32_t end = match_punct("]", false, &close) ? close.end : cur_.start;
-
-        const std::uint8_t tb =
-            idx_expr.has_literal_string ? trapped_member_bit(idx_expr.literal_string) : TRAP_NONE;
-        if (idx_edits.head == -1 && tb != TRAP_NONE && !cur_expr.is_super) {
-          ExprInfo next_expr;
-          next_expr.start = cur_expr.start;
-          next_expr.end = end;
-          next_expr.is_trapped_member = true;
-          next_expr.trapped_prop = tb;
-          next_expr.optional = false;
-          next_expr.base_start = cur_expr.start;
-          next_expr.base_end = cur_expr.end;
-          next_expr.base_edits = base_edits;
-          cur_expr = std::move(next_expr);
-        } else {
-          append_edits(base_edits);
-          append_edits(idx_edits);
-          cur_expr = ExprInfo{cur_expr.start, end};
-        }
+        cur_expr = handle_subscript(cur_expr, false, cur_.start);
         continue;
       }
 
@@ -2215,12 +2348,31 @@ class JsRewriter {
           cur_expr.is_call_result = true;
           continue;
         }
-        commit_read_if_needed(cur_expr, false);
+        if (cur_expr.is_computed_member) {
+          std::vector<ArgSpan> args;
+          const std::uint32_t end = parse_arguments(args);
+          add_call_prop_edit(cur_expr, false, args, end);
+          const bool was_opt = cur_expr.in_optional_chain;
+          cur_expr = ExprInfo{cur_expr.start, end};
+          cur_expr.is_call_result = true;
+          cur_expr.in_optional_chain = was_opt;
+          cur_expr.opt_chain_replaced = was_opt;
+          continue;
+        }
+        const std::uint32_t lparen_start = cur_.start;
+        const bool committed = commit_read_if_needed(cur_expr, false);
+        const bool opt_replaced =
+            committed ? cur_expr.in_optional_chain : cur_expr.opt_chain_replaced;
+        if (opt_replaced) {
+          add_text_edit(lparen_start, lparen_start, "?.");
+        }
         std::vector<ArgSpan> args;
         const std::uint32_t end = parse_arguments(args);
         for (const auto& a : args) append_edits(a.edits);
+        const bool was_opt = cur_expr.in_optional_chain;
         cur_expr = ExprInfo{cur_expr.start, end};
         cur_expr.is_call_result = true;
+        cur_expr.in_optional_chain = was_opt;
         continue;
       }
 
@@ -2237,6 +2389,8 @@ class JsRewriter {
   }
 
   ExprInfo parse_new_expression() {
+    DepthGuard depth(this);
+    if (!depth.ok()) return ExprInfo{cur_.start, cur_.start};
     const std::uint32_t start = cur_.start;
     next(true);  // 'new'
     if (is_punct(".")) {
@@ -2252,8 +2406,7 @@ class JsRewriter {
     const ExprInfo callee = parse_member_or_call_chain(base, false);
     commit_read_if_needed(callee);
     const EditSpan callee_edits = pop_edit_list();
-    if (callee_edits.head != -1 && edits_[callee_edits.head].start == callee.start &&
-        !base.is_parenthesized) {
+    if (callee_edits.head != -1 && edits_[callee_edits.head].start == callee.start) {
       EditNode n;
       n.kind = EditKind::ParenWrap;
       n.start = callee.start;
@@ -2283,12 +2436,20 @@ class JsRewriter {
       const Token op = next(true);
       const ExprInfo operand = parse_unary_expression(false, false);
       if (operand.is_trapped_member) append_edits(operand.base_edits);
+      else if (operand.is_computed_member) {
+        append_edits(operand.base_edits);
+        append_edits(operand.idx_edits);
+      }
       return ExprInfo{op.start, operand.end};
     }
     const ExprInfo lhs = parse_left_hand_side_expression(true, in_for_header);
     if (!cur_.line_before && cur_.type == TokType::Punct && is_update_op(val(cur_))) {
       const Token op = next(false);
       if (lhs.is_trapped_member) append_edits(lhs.base_edits);
+      else if (lhs.is_computed_member) {
+        append_edits(lhs.base_edits);
+        append_edits(lhs.idx_edits);
+      }
       return ExprInfo{lhs.start, op.end};
     }
     (void)is_stmt_start;
@@ -2326,6 +2487,9 @@ class JsRewriter {
       const ExprInfo sub = parse_unary_expression(false, false);
       if (op_v == "delete" && sub.is_trapped_member) {
         append_edits(sub.base_edits);
+      } else if (op_v == "delete" && sub.is_computed_member) {
+        append_edits(sub.base_edits);
+        append_edits(sub.idx_edits);
       } else {
         commit_read_if_needed(sub, false);
       }
@@ -2430,6 +2594,25 @@ class JsRewriter {
           return ExprInfo{outer_start, rhs.end};
         }
 
+        if (left.is_computed_member && !left.optional && (op_v == "=" || op_v == "+=")) {
+          push_edit_list();
+          const ExprInfo rhs = parse_assignment_expression(allow_in);
+          const EditSpan rhs_edits = pop_edit_list();
+          const std::uint32_t off = static_cast<std::uint32_t>(extra_args_.size());
+          extra_args_.push_back(ArgSpan{left.base_start, left.base_end, false, left.base_edits});
+          extra_args_.push_back(ArgSpan{left.idx_start, left.idx_end, false, left.idx_edits});
+          extra_args_.push_back(ArgSpan{rhs.start, rhs.end, false, rhs_edits});
+          EditNode n;
+          n.kind = EditKind::SetPropMember;
+          n.start = left.start;
+          n.end = rhs.end;
+          n.extra_off = off;
+          n.extra_count = 3;
+          n.flags = ((op_v == "+=") ? 1u : 0u) | (left.idx_has_comma ? 4u : 0u);
+          add_edit(n);
+          return ExprInfo{outer_start, rhs.end};
+        }
+
         if (left.bare_ident == TRAP_LOCATION && (op_v == "=" || op_v == "+=")) {
           push_edit_list();
           const ExprInfo rhs = parse_assignment_expression(allow_in);
@@ -2450,7 +2633,10 @@ class JsRewriter {
         }
 
         if (left.is_trapped_member) append_edits(left.base_edits);
-        else append_edits(lhs_edits);
+        else if (left.is_computed_member) {
+          append_edits(left.base_edits);
+          append_edits(left.idx_edits);
+        } else append_edits(lhs_edits);
         chained = true;
         is_stmt_start = false;
         in_for_header = false;
@@ -2470,6 +2656,10 @@ class JsRewriter {
       }
       if (!chained && in_for_header && (is_kw("of") || is_kw("in"))) {
         if (left.is_trapped_member) append_edits(left.base_edits);
+        else if (left.is_computed_member) {
+          append_edits(left.base_edits);
+          append_edits(left.idx_edits);
+        }
         return left;
       }
       commit_read_if_needed(left, false);
@@ -2485,7 +2675,8 @@ class JsRewriter {
     while (is_punct(",")) {
       next(true);
       const ExprInfo item = parse_assignment_expression(allow_in, false, false);
-      first.end = item.end;
+      first = ExprInfo{first.start, item.end};
+      first.has_comma = true;
     }
     return first;
   }
@@ -2535,7 +2726,7 @@ class JsRewriter {
     }
     if (is_kw("extends")) {
       next(true);
-      parse_left_hand_side_expression(true);
+      commit_read_if_needed(parse_left_hand_side_expression(true));
     }
     enter_scope(SCOPE_BLOCK);
     if (is_punct("{")) parse_class_body();
@@ -3097,6 +3288,68 @@ class JsRewriter {
         render_range(e.sub_start, e.sub_end, e.children, out);
         out.push_back(')');
         if (wrap_new) out.push_back(')');
+        break;
+      }
+      case EditKind::ComputedMember: {
+        const ArgSpan& base = extra_args_[e.extra_off];
+        const ArgSpan& idx = extra_args_[e.extra_off + 1];
+        const bool optional = (e.flags & 1u) != 0;
+        const bool wrap_new = (e.flags & 2u) != 0;
+        const bool idx_has_comma = (e.flags & 4u) != 0;
+        if (wrap_new) out.push_back('(');
+        out.append(rt_);
+        out.append(optional ? ".getPropOpt(" : ".getProp(");
+        render_range(base.start, base.end, base.edits, out);
+        out.append(", ");
+        if (idx_has_comma) out.push_back('(');
+        render_range(idx.start, idx.end, idx.edits, out);
+        if (idx_has_comma) out.push_back(')');
+        out.push_back(')');
+        if (wrap_new) out.push_back(')');
+        break;
+      }
+      case EditKind::SetPropMember: {
+        const ArgSpan& base = extra_args_[e.extra_off];
+        const ArgSpan& idx = extra_args_[e.extra_off + 1];
+        const ArgSpan& rhs = extra_args_[e.extra_off + 2];
+        const bool is_add = (e.flags & 1u) != 0;
+        const bool idx_has_comma = (e.flags & 4u) != 0;
+        out.append(rt_);
+        out.append(is_add ? ".addProp(" : ".setProp(");
+        render_range(base.start, base.end, base.edits, out);
+        out.append(", ");
+        if (idx_has_comma) out.push_back('(');
+        render_range(idx.start, idx.end, idx.edits, out);
+        if (idx_has_comma) out.push_back(')');
+        out.append(", ");
+        render_range(rhs.start, rhs.end, rhs.edits, out);
+        out.push_back(')');
+        break;
+      }
+      case EditKind::CallProp: {
+        const ArgSpan& base = extra_args_[e.extra_off];
+        const ArgSpan& idx = extra_args_[e.extra_off + 1];
+        const bool base_opt = (e.flags & 1u) != 0;
+        const bool call_opt = (e.flags & 2u) != 0;
+        const bool idx_has_comma = (e.flags & 4u) != 0;
+        std::string_view helper = ".callProp(";
+        if (base_opt && call_opt) helper = ".callPropOptMaybe(";
+        else if (base_opt) helper = ".callPropOpt(";
+        else if (call_opt) helper = ".callPropMaybe(";
+        out.append(rt_);
+        out.append(helper);
+        render_range(base.start, base.end, base.edits, out);
+        out.append(", ");
+        if (idx_has_comma) out.push_back('(');
+        render_range(idx.start, idx.end, idx.edits, out);
+        if (idx_has_comma) out.push_back(')');
+        for (std::uint32_t k = 2; k < e.extra_count; ++k) {
+          const ArgSpan& a = extra_args_[e.extra_off + k];
+          out.append(", ");
+          if (a.is_spread) out.append("...");
+          render_range(a.start, a.end, a.edits, out);
+        }
+        out.push_back(')');
         break;
       }
       case EditKind::ImportUrl: {

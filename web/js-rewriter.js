@@ -38,7 +38,7 @@ const BINARY_PRECEDENCE = new Map([
 ]);
 
 const UNARY_KEYWORDS = new Set(["delete", "void", "typeof"]);
-const UNARY_PUNCTS = new Set(["+", "-", "!", "~", "++", "--"]);
+const UNARY_PUNCTS = new Set(["+", "-", "!", "~"]);
 
 // Punctuators ordered longest-first where prefixes overlap.
 const MULTI_PUNCTS = [
@@ -674,17 +674,19 @@ export function rewriteJs(code, options = {}) {
   const isModule = Boolean(options.isModule);
   const inlineEvent = Boolean(options.inlineEvent);
 
-  const wasmOut = wasmRewriteJs(src, {
-    runtimeName: rt,
-    baseUrl,
-    proxyBase,
-    proxyPrefix,
-    token,
-    encodeTarget,
-    isModule,
-    inlineEvent,
-  });
-  if (wasmOut !== null) return wasmOut;
+  if (!options.noWasm) {
+    const wasmOut = wasmRewriteJs(src, {
+      runtimeName: rt,
+      baseUrl,
+      proxyBase,
+      proxyPrefix,
+      token,
+      encodeTarget,
+      isModule,
+      inlineEvent,
+    });
+    if (wasmOut !== null) return wasmOut;
+  }
 
   const baseUrlJson = JSON.stringify(baseUrl);
 
@@ -699,6 +701,10 @@ export function rewriteJs(code, options = {}) {
     bindings: new Set(),
   };
   let currentScope = rootScope;
+
+  const MAX_PARSE_DEPTH = 750;
+  let parseDepth = 0;
+  let depthExceeded = false;
 
   const editStack = [[]];
 
@@ -1115,14 +1121,16 @@ export function rewriteJs(code, options = {}) {
     const isDestructAssignTarget =
       isPunct("=") || (inForHeader && (isKeyword("of") || isKeyword("in")));
     if (isDestructAssignTarget) {
-      // Append edits for computed keys and default values, but NOT shorthand/kv target bindings.
+      // Append edits for computed keys, default values, and unwrapped inner member targets.
       appendEdits(innerEdits);
       for (const p of props) {
         if (p.kind === "default") {
           appendEdits(p.defEdits);
+        } else if (p.kind === "kv" && !p.valSpan.isAggregate) {
+          appendUnwrappedDestructEdits(p.valEdits, p.valSpan.start, p.valSpan.end);
         }
       }
-      return { start, end, isDestructObj: true, hasLocationKey };
+      return { start, end, isDestructObj: true, hasLocationKey, isAggregate: true };
     }
 
     // Normal object literal expression: commit kv edits and shorthand rewrites.
@@ -1146,7 +1154,20 @@ export function rewriteJs(code, options = {}) {
         });
       }
     }
-    return { start, end, isDestructObj: false, hasLocationKey: false };
+    return { start, end, isDestructObj: false, hasLocationKey: false, isAggregate: true };
+  }
+
+  function appendUnwrappedDestructEdits(editsList, spanStart, spanEnd) {
+    for (const e of editsList) {
+      if (e.start === spanStart && e.end === spanEnd) {
+        if (e.isBareTrap) continue;
+        if (e.unwrapEdits) {
+          appendUnwrappedDestructEdits(e.unwrapEdits, spanStart, spanEnd);
+          continue;
+        }
+      }
+      addEdit(e);
+    }
   }
 
   function parseArrayLiteralOrDestructPattern(inForHeader = false) {
@@ -1178,17 +1199,13 @@ export function rewriteJs(code, options = {}) {
         appendEdits(r.elemEdits);
       }
     } else {
-      // Only commit edits from sub-expressions that aren't bare trapped idents directly as array elements.
+      // Only commit edits from sub-expressions that aren't bare/outer member traps on assignment targets.
       for (const r of elemRecords) {
-        for (const e of r.elemEdits) {
-          if (e.isBareTrap && e.start === r.elemSpan.start && e.end === r.elemSpan.end) {
-            continue;
-          }
-          addEdit(e);
-        }
+        if (r.elemSpan.isAggregate) continue;
+        appendUnwrappedDestructEdits(r.elemEdits, r.elemSpan.start, r.elemSpan.end);
       }
     }
-    return { start, end, isDestructArr: isDestructAssignTarget };
+    return { start, end, isDestructArr: isDestructAssignTarget, isAggregate: true };
   }
 
   function parseFunctionExpression(isAsync) {
@@ -1290,7 +1307,7 @@ export function rewriteJs(code, options = {}) {
     }
     if (isKeyword("extends")) {
       next(true);
-      parseLeftHandSideExpression(true);
+      commitReadIfNeeded(parseLeftHandSideExpression(true));
     }
     enterScope("block");
     if (clsName) declareBinding(clsName, "let");
@@ -1430,6 +1447,7 @@ export function rewriteJs(code, options = {}) {
         start: tok.start,
         end: tok.end,
         literalString: tok.type === "STRING" ? tok.value : undefined,
+        isNumericLiteral: tok.type === "NUMBER",
       };
     }
 
@@ -1488,8 +1506,34 @@ export function rewriteJs(code, options = {}) {
       addEdit({
         start: node.start,
         end: node.end,
+        isMemberReadTrap: true,
+        unwrapEdits: baseEdits,
         build(s, render, shadowedFn) {
           const callStr = `${rt}.${helper}(${render(baseStart, baseEnd, baseEdits, shadowedFn)})`;
+          return wrapInNew ? `(${callStr})` : callStr;
+        },
+      });
+      return true;
+    }
+    if (node.kind === "computed-member") {
+      const helper = node.optional ? "getPropOpt" : "getProp";
+      const baseEdits = node.baseEdits;
+      const baseStart = node.baseStart;
+      const baseEnd = node.baseEnd;
+      const idxEdits = node.idxEdits;
+      const idxStart = node.idxStart;
+      const idxEnd = node.idxEnd;
+      const idxHasComma = node.idxHasComma;
+      addEdit({
+        start: node.start,
+        end: node.end,
+        isMemberReadTrap: true,
+        unwrapEdits: [...baseEdits, ...idxEdits],
+        build(s, render, shadowedFn) {
+          const baseStr = render(baseStart, baseEnd, baseEdits, shadowedFn);
+          let idxStr = render(idxStart, idxEnd, idxEdits, shadowedFn);
+          if (idxHasComma) idxStr = `(${idxStr})`;
+          const callStr = `${rt}.${helper}(${baseStr}, ${idxStr})`;
           return wrapInNew ? `(${callStr})` : callStr;
         },
       });
@@ -1512,6 +1556,97 @@ export function rewriteJs(code, options = {}) {
       return true;
     }
     return false;
+  }
+
+  function makeCallPropEdit(cm, helper, args, end) {
+    return {
+      start: cm.start,
+      end,
+      build(s, render, shadowedFn) {
+        const baseStr = render(cm.baseStart, cm.baseEnd, cm.baseEdits, shadowedFn);
+        let idxStr = render(cm.idxStart, cm.idxEnd, cm.idxEdits, shadowedFn);
+        if (cm.idxHasComma) idxStr = `(${idxStr})`;
+        let argsStr = "";
+        for (const a of args) {
+          argsStr += `, ${a.isSpread ? "..." : ""}${render(a.start, a.end, a.edits, shadowedFn)}`;
+        }
+        return `${rt}.${helper}(${baseStr}, ${idxStr}${argsStr})`;
+      },
+    };
+  }
+
+  function handleSubscript(curExpr, hasOptPunct, lbrackStart) {
+    const baseEdits = pushEditList();
+    const committed = commitReadIfNeeded(curExpr);
+    const optReplacedAfterBase = committed
+      ? Boolean(curExpr.inOptionalChain)
+      : Boolean(curExpr.optChainReplaced);
+    popEditList();
+
+    next(true); // '['
+    let idxExpr = null;
+    let idxEdits = [];
+    if (!isPunct("]")) {
+      idxEdits = pushEditList();
+      idxExpr = parseExpression(true);
+      popEditList();
+    }
+    const close = matchPunct("]", false);
+    const end = close ? close.end : cur.start;
+    const chainOpt = hasOptPunct || Boolean(curExpr.inOptionalChain);
+
+    if (
+      idxExpr &&
+      idxEdits.length === 0 &&
+      typeof idxExpr.literalString === "string" &&
+      TRAPPED_MEMBERS.has(idxExpr.literalString) &&
+      !curExpr.isSuper
+    ) {
+      return {
+        kind: "trapped-member",
+        prop: idxExpr.literalString,
+        optional: chainOpt,
+        inOptionalChain: chainOpt,
+        optChainReplaced: false,
+        baseStart: curExpr.start,
+        baseEnd: curExpr.end,
+        baseEdits,
+        start: curExpr.start,
+        end,
+      };
+    }
+    if (
+      !idxExpr ||
+      curExpr.isSuper ||
+      (idxEdits.length === 0 && (typeof idxExpr.literalString === "string" || idxExpr.isNumericLiteral))
+    ) {
+      appendEdits(baseEdits);
+      if (!hasOptPunct && optReplacedAfterBase) {
+        addEdit({ start: lbrackStart, end: lbrackStart, text: "?." });
+      }
+      appendEdits(idxEdits);
+      return {
+        start: curExpr.start,
+        end,
+        inOptionalChain: chainOpt,
+        optChainReplaced: false,
+      };
+    }
+    return {
+      kind: "computed-member",
+      optional: chainOpt,
+      inOptionalChain: chainOpt,
+      optChainReplaced: false,
+      baseStart: curExpr.start,
+      baseEnd: curExpr.end,
+      baseEdits,
+      idxStart: idxExpr.start,
+      idxEnd: idxExpr.end,
+      idxEdits,
+      idxHasComma: Boolean(idxExpr.hasComma),
+      start: curExpr.start,
+      end,
+    };
   }
 
   function parseMemberOrCallChain(base, allowCalls) {
@@ -1593,6 +1728,7 @@ export function rewriteJs(code, options = {}) {
       if (isPunct(".") || isPunct("?.")) {
         const op = next(false);
         const optional = op.value === "?.";
+        const chainOpt = optional || Boolean(curExpr.inOptionalChain);
 
         // `obj?.(args)` or `obj?.[expr]`
         if (optional && isPunct("(")) {
@@ -1600,44 +1736,33 @@ export function rewriteJs(code, options = {}) {
             // Unlikely in `new a?.()`, bail cleanly
             break;
           }
+          if (curExpr.kind === "computed-member") {
+            const helper = curExpr.optional ? "callPropOptMaybe" : "callPropMaybe";
+            const { args, end } = parseArguments();
+            addEdit(makeCallPropEdit(curExpr, helper, args, end));
+            curExpr = {
+              start: curExpr.start,
+              end,
+              isCallResult: true,
+              inOptionalChain: true,
+              optChainReplaced: true,
+            };
+            continue;
+          }
           commitReadIfNeeded(curExpr, false);
           const { args, end } = parseArguments();
           for (const a of args) appendEdits(a.edits);
-          curExpr = { start: curExpr.start, end, isCallResult: true };
+          curExpr = {
+            start: curExpr.start,
+            end,
+            isCallResult: true,
+            inOptionalChain: true,
+            optChainReplaced: false,
+          };
           continue;
         }
         if (optional && isPunct("[")) {
-          const baseEdits = pushEditList();
-          commitReadIfNeeded(curExpr);
-          popEditList();
-          next(true); // '['
-          const idxEdits = pushEditList();
-          const idxExpr = parseExpression(true);
-          popEditList();
-          const close = matchPunct("]", false);
-          const end = close ? close.end : cur.start;
-
-          if (
-            idxEdits.length === 0 &&
-            typeof idxExpr.literalString === "string" &&
-            TRAPPED_MEMBERS.has(idxExpr.literalString) &&
-            !curExpr.isSuper
-          ) {
-            curExpr = {
-              kind: "trapped-member",
-              prop: idxExpr.literalString,
-              optional: true,
-              baseStart: curExpr.start,
-              baseEnd: curExpr.end,
-              baseEdits,
-              start: curExpr.start,
-              end,
-            };
-          } else {
-            appendEdits(baseEdits);
-            appendEdits(idxEdits);
-            curExpr = { start: curExpr.start, end };
-          }
+          curExpr = handleSubscript(curExpr, true, cur.start);
           continue;
         }
 
@@ -1649,12 +1774,17 @@ export function rewriteJs(code, options = {}) {
             !curExpr.isSuper
           ) {
             const baseEdits = pushEditList();
-            commitReadIfNeeded(curExpr);
+            const committed = commitReadIfNeeded(curExpr);
+            if (!optional && !committed && curExpr.optChainReplaced) {
+              addEdit({ start: op.start, end: op.end, text: "?." });
+            }
             popEditList();
             curExpr = {
               kind: "trapped-member",
               prop: propTok.value,
-              optional,
+              optional: chainOpt,
+              inOptionalChain: chainOpt,
+              optChainReplaced: false,
               baseStart: curExpr.start,
               baseEnd: curExpr.end,
               baseEdits,
@@ -1662,8 +1792,17 @@ export function rewriteJs(code, options = {}) {
               end: propTok.end,
             };
           } else {
-            commitReadIfNeeded(curExpr);
-            curExpr = { start: curExpr.start, end: propTok.end };
+            const committed = commitReadIfNeeded(curExpr);
+            const optReplaced = committed ? Boolean(curExpr.inOptionalChain) : Boolean(curExpr.optChainReplaced);
+            if (!optional && optReplaced) {
+              addEdit({ start: op.start, end: op.end, text: "?." });
+            }
+            curExpr = {
+              start: curExpr.start,
+              end: propTok.end,
+              inOptionalChain: chainOpt,
+              optChainReplaced: false,
+            };
           }
           continue;
         }
@@ -1671,38 +1810,7 @@ export function rewriteJs(code, options = {}) {
       }
 
       if (isPunct("[")) {
-        const baseEdits = pushEditList();
-        commitReadIfNeeded(curExpr);
-        popEditList();
-
-        next(true); // '['
-        const idxEdits = pushEditList();
-        const idxExpr = parseExpression(true);
-        popEditList();
-        const close = matchPunct("]", false);
-        const end = close ? close.end : cur.start;
-
-        if (
-          idxEdits.length === 0 &&
-          typeof idxExpr.literalString === "string" &&
-          TRAPPED_MEMBERS.has(idxExpr.literalString) &&
-          !curExpr.isSuper
-        ) {
-          curExpr = {
-            kind: "trapped-member",
-            prop: idxExpr.literalString,
-            optional: false,
-            baseStart: curExpr.start,
-            baseEnd: curExpr.end,
-            baseEdits,
-            start: curExpr.start,
-            end,
-          };
-        } else {
-          appendEdits(baseEdits);
-          appendEdits(idxEdits);
-          curExpr = { start: curExpr.start, end };
-        }
+        curExpr = handleSubscript(curExpr, false, cur.start);
         continue;
       }
 
@@ -1732,10 +1840,35 @@ export function rewriteJs(code, options = {}) {
           continue;
         }
 
-        commitReadIfNeeded(curExpr, false);
+        if (curExpr.kind === "computed-member") {
+          const helper = curExpr.optional ? "callPropOpt" : "callProp";
+          const { args, end } = parseArguments();
+          addEdit(makeCallPropEdit(curExpr, helper, args, end));
+          curExpr = {
+            start: curExpr.start,
+            end,
+            isCallResult: true,
+            inOptionalChain: Boolean(curExpr.inOptionalChain),
+            optChainReplaced: Boolean(curExpr.inOptionalChain),
+          };
+          continue;
+        }
+
+        const lparenStart = cur.start;
+        const committed = commitReadIfNeeded(curExpr, false);
+        const optReplaced = committed ? Boolean(curExpr.inOptionalChain) : Boolean(curExpr.optChainReplaced);
+        if (optReplaced) {
+          addEdit({ start: lparenStart, end: lparenStart, text: "?." });
+        }
         const { args, end } = parseArguments();
         for (const a of args) appendEdits(a.edits);
-        curExpr = { start: curExpr.start, end, isCallResult: true };
+        curExpr = {
+          start: curExpr.start,
+          end,
+          isCallResult: true,
+          inOptionalChain: Boolean(curExpr.inOptionalChain),
+          optChainReplaced: false,
+        };
         continue;
       }
 
@@ -1753,6 +1886,12 @@ export function rewriteJs(code, options = {}) {
   }
 
   function parseNewExpression() {
+    if (++parseDepth > MAX_PARSE_DEPTH) {
+      depthExceeded = true;
+      parseDepth -= 1;
+      return { start: cur.start, end: cur.start };
+    }
+    try {
     const start = cur.start;
     next(true); // 'new'
     if (isPunct(".")) {
@@ -1769,7 +1908,7 @@ export function rewriteJs(code, options = {}) {
     const callee = parseMemberOrCallChain(base, false);
     commitReadIfNeeded(callee);
     popEditList();
-    if (calleeEdits.length > 0 && calleeEdits[0].start === callee.start && !base.isParenthesized) {
+    if (calleeEdits.length > 0 && calleeEdits[0].start === callee.start) {
       addEdit({
         start: callee.start,
         end: callee.end,
@@ -1786,6 +1925,9 @@ export function rewriteJs(code, options = {}) {
       return { start, end };
     }
     return { start, end: callee.end };
+    } finally {
+      parseDepth -= 1;
+    }
   }
 
   function parseLeftHandSideExpression(allowCalls = true, inForHeader = false) {
@@ -1800,9 +1942,12 @@ export function rewriteJs(code, options = {}) {
     if (cur.type === "PUNCT" && UPDATE_OPS.has(cur.value)) {
       const op = next(true);
       const operand = parseUnaryExpression(false, false);
-      // Do NOT rewrite `++location` / `++obj.top` (invalid / write target).
+      // Do NOT rewrite `++location` / `++obj.top` / `++obj[k]` (invalid / write target).
       if (operand.kind === "trapped-member") {
         appendEdits(operand.baseEdits);
+      } else if (operand.kind === "computed-member") {
+        appendEdits(operand.baseEdits);
+        appendEdits(operand.idxEdits);
       }
       return { start: op.start, end: operand.end };
     }
@@ -1812,6 +1957,9 @@ export function rewriteJs(code, options = {}) {
       const op = next(false);
       if (lhs.kind === "trapped-member") {
         appendEdits(lhs.baseEdits);
+      } else if (lhs.kind === "computed-member") {
+        appendEdits(lhs.baseEdits);
+        appendEdits(lhs.idxEdits);
       }
       return { start: lhs.start, end: op.end };
     }
@@ -1820,6 +1968,12 @@ export function rewriteJs(code, options = {}) {
   }
 
   function parseUnaryExpression(isStmtStart = false, inForHeader = false) {
+    if (++parseDepth > MAX_PARSE_DEPTH) {
+      depthExceeded = true;
+      parseDepth -= 1;
+      return { start: cur.start, end: cur.start };
+    }
+    try {
     if (
       (cur.type === "PUNCT" && UNARY_PUNCTS.has(cur.value)) ||
       (cur.type === "IDENT" && UNARY_KEYWORDS.has(cur.value)) ||
@@ -1852,16 +2006,29 @@ export function rewriteJs(code, options = {}) {
       if (op.value === "delete" && sub.kind === "trapped-member") {
         // Preserve `delete obj.top` etc.
         appendEdits(sub.baseEdits);
+      } else if (op.value === "delete" && sub.kind === "computed-member") {
+        appendEdits(sub.baseEdits);
+        appendEdits(sub.idxEdits);
       } else {
         commitReadIfNeeded(sub, false);
       }
       return { start: op.start, end: sub.end };
     }
     return parseUpdateExpression(isStmtStart, inForHeader);
+    } finally {
+      parseDepth -= 1;
+    }
   }
 
   function parseBinaryExpression(minPrec, allowIn = true, isStmtStart = false, inForHeader = false) {
+    if (++parseDepth > MAX_PARSE_DEPTH) {
+      depthExceeded = true;
+      parseDepth -= 1;
+      return { start: cur.start, end: cur.start };
+    }
+    try {
     let left = parseUnaryExpression(isStmtStart, inForHeader);
+    if (depthExceeded) return left;
     // Commit read if left wasn't consumed by assignment or for-in/for-of.
     const nextIsBinary =
       (cur.type === "PUNCT" || cur.type === "IDENT") &&
@@ -1871,7 +2038,7 @@ export function rewriteJs(code, options = {}) {
       commitReadIfNeeded(left, false);
     }
 
-    while (true) {
+    while (!depthExceeded) {
       const isOp =
         (cur.type === "PUNCT" || cur.type === "IDENT") &&
         BINARY_PRECEDENCE.has(cur.value) &&
@@ -1887,12 +2054,21 @@ export function rewriteJs(code, options = {}) {
       left = { start: left.start, end: right.end };
     }
     return left;
+    } finally {
+      parseDepth -= 1;
+    }
   }
 
   function parseAssignmentExpression(allowIn = true, isStmtStart = false, inForHeader = false) {
+    if (++parseDepth > MAX_PARSE_DEPTH) {
+      depthExceeded = true;
+      parseDepth -= 1;
+      return { start: cur.start, end: cur.start };
+    }
+    try {
     let outerStart;
     let chained = false;
-    while (cur.type !== "EOF") {
+    while (cur.type !== "EOF" && !depthExceeded) {
       if (isKeyword("yield")) {
         const y = next(true);
         if (!chained) outerStart = y.start;
@@ -1925,6 +2101,7 @@ export function rewriteJs(code, options = {}) {
       const left = parseBinaryExpression(1, allowIn, isStmtStart, inForHeader);
       popEditList();
       if (!chained) outerStart = left.start;
+      if (depthExceeded) return { start: outerStart, end: left.end };
 
       if (cur.type === "PUNCT" && ASSIGN_OPS.has(cur.value)) {
         const op = next(true);
@@ -1958,8 +2135,32 @@ export function rewriteJs(code, options = {}) {
           addEdit({
             start: left.start,
             end: rhs.end,
+            isMemberAssignTrap: true,
+            unwrapEdits: [...left.baseEdits, ...rhsEdits],
             build(s, render, shadowedFn) {
               return `${rt}.${helper}(${render(left.baseStart, left.baseEnd, left.baseEdits, shadowedFn)}, ${render(rhs.start, rhs.end, rhsEdits, shadowedFn)})`;
+            },
+          });
+          return { start: outerStart, end: rhs.end };
+        }
+
+        // Case 2b: Computed member `obj[k] = rhs` / `obj[k] += rhs`
+        if (left.kind === "computed-member" && !left.optional && (op.value === "=" || op.value === "+=")) {
+          const rhsEdits = pushEditList();
+          const rhs = parseAssignmentExpression(allowIn);
+          popEditList();
+          const helper = op.value === "=" ? "setProp" : "addProp";
+          addEdit({
+            start: left.start,
+            end: rhs.end,
+            isMemberAssignTrap: true,
+            unwrapEdits: [...left.baseEdits, ...left.idxEdits, ...rhsEdits],
+            build(s, render, shadowedFn) {
+              const baseStr = render(left.baseStart, left.baseEnd, left.baseEdits, shadowedFn);
+              let idxStr = render(left.idxStart, left.idxEnd, left.idxEdits, shadowedFn);
+              if (left.idxHasComma) idxStr = `(${idxStr})`;
+              const rhsStr = render(rhs.start, rhs.end, rhsEdits, shadowedFn);
+              return `${rt}.${helper}(${baseStr}, ${idxStr}, ${rhsStr})`;
             },
           });
           return { start: outerStart, end: rhs.end };
@@ -1976,6 +2177,8 @@ export function rewriteJs(code, options = {}) {
           addEdit({
             start: left.start,
             end: rhs.end,
+            isMemberAssignTrap: true,
+            unwrapEdits: rhsEdits,
             build(s, render, shadowedFn) {
               const rhsStr = render(rhs.start, rhs.end, rhsEdits, shadowedFn);
               if (shadowedFn(locScope, "location")) {
@@ -1988,9 +2191,12 @@ export function rewriteJs(code, options = {}) {
           return { start: outerStart, end: rhs.end };
         }
 
-        // Case 4: Other assignments (`top = ...`, `parent = ...`, `obj.top = ...`, `x = ...`)
+        // Case 4: Other assignments (`top = ...`, `parent = ...`, `obj.top = ...`, `obj[k] ^= ...`, `x = ...`)
         if (left.kind === "trapped-member") {
           appendEdits(left.baseEdits);
+        } else if (left.kind === "computed-member") {
+          appendEdits(left.baseEdits);
+          appendEdits(left.idxEdits);
         } else {
           appendEdits(lhsEdits);
         }
@@ -2012,9 +2218,12 @@ export function rewriteJs(code, options = {}) {
         continue;
       }
       if (!chained && inForHeader && (isKeyword("of") || isKeyword("in"))) {
-        // LHS of `for (lhs of/in rhs)`: do NOT rewrite target `location` / `obj.top` / `obj.parent`.
+        // LHS of `for (lhs of/in rhs)`: do NOT rewrite target `location` / `obj.top` / `obj[k]`.
         if (left.kind === "trapped-member") {
           appendEdits(left.baseEdits);
+        } else if (left.kind === "computed-member") {
+          appendEdits(left.baseEdits);
+          appendEdits(left.idxEdits);
         }
         return left;
       }
@@ -2023,6 +2232,9 @@ export function rewriteJs(code, options = {}) {
       return left;
     }
     return { start: outerStart ?? cur.start, end: cur.end };
+    } finally {
+      parseDepth -= 1;
+    }
   }
 
   function parseExpression(allowIn = true, isStmtStart = false, inForHeader = false) {
@@ -2030,7 +2242,7 @@ export function rewriteJs(code, options = {}) {
     while (isPunct(",")) {
       next(true);
       const item = parseAssignmentExpression(allowIn, false, false);
-      first = { start: first.start, end: item.end };
+      first = { start: first.start, end: item.end, hasComma: true };
     }
     return first;
   }
@@ -2082,7 +2294,7 @@ export function rewriteJs(code, options = {}) {
     }
     if (isKeyword("extends")) {
       next(true);
-      parseLeftHandSideExpression(true);
+      commitReadIfNeeded(parseLeftHandSideExpression(true));
     }
     enterScope("block");
     if (isPunct("{")) parseClassBody();
@@ -2312,6 +2524,12 @@ export function rewriteJs(code, options = {}) {
 
   // Returns true if this statement ended WITHOUT an explicit ';' (for ASI '(' guard).
   function parseStatement(prevEndedWithoutSemi = false) {
+    if (++parseDepth > MAX_PARSE_DEPTH) {
+      depthExceeded = true;
+      parseDepth -= 1;
+      return false;
+    }
+    try {
     if (isPunct(";")) {
       next(true);
       return false;
@@ -2587,10 +2805,13 @@ export function rewriteJs(code, options = {}) {
     const hadSemi = isPunct(";");
     consumeSemicolon();
     return !hadSemi;
+    } finally {
+      parseDepth -= 1;
+    }
   }
 
   let prevEndedWithoutSemi = false;
-  while (cur.type !== "EOF") {
+  while (cur.type !== "EOF" && !depthExceeded) {
     const before = cur.start;
     prevEndedWithoutSemi = parseStatement(prevEndedWithoutSemi);
     if (cur.start === before && cur.type !== "EOF") {
@@ -2598,6 +2819,7 @@ export function rewriteJs(code, options = {}) {
     }
   }
 
+  if (depthExceeded) return src;
   const rootEdits = editStack[0];
   if (rootEdits.length === 0) return src;
   return renderRange(src, 0, src.length, rootEdits, isShadowed);

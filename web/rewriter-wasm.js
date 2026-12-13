@@ -423,6 +423,7 @@ export function wasmRewriteJs(code, opts) {
   if (
     !opts.inlineEvent &&
     code.indexOf("\\u") === -1 &&
+    code.indexOf("[") === -1 &&
     code.indexOf("location") === -1 &&
     code.indexOf("import") === -1 &&
     code.indexOf("eval") === -1 &&
