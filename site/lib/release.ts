@@ -14,6 +14,37 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.2.23",
+    date: "2026-12-12",
+    displayDate: "12 December 2026",
+    summary: "Show the embed-account sign-in prompt before the built-in fixture demo when signed out on /demo.",
+    notes: [
+      {
+        id: "v2-2-23-demo-gate-first",
+        title: "Account sign-in prompt before fixture fallback on /demo",
+        body: "Signed-out visitors on /demo now see the Google embed-account sign-in card and free-tier specification first, with the built-in fixture demo rendered below.",
+      },
+    ],
+  },
+  {
+    version: "2.2.22",
+    date: "2026-12-12",
+    displayDate: "12 December 2026",
+    summary: "Align v2 TLS, HTTP/2, Client Hints, computed-member JS/WASM rewriting, and runtime stealth for end-to-end Google OAuth sign-in.",
+    notes: [
+      {
+        id: "v2-2-22-network-stealth",
+        title: "Chrome TLS 1.3, HTTP/2, and Client Hints alignment",
+        body: "Adds RFC 8701 GREASE, Chrome TLS 1.3 extensions, and ClientHello padding in the browser TLS client; aligns HTTP/2 SETTINGS, connection/stream WINDOW_UPDATE, and pseudo-header order (:method, :authority, :scheme, :path) with Chrome; and synthesizes Sec-CH-UA* Client Hints (with per-origin Accept-CH persistence) and Upgrade-Insecure-Requests in the Service Worker.",
+      },
+      {
+        id: "v2-2-22-rewriter-and-runtime-stealth",
+        title: "Dynamic computed-member rewriting and runtime stealth",
+        body: "Traps dynamic computed member accesses (obj[key]) across both the JavaScript and C++ WASM rewriters while preserving this-binding and optional chaining; masks Function.prototype.toString across patched native functions and descriptors; supports TrustedScript objects in eval/timers; scrubs proxy URLs and engine frames from Performance entries and Error stacks; and cleans bootstrap DOM and global markers after install.",
+      },
+    ],
+  },
+  {
     version: "2.2.21",
     date: "2026-12-12",
     displayDate: "12 December 2026",

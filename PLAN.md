@@ -68,7 +68,7 @@ The [open roadmap items](#later) include sign-in inside proxied pages and live p
 | Rewriter | The rewriter is ours. Scramjet is AGPL-3.0-only and is not part of the product. |
 | v1 rewrite | HTML, CSS, URLs, and redirect `Location` headers. Cookies stay on the server. The iframe requests the next hop. The server proxies `http` and `https` over HTTP/1.1, with OpenSSL TLS for `https`. |
 | Meter | Request bytes plus response bytes. A fetch already in flight can finish. User remaining bytes at 0 refuse the next fetch. Embedder balance at 0 refuses it when unlimited is off. Unlimited skips only the embedder check. A user at 0 is still refused. Unlimited does not delete usage counters. |
-| Full browser | WebSockets shipped in 2.0.0 and in-proxy OAuth/Google sign-in shipped in 2.2.21. Google sign-in for the embedder dashboard remains separate. |
+| Full browser | WebSockets shipped in 2.0.0 and in-proxy OAuth/Google sign-in shipped in 2.2.21–2.2.22. Google sign-in for the embedder dashboard remains separate. |
 | Where it runs | The server is C++. The proxy, rewriter, cookie jar, meter, sessions, and x402 checks run there. |
 
 ## v1
@@ -159,7 +159,7 @@ The root `npm run dev` workflow serves a local test browser at `http://127.0.0.1
 | Who | What they get |
 | --- | --- |
 | Signed-in embedder | Account-gated demo at `/demo` (from `/dashboard`, `/#demo`, or Google `next=/demo`). |
-| Signed-out visitor | The built-in `https://fixture.local/*` fixture on `/demo` and `/#demo`, locked to that fixture on `--demo`. |
+| Signed-out visitor | On `/demo`, the embed-account sign-in prompt first, followed by the built-in `https://fixture.local/*` fixture (also on `/#demo`, locked to that fixture on `--demo`). |
 
 | Limit, non-admin | Value |
 | --- | --- |
@@ -217,11 +217,13 @@ v1 does not implement these. The boundaries stay stable so later work extends th
 | Public base | The rewriter, redirect handler, iframe shell, and `session.iframeUrl` take origin plus path prefix as an input. Custom domains swap the base. `<WormholeFrame sessionUrl>` does not change. |
 | Component | `sessionUrl` does not change when the frame gains script rewriting, WebSockets, or a custom domain. |
 
-### In-proxy Google and OAuth sign-in (2.2.21)
+### In-proxy Google and OAuth sign-in (2.2.21–2.2.22)
 
 Embedded browser navigations normalize `Sec-Fetch-Dest: iframe` to `document` (with `Sec-Fetch-User: ?1`) so identity providers such as `accounts.google.com` accept sign-in redirects and pages inside the iframe rather than rejecting them with HTTP 401/403. Cross-origin `GET` CORS fetches synthesize the caller's virtual `Origin` (and apply `strict-origin-when-cross-origin` `Referer`) so endpoints like Google Identity Services `/gsi/status` succeed.
 
 OAuth popups (`window.open` with popup features, named popups, blank popups navigated later, or `<form target>` submissions into named popups) open inside an in-frame virtual popup modal that shares the exact same storage partition, Service Worker, and browser-side cookie jar as the opener—without opening an external browser window. The JS runtime preserves `MessageEvent.origin` even when a popup calls `window.opener.postMessage()` immediately before `window.close()`, origin-scopes `StorageEvent` and `BroadcastChannel` for `storagerelay://` and popup relays, resolves `document.hasStorageAccess()`/`requestStorageAccess()`, and awaits cookie persistence before returning any navigation response (including HTTP 200 OAuth callbacks).
+
+From 2.2.22, the v2 browser engine aligns its TLS 1.3 ClientHello (RFC 8701 GREASE, Chrome extensions, and padding), HTTP/2 transport (`SETTINGS`, `WINDOW_UPDATE`, and `:method`, `:authority`, `:scheme`, `:path` pseudo-header ordering), and Service Worker `Sec-CH-UA*` Client Hints (with per-origin `Accept-CH` persistence) with Chrome. Both the JS and WASM rewriters trap dynamic computed member access (`obj[key]`), while the JS runtime masks `Function.prototype.toString` across patched natives and descriptors, rewrites `TrustedScript` eval payloads, scrubs proxy URLs and engine frames from `Performance` entries and `Error.stack`, and removes bootstrap DOM/global markers after installation.
 
 ## Later
 
@@ -233,7 +235,7 @@ OAuth popups (`window.open` with popup features, named popups, blank popups navi
 | [Encrypted byte tunnel](#encryption) | Shipped. This is the v2 transport. |
 | Script rewriting in the operator's page | Shipped in 1.11.0. `fetch`, `location`, and imports stay inside the proxy. |
 | WebSockets | Shipped in 2.0.0. The rest of a normal browser's network surface is still open. |
-| In-proxy Google and OAuth sign-in | Shipped in 2.2.21. Redirects, GIS/OAuth popups, `postMessage`, `StorageEvent`/`BroadcastChannel` relays, and callback cookies stay inside the embed. |
+| In-proxy Google and OAuth sign-in | Shipped in 2.2.21–2.2.22. Redirects, GIS/OAuth popups, `postMessage`, `StorageEvent`/`BroadcastChannel` relays, callback cookies, Chrome TLS/H2/Client Hints alignment, computed-member JS/WASM rewriting, and runtime stealth stay inside the embed. |
 | Live chain settlement through a hosted facilitator | Open |
 | Reliability features still to be detailed | Open |
 
@@ -502,4 +504,4 @@ Milestone 3 is complete as of 1.5.0.
 | 2 | Custom-domain serving: path-rewrite bases, encoded target segments, verified subdomains, `/internal/tls-check` | Shipped in 1.4.0 |
 | 3 | Egress rotation: `--egress-ip`, `--egress-peer`, sticky and per-request policy, cooldown failover | Shipped in 1.5.0 |
 | 4 | `POST /v1/topup`: EIP-712 and secp256k1, single-use nonce, verify then credit `amount * bytesPerUnit` then settle, with rollback | Shipped in 1.6.0 |
-| 5 | v2 browser engine | Tunnel 1.7.0. Browser TLS, HTTP, and cookies 1.8.0. HTML/CSS rewriter and Service Worker 1.9.0. Script rewriting 1.11.0. WebSockets 2.0.0. Engine cache and multiplexed tunnel 2.2.0. Top-level demo browsing and the framed Chromium workaround shipped in 2.2.15–2.2.16. Google Accounts opens in the browser from 2.2.21. Resuming third-party OAuth inside the iframe remains app-specific. |
+| 5 | v2 browser engine | Tunnel 1.7.0. Browser TLS, HTTP, and cookies 1.8.0. HTML/CSS rewriter and Service Worker 1.9.0. Script rewriting 1.11.0. WebSockets 2.0.0. Engine cache and multiplexed tunnel 2.2.0. Top-level demo browsing and the framed Chromium workaround shipped in 2.2.15–2.2.16. Google Accounts opens in the browser from 2.2.21, with Chrome TLS/H2/Client Hints, computed-member rewriting, and runtime stealth shipped in 2.2.22. Resuming third-party OAuth inside the iframe remains app-specific. |
