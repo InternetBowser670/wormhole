@@ -199,6 +199,17 @@ int main() {
            "export retains app.example.com");
     expect(exported[1].domain == ".github.com" && exported[1].name == "gh_sess",
            "export retains .github.com");
+
+    const auto exported_for_app =
+        sanitize_cookies_for_export_for_target(batch, "https://app.example.com/callback", 1000, 10);
+    expect(exported_for_app.size() == 2, "non-Google target strips Google cookies");
+
+    const auto exported_for_google =
+        sanitize_cookies_for_export_for_target(batch, "https://www.google.com/search?q=hi", 1000, 10);
+    expect(exported_for_google.size() == 3,
+           "Google target preserves .google.com session cookies while stripping accounts.* login cookies");
+    expect(exported_for_google[1].domain == ".google.com" && exported_for_google[1].name == "SID",
+           "Google target retains .google.com SID cookie");
   }
 
   // 4. Google cookie domain classifier & origin stay/handoff matching.

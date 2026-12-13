@@ -1263,6 +1263,7 @@ export function createV2Runtime(defaultConfig = {}) {
               bridge: Boolean(session.bridge) && !popupNav,
               bridgeOrigin: !popupNav ? session.bridgeOrigin : "",
               encodeTarget,
+              popup: Boolean(popupNav),
             }),
             "Cache-Control": "no-store",
             "Referrer-Policy": "no-referrer",

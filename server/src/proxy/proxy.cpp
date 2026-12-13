@@ -839,13 +839,35 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   const auto dest = header_value_view(request.headers, "sec-fetch-dest");
   const bool navigation = ascii_iequal(header_value_view(request.headers, "sec-fetch-mode"), "navigate") ||
                           ascii_iequal(dest, "document") || ascii_iequal(dest, "iframe") || ascii_iequal(dest, "frame");
-  // Keep the sign-in request out of the upstream dialer. Only a user click
-  // in the local shell can leave Wormhole. A 303 drops any submitted body.
+  // Keep the sign-in request out of the upstream dialer. When Remote Chromium
+  // is enabled, redirect to #remote= so the frame streams an isolated browser
+  // viewport; otherwise keep the external-tab #google= handoff. A 303 drops any submitted body.
   auto google_handoff = [&](std::string_view url) -> std::optional<Response> {
     if (!navigation || token == "demo") return std::nullopt;
     UrlParts parts;
     if (!split_url(url, parts)) return std::nullopt;
     if (ascii_iequal(parts.host, "accounts.google.com.")) return page(403, "Invalid Google Accounts destination.");
+    bool matches_remote = false;
+    if (settings_.remote_chromium_enabled) {
+      std::string bare_host = parts.host;
+      while (!bare_host.empty() && bare_host.back() == '.') bare_host.pop_back();
+      if (settings_.remote_chromium_origins.empty()) {
+        matches_remote = ascii_iequal(bare_host, "accounts.google.com");
+      } else {
+        matches_remote = is_remote_stay_host(bare_host, settings_.remote_chromium_origins);
+      }
+      if (!matches_remote) return std::nullopt;
+      if (ascii_iequal(bare_host, "accounts.google.com") && (parts.scheme != "https" || parts.port != 443)) {
+        return page(403, "Invalid Google Accounts destination.");
+      }
+      Response handoff;
+      handoff.status = 303;
+      handoff.headers.emplace_back("Cache-Control", "no-store");
+      handoff.headers.emplace_back("Referrer-Policy", "no-referrer");
+      handoff.headers.emplace_back("Location", effective_base + "/frame/?token=" + std::string(token) +
+                                   "#remote=" + rewriter::encode_target_url(url));
+      return handoff;
+    }
     if (!ascii_iequal(parts.host, "accounts.google.com")) return std::nullopt;
     if (parts.scheme != "https" || parts.port != 443) return page(403, "Invalid Google Accounts destination.");
     Response handoff;

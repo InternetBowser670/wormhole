@@ -1145,9 +1145,9 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
       if (method == "Network.getAllCookies" && handoff_pending && !handoff_emitted) {
         handoff_pending = false;
         handoff_emitted = true;
-        const std::vector<proxy::RemoteCookie> filtered = proxy::sanitize_cookies_for_export(
-            parse_cookies_from_json(result->find("cookies")), current_epoch_seconds());
         const std::string target_u = handoff_url.empty() ? current_url : handoff_url;
+        const std::vector<proxy::RemoteCookie> filtered = proxy::sanitize_cookies_for_export_for_target(
+            parse_cookies_from_json(result->find("cookies")), target_u, current_epoch_seconds());
         const std::string json = "{\"type\":\"handoff\",\"url\":" + js_quote(target_u) +
                                  ",\"title\":" + js_quote(current_title) +
                                  ",\"cookies\":" + serialize_remote_cookies(filtered) + "}";

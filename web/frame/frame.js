@@ -404,16 +404,7 @@ export function initFrame(options = {}) {
   }
 
   if (googleHandoff) {
-    // A reused frame can receive a different OAuth request without reloading.
-    function renderHandoff() {
-      const encoded = (loc.hash || "").startsWith("#google=")
-        ? (loc.hash || "").slice("#google=".length)
-        : "";
-      showGoogle(googleAccountsDestination(decodeTargetUrl(encoded)));
-    }
-    renderHandoff();
-    win?.addEventListener?.("hashchange", renderHandoff);
-    return { isLiveSession: true, token, proxyBase };
+    // Move handling below startRemoteViewport so enabled servers upgrade #google= seamlessly.
   }
 
   const explicitV2 = rawTransportParam === "v2" || rawTransportParam === "tunnel";
@@ -483,7 +474,7 @@ export function initFrame(options = {}) {
   const buildUrl = (targetUrl, mode = transportMode) =>
     buildFrameNavigationUrl({ proxyBase, token, targetUrl, transportMode: mode, encodeTarget });
   const clients =
-    remoteHandoff || explicitRemoteMode
+    googleHandoff || remoteHandoff || explicitRemoteMode
       ? null
       : clientModule?.createFrameClients(win, {
           proxyBase,
@@ -759,6 +750,37 @@ export function initFrame(options = {}) {
       }
     }
     return client;
+  }
+
+  if (googleHandoff) {
+    function currentGoogleDest() {
+      const encoded = (loc.hash || "").startsWith("#google=")
+        ? (loc.hash || "").slice("#google=".length)
+        : "";
+      return googleAccountsDestination(decodeTargetUrl(encoded));
+    }
+    function renderHandoff() {
+      const dest = currentGoogleDest();
+      if (options.remoteCapabilities && options.remoteCapabilities.enabled && dest) {
+        startRemoteViewport(dest);
+        return;
+      }
+      showGoogle(dest);
+      if (dest && options.remoteCapabilities === undefined) {
+        getCapabilities().then((caps) => {
+          if (caps && caps.enabled && currentGoogleDest() === dest) {
+            if (activeRemoteClient && !activeRemoteClient._closed) {
+              activeRemoteClient.navigate(dest);
+            } else {
+              startRemoteViewport(dest);
+            }
+          }
+        }).catch(() => {});
+      }
+    }
+    renderHandoff();
+    win?.addEventListener?.("hashchange", renderHandoff);
+    return { isLiveSession: true, token, proxyBase };
   }
 
   let remotePromise = null;

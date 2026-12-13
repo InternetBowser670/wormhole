@@ -203,7 +203,7 @@ export function resolveOmniboxInput(
 export function buildProxiedTabUrl(
   proxyBase: string,
   targetUrl: string,
-  { bridge = true } = {},
+  { bridge = true, remoteChromium = false } = {},
 ): string {
   const normalizedBase = proxyBase.endsWith("/") ? proxyBase : `${proxyBase}/`;
   const match = /^(https?:\/\/[^/?#]+)(?:\/p\/([^/]+)\/?)$/i.exec(normalizedBase);
@@ -219,7 +219,8 @@ export function buildProxiedTabUrl(
     if (target?.hostname === "accounts.google.com") {
       // The fragment stays local. The shell revalidates the destination.
       const encoded = btoa(demoNavigationUrl(target)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
-      return `${origin}/frame/?token=${encodeURIComponent(token)}#google=${encoded}`;
+      const hashPrefix = remoteChromium ? "#remote=" : "#google=";
+      return `${origin}/frame/?token=${encodeURIComponent(token)}${remoteChromium && bridge ? "&bridge=1" : ""}${hashPrefix}${encoded}`;
     }
     if (target?.hostname !== "fixture.local") {
       return `${origin}/frame/?token=${encodeURIComponent(token)}&url=${encodeURIComponent(targetUrl)}&autonav=1${bridge ? "&bridge=1" : ""}`;
@@ -480,13 +481,14 @@ export function createProxiedTab(
   id: string,
   resolution: OmniboxResolution,
   proxyBase: string,
+  remoteChromium = false,
 ): BrowserTab {
   const nextEntry = resolutionToHistoryEntry(resolution);
   return {
     id,
     history: [{ kind: "home", url: "", label: "New Tab" }, nextEntry],
     historyIndex: 1,
-    renderedSrc: buildProxiedTabUrl(proxyBase, resolution.url),
+    renderedSrc: buildProxiedTabUrl(proxyBase, resolution.url, { remoteChromium }),
     reloadKey: 1,
     loading: true,
     pendingNav: true,
@@ -507,10 +509,11 @@ export function shellNavigateTab(
   tab: BrowserTab,
   resolution: OmniboxResolution,
   proxyBase: string,
+  remoteChromium = false,
 ): BrowserTab {
   const nextEntry = resolutionToHistoryEntry(resolution);
   const current = currentTabEntry(tab);
-  const proxiedSrc = buildProxiedTabUrl(proxyBase, resolution.url);
+  const proxiedSrc = buildProxiedTabUrl(proxyBase, resolution.url, { remoteChromium });
 
   if (current.kind !== "home" && current.url === nextEntry.url) {
     return {
@@ -543,6 +546,7 @@ export function stepTabHistory(
   tab: BrowserTab,
   delta: -1 | 1,
   proxyBase: string,
+  remoteChromium = false,
 ): BrowserTab {
   const targetIdx = tab.historyIndex + delta;
   if (targetIdx < 0 || targetIdx >= tab.history.length) return tab;
@@ -561,7 +565,7 @@ export function stepTabHistory(
     };
   }
 
-  const proxiedSrc = buildProxiedTabUrl(proxyBase, targetEntry.url);
+  const proxiedSrc = buildProxiedTabUrl(proxyBase, targetEntry.url, { remoteChromium });
   return {
     ...tab,
     historyIndex: targetIdx,
@@ -574,12 +578,12 @@ export function stepTabHistory(
   };
 }
 
-export function reloadTabEntry(tab: BrowserTab, proxyBase: string): BrowserTab {
+export function reloadTabEntry(tab: BrowserTab, proxyBase: string, remoteChromium = false): BrowserTab {
   const current = currentTabEntry(tab);
   if (current.kind === "home") return tab;
   return {
     ...tab,
-    renderedSrc: buildProxiedTabUrl(proxyBase, current.url),
+    renderedSrc: buildProxiedTabUrl(proxyBase, current.url, { remoteChromium }),
     reloadKey: tab.reloadKey + 1,
     loading: true,
     pendingNav: true,

@@ -69,6 +69,13 @@ std::vector<RemoteCookie> sanitize_cookies_for_export(const std::vector<RemoteCo
                                                       std::int64_t now_epoch_s = 0,
                                                       std::size_t max_cookies = 512);
 
+// Target-aware variant: strips Google auth/app cookies for non-Google handoffs (like app.example.com),
+// while preserving Google/YouTube session cookies (still excluding accounts.google.com /
+// accounts.youtube.com login-endpoint host cookies) when handing off to a Google/YouTube site.
+std::vector<RemoteCookie> sanitize_cookies_for_export_for_target(
+    const std::vector<RemoteCookie>& cookies, std::string_view handoff_target_url,
+    std::int64_t now_epoch_s = 0, std::size_t max_cookies = 512);
+
 // True if host matches an entry in stay_origins (case-insensitive exact host or "*.suffix" pattern).
 bool is_remote_stay_host(std::string_view host, const std::vector<std::string>& stay_origins);
 

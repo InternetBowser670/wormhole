@@ -144,10 +144,34 @@ bool domain_matches_or_subdomain(std::string_view d, std::string_view base) {
                        ends_with(d, base));
 }
 
+enum class CookieExportFilter { KeepAll, DropGoogleAll, KeepGoogleSessionForGoogleTarget };
+
+bool is_google_login_endpoint_domain(std::string_view domain) {
+  std::string_view d = trim_ws(domain);
+  while (!d.empty() && d.front() == '.') d.remove_prefix(1);
+  while (!d.empty() && d.back() == '.') d.remove_suffix(1);
+  if (d.empty()) return false;
+  const std::string lower = ascii_lower(d);
+  if (domain_matches_or_subdomain(lower, "accounts.google.com") ||
+      domain_matches_or_subdomain(lower, "accounts.youtube.com")) {
+    return true;
+  }
+  if (lower.rfind("accounts.google.", 0) == 0) {
+    return is_google_domain_label_suffix(std::string_view(lower).substr(16));
+  }
+  return false;
+}
+
+bool is_google_or_youtube_target_host(std::string_view host) {
+  const std::string norm = normalize_host_pattern(host);
+  if (norm.empty()) return false;
+  return is_google_auth_or_app_cookie_domain(norm) || domain_matches_or_subdomain(norm, "youtube.com");
+}
+
 std::vector<RemoteCookie> sanitize_cookie_batch(const std::vector<RemoteCookie>& cookies,
                                                 std::int64_t now_epoch_s,
                                                 std::size_t max_cookies,
-                                                bool drop_google_domains) {
+                                                CookieExportFilter filter) {
   std::vector<RemoteCookie> out;
   out.reserve(cookies.size() < max_cookies ? cookies.size() : max_cookies);
   std::unordered_map<std::string, std::size_t> index_by_key;
@@ -155,7 +179,14 @@ std::vector<RemoteCookie> sanitize_cookie_batch(const std::vector<RemoteCookie>&
   for (const auto& c : cookies) {
     RemoteCookie clean;
     if (!sanitize_remote_cookie(c, clean, now_epoch_s)) continue;
-    if (drop_google_domains && is_google_auth_or_app_cookie_domain(clean.domain)) continue;
+    if (filter == CookieExportFilter::DropGoogleAll &&
+        is_google_auth_or_app_cookie_domain(clean.domain)) {
+      continue;
+    }
+    if (filter == CookieExportFilter::KeepGoogleSessionForGoogleTarget &&
+        is_google_login_endpoint_domain(clean.domain)) {
+      continue;
+    }
 
     std::string key;
     key.reserve(clean.domain.size() + clean.path.size() + clean.name.size() + 2);
@@ -311,13 +342,24 @@ bool sanitize_remote_cookie(const RemoteCookie& in, RemoteCookie& out, std::int6
 std::vector<RemoteCookie> sanitize_cookies_for_hydration(const std::vector<RemoteCookie>& cookies,
                                                          std::int64_t now_epoch_s,
                                                          std::size_t max_cookies) {
-  return sanitize_cookie_batch(cookies, now_epoch_s, max_cookies, false);
+  return sanitize_cookie_batch(cookies, now_epoch_s, max_cookies, CookieExportFilter::KeepAll);
 }
 
 std::vector<RemoteCookie> sanitize_cookies_for_export(const std::vector<RemoteCookie>& cookies,
                                                       std::int64_t now_epoch_s,
                                                       std::size_t max_cookies) {
-  return sanitize_cookie_batch(cookies, now_epoch_s, max_cookies, true);
+  return sanitize_cookie_batch(cookies, now_epoch_s, max_cookies, CookieExportFilter::DropGoogleAll);
+}
+
+std::vector<RemoteCookie> sanitize_cookies_for_export_for_target(
+    const std::vector<RemoteCookie>& cookies, std::string_view handoff_target_url,
+    std::int64_t now_epoch_s, std::size_t max_cookies) {
+  const std::string host = normalize_host_pattern(handoff_target_url);
+  const CookieExportFilter filter =
+      is_google_or_youtube_target_host(host)
+          ? CookieExportFilter::KeepGoogleSessionForGoogleTarget
+          : CookieExportFilter::DropGoogleAll;
+  return sanitize_cookie_batch(cookies, now_epoch_s, max_cookies, filter);
 }
 
 bool is_remote_stay_host(std::string_view host, const std::vector<std::string>& stay_origins) {

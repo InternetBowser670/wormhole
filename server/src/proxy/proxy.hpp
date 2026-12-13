@@ -73,6 +73,8 @@ struct Settings {
   int trial_duration_seconds = 600;
   std::int64_t trial_bytes = 40000000LL;
   bool trial_media_blocked = true;
+  bool remote_chromium_enabled = false;
+  std::vector<std::string> remote_chromium_origins;
 };
 
 struct Request {

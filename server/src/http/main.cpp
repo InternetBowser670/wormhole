@@ -2828,6 +2828,12 @@ int run(int argc, char** argv) {
     settings.trial_duration_seconds = options.billing.trial_duration_seconds;
     settings.trial_bytes = options.billing.trial_bytes;
     settings.trial_media_blocked = options.billing.trial_media_blocked;
+    const bool remote_chromium_ready =
+        options.remote_chromium.enabled &&
+        (!options.remote_chromium.cdp_url.empty() ||
+         !discover_chromium_binary(options.remote_chromium.binary_path).empty());
+    settings.remote_chromium_enabled = remote_chromium_ready;
+    settings.remote_chromium_origins = options.remote_chromium.origins;
     proxy::Service service(db, std::move(settings), resolve_name);
     auth_context.service = &service;
     StaticCache static_cache(std::filesystem::path(options.web));

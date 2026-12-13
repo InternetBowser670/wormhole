@@ -846,4 +846,15 @@ test("initFrame #remote= connects RemoteClient, syncs cookies/bridge, handles 10
   const bad = setupFrame("?token=tok_bad", "#remote=" + encodeTargetUrl("javascript:alert(1)"));
   assert.equal(FakeWs.instances.length, 0);
   assert.match(bad.els["#result"].textContent, /Invalid/);
+
+  // Legacy #google= fragment upgrades automatically to Remote Chromium when capabilities are enabled
+  FakeWs.instances = [];
+  const upgraded = setupFrame("?token=tok_upg", "#google=" + encodeTargetUrl(target), {
+    remoteCapabilities: { enabled: true, origins: ["accounts.google.com"] },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(upgraded.els["#google-accounts"].hidden, true);
+  assert.equal(upgraded.els["#remote-viewport"].hidden, false);
+  assert.equal(FakeWs.instances.length, 1);
+  assert.equal(FakeWs.instances[0].sent[0].url, target);
 });

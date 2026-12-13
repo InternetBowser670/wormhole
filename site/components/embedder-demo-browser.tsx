@@ -229,6 +229,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
   const [browserNotice, setBrowserNotice] = useState("");
   const [limitsOpen, setLimitsOpen] = useState(false);
   const [nowSec, setNowSec] = useState(0);
+  const [remoteChromium, setRemoteChromium] = useState(false);
 
   const refreshStatus = useCallback(async () => {
     if (!origin) return;
@@ -263,6 +264,18 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
     if (!origin) return;
     let cancelled = false;
     const controller = new AbortController();
+
+    fetch(`${origin.replace(/\/$/, "")}/status`, {
+      cache: "no-store",
+      signal: controller.signal,
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (!cancelled && data && typeof data === "object") {
+          setRemoteChromium(Boolean((data as { remoteChromium?: boolean }).remoteChromium));
+        }
+      })
+      .catch(() => {});
 
     fetchDemoStatus(origin, controller.signal)
       .then(async (next) => {
@@ -419,11 +432,11 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
       setBrowserNotice("");
       setTabs((prev) =>
         prev.map((tab) =>
-          tab.id === tabId ? shellNavigateTab(tab, resolution, sessionGrant.proxyBase) : tab,
+          tab.id === tabId ? shellNavigateTab(tab, resolution, sessionGrant.proxyBase, remoteChromium) : tab,
         ),
       );
     },
-    [quotaExhausted, sessionExpired, sessionGrant],
+    [quotaExhausted, remoteChromium, sessionExpired, sessionGrant],
   );
 
   const openUrlInNewProxyTab = useCallback(
@@ -462,7 +475,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
       }
 
       const newId = `tab-${nextTabSeqRef.current++}`;
-      const newTab = createProxiedTab(newId, resolution, sessionGrant.proxyBase);
+      const newTab = createProxiedTab(newId, resolution, sessionGrant.proxyBase, remoteChromium);
 
       setBrowserNotice("");
       setTabs((prev) => {
@@ -484,6 +497,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
       maxTabs,
       navigateTab,
       quotaExhausted,
+      remoteChromium,
       sessionExpired,
       sessionGrant,
       tabs.length,
@@ -606,7 +620,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
         const nextEntry = tab.history[tab.historyIndex - 1];
         if (!nextEntry) return tab;
         if (nextEntry.kind !== "home" && !canBrowse) return tab;
-        return stepTabHistory(tab, -1, proxyBase);
+        return stepTabHistory(tab, -1, proxyBase, remoteChromium);
       }),
     );
     setBrowserNotice("");
@@ -634,7 +648,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
         const targetEntry = tab.history[tab.historyIndex + 1];
         if (!targetEntry) return tab;
         if (targetEntry.kind !== "home" && !canBrowse) return tab;
-        return stepTabHistory(tab, 1, proxyBase);
+        return stepTabHistory(tab, 1, proxyBase, remoteChromium);
       }),
     );
     setBrowserNotice("");
@@ -656,7 +670,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
     setBrowserNotice("");
     setTabs((prev) =>
       prev.map((tab) =>
-        tab.id === activeTab.id ? reloadTabEntry(tab, sessionGrant.proxyBase) : tab,
+        tab.id === activeTab.id ? reloadTabEntry(tab, sessionGrant.proxyBase, remoteChromium) : tab,
       ),
     );
   }
@@ -709,7 +723,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
   const activeEngine = SEARCH_ENGINES[searchEngine];
   const omniboxPreview = resolveOmniboxInput(omniboxInput, searchEngine);
   const browserTabHref = omniboxPreview && sessionGrant && !sessionExpired && !quotaExhausted
-    ? buildProxiedTabUrl(sessionGrant.proxyBase, omniboxPreview.url, { bridge: false })
+    ? buildProxiedTabUrl(sessionGrant.proxyBase, omniboxPreview.url, { bridge: false, remoteChromium })
     : null;
   const omniboxModeLabel = !omniboxPreview
     ? "Search / URL"
