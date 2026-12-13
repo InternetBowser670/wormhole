@@ -12,6 +12,7 @@ CD_RUN := $(BUILD)\custom_domain_test.exe
 EG_RUN := $(BUILD)\egress_test.exe
 H2_RUN := $(BUILD)\h2_inflate_test.exe
 TUN_RUN := $(BUILD)\tunnel_test.exe
+RB_RUN := $(BUILD)\remote_browser_test.exe
 else
 EXE :=
 CXXFLAGS := -std=c++20 -Wall -Wextra -Werror -O3 -flto -pipe -I.. -I../guard -I../jar -I../rewriter $(if $(strip $(shell pg_config --includedir 2>/dev/null)),-I$(shell pg_config --includedir 2>/dev/null))
@@ -23,12 +24,13 @@ CD_RUN := ./$(BUILD)/custom_domain_test
 EG_RUN := ./$(BUILD)/egress_test
 H2_RUN := ./$(BUILD)/h2_inflate_test
 TUN_RUN := ./$(BUILD)/tunnel_test
+RB_RUN := ./$(BUILD)/remote_browser_test
 endif
 LDLIBS += -lz
 
 vpath %.cpp . ../auth ../proxy ../guard ../jar ../store ../meter ../rewriter ../session ../x402
 
-NAMES := main api_http dashboard_http domain_verify x402_facilitator tunnel_http tunnel_mux version config upstream h2 inflate egress oauth_http auth proxy forwarded custom_domain tunnel guard jar db meter charset css html rewriter url session x402
+NAMES := main api_http dashboard_http domain_verify x402_facilitator tunnel_http tunnel_mux remote_http remote_chromium remote_egress_proxy version config upstream h2 inflate egress oauth_http auth proxy forwarded custom_domain tunnel remote_browser guard jar db meter charset css html rewriter url session x402
 OBJS := $(addprefix $(BUILD)/,$(addsuffix .o,$(NAMES)))
 DEPS := $(OBJS:.o=.d)
 RELEASE_FILE := ../../../site/lib/release.ts
@@ -91,12 +93,16 @@ $(BUILD)/h2_inflate_test$(EXE): $(BUILD)/h2.o $(BUILD)/inflate.o ../../tests/pro
 $(BUILD)/tunnel_test$(EXE): $(BUILD)/tunnel.o ../../tests/proxy/tunnel_test.cpp ../proxy/tunnel.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) ../../tests/proxy/tunnel_test.cpp $(BUILD)/tunnel.o -o $@
 
-test: wormhole$(EXE) $(BUILD)/forwarded_test$(EXE) $(BUILD)/custom_domain_test$(EXE) $(BUILD)/egress_test$(EXE) $(BUILD)/h2_inflate_test$(EXE) $(BUILD)/tunnel_test$(EXE)
+$(BUILD)/remote_browser_test$(EXE): $(BUILD)/remote_browser.o ../../tests/proxy/remote_browser_test.cpp ../proxy/remote_browser.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) ../../tests/proxy/remote_browser_test.cpp $(BUILD)/remote_browser.o -o $@
+
+test: wormhole$(EXE) $(BUILD)/forwarded_test$(EXE) $(BUILD)/custom_domain_test$(EXE) $(BUILD)/egress_test$(EXE) $(BUILD)/h2_inflate_test$(EXE) $(BUILD)/tunnel_test$(EXE) $(BUILD)/remote_browser_test$(EXE)
 	$(FWD_RUN)
 	$(CD_RUN)
 	$(EG_RUN)
 	$(H2_RUN)
 	$(TUN_RUN)
+	$(RB_RUN)
 	$(MAKE) -C ../rewriter test
 	$(MAKE) -C ../x402 test
 	$(PY) ../../tests/proxy/proxy_test.py wormhole$(EXE)
@@ -111,6 +117,7 @@ test: wormhole$(EXE) $(BUILD)/forwarded_test$(EXE) $(BUILD)/custom_domain_test$(
 	$(PY) ../../tests/x402/x402_test.py wormhole$(EXE)
 	$(PY) ../../tests/x402/trial_test.py wormhole$(EXE)
 	$(PY) ../../tests/proxy/tunnel_test.py wormhole$(EXE)
+	$(PY) ../../tests/proxy/remote_chromium_test.py wormhole$(EXE)
 
 clean:
 ifeq ($(OS),Windows_NT)
