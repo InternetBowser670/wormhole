@@ -147,6 +147,25 @@ Now sign in at `/dashboard/` with that Google account. You can then:
 | `--dashboard-origin ORIGIN` | Main-site origin for `/dashboard` CORS/redirects; pass `self` to serve `/dashboard/` directly from C++. |
 | `--google-client-id` / `--google-client-secret` | Google OAuth credentials for dashboard sign-in. Optional when `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are set in the environment. |
 | `--free-demo-bytes`, `--free-demo-requests`, `--free-demo-rpm`, `--free-demo-max-body`, `--free-demo-ttl`, `--free-demo-inflight` | Optional overrides for the account-gated Free-Tier Browser Demo. |
+| `--remote-chromium` | Enable on-demand Hybrid Remote Chromium (`/r/<token>/capabilities` and `/r/<token>/ws`; disabled by default). |
+| `--remote-chromium-bin PATH` | Path to Chromium/Chrome/Edge binary (or `WORMHOLE_REMOTE_CHROMIUM_BIN`; auto-discovers `chromium`, `google-chrome`, or `msedge` when omitted). |
+| `--remote-chromium-cdp-url URL` | Optional pre-launched CDP `http://` or `ws://` endpoint (e.g., dedicated Chromium container or test harness). |
+| `--remote-chromium-origin HOST` | Repeatable/comma-separated auth origins that auto-enter Remote Chromium (default `accounts.google.com`). |
+| `--remote-chromium-stay-origin HOST` | Repeatable/comma-separated Google app origins that stay in Remote Chromium instead of auto-returning to v2 (default `accounts.google.com,myaccount.google.com,mail.google.com,drive.google.com,docs.google.com,calendar.google.com`). |
+| `--remote-chromium-max-sessions N` | Max concurrent Remote Chromium sessions (default `8`). |
+| `--remote-chromium-idle-seconds N` | Idle timeout in seconds before reaping a Remote Chromium session and cleaning its temp profile (default `120`). |
+| `--remote-chromium-fps N` | Target screencast frame rate (default `20`). |
+| `--remote-chromium-arg ARG` | Repeatable extra argument appended to the Chromium command line (e.g., `--no-sandbox` inside hardened containers). |
+| `--no-remote-chromium-headless` | Disable `--headless=new` (for local graphical debugging). |
+
+## Optional: Hybrid Remote Chromium operations & isolation
+
+Standard v1 and v2 browsing runs inside the single C++ binary on a $4–6/month 1 GB VPS without Chromium. If you enable `--remote-chromium` for in-frame Google Accounts and incompatible auth origins:
+
+1. **Binary or container lifecycle:** Install `chromium` / `google-chrome` on the host (`--remote-chromium-bin` or `WORMHOLE_REMOTE_CHROMIUM_BIN`), or run Chromium in a dedicated sidecar container and pass `--remote-chromium-cdp-url`. You can also configure the full `"remoteChromium"` block in `--config <file.json>` (`enabled`, `binaryPath`, `cdpUrl`, `origins`, `stayOrigins`, `maxSessions`, `idleSeconds`, `maxWidth`, `maxHeight`, `fps`, `jpegQuality`, `headless`, `extraArgs`).
+2. **Profile & network isolation:** Wormhole launches each session with a fresh temporary `--user-data-dir` (recursively deleted on close, idle expiry, and `SIGTERM`/`SIGINT` drain), `--webrtc-ip-handling-policy=disable_non_proxied_udp` (no WebRTC UDP IP leaks), `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"` (no local DNS leaks), `--proxy-bypass-list=""`, and `--proxy-server=http://127.0.0.1:<port>` pointing strictly to Wormhole's SSRF-guarded loopback egress proxy.
+3. **Sandboxing & cgroup resource caps:** Keep Chromium's user-namespace/seccomp sandbox enabled wherever the host kernel supports unprivileged user namespaces. Inside hardened Linux containers without user namespaces, combine `--remote-chromium-arg=--no-sandbox` and `--disable-dev-shm-usage` (already passed by Wormhole) with container seccomp/AppArmor profiles, `PrivateTmp=yes`, and systemd/cgroup memory and CPU caps (`MemoryMax=`, `CPUQuota=`) sized for `--remote-chromium-max-sessions`.
+4. **Cost & metering:** Because Remote Chromium streams server-rendered frames (`fps` / JPEG frames) and consumes host RAM/CPU, reserve it for auth origins (`accounts.google.com`) while letting ordinary browsing stay on the low-cost v2 encrypted byte tunnel. All Chromium proxy bytes and streamed WebSocket frames still debit end-user and embedder budgets atomically (closing with WebSocket `1008` when exhausted).
 
 ## Backups
 

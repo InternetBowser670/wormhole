@@ -5,9 +5,9 @@ eyebrow: Getting Started
 ---
 
 :::info Wormhole v2 ({{VERSION}}) scope
-You are reading documentation for **Wormhole `{{VERSION}}`**. By default, `/frame/?token=<token>` runs the **v2 encrypted byte tunnel & browser engine** (`/t/<token>/...`) with browser-side TLS 1.2/1.3, HTML/CSS/URL/JS/WASM rewriting, runtime API virtualization, proxied `ws://`/`wss://` WebSockets, browser-side cookie jar, Operator Trial, and x402 v2 billing (`POST /v1/topup`). When Service Workers are unavailable (or `?transport=v1` is passed), it falls back cleanly to the free **v1** server-side HTML/CSS proxy (`/p/<token>/...`).
+You are reading documentation for **Wormhole `{{VERSION}}`**. By default, `/frame/?token=<token>` runs the **v2 encrypted byte tunnel & browser engine** (`/t/<token>/...`, `/t/<token>/mux`) with browser-side TLS 1.2/1.3, HTML/CSS/URL/JS/WASM rewriting, runtime API virtualization, proxied `ws://`/`wss://` WebSockets, browser-side cookie jar, Operator Trial, and x402 v2 billing (`POST /v1/topup`). When Service Workers are unavailable (or `?transport=v1` is passed), it falls back cleanly to the free **v1** server-side HTML/CSS proxy (`/p/<token>/...`).
 
-Google Accounts opens in a separate browser tab. Other providers may support sign-in inside the frame. See [OAuth and Google sign-in](/docs/react-embed#in-proxy-oauth).
+When `--remote-chromium` is enabled on the server, navigating to `accounts.google.com` or configured `--remote-chromium-origin` hosts (or passing `?mode=remote`) transitions on-demand inside the same frame to an isolated Remote Chromium viewport (`/r/<token>/ws`), returning automatically to v2 after sign-in. When disabled, Google Accounts opens in a separate browser tab (`#google=`). See [OAuth and Hybrid Remote Chromium](/docs/react-embed#in-proxy-oauth).
 :::
 
 Wormhole is a hosted **C++20 web proxy** built for site operators running browser-in-a-page experiences (similar in shape to CroxyProxy or PeteZah). You authenticate your backend with a hashed API secret, mint short-lived browse sessions for your visitors, and render one iframe component on your page:
@@ -36,7 +36,7 @@ Otherwise follow the exact Wormhole contract below:
 - API secret env var: `WORMHOLE_API_SECRET` (format `whk_...`). SERVER-ONLY — never expose in client bundles, `NEXT_PUBLIC_*` / `VITE_*`, static HTML, or git.
 - Create end user: `POST <origin>/v1/users` with `Authorization: Bearer <secret>` and JSON `{"remainingBytes": 10485760}` -> HTTP 201 `{"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}`.
 - Mint browse session: `POST <origin>/v1/sessions` with `Authorization: Bearer <secret>` and JSON `{"userId":"usr_...","ttlSeconds":3600}` (`ttlSeconds` 60..86400) -> HTTP 201 `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<origin>/frame/?token=<token>","tunnelUrl":"wss://<host>/t/<token>"}`.
-- `iframeUrl` defaults to Wormhole v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, proxied `ws://`/`wss://` WebSockets, OAuth popups and external Google sign-in, and Service Worker; append `&transport=v1` for server-side HTML/CSS fallback). Operator billing (free trial + x402 `POST /v1/topup`) stays in `/dashboard` or server ops—never in visitor bundles.
+- `iframeUrl` defaults to Wormhole v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, proxied `ws://`/`wss://` WebSockets, OAuth popups, on-demand Hybrid Remote Chromium `/r/<token>/ws` for Google Accounts when enabled or external tab `#google=` fallback when disabled, and Service Worker; append `&transport=v1` for server-side HTML/CSS fallback). Operator billing (free trial + x402 `POST /v1/topup`) stays in `/dashboard` or server ops—never in visitor bundles.
 
 Tasks:
 1. Inspect this repo's stack (Next.js, Express, FastAPI/Flask/Django, Go, or static site needing a serverless Worker/Function) and follow its existing conventions.
@@ -94,7 +94,8 @@ Visitor Browser                  Your Backend Server                 Wormhole C+
 | Operator x402 v2 billing (`POST /v1/topup`) & Operator Trial (`POST /dashboard/trial`) | **Live (1.6.0 / 1.10.0)** |
 | v2 encrypted byte tunnel (`/t/<token>/...`), browser TLS/HTTP/cookie jar, HTML/CSS/JS/WASM rewriter & runtime (`?transport=v2`) | **Live** |
 | Proxied `ws://` and `wss://` WebSockets over `/t/<token>/...` (`web/ws-client.js`) | **Live** |
-| Google Accounts link to a new browser tab | **Live (2.2.26)** |
+| Hybrid Remote Chromium (`/r/<token>/capabilities`, `/r/<token>/ws`, two-way v2 cookie handoff, loopback SSRF egress proxy) | **Live (2.3.0)** |
+| Google Accounts `#google=` external-tab fallback (active when `--remote-chromium` is disabled) | **Live (2.2.26)** |
 
 ## Where to go next
 

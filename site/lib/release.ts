@@ -14,6 +14,30 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.3.0",
+    date: "2026-12-13",
+    displayDate: "13 December 2026",
+    summary:
+      "Add Hybrid Remote Chromium: keep normal browsing on the low-cost v2 byte tunnel while seamlessly handing off Google Accounts and configured auth origins to an isolated, SSRF-guarded Chromium viewport inside <WormholeFrame>.",
+    notes: [
+      {
+        id: "v2-3-0-hybrid-remote-chromium",
+        title: "On-demand Remote Chromium viewport inside <WormholeFrame>",
+        body: "When --remote-chromium is enabled, navigating to accounts.google.com, configured --remote-chromium-origin hosts, or explicit ?mode=remote / ?transport=remote transitions seamlessly inside the existing iframe to an isolated per-session Chromium instance streamed over GET /r/<token>/ws (subprotocol wormhole-remote-v1) and web/remote-client.js, without changing <WormholeFrame sessionUrl title>. Ordinary browsing stays on the v2 encrypted byte tunnel (/t/<token>/...), and the external-tab #google= handoff remains active whenever Remote Chromium is disabled.",
+      },
+      {
+        id: "v2-3-0-two-way-cookie-handoff",
+        title: "Two-way v2 cookie hydration and post-auth auto-return",
+        body: "Transitioning from v2 into Remote Chromium exports WormholeCookieJar entries into the fresh Chromium profile via CDP Network.setCookies. When authentication redirects back to a non-Google destination (outside --remote-chromium-stay-origin) or the visitor returns manually, Wormhole imports non-Google app cookies back into WormholeCookieJar—keeping Google auth cookies isolated inside Chromium—and resumes v2 browsing automatically.",
+      },
+      {
+        id: "v2-3-0-ssrf-egress-and-metering",
+        title: "Loopback SSRF egress proxy, atomic byte metering, and session lifecycle",
+        body: "Each Remote Chromium session runs with an isolated temporary --user-data-dir, non-proxied WebRTC UDP disabled, and all traffic forced through Wormhole's per-session loopback HTTP/CONNECT proxy enforcing guard::check_host_port_with_addresses, EgressPool (--egress-ip / --egress-peer) rotation, anonymous --demo fixture locks, max_sessions / idle_seconds cleanup, and atomic byte metering (including streamed WH\\x01 frames) with WebSocket 1008 closure on exhaustion.",
+      },
+    ],
+  },
+  {
     version: "2.2.27",
     date: "2026-12-13",
     displayDate: "13 December 2026",

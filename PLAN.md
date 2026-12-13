@@ -6,7 +6,7 @@
 | [Hosted release status](#hosted-release-status) | Current deployment and remaining release work |
 | [Locked decisions](#locked-decisions) | Rules that do not move |
 | [v1](#v1) | Server, sessions, proxy, demo, top-up |
-| [Encryption](#encryption) | What the network sees, and the v2 tunnel |
+| [Encryption](#encryption) | What the network sees, v2 tunnel, and Remote Chromium |
 | [Pricing](#pricing) | Trial, $12 plan, byte math |
 | [Own deployment](#own-deployment) | One machine, one process, one SQLite file |
 | [Remaining build order](#remaining-build-order) | What has shipped, and what is left |
@@ -70,7 +70,7 @@ The [open roadmap items](#later) include sign-in inside proxied pages and live p
 | Rewriter | The rewriter is ours. Scramjet is AGPL-3.0-only and is not part of the product. |
 | v1 rewrite | HTML, CSS, URLs, and redirect `Location` headers. Cookies stay on the server. The iframe requests the next hop. The server proxies `http` and `https` over HTTP/1.1, with OpenSSL TLS for `https`. |
 | Meter | Request bytes plus response bytes. A fetch already in flight can finish. User remaining bytes at 0 refuse the next fetch. Embedder balance at 0 refuses it when unlimited is off. Unlimited skips only the embedder check. A user at 0 is still refused. Unlimited does not delete usage counters. |
-| Full browser | WebSockets and OAuth popups are supported. Google Accounts opens directly in a browser tab. Dashboard sign-in remains separate. |
+| Full browser | WebSockets and OAuth popups are supported. When `--remote-chromium` is enabled, `accounts.google.com` and configured auth origins transition into an isolated Remote Chromium viewport over `/r/<token>/ws`; when disabled, Google Accounts opens in a separate browser tab (`#google=`). Dashboard sign-in remains separate. |
 | Where it runs | The server is C++. The proxy, rewriter, cookie jar, meter, sessions, and x402 checks run there. |
 
 ## v1
@@ -215,17 +215,36 @@ v1 does not implement these. The boundaries stay stable so later work extends th
 | --- | --- |
 | Transport | One interface. v1 is an HTTP fetch. WebSockets and longer streams plug in there. |
 | Rewrite | One interface. v1 rewrites documents and CSS. Script instrumentation plugs in there. |
-| Cookies and hops | Per end user and per target site. Every proxied redirect hop is checked again. Embedded OAuth uses the frame’s cookie jar. External Google sign-in uses the browser’s cookie jar. |
+| Cookies and hops | Per end user and per target site. Every proxied redirect hop is checked again. Embedded OAuth uses the frame’s cookie jar. When Remote Chromium is enabled, v2->remote hydrates session cookies and remote->v2 syncs non-Google app cookies back into `WormholeCookieJar`. External Google sign-in uses the browser’s cookie jar. |
 | Public base | The rewriter, redirect handler, iframe shell, and `session.iframeUrl` take origin plus path prefix as an input. Custom domains swap the base. `<WormholeFrame sessionUrl>` does not change. |
 | Component | `sessionUrl` does not change when the frame gains script rewriting, WebSockets, or a custom domain. |
 
-### Google Accounts and OAuth sign-in (2.2.26)
+### Google Accounts and OAuth sign-in (2.2.26 / 2.3.0)
 
-Google can reject sign-in in embedded browsers. Interactive Google Accounts navigations, including redirects and popups, show a link to the validated Google HTTPS URL. The user opens that link in a separate browser tab. OAuth queries stay in the local handoff fragment and out of parent messages. Rejected sign-in URLs restart at the Google Accounts home page without the failed flow parameters. No forms, proxy credentials or referrers are forwarded by the handoff. Browser cookies stay outside Wormhole, so visitors may need to open the original site directly and start sign-in there. Ordinary Google Search, resource requests and dashboard OAuth are unchanged.
+Google can reject sign-in in rewritten or simulated embedded browsers. Wormhole supports two modes behind the same `<WormholeFrame sessionUrl title>` contract:
+
+1. **Hybrid Remote Chromium (shipped in 2.3.0, when `--remote-chromium` is enabled):** Normal browsing stays on the low-cost v2 encrypted byte tunnel (`/t/<token>/...`, `/t/<token>/mux`). When a visitor navigates (via address bar, link, redirect, or `window.open` popup) to `accounts.google.com` or any configured `--remote-chromium-origin` (or explicitly passes `?mode=remote` / `?transport=remote`), the frame transitions on-demand to an isolated, unmodified per-session Chromium viewport streamed inside `<WormholeFrame>` over `/r/<token>/ws` (`Sec-WebSocket-Protocol: wormhole-remote-v1`).
+   - **v2 → Remote Chromium handoff:** Before connecting `/r/<token>/ws`, the v2 Service Worker exports the session's `WormholeCookieJar` entries (`wormhole:v2-cookies-export`) and sends them in `init` so Chromium hydrates them via CDP `Network.setCookies`.
+   - **Remote Chromium → v2 auto-return:** When authentication completes and Chromium navigates to a non-Google destination (not in `--remote-chromium-stay-origin`, which defaults to `accounts.google.com`, `myaccount.google.com`, `mail.google.com`, `drive.google.com`, `docs.google.com`, `calendar.google.com`), or when the visitor clicks **Return to v2**, the server emits a `handoff` event containing the destination URL and non-Google app cookies (`Network.getAllCookies` filtered to exclude Google auth/app domains). The frame awaits `wormhole:v2-cookies-import` into `WormholeCookieJar`, closes the remote session, and resumes seamlessly in `/frame/v2/<token>/...`.
+2. **External browser tab fallback (2.2.26, active when `--remote-chromium` is disabled):** Interactive Google Accounts navigations, including redirects and popups, show a link to the validated Google HTTPS URL. The user opens that link in a separate browser tab. OAuth queries stay in the local handoff fragment (`#google=`) and out of parent messages. Rejected sign-in URLs restart at `https://accounts.google.com/` without the failed flow parameters. No forms, proxy credentials, or referrers are forwarded by the handoff, and browser cookies stay outside Wormhole.
+
+Ordinary Google Search, resource requests, and dashboard OAuth are unchanged.
 
 Other OAuth popups (`window.open` with popup features, named popups, blank popups navigated later, or `<form target>` submissions into named popups) open inside an in-frame virtual popup modal that shares the exact same storage partition, Service Worker, and browser-side cookie jar as the opener—without opening an external browser window. The JS runtime preserves `MessageEvent.origin` even when a popup calls `window.opener.postMessage()` immediately before `window.close()`, origin-scopes `StorageEvent` and `BroadcastChannel` for `storagerelay://` and popup relays, resolves `document.hasStorageAccess()`/`requestStorageAccess()`, and awaits cookie persistence before returning any navigation response (including HTTP 200 OAuth callbacks).
 
 From 2.2.22, the v2 browser engine aligns its TLS 1.3 ClientHello (RFC 8701 GREASE, Chrome extensions, and padding), HTTP/2 transport (`SETTINGS`, `WINDOW_UPDATE`, and `:method`, `:authority`, `:scheme`, `:path` pseudo-header ordering), and Service Worker `Sec-CH-UA*` Client Hints (with per-origin `Accept-CH` persistence) with Chrome. Both the JS and WASM rewriters trap dynamic computed member access (`obj[key]`), while the JS runtime masks `Function.prototype.toString` across patched natives and descriptors, rewrites `TrustedScript` eval payloads, scrubs proxy URLs and engine frames from `Performance` entries and `Error.stack`, and removes bootstrap DOM/global markers after installation.
+
+### Hybrid Remote Chromium contract (shipped in 2.3.0)
+
+| Piece | Contract |
+| --- | --- |
+| Capability discovery | `GET /r/<token>/capabilities` returns `{ "enabled", "origins", "stayOrigins", "wsPath", "maxWidth", "maxHeight" }` (also reflected by `"remoteChromium": true\|false` on `GET /status`). Custom domains allowlist `/r/*` and `/remote-client.js`. |
+| Streaming & control socket | `GET /r/<token>/ws` upgrades with `Sec-WebSocket-Protocol: wormhole-remote-v1`. Server-to-client screencast frames use a 12-byte big-endian binary header (`['W','H', 0x01, format(1=jpeg,2=png,3=webp), u32 frameId, u16 width, u16 height]`) + image payload; JSON messages carry `init`, `ack`, `mouse`, `wheel`, `key`, `text`, `resize`, `navigate`, `back`, `forward`, `reload`, `handoff_request`, `ready`, `nav`, `handoff`, and `error`. |
+| SSRF & egress routing | Every Remote Chromium instance is forced (`--proxy-server=http://127.0.0.1:<port>`, `--proxy-bypass-list=""`, `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`, `--webrtc-ip-handling-policy=disable_non_proxied_udp`) through Wormhole's per-session loopback HTTP + HTTPS `CONNECT` egress proxy (`remote_egress_proxy`), which enforces self-origin refusal, `guard::check_host_port_with_addresses` (supporting `--fixture-upstream` only for allowlisted test hosts), and `EgressPool` (`--egress-ip` / `--egress-peer`) rotation. |
+| Atomic byte metering & demo lock | Both Chromium's proxied upstream/downstream bytes and streamed `/r/<token>/ws` frames/messages debit end-user and embedder budgets (and free-demo quotas) atomically via `Service::record_remote_bytes`, closing with WebSocket Close `1008` (`byte limit`) when exhausted. The anonymous `--demo` token remains locked to `https://fixture.local/*` (`403` on `/r/demo/*`). |
+| Lifecycle & isolation | Sessions are bounded by `maxSessions` (default `8`) and `idleSeconds` (default `120`). Each session spawns with a fresh temporary `--user-data-dir` (no shared cookies/history across sessions) that is recursively deleted on close, idle expiry, or server shutdown/drain. |
+| Cost & why v2 stays default | Remote Chromium consumes server CPU, RAM, and streamed image frame bytes (`fps` / JPEG frames) for every frame viewed, whereas the default v2 encrypted byte tunnel runs TLS, rewriting, and rendering in the visitor's browser. Remote Chromium is therefore reserved on-demand for Google Accounts / configured incompatible origins (or explicit `?mode=remote` / `?transport=remote`), while ordinary browsing remains on cheap v2 `/t/<token>/...`. |
+| Deployment & ops | Configure `--remote-chromium` plus `--remote-chromium-bin` / `WORMHOLE_REMOTE_CHROMIUM_BIN` (or auto-discovered `chromium` / `google-chrome` / `msedge`, or pre-launched `--remote-chromium-cdp-url`), `--remote-chromium-origin`, `--remote-chromium-stay-origin`, `--remote-chromium-max-sessions`, `--remote-chromium-idle-seconds`, `--remote-chromium-fps`, `--remote-chromium-arg`, `--no-remote-chromium-headless`, or `"remoteChromium"` in `--config`. In Linux containers, isolate Chromium with user/PID/network namespaces and seccomp plus cgroup memory/CPU caps (using `--no-sandbox` via `--remote-chromium-arg` only inside an already-sandboxed unprivileged container, alongside `--disable-dev-shm-usage`). |
 
 ## Later
 
@@ -237,7 +256,7 @@ From 2.2.22, the v2 browser engine aligns its TLS 1.3 ClientHello (RFC 8701 GREA
 | [Encrypted byte tunnel](#encryption) | Shipped. This is the v2 transport. |
 | Script rewriting in the operator's page | Shipped in 1.11.0. `fetch`, `location`, and imports stay inside the proxy. |
 | WebSockets | Shipped in 2.0.0. The rest of a normal browser's network surface is still open. |
-| OAuth sign-in | In-frame popup support shipped in 2.2.21. Google Accounts uses a separate browser tab from 2.2.26. |
+| OAuth sign-in & Hybrid Remote Chromium | In-frame popup support shipped in 2.2.21; external `#google=` tab handoff in 2.2.26; on-demand Hybrid Remote Chromium (`/r/<token>/ws`) shipped in 2.3.0. |
 | Live chain settlement through a hosted facilitator | Open |
 | Reliability features still to be detailed | Open |
 
@@ -426,7 +445,7 @@ The v1.0 shape is one machine you already pay for, or a new one in the $4–6/mo
 | Demo pages | A static page and a React page beside the binary. The same process serves both. Node is not installed. The React page loads React in the browser. |
 | Demo is not an open proxy | Fixture allowlist, 1 in-flight fetch, 256 KiB body cap, 1 MiB balance, no top-up. |
 
-Not required on one box: a container cluster, a managed database, Redis, a second region, a separate frontend host, a GPU, or a hosted payment facilitator.
+Not required on one box (for standard v1/v2 without Remote Chromium): a container cluster, a managed database, Redis, a second region, a separate frontend host, a GPU, or a hosted payment facilitator. When `--remote-chromium` is enabled, install headless Chromium/Chrome (or point `--remote-chromium-cdp-url` at a dedicated Chromium container) and size host RAM/CPU and cgroup limits for `--remote-chromium-max-sessions` (default `8`).
 
 Payment, when it is turned on, is a config change on this same process, not a new service.
 
@@ -506,4 +525,4 @@ Milestone 3 is complete as of 1.5.0.
 | 2 | Custom-domain serving: path-rewrite bases, encoded target segments, verified subdomains, `/internal/tls-check` | Shipped in 1.4.0 |
 | 3 | Egress rotation: `--egress-ip`, `--egress-peer`, sticky and per-request policy, cooldown failover | Shipped in 1.5.0 |
 | 4 | `POST /v1/topup`: EIP-712 and secp256k1, single-use nonce, verify then credit `amount * bytesPerUnit` then settle, with rollback | Shipped in 1.6.0 |
-| 5 | v2 browser engine | Tunnel 1.7.0. Browser TLS, HTTP, and cookies 1.8.0. HTML/CSS rewriter and Service Worker 1.9.0. Script rewriting 1.11.0. WebSockets 2.0.0. Engine cache and multiplexed tunnel 2.2.0. Top-level demo browsing and the framed Chromium workaround shipped in 2.2.15–2.2.16. Google Accounts opens in the browser from 2.2.21, with Chrome TLS/H2/Client Hints, computed-member rewriting, and runtime stealth shipped in 2.2.22. Resuming third-party OAuth inside the iframe remains app-specific. |
+| 5 | v2 browser engine & Hybrid Remote Chromium | Tunnel 1.7.0. Browser TLS, HTTP, and cookies 1.8.0. HTML/CSS rewriter and Service Worker 1.9.0. Script rewriting 1.11.0. WebSockets 2.0.0. Engine cache and multiplexed tunnel 2.2.0. Top-level demo browsing and the framed Chromium workaround shipped in 2.2.15–2.2.16. Google Accounts opens in the browser from 2.2.21, with Chrome TLS/H2/Client Hints, computed-member rewriting, and runtime stealth shipped in 2.2.22, external `#google=` fallback in 2.2.26, and on-demand Hybrid Remote Chromium (`/r/<token>/ws`) with bidirectional v2 cookie handoff in 2.3.0. |

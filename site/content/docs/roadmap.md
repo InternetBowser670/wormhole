@@ -4,8 +4,8 @@ description: Breakdown of what Wormhole v2 ({{VERSION}}) ships today, how it dif
 eyebrow: Reference & Operations
 ---
 
-:::info v2 & v1 Scope & Roadmap
-Wormhole `{{VERSION}}` ships the **v2 encrypted byte tunnel & browser-side engine** (`?transport=v2` over `/t/<token>/...`) — including browser-side TLS 1.2/1.3, HTTP/1.1, cookie jar, C++20/WASM HTML/CSS/URL/JS rewriter, runtime API virtualization, and proxied `ws://`/`wss://` WebSockets — alongside the free **v1 C++ HTML/CSS fallback** (`/p/<token>/...`).
+:::info v2, Hybrid Remote Chromium & v1 Scope & Roadmap
+Wormhole `{{VERSION}}` ships the **v2 encrypted byte tunnel & browser-side engine** (`?transport=v2` over `/t/<token>/...`) — including browser-side TLS 1.2/1.3, HTTP/1.1, cookie jar, C++20/WASM HTML/CSS/URL/JS rewriter, runtime API virtualization, and proxied `ws://`/`wss://` WebSockets — alongside optional on-demand **Hybrid Remote Chromium** (`/r/<token>/ws`) and the free **v1 C++ HTML/CSS fallback** (`/p/<token>/...`).
 :::
 
 ## Current v1 (`/p/*`) vs v2 (`?transport=v2`) boundaries
@@ -14,7 +14,7 @@ Plan around these boundaries when integrating today:
 
 1. **v1 (`/p/*`) leaves JavaScript untouched:** On v1, the C++ server rewrites HTML, CSS, and `Location` redirects; `<script>` contents, inline event handlers, and WebSockets stay unchanged. Static HTML/CSS pages and server-rendered flows work on v1, while client-side SPAs and WebSockets run on **v2 (`?transport=v2`, default)**.
 2. **v2 (`?transport=v2`) rewrites JavaScript, virtualizes browser APIs, and proxies WebSockets:** In `{{VERSION}}`, v2 runs `web/js-rewriter.js`, `web/js-runtime.js`, `web/ws-client.js`, and `web/frame/sw.js` inside the visitor's browser over the encrypted `/t/<token>/...` tunnel—rewriting ES modules, `import()`, `import.meta`, `location`, `top`/`parent`, `eval`, `importmap`, inline handlers, `fetch`, `XHR`, `WebSocket`, `History`, `Worker`, `document.cookie`, DOM HTML/URL setters, and scoped `Storage` for browser feature-parity.
-3. **OAuth sign-in** supports embedded popups for compatible providers. Google Accounts opens in a new browser tab. See [OAuth and Google sign-in](/docs/react-embed#in-proxy-oauth).
+3. **OAuth sign-in & Hybrid Remote Chromium:** Standard OAuth popups run in-frame on v2. When `--remote-chromium` is enabled, navigating to `accounts.google.com` or configured `--remote-chromium-origin` hosts transitions on-demand to an isolated per-session Chromium viewport (`/r/<token>/ws`) with two-way v2 cookie sync; when disabled, Google Accounts falls back to opening in a new browser tab (`#google=`). See [OAuth and Hybrid Remote Chromium](/docs/react-embed#in-proxy-oauth).
 4. **Encryption boundary:** In v1, the C++ server fetches targets and reads/rewrites HTML and CSS. In v2, the browser terminates target TLS over `/t/<token>/...`, so Wormhole only forwards ciphertext and bills bytes without reading headers, cookies, or bodies.
 
 ## Shipped v1.x & v2 milestones
@@ -41,7 +41,7 @@ These milestones build on the same `<WormholeFrame sessionUrl={session.iframeUrl
 - ✅ **Browser-side HTML/CSS/URL rewriter & Service Worker runtime (1.9.0):** `web/rewriter.js`, `web/url.js`, and `web/frame/sw.js` powering `?transport=v2` navigations under `/frame/v2/<token>/...`.
 - ✅ **Browser-side JavaScript rewriting, WASM acceleration, & runtime virtualization (1.11.0–1.12.0):** `web/js-rewriter.js`, `web/js-runtime.js`, `web/runtime-bundle.js`, `web/rewriter-wasm.wasm`, and `web/net-wasm.wasm` rewriting ES modules, `location`, `top`/`parent`, `eval`, `importmap`, inline handlers, and virtualizing `document.cookie`, `fetch`, `XHR`, `History`, `Worker`, `postMessage`, DOM setters, and scoped `Storage`.
 - ✅ **Proxied `ws://` and `wss://` WebSockets (2.0.0):** `web/ws-client.js` and runtime `WebSocket` virtualization over `/t/<token>/...` and `WormholeTlsStream` with RFC 6455 framing, `HttpOnly` Service Worker cookie sync, and `1008` byte-limit teardown.
-- ✅ **In-proxy OAuth support (2.2.21):** Embedded `Sec-Fetch-Dest: document` normalization, cross-origin CORS `GET` `Origin` synthesis, in-frame virtual OAuth popup modals sharing the same Service Worker and cookie jar, `postMessage` origin preservation across `window.close()`, origin-scoped `StorageEvent`/`BroadcastChannel`, `hasStorageAccess`/`requestStorageAccess` shims, and awaited cookie persistence on all navigations—keeping `<WormholeFrame sessionUrl={...} />` unchanged.
+- ✅ **In-proxy OAuth & Hybrid Remote Chromium (2.2.21–2.3.0):** Embedded `Sec-Fetch-Dest: document` normalization, cross-origin CORS `GET` `Origin` synthesis, in-frame virtual OAuth popup modals sharing the same Service Worker and cookie jar, `postMessage` origin preservation across `window.close()`, origin-scoped `StorageEvent`/`BroadcastChannel`, `hasStorageAccess`/`requestStorageAccess` shims, awaited cookie persistence on all navigations, external `#google=` tab fallback (2.2.26), and on-demand Hybrid Remote Chromium (`/r/<token>/capabilities`, `/r/<token>/ws` with `wormhole-remote-v1`, two-way v2 cookie handoff, loopback SSRF egress proxy, and atomic byte metering, 2.3.0)—keeping `<WormholeFrame sessionUrl={...} />` unchanged.
 
 ## v2 Operator pricing
 
