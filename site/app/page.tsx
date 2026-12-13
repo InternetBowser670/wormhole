@@ -1,17 +1,16 @@
 import type { Metadata } from "next";
 import { EmbedDialog } from "@/components/embed-dialog";
-import { FixtureDemo } from "@/components/fixture-demo";
+import { HomeMotion } from "@/components/home-motion";
 import { Hero } from "@/components/hero";
 import { HomeHighlights } from "@/components/home-highlights";
-import { HowTabs } from "@/components/how-tabs";
-import { LimitsAccordion } from "@/components/limits-accordion";
+import { SessionWalkthrough } from "@/components/session-walkthrough";
+import { Pricing } from "@/components/pricing";
 import { SITE_ORIGIN } from "@/lib/api-error";
 import {
   buildSoftwareApplicationJsonLd,
   buildWebApiJsonLd,
   HOMEPAGE_KEYWORDS,
 } from "@/lib/structured-data";
-import styles from "./page.module.css";
 
 export const metadata: Metadata = {
   title: {
@@ -30,7 +29,7 @@ export default function HomePage() {
   const webApiJsonLd = buildWebApiJsonLd();
 
   return (
-    <div className={styles.home}>
+    <HomeMotion>
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{ __html: JSON.stringify(softwareJsonLd) }}
@@ -43,11 +42,10 @@ export default function HomePage() {
 
       <div className="home-body">
         <HomeHighlights />
-        <HowTabs />
-        <LimitsAccordion />
+        <SessionWalkthrough />
+        <Pricing />
         <EmbedDialog />
-        <FixtureDemo />
       </div>
-    </div>
+    </HomeMotion>
   );
 }

@@ -13,7 +13,9 @@
 
 ## Product
 
-The Wormhole v2 product page includes a session walkthrough, pricing, the React embed and a demo. The sample at `/#demo` uses the built-in v1 fixture without sign-in. The browser at `/demo` requires sign-in.
+The Wormhole v2 product page links directly to `/demo` from the `/#demo` anchor. Signed-out visitors can try the built-in fixture below the sign-in prompt on `/demo`. The free-tier browser requires sign-in.
+
+On the homepage, smooth wheel scrolling moves the session walkthrough horizontally through Embed, Tunnel and Rewrite. Visitors can also jump to a step. Without JavaScript, with reduced motion or when the walkthrough cannot fit the viewport, the steps stack vertically. The pricing grid shows the Operator Trial, monthly rate, overage, metering and sign-in boundaries without expanding any panels.
 
 The Next.js site defaults to the homepage's dark theme. Visitors can switch between light and dark from the shared navigation or with the D shortcut. Their choice persists across pages and applies to navigation and horizon artwork. In light mode the black hole keeps its dark center and glowing rim while the sky and ridges fade into the cream page background. Decorative animations respect reduced-motion preferences.
 
@@ -159,7 +161,7 @@ The root `npm run dev` workflow serves a local test browser at `http://127.0.0.1
 | Who | What they get |
 | --- | --- |
 | Signed-in embedder | Account-gated demo at `/demo` (from `/dashboard`, `/#demo`, or Google `next=/demo`). |
-| Signed-out visitor | On `/demo`, the embed-account sign-in prompt first, followed by the built-in `https://fixture.local/*` fixture (also on `/#demo`, locked to that fixture on `--demo`). |
+| Signed-out visitor | On `/demo`, the embed-account sign-in prompt first, followed by the built-in `https://fixture.local/*` fixture (locked to that fixture on `--demo`). |
 
 | Limit, non-admin | Value |
 | --- | --- |

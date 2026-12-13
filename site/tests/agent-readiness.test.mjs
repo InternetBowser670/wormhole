@@ -392,10 +392,14 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.match(h1Match[1], /Wormhole/i);
     assert.match(h1Match[1], /hosted web proxy/i);
 
-    assert.match(html, /<section\b[^>]*id="demo"/i);
-    assert.match(html, /id="open-fixture"/i);
-    assert.match(html, /href="\/demo"/i);
-    assert.match(html, /href="#demo"/i);
+    const demo = html.match(/<a\b[^>]*\bid="demo"[^>]*>/i)?.[0];
+    assert.ok(demo, "Keep the #demo bookmark on the homepage link");
+    assert.match(demo, /href="\/demo"/i);
+    assert.doesNotMatch(html, /id="open-fixture"|href="#demo"|<iframe\b/i);
+    const main = extractMainText(html);
+    assert.match(main, /How a session works.*Embed.*Tunnel.*Rewrite/);
+    assert.match(main, /\$12\s*\/ month.*200 GB.*10 min.*40 MB.*\$0\.03\s*\/ GB/);
+    assert.doesNotMatch(html, /data-slot="accordion"/);
     assert.match(html, /id="how-title"/i);
     assert.match(html, /id="limits-title"/i);
     assert.match(html, /&lt;WormholeFrame sessionUrl=/);

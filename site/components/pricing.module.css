@@ -1,0 +1,183 @@
+.grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 1rem;
+  inline-size: 100%;
+  --space: clamp(1.4rem, 3vw, 2.35rem);
+}
+
+.grid article {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: start;
+  gap: 1rem;
+  padding: var(--space);
+  border: 1px solid var(--line);
+  border-radius: 1.4rem;
+  background: var(--bg-raised);
+  color: var(--muted);
+  text-wrap: pretty;
+}
+
+.grid h3 {
+  font-size: 1.23rem;
+  letter-spacing: -.035em;
+}
+
+.plan {
+  grid-column: span 7;
+}
+
+.grid .plan {
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+  border-color: transparent;
+}
+
+.plan h3 {
+  color: inherit;
+}
+
+.plan p {
+  max-inline-size: 65%;
+  font-size: 1.08rem;
+  font-weight: 500;
+}
+
+.plan .price,
+.grid .stat {
+  font-weight: 500;
+  font-size: clamp(2.2rem, 4vw, 3.4rem);
+  line-height: 1;
+  letter-spacing: -.06em;
+  color: var(--ink);
+}
+
+.plan .price {
+  font-size: clamp(4.5rem, 7.5vw, 6.5rem);
+  color: inherit;
+  max-inline-size: none;
+}
+
+.stat span,
+.price span {
+  font-size: 1.1rem;
+  letter-spacing: -.025em;
+  font-weight: 450;
+  vertical-align: .12em;
+}
+
+.price span {
+  margin-inline-start: -.15em;
+}
+
+.grid .plan a {
+  margin-block-start: .65rem;
+  min-block-size: 2.8rem;
+  color: var(--accent-fill);
+  background: var(--accent-ink);
+  border-color: transparent;
+}
+
+.grid .plan a:hover {
+  background: var(--bg);
+  color: var(--link);
+}
+
+.orbits {
+  position: absolute;
+  z-index: -1;
+  inline-size: 68%;
+  inset: auto -31% -22% auto;
+  opacity: .78;
+}
+
+.trial,
+.overage {
+  grid-column: span 5;
+}
+
+.dial {
+  inline-size: 5rem;
+  color: var(--line-strong);
+}
+
+.trial h3 {
+  margin-block-start: auto;
+}
+
+.overage {
+  justify-content: space-between;
+}
+
+.overage .stat {
+  color: var(--link);
+}
+
+.meter {
+  grid-column: span 7;
+  justify-content: space-between;
+}
+
+.meter svg {
+  inline-size: 100%;
+  margin-block: .4rem;
+}
+
+.grid .signin {
+  grid-column: 1 / -1;
+  flex-direction: row;
+  align-items: center;
+  gap: var(--space);
+  background: linear-gradient(110deg, var(--accent-tint), var(--bg-raised) 52%);
+}
+
+.signin svg {
+  flex: none;
+  inline-size: 18%;
+}
+
+.signin p {
+  margin-block-start: .7rem;
+}
+
+@media (width < 51rem) {
+  .grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .grid > article {
+    grid-column: auto;
+  }
+
+  .orbits {
+    max-inline-size: 24rem;
+    inset-inline-end: max(-31%, -10rem);
+  }
+
+  .grid .signin {
+    flex-direction: column;
+    align-items: start;
+  }
+
+  .signin svg {
+    inline-size: 7.5rem;
+  }
+}
+
+@media (width < 30rem) {
+  .orbits {
+    inset: auto -33% -8% auto;
+  }
+
+  .grid .stat {
+    font-size: clamp(1.8rem, 9vw, 2.5rem);
+  }
+
+  .plan .price {
+    font-size: 4rem;
+  }
+}

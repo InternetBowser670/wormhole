@@ -20,12 +20,11 @@ const highlights = [
 export function HomeHighlights() {
   return (
     <section className="section" aria-labelledby="highlights-title">
-      <div className="home-intro home-reveal">
+      <div className="home-intro" data-reveal>
         <p className="eyebrow">The proxy</p>
         <h2 id="highlights-title">Four jobs, kept apart.</h2>
-        <p>Each card is one job.</p>
       </div>
-      <ul className="highlight-grid">
+      <ul className="highlight-grid" data-reveal>
         {highlights.map((item, index) => (
           <li key={item.title} className="highlight">
             <span className="highlight-index" aria-hidden="true">

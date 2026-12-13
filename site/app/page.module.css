@@ -77,7 +77,9 @@
 
 .intro {
   display: grid;
-  gap: 1.4rem;
+  gap: 1rem;
+  text-align: center;
+  justify-items: center;
   max-inline-size: 42rem;
   inline-size: calc(100% - 2.75rem);
   margin-inline: auto;
@@ -101,6 +103,11 @@
 .intro :global(.actions) {
   align-items: center;
   gap: 0.6rem 1.4rem;
+  justify-content: center;
+}
+
+.intro :global(.button) {
+  min-block-size: 2.75rem;
 }
 
 .intro :global(.button:not(.primary)) {
@@ -198,31 +205,6 @@
     animation-delay: -4s;
     animation-direction: reverse;
   }
-
-  @supports (animation-timeline: view()) {
-    .cover {
-      view-timeline-name: --cover;
-    }
-
-    .cover h1,
-    .sky {
-      animation: sink linear both;
-      animation-timeline: --cover;
-      animation-range: exit 0% exit 95%;
-    }
-
-    .cover h1 {
-      animation-name: recede;
-      animation-range: exit 0% exit 60%;
-    }
-
-    .home :global(.home-reveal),
-    .home :global(.highlight) {
-      animation: arrive linear both;
-      animation-timeline: view();
-      animation-range: entry 0% entry-crossing 18%;
-    }
-  }
 }
 
 @keyframes sunrise {
@@ -250,16 +232,4 @@
   0%, 86% { opacity: 0; transform: translateX(150%); }
   90% { opacity: 0.85; }
   97%, 100% { opacity: 0; transform: translateX(-90%); }
-}
-
-@keyframes sink {
-  to { transform: translateY(21%); }
-}
-
-@keyframes recede {
-  to { opacity: 0; transform: translateY(35%); }
-}
-
-@keyframes arrive {
-  from { opacity: 0.35; transform: translateY(1.5rem); }
 }

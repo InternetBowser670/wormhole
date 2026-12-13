@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { useState } from "react";
 import {
   Select,
@@ -25,11 +24,7 @@ const targets = [
   { value: "other", label: "Any other URL", disabled: true },
 ];
 
-export function FixtureDemo({
-  embeddedOnDemoPage = false,
-}: {
-  embeddedOnDemoPage?: boolean;
-} = {}) {
+export function FixtureDemo() {
   const origin = BACKEND_ORIGIN.replace(/\/$/, "");
   const [target, setTarget] = useState(FIXTURE_TARGET);
   const [message, setMessage] = useState("");
@@ -81,20 +76,14 @@ export function FixtureDemo({
 
   return (
     <section
-      className="section demo-section home-reveal"
-      id={embeddedOnDemoPage ? "fixture-demo" : "demo"}
-      aria-labelledby={embeddedOnDemoPage ? "fixture-demo-title" : "demo-title"}
+      className="section demo-section"
+      id="fixture-demo"
+      aria-labelledby="fixture-demo-title"
     >
       <div className="demo-header">
         <div className="demo-copy">
-          <p className="eyebrow">
-            {embeddedOnDemoPage
-              ? "No sign-in required · Original demo"
-              : "Fixture preview"}
-          </p>
-          <h2 id={embeddedOnDemoPage ? "fixture-demo-title" : "demo-title"}>
-            {embeddedOnDemoPage ? "Built-in fixture demo" : "Demo"}
-          </h2>
+          <p className="eyebrow">No sign-in required · Original demo</p>
+          <h2 id="fixture-demo-title">Built-in fixture demo</h2>
           <p className="lede" id="origin-note">
             Loads the built-in fixture through the live proxy. Links and styles
             come back rewritten.
@@ -155,21 +144,6 @@ export function FixtureDemo({
           </button>
         </div>
       </div>
-
-      {embeddedOnDemoPage ? null : (
-        <aside className="fixture-upgrade" aria-labelledby="fixture-upgrade-title">
-          <p className="eyebrow">Free account · no credit card</p>
-          <h3 id="fixture-upgrade-title">This fixture is not the full demo.</h3>
-          <p>
-            The frame below only loads one built-in page. Create an account and
-            you get a much more detailed demo, free: DuckDuckGo and Google
-            search, multiple tabs, and a real address bar. No credit card.
-          </p>
-          <Link className="button primary" href="/demo">
-            Create a free account
-          </Link>
-        </aside>
-      )}
 
       <output className="result" id="result" htmlFor="open-fixture">
         {message}

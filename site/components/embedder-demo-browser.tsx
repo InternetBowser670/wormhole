@@ -873,7 +873,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
 
             <hr className="section-rule" />
 
-            <FixtureDemo embeddedOnDemoPage />
+            <FixtureDemo />
           </>
         ) : status && status.signedIn && usage ? (
           <section className="demo-workspace" aria-label="Free-tier browser workspace">

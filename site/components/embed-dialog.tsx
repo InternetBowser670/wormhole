@@ -27,13 +27,12 @@ export function EmbedDialog() {
   }
 
   return (
-    <section className="section embed-band home-reveal" aria-labelledby="embed-title">
+    <section className="section embed-band" data-reveal aria-labelledby="embed-title">
       <div className="embed-copy">
         <p className="eyebrow">Integration</p>
         <h2 id="embed-title">Drop in a frame</h2>
         <p className="lede">
-          The snippet is text on this page. This site does not load the
-          component as a dependency.
+          Pass your session endpoint to the React component. Your backend keeps the API secret.
         </p>
         <p className="aside">
           Claude Code, Codex, Cursor, Windsurf, or Antigravity can wire the

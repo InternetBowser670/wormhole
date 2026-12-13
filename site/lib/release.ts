@@ -14,6 +14,19 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.2.24",
+    date: "2026-12-12",
+    displayDate: "12 December 2026",
+    summary: "Follow a session as you scroll and see pricing and limits at a glance.",
+    notes: [
+      {
+        id: "v2-2-24-homepage",
+        title: "A scroll-driven tour of Wormhole",
+        body: "Scroll through Embed, Tunnel and Rewrite or jump to a step. The walkthrough stacks vertically for reduced motion and smaller screens where the full step would not fit. The homepage now shows all pricing details together and links directly to /demo.",
+      },
+    ],
+  },
+  {
     version: "2.2.23",
     date: "2026-12-12",
     displayDate: "12 December 2026",

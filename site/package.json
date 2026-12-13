@@ -14,6 +14,8 @@
     "@ui-sdk/core": "^0.1.0-beta.23",
     "@ui-sdk/react": "^0.1.0-beta.23",
     "gray-matter": "^4.0.3",
+    "lenis": "^1.3.30",
+    "motion": "^15.0.2",
     "next": "16.4.6",
     "react": "19.3.0",
     "react-dom": "19.3.0",

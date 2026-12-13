@@ -1,0 +1,235 @@
+.story {
+  position: relative;
+  --gap: clamp(1.1rem, 3vw, 2.25rem);
+}
+
+.content {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--gap);
+  inline-size: 100%;
+}
+
+.markers {
+  display: none;
+  grid-template-columns: repeat(3, 1fr);
+  gap: clamp(.6rem, 2vw, 1.5rem);
+}
+
+.markers button {
+  position: relative;
+  padding: .75rem 0;
+  min-block-size: 2.75rem;
+  border: 0;
+  border-block-start: 2px solid var(--line-strong);
+  background: none;
+  text-align: start;
+  cursor: pointer;
+  color: var(--muted);
+  font-size: clamp(.88rem, 1.6vw, 1.05rem);
+  font-weight: 550;
+  transition: color .2s;
+}
+
+.markers span {
+  margin-inline-end: .45em;
+  font: .8em var(--font-mono);
+}
+
+.markers button::before {
+  content: "";
+  position: absolute;
+  inset: -2px 0 auto;
+  block-size: 2px;
+  background: var(--accent-fill);
+  transform: scaleX(var(--progress, 0));
+  transform-origin: left;
+}
+
+.markers button[aria-current] {
+  border-color: color-mix(in srgb, var(--accent-fill) 40%, var(--line));
+}
+
+.markers button:hover,
+.markers button[aria-current] {
+  color: var(--link);
+}
+
+.track {
+  display: grid;
+  gap: 2rem;
+}
+
+.track article {
+  display: grid;
+  grid-template-columns: 4fr 5fr;
+  align-items: center;
+  gap: clamp(1rem, 4vw, 4rem);
+}
+
+.copy {
+  display: grid;
+  gap: 1rem;
+}
+
+.copy h3 {
+  font-size: clamp(3.6rem, 7vw, 6rem);
+  line-height: 1.05;
+  letter-spacing: -.065em;
+  font-weight: 500;
+}
+
+.copy em {
+  font-style: normal;
+  color: var(--accent-fill);
+}
+
+.copy p {
+  font-size: clamp(1.1rem, 2vw, 1.42rem);
+  line-height: 1.35;
+  letter-spacing: -.025em;
+  text-wrap: pretty;
+}
+
+.copy p + p {
+  font-size: 1rem;
+  line-height: 1.6;
+  color: var(--muted);
+  letter-spacing: -.01em;
+}
+
+.art {
+  position: relative;
+  display: grid;
+  place-items: center;
+  aspect-ratio: 1.3;
+  border-radius: 1.25rem;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  background:
+    radial-gradient(circle, var(--accent-tint), transparent 68%),
+    radial-gradient(var(--line) 1px, transparent 1.1px) center / 16px 16px,
+    var(--bg-sunken);
+}
+
+.art span {
+  position: absolute;
+  bottom: 1rem;
+  right: 1rem;
+  font: .75rem var(--font-mono);
+  color: var(--muted);
+}
+
+.art svg {
+  inline-size: 96%;
+  fill: var(--bg-raised);
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}
+
+.art text {
+  fill: var(--ink);
+  stroke: none;
+  font: 15px var(--font-mono);
+  text-anchor: middle;
+}
+
+.art .code {
+  font-size: 19px;
+  fill: var(--link);
+}
+
+.lit {
+  fill: var(--accent-tint);
+  stroke: var(--accent-fill);
+}
+
+.detail {
+  fill: none;
+  stroke: var(--accent-fill);
+}
+
+.story[data-pinned] {
+  block-size: 280svh;
+  margin-block: calc(-1 * var(--header-height)) -3rem;
+}
+
+.story[data-pinned] .stage {
+  position: sticky;
+  top: 0;
+  block-size: 100svh;
+  padding-block: calc(var(--header-height) + 1.25rem) 1.25rem;
+  display: flex;
+  align-items: safe center;
+}
+
+.story[data-pinned] .markers {
+  display: grid;
+}
+
+.story[data-pinned] .viewport {
+  overflow: clip;
+}
+
+.story[data-pinned] .track {
+  grid-auto-flow: column;
+  grid-auto-columns: 100%;
+  gap: 0;
+}
+
+@media (width >= 46rem) and (height < 45rem) {
+  .story {
+    --gap: 1rem;
+  }
+
+  .art {
+    aspect-ratio: auto;
+    block-size: 48svh;
+    min-block-size: 15rem;
+  }
+
+  .art svg {
+    position: absolute;
+    block-size: 96%;
+  }
+}
+
+@media (width < 46rem) {
+  .track article {
+    grid-template-columns: 1fr;
+    align-content: start;
+  }
+
+  .art {
+    grid-row: 1;
+    aspect-ratio: auto;
+    block-size: clamp(10rem, 29svh, 18rem);
+  }
+
+  .art svg {
+    position: absolute;
+    block-size: 96%;
+  }
+
+  .art span {
+    display: none;
+  }
+
+  .copy {
+    gap: .6rem;
+  }
+
+  .copy h3 {
+    font-size: clamp(2.4rem, 10vw, 3.5rem);
+  }
+
+  .copy p + p {
+    line-height: 1.45;
+  }
+}
+
+@media (width < 25rem) {
+  .markers span {
+    display: none;
+  }
+}
