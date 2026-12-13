@@ -190,6 +190,15 @@ class Service {
                                      std::int64_t request_delta, bool is_admin,
                                      std::int64_t& remaining_after);
 
+  // Remote Chromium browser seam: authorizes /r/<token>/capabilities (require_ws_upgrade=false)
+  // and /r/<token>/ws (require_ws_upgrade=true, requiring "wormhole-remote-v1").
+  bool authorize_remote_browser(const Request& req, std::string_view token,
+                                bool require_ws_upgrade, TunnelGrant& out_grant);
+
+  // Atomically debits Remote Chromium egress/frame bytes against the session grant.
+  bool record_remote_bytes(const TunnelGrant& grant, std::int64_t bytes,
+                           std::int64_t* remaining_out = nullptr);
+
   const FreeDemoLimits& free_demo_limits() const { return settings_.free_demo; }
   int free_demo_requests_last_minute(std::string_view embedder_id);
 
@@ -207,6 +216,8 @@ class Service {
   };
 
   std::vector<guard::Address> resolve_cached(std::string_view host);
+  bool authorize_session_core(const Request& request, std::string_view token, bool deny_demo_token,
+                              bool check_free_rpm, TunnelGrant& out_grant);
 
   store::Db& db_;
   Settings settings_;

@@ -319,13 +319,15 @@ bool get_int(const Json& obj, std::string_view key, int min_val, int max_val, in
   return true;
 }
 
-bool get_string_list(const Json& obj, std::string_view key, std::vector<std::string>& out, std::string& error) {
+bool get_string_list(const Json& obj, std::string_view key, std::vector<std::string>& out, std::string& error,
+                     bool replace = false) {
   const Json* node = obj.find(key);
   if (node == nullptr || node->type == Json::Type::Null) return true;
   if (node->type != Json::Type::Array) {
     error = "config field '" + std::string(key) + "' must be an array of strings";
     return false;
   }
+  if (replace) out.clear();
   for (const Json& elem : node->array) {
     if (elem.type != Json::Type::String) {
       error = "config field '" + std::string(key) + "' entries must be strings";
@@ -542,6 +544,26 @@ bool load_server_config_json(std::string_view json_text, ServerConfig& out, std:
     if (!get_bool(*bill, "devSignerEnabled", out.billing.dev_signer_enabled, seen, error)) return false;
     if (seen) out.billing_dev_signer_set = true;
     if (!get_bool(*bill, "devForceSettleFail", out.billing.dev_force_settle_fail, seen, error)) return false;
+  }
+
+  if (const Json* rc = root.find("remoteChromium"); rc != nullptr && rc->type != Json::Type::Null) {
+    if (rc->type != Json::Type::Object) {
+      error = "config field 'remoteChromium' must be an object";
+      return false;
+    }
+    if (!get_bool(*rc, "enabled", out.remote_chromium.enabled, seen, error)) return false;
+    if (!get_string(*rc, "binaryPath", out.remote_chromium.binary_path, seen, error)) return false;
+    if (!get_string(*rc, "cdpUrl", out.remote_chromium.cdp_url, seen, error)) return false;
+    if (!get_string_list(*rc, "origins", out.remote_chromium.origins, error, true)) return false;
+    if (!get_string_list(*rc, "stayOrigins", out.remote_chromium.stay_origins, error, true)) return false;
+    if (!get_int(*rc, "maxSessions", 0, 1024, out.remote_chromium.max_sessions, seen, error)) return false;
+    if (!get_int(*rc, "idleSeconds", 1, 86400, out.remote_chromium.idle_seconds, seen, error)) return false;
+    if (!get_int(*rc, "maxWidth", 1, 7680, out.remote_chromium.max_width, seen, error)) return false;
+    if (!get_int(*rc, "maxHeight", 1, 7680, out.remote_chromium.max_height, seen, error)) return false;
+    if (!get_int(*rc, "fps", 1, 120, out.remote_chromium.fps, seen, error)) return false;
+    if (!get_int(*rc, "jpegQuality", 1, 100, out.remote_chromium.jpeg_quality, seen, error)) return false;
+    if (!get_bool(*rc, "headless", out.remote_chromium.headless, seen, error)) return false;
+    if (!get_string_list(*rc, "extraArgs", out.remote_chromium.extra_args, error, true)) return false;
   }
 
   return true;

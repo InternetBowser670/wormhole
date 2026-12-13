@@ -11,6 +11,25 @@
 
 namespace wormhole::http {
 
+struct RemoteChromiumConfig {
+  bool enabled = false;
+  std::string binary_path;  // --remote-chromium-bin / WORMHOLE_REMOTE_CHROMIUM_BIN
+  std::string cdp_url;      // --remote-chromium-cdp-url (for tests / pre-launched CDP)
+  std::vector<std::string> origins = {"accounts.google.com"};
+  std::vector<std::string> stay_origins = {
+      "accounts.google.com", "myaccount.google.com", "mail.google.com",
+      "drive.google.com",    "docs.google.com",      "calendar.google.com",
+  };
+  int max_sessions = 8;
+  int idle_seconds = 120;
+  int max_width = 1920;
+  int max_height = 1080;
+  int fps = 20;
+  int jpeg_quality = 75;
+  bool headless = true;
+  std::vector<std::string> extra_args;
+};
+
 struct ServerConfig {
   std::string listen = "127.0.0.1:8080";
   std::string public_origin;
@@ -70,6 +89,8 @@ struct ServerConfig {
   x402::BillingConfig billing;
   bool billing_enabled_set = false;
   bool billing_dev_signer_set = false;
+
+  RemoteChromiumConfig remote_chromium;
 };
 
 bool load_server_config_json(std::string_view json_text, ServerConfig& out, std::string& error);
