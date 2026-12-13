@@ -14,6 +14,24 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.2.27",
+    date: "2026-12-13",
+    displayDate: "13 December 2026",
+    summary: "Fix JS/WASM rewriter keyword token spacing and preserve direct eval() lexical scope.",
+    notes: [
+      {
+        id: "v2-2-27-rewriter-token-spacing",
+        title: "Separate adjacent tokens in the JS and WASM rewriters",
+        body: "Insert a space when a rewritten expression immediately follows an identifier or keyword such as return[a][b], preventing merged identifiers like return__wh$.",
+      },
+      {
+        id: "v2-2-27-direct-and-indirect-eval",
+        title: "Preserve direct eval() lexical scope and cross-realm indirect eval",
+        body: "Keep intrinsic window.eval intact so rewritten direct eval() calls retain access to local variables, while trapping indirect eval references (such as (0, eval), window.eval, and cross-frame contentWindow.eval) through runtime helpers.",
+      },
+    ],
+  },
+  {
     version: "2.2.26",
     date: "2026-12-13",
     displayDate: "13 December 2026",

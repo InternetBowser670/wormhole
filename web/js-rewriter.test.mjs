@@ -171,14 +171,16 @@ test("dynamic import(), import.meta.url, and import.meta.resolve() are rewritten
   );
 });
 
-test("direct eval() preserves direct call syntax and passes baseUrl and isModule", () => {
-  const classic = rewriteJs('eval("location.href", extra); (0, eval)("x"); window.eval("y"); eval?.("z"); obj.eval("w");', BASE_OPTS);
+test("direct eval() preserves direct call syntax and indirect eval() routes through runtime traps", () => {
+  const classic = assertWasmAndJsParity(
+    'eval("location.href", extra); (0, eval)("x"); window.eval("y"); window["eval"]("q"); eval?.("z"); obj.eval("w"); const e = eval; const o = { eval };',
+  );
   assert.equal(
     classic,
-    'eval(__wh$.rewriteEval("location.href", "https://example.com/dir/page.html", false), extra); (0, eval)("x"); window.eval("y"); eval?.("z"); obj.eval("w");',
+    'eval(__wh$.rewriteEval("location.href", "https://example.com/dir/page.html", false), extra); (0, __wh$.checkEval(eval))("x"); __wh$.callProp(window, "eval", "y"); __wh$.callProp(window, "eval", "q"); __wh$.checkEval(eval)?.("z"); __wh$.callProp(obj, "eval", "w"); const e = __wh$.checkEval(eval); const o = { eval: __wh$.checkEval(eval) };',
   );
 
-  const mod = rewriteJs("eval(code);", { ...BASE_OPTS, isModule: true });
+  const mod = assertWasmAndJsParity("eval(code);", { ...BASE_OPTS, isModule: true });
   assert.equal(
     mod,
     'eval(__wh$.rewriteEval(code, "https://example.com/dir/page.html", true));',
@@ -728,4 +730,23 @@ test("dynamic computed member traps execute accurately in node:vm (BotGuard-styl
     ["setLoc", "https://next.example/"],
     ["addLoc", "#h"],
   ]);
+});
+
+test("renderRange separates adjacent identifier tokens after keywords in JS and WASM", () => {
+  const cases = [
+    ["function f(a,b){return[a][b]}", "function f(a,b){return __wh$.getProp([a], b)}"],
+    ["function f(a,b){return(a)[b]}", "function f(a,b){return __wh$.getProp((a), b)}"],
+    ['function f(b){return"xy"[b]}', 'function f(b){return __wh$.getProp("xy", b)}'],
+    ["function f(a,b){throw[a][b]}", "function f(a,b){throw __wh$.getProp([a], b)}"],
+    ["function f(a,b){return typeof[a][b]}", "function f(a,b){return typeof __wh$.getProp([a], b)}"],
+    ["function*g(a,b){yield[a][b]}", "function*g(a,b){yield __wh$.getProp([a], b)}"],
+    ["function f(x,a,b){switch(x){case[a][b]:return 1}}", "function f(x,a,b){switch(x){case __wh$.getProp([a], b):return 1}}"],
+    ["function f(x,a,b){if(x);else(a)[b]()}", "function f(x,a,b){if(x);else __wh$.callProp((a), b)}"],
+  ];
+  for (const [input, expected] of cases) {
+    const out = assertWasmAndJsParity(input);
+    assert.equal(out, expected);
+    // Verify the rewritten output is valid JS syntax.
+    assert.doesNotThrow(() => new Function(out));
+  }
 });

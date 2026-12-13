@@ -1028,6 +1028,7 @@ struct ExprInfo {
   // Trapped member & computed member fields
   bool is_trapped_member = false;
   bool is_computed_member = false;
+  bool idx_is_eval_lit = false;
   std::uint8_t trapped_prop = TRAP_NONE;
   bool optional = false;
   std::uint32_t base_start = 0;
@@ -1100,7 +1101,8 @@ bool is_regex_prev_kw(std::string_view v) {
 std::string_view trap_helper_check(std::uint8_t bit) {
   if (bit == TRAP_LOCATION) return "checkLoc";
   if (bit == TRAP_TOP) return "checkTop";
-  return "checkParent";
+  if (bit == TRAP_PARENT) return "checkParent";
+  return "checkEval";
 }
 
 std::string_view trap_helper_get(std::uint8_t bit, bool optional) {
@@ -1578,7 +1580,7 @@ class JsRewriter {
       }
 
       if (has_key_tok && key_tok.type == TokType::Ident) {
-        const std::uint8_t tb = trapped_member_bit(val(key_tok));
+        const std::uint8_t tb = all_trapped_bit(val(key_tok));
         if (tb != TRAP_NONE) {
           props.push_back(ObjPropRecord{ObjPropRecord::Shorthand, key_tok.start, key_tok.end,
                                         EditSpan{}, tb, current_scope_});
@@ -2080,11 +2082,11 @@ class JsRewriter {
       n.extra_off = pair_off;
       n.extra_count = 2;
       n.flags = (node.optional ? 1u : 0u) | (wrap_in_new ? 2u : 0u) |
-                (node.idx_has_comma ? 4u : 0u);
+                (node.idx_has_comma ? 4u : 0u) | (node.idx_is_eval_lit ? 8u : 0u);
       add_edit(n);
       return true;
     }
-    if (node.bare_ident != TRAP_NONE && node.bare_ident != TRAP_EVAL) {
+    if (node.bare_ident != TRAP_NONE) {
       EditNode n;
       n.kind = EditKind::BareTrap;
       n.start = node.start;
@@ -2113,7 +2115,7 @@ class JsRewriter {
     n.extra_off = off;
     n.extra_count = static_cast<std::uint32_t>(2 + args.size());
     n.flags = (cm.optional ? 1u : 0u) | (call_optional ? 2u : 0u) |
-              (cm.idx_has_comma ? 4u : 0u);
+              (cm.idx_has_comma ? 4u : 0u) | (cm.idx_is_eval_lit ? 8u : 0u);
     add_edit(n);
   }
 
@@ -2157,7 +2159,9 @@ class JsRewriter {
       return next_expr;
     }
     if (!has_idx || cur_expr.is_super ||
-        (idx_edits.head == -1 && (idx_expr.has_literal_string || idx_expr.is_numeric_literal))) {
+        (idx_edits.head == -1 &&
+         ((idx_expr.has_literal_string && idx_expr.literal_string != "eval") ||
+          idx_expr.is_numeric_literal))) {
       append_edits(base_edits);
       if (!has_opt_punct && opt_replaced_after_base) {
         add_text_edit(lbrack_start, lbrack_start, "?.");
@@ -2306,6 +2310,26 @@ class JsRewriter {
             next_expr.base_start = cur_expr.start;
             next_expr.base_end = cur_expr.end;
             next_expr.base_edits = base_edits;
+            cur_expr = std::move(next_expr);
+          } else if (prop_tok.type == TokType::Ident && val(prop_tok) == "eval" && !cur_expr.is_super) {
+            push_edit_list();
+            const bool committed = commit_read_if_needed(cur_expr);
+            if (!optional && !committed && cur_expr.opt_chain_replaced) {
+              add_text_edit(op.start, op.end, "?.");
+            }
+            const EditSpan base_edits = pop_edit_list();
+            ExprInfo next_expr;
+            next_expr.start = cur_expr.start;
+            next_expr.end = prop_tok.end;
+            next_expr.is_computed_member = true;
+            next_expr.idx_is_eval_lit = true;
+            next_expr.optional = chain_opt;
+            next_expr.in_optional_chain = chain_opt;
+            next_expr.base_start = cur_expr.start;
+            next_expr.base_end = cur_expr.end;
+            next_expr.base_edits = base_edits;
+            next_expr.idx_start = prop_tok.start;
+            next_expr.idx_end = prop_tok.end;
             cur_expr = std::move(next_expr);
           } else {
             const bool committed = commit_read_if_needed(cur_expr);
@@ -2594,7 +2618,7 @@ class JsRewriter {
           return ExprInfo{outer_start, rhs.end};
         }
 
-        if (left.is_computed_member && !left.optional && (op_v == "=" || op_v == "+=")) {
+        if (left.is_computed_member && !left.idx_is_eval_lit && !left.optional && (op_v == "=" || op_v == "+=")) {
           push_edit_list();
           const ExprInfo rhs = parse_assignment_expression(allow_in);
           const EditSpan rhs_edits = pop_edit_list();
@@ -3207,23 +3231,52 @@ class JsRewriter {
     return !had_semi;
   }
 
+  static bool is_ident_boundary_byte(char ch) {
+    const unsigned char c = static_cast<unsigned char>(ch);
+    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80;
+  }
+
   void render_range(std::uint32_t start, std::uint32_t end, const EditSpan& span,
                     std::string& out) const {
     if (span.head == -1) {
       out.append(src_.data() + start, end - start);
       return;
     }
+    const std::size_t range_begin = out.size();
     std::uint32_t cursor = start;
+    bool emitted_edit = false;
     std::int32_t idx = span.head;
     while (idx != -1) {
       const EditNode& e = edits_[idx];
       idx = e.next;
       if (e.start < cursor || e.end > end) continue;
-      out.append(src_.data() + cursor, e.start - cursor);
+      if (e.start > cursor) {
+        if (emitted_edit && out.size() > range_begin &&
+            is_ident_boundary_byte(out.back()) &&
+            is_ident_boundary_byte(src_[cursor])) {
+          out.push_back(' ');
+        }
+        out.append(src_.data() + cursor, e.start - cursor);
+      }
+      const std::size_t before_edit = out.size();
       render_edit(e, out);
+      if (before_edit > range_begin && out.size() > before_edit &&
+          is_ident_boundary_byte(out[before_edit - 1]) &&
+          is_ident_boundary_byte(out[before_edit])) {
+        out.insert(before_edit, 1, ' ');
+      }
+      emitted_edit = true;
       cursor = e.end;
     }
-    out.append(src_.data() + cursor, end - cursor);
+    if (end > cursor) {
+      if (emitted_edit && out.size() > range_begin &&
+          is_ident_boundary_byte(out.back()) &&
+          is_ident_boundary_byte(src_[cursor])) {
+        out.push_back(' ');
+      }
+      out.append(src_.data() + cursor, end - cursor);
+    }
   }
 
   void render_edit(const EditNode& e, std::string& out) const {
@@ -3296,14 +3349,19 @@ class JsRewriter {
         const bool optional = (e.flags & 1u) != 0;
         const bool wrap_new = (e.flags & 2u) != 0;
         const bool idx_has_comma = (e.flags & 4u) != 0;
+        const bool idx_eval_lit = (e.flags & 8u) != 0;
         if (wrap_new) out.push_back('(');
         out.append(rt_);
         out.append(optional ? ".getPropOpt(" : ".getProp(");
         render_range(base.start, base.end, base.edits, out);
         out.append(", ");
-        if (idx_has_comma) out.push_back('(');
-        render_range(idx.start, idx.end, idx.edits, out);
-        if (idx_has_comma) out.push_back(')');
+        if (idx_eval_lit) {
+          out.append("\"eval\"");
+        } else {
+          if (idx_has_comma) out.push_back('(');
+          render_range(idx.start, idx.end, idx.edits, out);
+          if (idx_has_comma) out.push_back(')');
+        }
         out.push_back(')');
         if (wrap_new) out.push_back(')');
         break;
@@ -3332,6 +3390,7 @@ class JsRewriter {
         const bool base_opt = (e.flags & 1u) != 0;
         const bool call_opt = (e.flags & 2u) != 0;
         const bool idx_has_comma = (e.flags & 4u) != 0;
+        const bool idx_eval_lit = (e.flags & 8u) != 0;
         std::string_view helper = ".callProp(";
         if (base_opt && call_opt) helper = ".callPropOptMaybe(";
         else if (base_opt) helper = ".callPropOpt(";
@@ -3340,9 +3399,13 @@ class JsRewriter {
         out.append(helper);
         render_range(base.start, base.end, base.edits, out);
         out.append(", ");
-        if (idx_has_comma) out.push_back('(');
-        render_range(idx.start, idx.end, idx.edits, out);
-        if (idx_has_comma) out.push_back(')');
+        if (idx_eval_lit) {
+          out.append("\"eval\"");
+        } else {
+          if (idx_has_comma) out.push_back('(');
+          render_range(idx.start, idx.end, idx.edits, out);
+          if (idx_has_comma) out.push_back(')');
+        }
         for (std::uint32_t k = 2; k < e.extra_count; ++k) {
           const ArgSpan& a = extra_args_[e.extra_off + k];
           out.append(", ");

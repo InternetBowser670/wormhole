@@ -643,17 +643,34 @@ function renderRange(src, start, end, edits, isShadowed) {
     renderRange(src, from, to, childEdits, shadowedFn);
   let out = "";
   let cursor = start;
+  let emittedEdit = false;
   for (const edit of edits) {
     if (edit.start < cursor || edit.end > end) continue;
-    out += src.slice(cursor, edit.start);
-    if (typeof edit.text === "string") {
-      out += edit.text;
-    } else {
-      out += edit.build(src, renderSub, isShadowed);
+    if (edit.start > cursor) {
+      const gap = src.slice(cursor, edit.start);
+      if (emittedEdit && out.length > 0 && isIdentPartChar(out[out.length - 1]) && isIdentPartChar(gap[0])) {
+        out += " ";
+      }
+      out += gap;
     }
+    const repl =
+      typeof edit.text === "string"
+        ? edit.text
+        : edit.build(src, renderSub, isShadowed);
+    if (out.length > 0 && repl.length > 0 && isIdentPartChar(out[out.length - 1]) && isIdentPartChar(repl[0])) {
+      out += " ";
+    }
+    out += repl;
+    emittedEdit = true;
     cursor = edit.end;
   }
-  out += src.slice(cursor, end);
+  if (end > cursor) {
+    const tail = src.slice(cursor, end);
+    if (emittedEdit && out.length > 0 && isIdentPartChar(out[out.length - 1]) && isIdentPartChar(tail[0])) {
+      out += " ";
+    }
+    out += tail;
+  }
   return out;
 }
 
@@ -1140,10 +1157,17 @@ export function rewriteJs(code, options = {}) {
         appendEdits(p.valEdits);
       } else if (p.kind === "default") {
         appendEdits(p.defEdits);
-      } else if (p.kind === "shorthand" && TRAPPED_MEMBERS.has(p.keyTok.value)) {
+      } else if (p.kind === "shorthand" && (TRAPPED_MEMBERS.has(p.keyTok.value) || p.keyTok.value === "eval")) {
         const k = p.keyTok;
         const propScope = p.scope;
-        const trap = k.value === "location" ? "checkLoc" : k.value === "top" ? "checkTop" : "checkParent";
+        const trap =
+          k.value === "location"
+            ? "checkLoc"
+            : k.value === "top"
+              ? "checkTop"
+              : k.value === "parent"
+                ? "checkParent"
+                : "checkEval";
         addEdit({
           start: k.start,
           end: k.end,
@@ -1524,25 +1548,33 @@ export function rewriteJs(code, options = {}) {
       const idxStart = node.idxStart;
       const idxEnd = node.idxEnd;
       const idxHasComma = node.idxHasComma;
+      const idxLiteral = node.idxLiteral || null;
       addEdit({
         start: node.start,
         end: node.end,
         isMemberReadTrap: true,
-        unwrapEdits: [...baseEdits, ...idxEdits],
+        unwrapEdits: idxLiteral ? baseEdits : [...baseEdits, ...idxEdits],
         build(s, render, shadowedFn) {
           const baseStr = render(baseStart, baseEnd, baseEdits, shadowedFn);
-          let idxStr = render(idxStart, idxEnd, idxEdits, shadowedFn);
-          if (idxHasComma) idxStr = `(${idxStr})`;
+          let idxStr = idxLiteral || render(idxStart, idxEnd, idxEdits, shadowedFn);
+          if (!idxLiteral && idxHasComma) idxStr = `(${idxStr})`;
           const callStr = `${rt}.${helper}(${baseStr}, ${idxStr})`;
           return wrapInNew ? `(${callStr})` : callStr;
         },
       });
       return true;
     }
-    if (node.bareIdent && TRAPPED_MEMBERS.has(node.bareIdent)) {
+    if (node.bareIdent && (TRAPPED_MEMBERS.has(node.bareIdent) || node.bareIdent === "eval")) {
       const name = node.bareIdent;
       const scope = node.scope;
-      const helper = name === "location" ? "checkLoc" : name === "top" ? "checkTop" : "checkParent";
+      const helper =
+        name === "location"
+          ? "checkLoc"
+          : name === "top"
+            ? "checkTop"
+            : name === "parent"
+              ? "checkParent"
+              : "checkEval";
       addEdit({
         start: node.start,
         end: node.end,
@@ -1564,8 +1596,8 @@ export function rewriteJs(code, options = {}) {
       end,
       build(s, render, shadowedFn) {
         const baseStr = render(cm.baseStart, cm.baseEnd, cm.baseEdits, shadowedFn);
-        let idxStr = render(cm.idxStart, cm.idxEnd, cm.idxEdits, shadowedFn);
-        if (cm.idxHasComma) idxStr = `(${idxStr})`;
+        let idxStr = cm.idxLiteral || render(cm.idxStart, cm.idxEnd, cm.idxEdits, shadowedFn);
+        if (!cm.idxLiteral && cm.idxHasComma) idxStr = `(${idxStr})`;
         let argsStr = "";
         for (const a of args) {
           argsStr += `, ${a.isSpread ? "..." : ""}${render(a.start, a.end, a.edits, shadowedFn)}`;
@@ -1618,7 +1650,9 @@ export function rewriteJs(code, options = {}) {
     if (
       !idxExpr ||
       curExpr.isSuper ||
-      (idxEdits.length === 0 && (typeof idxExpr.literalString === "string" || idxExpr.isNumericLiteral))
+      (idxEdits.length === 0 &&
+        ((typeof idxExpr.literalString === "string" && idxExpr.literalString !== "eval") ||
+          idxExpr.isNumericLiteral))
     ) {
       appendEdits(baseEdits);
       if (!hasOptPunct && optReplacedAfterBase) {
@@ -1788,6 +1822,29 @@ export function rewriteJs(code, options = {}) {
               baseStart: curExpr.start,
               baseEnd: curExpr.end,
               baseEdits,
+              start: curExpr.start,
+              end: propTok.end,
+            };
+          } else if (propTok.type === "IDENT" && propTok.value === "eval" && !curExpr.isSuper) {
+            const baseEdits = pushEditList();
+            const committed = commitReadIfNeeded(curExpr);
+            if (!optional && !committed && curExpr.optChainReplaced) {
+              addEdit({ start: op.start, end: op.end, text: "?." });
+            }
+            popEditList();
+            curExpr = {
+              kind: "computed-member",
+              optional: chainOpt,
+              inOptionalChain: chainOpt,
+              optChainReplaced: false,
+              baseStart: curExpr.start,
+              baseEnd: curExpr.end,
+              baseEdits,
+              idxStart: propTok.start,
+              idxEnd: propTok.end,
+              idxEdits: [],
+              idxHasComma: false,
+              idxLiteral: '"eval"',
               start: curExpr.start,
               end: propTok.end,
             };
@@ -2145,7 +2202,7 @@ export function rewriteJs(code, options = {}) {
         }
 
         // Case 2b: Computed member `obj[k] = rhs` / `obj[k] += rhs`
-        if (left.kind === "computed-member" && !left.optional && (op.value === "=" || op.value === "+=")) {
+        if (left.kind === "computed-member" && !left.idxLiteral && !left.optional && (op.value === "=" || op.value === "+=")) {
           const rhsEdits = pushEditList();
           const rhs = parseAssignmentExpression(allowIn);
           popEditList();

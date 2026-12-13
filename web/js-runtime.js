@@ -1589,6 +1589,68 @@ export function createWormholeRuntime(rawConfig = {}) {
     return toPropertyKey(prop);
   }
 
+  const EVAL_MAP_KEY = Symbol.for("wormhole.v2.evalMap");
+  let evalMapHost = globalObj;
+  try {
+    let cur = globalObj;
+    for (let depth = 0; depth < 16 && cur && cur.parent && cur.parent !== cur; depth += 1) {
+      const p = cur.parent;
+      // Access a property to verify same-origin before walking up.
+      if (p[EVAL_MAP_KEY] || p.__wormholeRuntime) {
+        evalMapHost = p;
+      }
+      cur = p;
+    }
+  } catch {
+    // Cross-origin parent boundary: stay at highest reachable same-origin host.
+  }
+  const evalMap =
+    (evalMapHost && evalMapHost[EVAL_MAP_KEY]) ||
+    new WeakMap();
+  if (evalMapHost && !evalMapHost[EVAL_MAP_KEY]) {
+    try {
+      Object.defineProperty(evalMapHost, EVAL_MAP_KEY, {
+        value: evalMap,
+        configurable: true,
+        enumerable: false,
+        writable: false,
+      });
+    } catch {
+      // Ignore.
+    }
+  }
+  const origGlobalEval = globalObj && typeof globalObj.eval === "function" ? globalObj.eval : null;
+  const wrappedIndirectEval = origGlobalEval
+    ? {
+        eval(code) {
+          if (typeof code === "string" || isTrustedScriptFor(globalObj, code)) {
+            return origGlobalEval.call(globalObj, rewriteEval(code, getActiveBaseUrl(), false));
+          }
+          return origGlobalEval.call(globalObj, code);
+        },
+      }.eval
+    : null;
+  if (wrappedIndirectEval && origGlobalEval) {
+    maskNativeFn(wrappedIndirectEval, origGlobalEval, "eval", 1);
+    evalMap.set(origGlobalEval, wrappedIndirectEval);
+  }
+
+  function checkEval(val) {
+    if (typeof val !== "function") return val;
+    const mapped = evalMap.get(val);
+    if (mapped) return mapped;
+    return origGlobalEval && val === origGlobalEval ? wrappedIndirectEval : val;
+  }
+
+  function checkEvalOn(obj, val) {
+    if (typeof val !== "function") return val;
+    const targetRt = getRuntimeForWindow(obj);
+    if (targetRt && targetRt._origEval === val && typeof targetRt._indirectEval === "function") {
+      return targetRt._indirectEval;
+    }
+    return checkEval(val);
+  }
+
   function getProp(obj, prop) {
     if (obj === null || obj === undefined) {
       return obj[prop];
@@ -1597,6 +1659,9 @@ export function createWormholeRuntime(rawConfig = {}) {
     if (key === "location") return getLoc(obj);
     if (key === "top") return getTop(obj);
     if (key === "parent") return getParent(obj);
+    if (key === "eval") {
+      return checkEvalOn(obj, obj.eval);
+    }
     return obj[key];
   }
 
@@ -1883,6 +1948,10 @@ export function createWormholeRuntime(rawConfig = {}) {
     importUrl,
     metaUrl,
     metaResolve,
+    checkEval,
+    checkEvalOn,
+    _origEval: origGlobalEval,
+    _indirectEval: wrappedIndirectEval,
     rewriteEval,
     rewriteUrl: toProxyUrl,
     unwrapUrl,
@@ -2491,6 +2560,9 @@ export function installWormholeRuntime(global, config = {}) {
         }
         if (prop === "location") {
           return getBlankPopupLocation(t) || runtime.getLoc(t);
+        }
+        if (prop === "eval") {
+          return runtime.checkEvalOn(t, Reflect.get(t, "eval", t));
         }
         if (prop === "top") {
           const popupMeta = getWindowPopupMeta(t);
@@ -5566,22 +5638,10 @@ export function installWormholeRuntime(global, config = {}) {
     }
   }
 
-  if (typeof g.eval === "function") {
-    const origEval = g.eval;
-    const wrappedEval = {
-      eval(code) {
-        if (typeof code === "string") {
-          return origEval.call(g, runtime.rewriteEval(code, runtime.baseUrl, false));
-        }
-        if (isTrustedScriptFor(g, code)) {
-          return origEval.call(g, runtime.rewriteEval(code, runtime.baseUrl, false));
-        }
-        return origEval.call(g, code);
-      },
-    }.eval;
-    maskNativeFn(wrappedEval, origEval, "eval", 1);
-    defineNonEnumerable(g, "eval", wrappedEval);
-  }
+  // Keep intrinsic global `eval` intact so direct `eval(...)` calls rewritten by
+  // js-rewriter (`eval(__wh$.rewriteEval(...))`) retain local lexical scope.
+  // Indirect `eval` calls (`(0, eval)(...)`, `window.eval(...)`, `obj["eval"](...)`)
+  // route through `runtime.checkEval` / `runtime.getProp` / `runtime.callProp`.
 
   for (const timerName of ["setTimeout", "setInterval"]) {
     if (typeof g[timerName] === "function") {

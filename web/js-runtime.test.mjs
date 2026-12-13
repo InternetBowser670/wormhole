@@ -1024,7 +1024,11 @@ test("document, network, history, postMessage, eval/Function, DOM, and storage h
   assert.equal(fn1(), "/app/step2");
   const fnShadow = win.Function("location", "return location + '!'");
   assert.equal(fnShadow("custom"), "custom!");
-  assert.equal(win.eval("location.pathname"), "/app/step2");
+  // Intrinsic win.eval stays untouched for direct-eval lexical scope; indirect eval routes via checkEval/callProp
+  assert.equal(win.__wh$.callProp(win, "eval", "location.pathname"), "/app/step2");
+  assert.equal(win.__wh$.checkEval(win.eval)("location.pathname"), "/app/step2");
+  const customEvalObj = { tag: "custom", eval(s) { return `${this.tag}:${s}`; } };
+  assert.equal(win.__wh$.callProp(customEvalObj, "eval", "ok"), "custom:ok");
   win.setTimeout("location.href = '/timed'", 10);
   assert.ok(timerCalls[0].handler.includes("__wh$.setLocHref('/timed')"));
 
@@ -1288,7 +1292,19 @@ test("buildClassicRuntimeBundle links real web/ modules and executes in node:vm"
   );
   assert.equal(gfn().next().value, "/from-vm");
 
-  assert.equal(vm.runInContext("eval('location.pathname')", ctx), "/from-vm");
+  // Direct eval preserves local lexical scope while still rewriting location; indirect eval also rewrites
+  const directEvalCode = ctx.__wh$.rewriteJs(
+    "(function(){ const secret = 'local-ok'; return eval('secret + \":\" + location.pathname'); })()",
+  );
+  assert.equal(vm.runInContext(directEvalCode, ctx), "local-ok:/from-vm");
+  const indirectEvalCode = ctx.__wh$.rewriteJs(
+    "[(0, eval)('location.pathname'), window.eval('location.pathname'), window['eval']('location.pathname')]",
+  );
+  assert.deepEqual(JSON.parse(JSON.stringify(vm.runInContext(indirectEvalCode, ctx))), [
+    "/from-vm",
+    "/from-vm",
+    "/from-vm",
+  ]);
   assert.equal(wasmRequests.length, 1);
 });
 
@@ -3161,9 +3177,9 @@ test("DOM & global bootstrap cleanup removes wormhole script tags and __wormhole
   assert.equal(win.__wormholeConfig, undefined);
   assert.equal(Object.keys(win).some((k) => k.toLowerCase().includes("wormhole") || k === "__wh$"), false);
 
-  // TrustedScript passed to eval, rewriteEval, and setTimeout gets rewritten
+  // TrustedScript passed to indirect eval (via callProp/checkEval), rewriteEval, and setTimeout gets rewritten
   const ts = new MockTrustedScript("location.pathname");
-  const pathname = win.eval(ts);
+  const pathname = rt.callProp(win, "eval", ts);
   assert.equal(pathname, "/dir/page.html");
   assert.equal(evalSeen[0].isTrusted, true);
   assert.ok(evalSeen[0].text.includes("__wh$.checkLoc(location).pathname"));
@@ -3171,4 +3187,67 @@ test("DOM & global bootstrap cleanup removes wormhole script tags and __wormhole
   const rwTs = rt.rewriteEval(new MockTrustedScript("location.href = '/next'"));
   assert.ok(rwTs instanceof MockTrustedScript);
   assert.ok(String(rwTs).includes("__wh$.setLocHref('/next')"));
+});
+
+test("cross-realm indirect eval routes through the target realm runtime", () => {
+  const parentCtx = vm.createContext({ URL, TextEncoder, TextDecoder });
+  const childCtx = vm.createContext({ URL, TextEncoder, TextDecoder });
+  for (const [ctx, url] of [
+    [parentCtx, "https://app.example.com/parent"],
+    [childCtx, "https://app.example.com/child"],
+  ]) {
+    vm.runInContext(
+      `
+      globalThis.window = globalThis;
+      globalThis.self = globalThis;
+      globalThis.top = globalThis;
+      globalThis.parent = globalThis;
+      globalThis.location = { href: "${proxyUrl(url)}", origin: "${PROXY_BASE}", pathname: "/" };
+      `,
+      ctx,
+    );
+  }
+  childCtx.parent = parentCtx;
+  childCtx.top = parentCtx;
+
+  const wasmStubSrc = [
+    "export function markBuiltinJsRewriter(fn) { return fn; }",
+    "export function markBuiltinImportMapRewriter(fn) { return fn; }",
+    "export function wasmRewriteJs() { return null; }",
+    "export function wasmRewriteImportMap() { return null; }",
+  ].join("\n");
+  const bundle = buildClassicRuntimeBundle(
+    {
+      "rewriter-wasm.js": wasmStubSrc,
+      "url.js": fs.readFileSync(path.join(__dirname, "url.js"), "utf8"),
+      "rewriter.js": fs.readFileSync(path.join(__dirname, "rewriter.js"), "utf8"),
+      "js-rewriter.js": fs.readFileSync(path.join(__dirname, "js-rewriter.js"), "utf8"),
+      "js-runtime.js": fs.readFileSync(path.join(__dirname, "js-runtime.js"), "utf8"),
+    },
+    { autoInstall: false },
+  );
+  for (const [ctx, url] of [
+    [parentCtx, "https://app.example.com/parent"],
+    [childCtx, "https://app.example.com/child"],
+  ]) {
+    ctx.__whMods = vm.runInContext(bundle, ctx);
+    vm.runInContext(
+      `
+      __whMods["js-runtime.js"].installWormholeRuntime(globalThis, {
+        proxyBase: "${PROXY_BASE}",
+        token: "${TOKEN}",
+        documentUrl: "${url}",
+      });
+      delete globalThis.__whMods;
+      `,
+      ctx,
+    );
+  }
+  const parentWin = vm.runInContext("globalThis", parentCtx);
+  const childWin = vm.runInContext("globalThis", childCtx);
+  childWin.parent = parentWin;
+  childWin.top = parentWin;
+  parentWin.childWin = childWin;
+  const code = parentCtx.__wh$.rewriteJs('childWin.eval("location.pathname")');
+  assert.equal(vm.runInContext(code, parentCtx), "/child");
 });
