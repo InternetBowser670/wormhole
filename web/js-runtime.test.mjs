@@ -2504,3 +2504,674 @@ test("top-level standalone tabs keep native scrollIntoView, focus, and overscrol
   assert.equal(win.Element.prototype.scrollIntoView, origScrollIntoView);
   assert.equal(win.HTMLElement.prototype.focus, origFocus);
 });
+
+test("dynamic computed member traps (getProp/getPropOpt/setProp/addProp/callProp*) preserve this, symbols, and ToPropertyKey order", () => {
+  const outerHost = {
+    location: { href: `${PROXY_BASE}/frame/?token=${TOKEN}`, pathname: "/frame/" },
+  };
+  const { win, navCalls } = createMockDomEnvironment({
+    top: outerHost,
+    parent: outerHost,
+  });
+
+  const rt = installWormholeRuntime(win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: DOC_URL,
+    rewriteJs: mockRewriteJs,
+  });
+
+  // Dynamic runtime keys for location/top/parent on Window and Document
+  const locKey = "loc" + "ation";
+  const topKey = "to" + "p";
+  const parentKey = "par" + "ent";
+  assert.equal(rt.getProp(win, locKey), rt.location);
+  assert.equal(rt.getProp(win.document, locKey), rt.location);
+  assert.equal(rt.getProp(win, topKey), win);
+  assert.equal(rt.getProp(win, parentKey), win);
+  assert.equal(rt.getPropOpt(null, locKey), undefined);
+  assert.equal(rt.getPropOpt(undefined, topKey), undefined);
+  assert.equal(rt.getPropOpt(win, locKey), rt.location);
+  assert.throws(() => rt.getProp(null, "location"), TypeError);
+
+  // ToPropertyKey called once for object keys (including Symbol.toPrimitive)
+  let primCalls = 0;
+  const objKey = {
+    [Symbol.toPrimitive]() {
+      primCalls += 1;
+      return "location";
+    },
+  };
+  assert.equal(rt.getProp(win, objKey), rt.location);
+  assert.equal(primCalls, 1);
+
+  // Normal objects, arrays, and Symbol keys pass through with zero interference
+  const sym = Symbol("k");
+  const bag = {
+    x: 10,
+    location: "NYC",
+    top: 42,
+    parent: "ok",
+    [sym]: "sym-val",
+    0: "zero",
+    add(delta) {
+      return this.x + delta;
+    },
+  };
+  assert.equal(rt.getProp(bag, "location"), "NYC");
+  assert.equal(rt.getProp(bag, "top"), 42);
+  assert.equal(rt.getProp(bag, "parent"), "ok");
+  assert.equal(rt.getProp(bag, sym), "sym-val");
+  assert.equal(rt.getProp(bag, 0), "zero");
+
+  // setProp / addProp on Window vs plain objects
+  assert.equal(rt.setProp(win, locKey, "/dynamic-nav"), "/dynamic-nav");
+  assert.equal(navCalls.at(-1).url, proxyUrl("https://app.example.com:8443/dynamic-nav"));
+  assert.equal(rt.addProp(win, locKey, "#dyn"), "https://app.example.com:8443/dynamic-nav#dyn");
+  assert.equal(navCalls.at(-1).url, proxyUrl("https://app.example.com:8443/dynamic-nav#dyn"));
+
+  assert.equal(rt.setProp(bag, "location", "LA"), "LA");
+  assert.equal(bag.location, "LA");
+  assert.equal(rt.addProp(bag, "x", 5), 15);
+  assert.equal(bag.x, 15);
+
+  // callProp* preserves `this` binding and optional-chaining semantics
+  assert.equal(rt.callProp(bag, "add", 7), 22);
+  assert.equal(rt.callPropOpt(null, "add", 7), undefined);
+  assert.equal(rt.callPropOpt(bag, "add", 3), 18);
+  assert.throws(() => rt.callPropOpt(bag, "missing"), TypeError);
+  assert.equal(rt.callPropMaybe(bag, "missing", 1), undefined);
+  assert.throws(() => rt.callPropMaybe(null, "add", 1), TypeError);
+  assert.equal(rt.callPropOptMaybe(null, "missing", 1), undefined);
+  assert.equal(rt.callPropOptMaybe(bag, "missing", 1), undefined);
+  assert.equal(rt.callPropOptMaybe(bag, "add", 5), 20);
+
+  // callProp(win, "eval", ...) hits wrappedEval and rewrites location
+  assert.equal(rt.callProp(win, "eval", "location.pathname"), "/dynamic-nav");
+
+  // checkTop / checkParent do not coerce non-window values (e.g., inside `with (obj)`)
+  assert.equal(rt.checkTop(99), 99);
+  assert.equal(rt.checkTop("local-top"), "local-top");
+  assert.equal(rt.checkTop(null), null);
+  const pObj = { parent: 1 };
+  assert.equal(rt.checkParent(pObj), pObj);
+  const plainObj = { a: 1 };
+  assert.equal(rt.checkParent(plainObj), plainObj);
+  assert.equal(rt.checkTop(outerHost), win);
+  assert.equal(rt.checkParent(outerHost), win);
+});
+
+test("Function.prototype.toString masking and prototype descriptor hygiene in a real VM realm", () => {
+  const ctx = vm.createContext({
+    URL,
+    TextEncoder,
+    TextDecoder,
+    Promise,
+  });
+
+  vm.runInContext(
+    `
+    globalThis.window = globalThis;
+    globalThis.self = globalThis;
+    globalThis.top = { location: { href: "${PROXY_BASE}/frame/?token=${TOKEN}" } };
+    globalThis.parent = globalThis.top;
+    globalThis.location = {
+      href: "${proxyUrl(DOC_URL)}",
+      origin: "${PROXY_BASE}",
+      pathname: "/frame/v2/${TOKEN}/${DOC_URL}",
+      hash: "#top",
+      assign() {},
+      replace() {},
+      reload() {},
+    };
+
+    class EventTarget {}
+    Object.defineProperty(EventTarget.prototype, "addEventListener", {
+      value: function addEventListener(t, l, o) {},
+      writable: true, enumerable: true, configurable: true,
+    });
+    Object.defineProperty(EventTarget.prototype, "removeEventListener", {
+      value: function removeEventListener(t, l, o) {},
+      writable: true, enumerable: true, configurable: true,
+    });
+    class Window extends EventTarget {}
+    Object.defineProperty(Window.prototype, "fetch", {
+      value: function fetch(input, init) { return Promise.resolve({ url: String(input) }); },
+      writable: true, enumerable: true, configurable: true,
+    });
+    Object.defineProperty(Window.prototype, "open", {
+      value: function open() { return null; },
+      writable: true, enumerable: true, configurable: true,
+    });
+    Object.defineProperty(Window.prototype, "close", {
+      value: function close() {},
+      writable: true, enumerable: true, configurable: true,
+    });
+    Object.defineProperty(Window.prototype, "setTimeout", {
+      value: function setTimeout(h) { return 1; },
+      writable: true, enumerable: true, configurable: true,
+    });
+    Object.defineProperty(Window.prototype, "setInterval", {
+      value: function setInterval(h) { return 2; },
+      writable: true, enumerable: true, configurable: true,
+    });
+    Object.defineProperty(Window.prototype, "postMessage", {
+      value: function postMessage(m, o, t) {},
+      writable: true, enumerable: true, configurable: true,
+    });
+    Object.defineProperty(Window.prototype, "localStorage", {
+      get: function () { return backingStorage; },
+      enumerable: true, configurable: true,
+    });
+    const backingStorage = {
+      _m: new Map(),
+      get length() { return this._m.size; },
+      key(i) { return Array.from(this._m.keys())[i] ?? null; },
+      getItem(k) { return this._m.has(String(k)) ? this._m.get(String(k)) : null; },
+      setItem(k, v) { this._m.set(String(k), String(v)); },
+      removeItem(k) { this._m.delete(String(k)); },
+    };
+    Object.setPrototypeOf(globalThis, Window.prototype);
+    globalThis.Window = Window;
+    globalThis.EventTarget = EventTarget;
+
+    globalThis.Node = class Node {};
+    Object.defineProperty(Node.prototype, "baseURI", {
+      get: function () { return "${proxyUrl(DOC_URL)}"; },
+      enumerable: true, configurable: true,
+    });
+    globalThis.Document = class Document extends Node {};
+    for (const [k, getter] of [
+      ["cookie", () => ""],
+      ["URL", () => "${proxyUrl(DOC_URL)}"],
+      ["documentURI", () => "${proxyUrl(DOC_URL)}"],
+      ["referrer", () => ""],
+      ["domain", () => "wormhole.test"],
+    ]) {
+      Object.defineProperty(Document.prototype, k, {
+        get: getter,
+        set: k === "cookie" || k === "domain" ? function () {} : undefined,
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    Document.prototype.write = function write(s) {};
+    Document.prototype.writeln = function writeln(s) {};
+    globalThis.Element = class Element extends Node {};
+    Element.prototype.setAttribute = function setAttribute(k, v) {};
+    Element.prototype.getAttribute = function getAttribute(k) { return null; };
+    Object.defineProperty(Element.prototype, "innerHTML", {
+      get() { return ""; },
+      set(v) {},
+      enumerable: true,
+      configurable: true,
+    });
+    globalThis.StorageEvent = class StorageEvent {
+      get key() { return ""; }
+      get url() { return ""; }
+      get storageArea() { return null; }
+    };
+    globalThis.Request = class Request { constructor(u) { this._u = u; } get url() { return this._u; } };
+    globalThis.Response = class Response { constructor(u) { this._u = u; } get url() { return this._u; } };
+    globalThis.XMLHttpRequest = class XMLHttpRequest { open() {} get responseURL() { return ""; } };
+    globalThis.History = class History { pushState(s, u, url) {} replaceState(s, u, url) {} };
+    globalThis.history = new History();
+    globalThis.BroadcastChannel = class BroadcastChannel { constructor(n) { this._n = n; } get name() { return this._n; } };
+    globalThis.document = new Document();
+    globalThis.document.head = new Element();
+    globalThis.document.head.children = [];
+    globalThis.document.querySelector = () => null;
+    globalThis.navigator = { sendBeacon: function sendBeacon(u, d) { return true; } };
+    globalThis.userHelper = function userHelper(x) { return x + 1; };
+    `,
+    ctx,
+  );
+
+  const wasmStubSrc = [
+    "export function markBuiltinJsRewriter(fn) { return fn; }",
+    "export function markBuiltinImportMapRewriter(fn) { return fn; }",
+    "export function wasmRewriteJs() { return null; }",
+    "export function wasmRewriteImportMap() { return null; }",
+  ].join("\n");
+  const bundle = buildClassicRuntimeBundle(
+    {
+      "rewriter-wasm.js": wasmStubSrc,
+      "url.js": fs.readFileSync(path.join(__dirname, "url.js"), "utf8"),
+      "rewriter.js": fs.readFileSync(path.join(__dirname, "rewriter.js"), "utf8"),
+      "js-rewriter.js": fs.readFileSync(path.join(__dirname, "js-rewriter.js"), "utf8"),
+      "js-runtime.js": fs.readFileSync(path.join(__dirname, "js-runtime.js"), "utf8"),
+    },
+    { autoInstall: false },
+  );
+  const mods = vm.runInContext(bundle, ctx);
+  ctx.__whMods = mods;
+  vm.runInContext(
+    `
+    __whMods["js-runtime.js"].installWormholeRuntime(globalThis, {
+      proxyBase: "${PROXY_BASE}",
+      token: "${TOKEN}",
+      documentUrl: "${DOC_URL}",
+    });
+    delete globalThis.__whMods;
+    `,
+    ctx,
+  );
+
+  const checks = vm.runInContext(
+    `
+    const fnToString = Function.prototype.toString;
+    const cookieDesc = Object.getOwnPropertyDescriptor(Document.prototype, "cookie");
+    const baseDesc = Object.getOwnPropertyDescriptor(Node.prototype, "baseURI");
+    const lsDesc = Object.getOwnPropertyDescriptor(Window.prototype, "localStorage");
+    const innerHtmlDesc = Object.getOwnPropertyDescriptor(Element.prototype, "innerHTML");
+    const asyncCtor = Object.getPrototypeOf(async function(){}).constructor;
+    const genCtor = Object.getPrototypeOf(function*(){}).constructor;
+    const prepDesc = Object.getOwnPropertyDescriptor(Error, "prepareStackTrace");
+    let nonFnThrows = false;
+    try { fnToString.call(123); } catch (e) { nonFnThrows = e instanceof TypeError; }
+
+    ({
+      toStringSelf: fnToString.toString(),
+      toStringName: Function.prototype.toString.name,
+      toStringLength: Function.prototype.toString.length,
+      nonFnThrows,
+      userFn: userHelper.toString(),
+      fetchStr: fetch.toString(),
+      fetchName: fetch.name,
+      evalStr: eval.toString(),
+      evalName: eval.name,
+      funcStr: Function.toString(),
+      funcName: Function.name,
+      asyncCtorStr: asyncCtor.toString(),
+      genCtorStr: genCtor.toString(),
+      openStr: open.toString(),
+      closeStr: close.toString(),
+      setTimeoutStr: setTimeout.toString(),
+      postMessageStr: postMessage.toString(),
+      reqStr: Request.toString(),
+      xhrOpenStr: XMLHttpRequest.prototype.open.toString(),
+      histPushStr: History.prototype.pushState.toString(),
+      bcStr: BroadcastChannel.toString(),
+      addEvtStr: addEventListener.toString(),
+      docWriteStr: document.write.toString(),
+      setAttrStr: Element.prototype.setAttribute.toString(),
+      cookieGetStr: cookieDesc.get.toString(),
+      cookieSetStr: cookieDesc.set.toString(),
+      baseGetStr: baseDesc.get.toString(),
+      lsGetStr: lsDesc.get.toString(),
+      innerGetStr: innerHtmlDesc.get.toString(),
+      innerSetStr: innerHtmlDesc.set.toString(),
+      prepGetStr: prepDesc.get.toString(),
+      prepSetStr: prepDesc.set.toString(),
+      prepFnStr: Error.prepareStackTrace.toString(),
+      ownDocCookie: Object.getOwnPropertyDescriptor(document, "cookie"),
+      ownDocBase: Object.getOwnPropertyDescriptor(document, "baseURI"),
+      ownWinLs: Object.getOwnPropertyDescriptor(window, "localStorage"),
+      ownWinAddEvt: Object.getOwnPropertyDescriptor(window, "addEventListener"),
+    });
+    `,
+    ctx,
+  );
+
+  assert.equal(checks.toStringSelf, "function toString() { [native code] }");
+  assert.equal(checks.toStringName, "toString");
+  assert.equal(checks.toStringLength, 0);
+  assert.equal(checks.nonFnThrows, true);
+  assert.match(checks.userFn, /return x \+ 1/);
+  assert.equal(checks.fetchStr, "function fetch() { [native code] }");
+  assert.equal(checks.fetchName, "fetch");
+  assert.equal(checks.evalStr, "function eval() { [native code] }");
+  assert.equal(checks.evalName, "eval");
+  assert.equal(checks.funcStr, "function Function() { [native code] }");
+  assert.equal(checks.funcName, "Function");
+  assert.equal(checks.asyncCtorStr, "function AsyncFunction() { [native code] }");
+  assert.equal(checks.genCtorStr, "function GeneratorFunction() { [native code] }");
+  assert.equal(checks.openStr, "function open() { [native code] }");
+  assert.equal(checks.closeStr, "function close() { [native code] }");
+  assert.equal(checks.setTimeoutStr, "function setTimeout() { [native code] }");
+  assert.equal(checks.postMessageStr, "function postMessage() { [native code] }");
+  assert.equal(checks.reqStr, "function Request() { [native code] }");
+  assert.equal(checks.xhrOpenStr, "function open() { [native code] }");
+  assert.equal(checks.histPushStr, "function pushState() { [native code] }");
+  assert.equal(checks.bcStr, "function BroadcastChannel() { [native code] }");
+  assert.equal(checks.addEvtStr, "function addEventListener() { [native code] }");
+  assert.equal(checks.docWriteStr, "function write() { [native code] }");
+  assert.equal(checks.setAttrStr, "function setAttribute() { [native code] }");
+  assert.equal(checks.cookieGetStr, "function get cookie() { [native code] }");
+  assert.equal(checks.cookieSetStr, "function set cookie() { [native code] }");
+  assert.equal(checks.baseGetStr, "function get baseURI() { [native code] }");
+  assert.equal(checks.lsGetStr, "function get localStorage() { [native code] }");
+  assert.equal(checks.innerSetStr, "function set innerHTML() { [native code] }");
+  assert.equal(checks.prepGetStr, "function get prepareStackTrace() { [native code] }");
+  assert.equal(checks.prepSetStr, "function set prepareStackTrace() { [native code] }");
+  assert.equal(checks.prepFnStr, "function prepareStackTrace() { [native code] }");
+  assert.equal(checks.ownDocCookie, undefined);
+  assert.equal(checks.ownDocBase, undefined);
+  assert.equal(checks.ownWinLs, undefined);
+  assert.equal(checks.ownWinAddEvt, undefined);
+});
+
+test("PerformanceEntry.prototype.name and performance.getEntries* unwrap proxy URLs and filter Wormhole engine assets", () => {
+  const { win } = createMockDomEnvironment();
+  const encodedTarget =
+    `${PROXY_BASE}/frame/v2/${TOKEN}/e/` +
+    Buffer.from("https://accounts.google.com/v3/signin/_/js/main.js").toString("base64url");
+
+  class MockPerformanceEntry {
+    constructor(name, entryType) {
+      this._name = name;
+      this.entryType = entryType;
+    }
+    get name() {
+      return this._name;
+    }
+    toJSON() {
+      return { name: this.name, entryType: this.entryType };
+    }
+  }
+  const rawEntries = [
+    new MockPerformanceEntry(`${PROXY_BASE}/frame/v2/${TOKEN}/https://accounts.google.com/v3/signin/identifier`, "navigation"),
+    new MockPerformanceEntry(`${PROXY_BASE}/frame/v2-runtime.js`, "resource"),
+    new MockPerformanceEntry(`${PROXY_BASE}/rewriter-wasm.wasm`, "resource"),
+    new MockPerformanceEntry(`${PROXY_BASE}/frame/sw.js`, "resource"),
+    new MockPerformanceEntry(`${PROXY_BASE}/frame/v2/${TOKEN}/https://accounts.google.com/bg.wasm`, "resource"),
+    new MockPerformanceEntry(encodedTarget, "resource"),
+    new MockPerformanceEntry("custom.wasm", "mark"),
+  ];
+  class MockPerformance {
+    getEntries() {
+      return rawEntries.slice();
+    }
+    getEntriesByType(t) {
+      return rawEntries.filter((e) => e.entryType === t);
+    }
+    getEntriesByName(n, t) {
+      return rawEntries.filter((e) => e.name === n && (!t || e.entryType === t));
+    }
+  }
+  class MockPerfObserverEntryList {
+    constructor(entries = rawEntries) {
+      this._entries = entries;
+    }
+    getEntries() {
+      return this._entries.slice();
+    }
+    getEntriesByType(t) {
+      return this._entries.filter((e) => e.entryType === t);
+    }
+    getEntriesByName(n, t) {
+      return this._entries.filter((e) => e.name === n && (!t || e.entryType === t));
+    }
+  }
+  let lastObsArgs = null;
+  class MockPerformanceObserver {
+    constructor(cb) {
+      this._cb = cb;
+    }
+    observe() {}
+    takeRecords() {
+      return rawEntries.slice();
+    }
+    _trigger(list) {
+      lastObsArgs = [];
+      this._cb(list, this);
+    }
+  }
+
+  win.PerformanceEntry = MockPerformanceEntry;
+  win.Performance = MockPerformance;
+  win.performance = new MockPerformance();
+  win.PerformanceObserverEntryList = MockPerfObserverEntryList;
+  win.PerformanceObserver = MockPerformanceObserver;
+
+  installWormholeRuntime(win, {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: "https://accounts.google.com/v3/signin/identifier",
+  });
+
+  const all = win.performance.getEntries();
+  assert.deepEqual(
+    all.map((e) => e.name),
+    [
+      "https://accounts.google.com/v3/signin/identifier",
+      "https://accounts.google.com/bg.wasm",
+      "https://accounts.google.com/v3/signin/_/js/main.js",
+      "custom.wasm",
+    ],
+  );
+  assert.equal(all[2].toJSON().name, "https://accounts.google.com/v3/signin/_/js/main.js");
+
+  assert.deepEqual(
+    win.performance.getEntriesByType("resource").map((e) => e.name),
+    [
+      "https://accounts.google.com/bg.wasm",
+      "https://accounts.google.com/v3/signin/_/js/main.js",
+    ],
+  );
+
+  // Lookup by unwrapped target URL finds both cleartext and encoded entries; engine assets return []
+  assert.equal(
+    win.performance.getEntriesByName("https://accounts.google.com/v3/signin/_/js/main.js", "resource").length,
+    1,
+  );
+  assert.equal(win.performance.getEntriesByName(`${PROXY_BASE}/frame/v2-runtime.js`).length, 0);
+  assert.equal(win.performance.getEntriesByName(`${PROXY_BASE}/rewriter-wasm.wasm`).length, 0);
+  assert.equal(win.performance.getEntriesByName("custom.wasm", "mark").length, 1);
+
+  // PerformanceObserver skips firing if batch only had Wormhole engine assets, and takeRecords filters
+  let cbCount = 0;
+  const obs = new win.PerformanceObserver(() => {
+    cbCount += 1;
+  });
+  assert.equal(obs.takeRecords().length, 4);
+  const engineOnlyList = new MockPerfObserverEntryList([
+    new MockPerformanceEntry(`${PROXY_BASE}/frame/v2-runtime.js`, "resource"),
+  ]);
+  obs._trigger(engineOnlyList);
+  assert.equal(cbCount, 0);
+  assert.ok(lastObsArgs !== null);
+});
+
+test("Error.prepareStackTrace and Error.prototype.stack scrub proxy URLs and v2-runtime.js frames", () => {
+  const ctx = vm.createContext({ URL, TextEncoder, TextDecoder });
+  vm.runInContext(
+    `
+    globalThis.window = globalThis;
+    globalThis.self = globalThis;
+    globalThis.top = globalThis;
+    globalThis.parent = globalThis;
+    globalThis.location = { href: "${proxyUrl(DOC_URL)}", origin: "${PROXY_BASE}", pathname: "/" };
+    `,
+    ctx,
+  );
+
+  const wasmStubSrc = [
+    "export function markBuiltinJsRewriter(fn) { return fn; }",
+    "export function markBuiltinImportMapRewriter(fn) { return fn; }",
+    "export function wasmRewriteJs() { return null; }",
+    "export function wasmRewriteImportMap() { return null; }",
+  ].join("\n");
+  const bundle = buildClassicRuntimeBundle(
+    {
+      "rewriter-wasm.js": wasmStubSrc,
+      "url.js": fs.readFileSync(path.join(__dirname, "url.js"), "utf8"),
+      "rewriter.js": fs.readFileSync(path.join(__dirname, "rewriter.js"), "utf8"),
+      "js-rewriter.js": fs.readFileSync(path.join(__dirname, "js-rewriter.js"), "utf8"),
+      "js-runtime.js": fs.readFileSync(path.join(__dirname, "js-runtime.js"), "utf8"),
+    },
+    { autoInstall: false },
+  );
+  const mods = vm.runInContext(bundle, ctx);
+  ctx.__whMods = mods;
+  vm.runInContext(
+    `
+    __whMods["js-runtime.js"].installWormholeRuntime(globalThis, {
+      proxyBase: "${PROXY_BASE}",
+      token: "${TOKEN}",
+      documentUrl: "${DOC_URL}",
+    });
+    delete globalThis.__whMods;
+    `,
+    ctx,
+  );
+
+  // Execute scripts with V8 filenames matching v2-runtime.js and proxied target URLs (cleartext & encoded)
+  const encodedScriptUrl =
+    `${PROXY_BASE}/frame/v2/${TOKEN}/e/` +
+    Buffer.from("https://accounts.google.com/botguard.js").toString("base64url");
+
+  vm.runInContext(
+    `function runRuntimeWrapper(fn) { return fn(); }`,
+    ctx,
+    { filename: `${PROXY_BASE}/frame/v2-runtime.js` },
+  );
+  vm.runInContext(
+    `function targetCaller() { return new Error("boom"); }`,
+    ctx,
+    { filename: encodedScriptUrl },
+  );
+  const defaultStack = vm.runInContext(`runRuntimeWrapper(targetCaller).stack`, ctx, {
+    filename: `${PROXY_BASE}/frame/v2/${TOKEN}/https://accounts.google.com/main.js`,
+  });
+
+  assert.ok(defaultStack.startsWith("Error: boom"));
+  assert.ok(!defaultStack.includes("v2-runtime.js"));
+  assert.ok(!defaultStack.includes(TOKEN));
+  assert.ok(defaultStack.includes("https://accounts.google.com/botguard.js:"));
+  assert.ok(defaultStack.includes("https://accounts.google.com/main.js:"));
+
+  // Custom Error.prepareStackTrace receives filtered & scrubbed CallSite objects
+  const customFrames = vm.runInContext(
+    `
+    let seenFiles = null;
+    Error.prepareStackTrace = function (err, frames) {
+      seenFiles = frames.map((f) => ({
+        file: f.getFileName(),
+        script: f.getScriptNameOrSourceURL(),
+        str: String(f),
+      }));
+      return seenFiles.map((x) => x.str).join("\\n");
+    };
+    const s = runRuntimeWrapper(targetCaller).stack;
+    Error.prepareStackTrace = undefined;
+    const afterReset = runRuntimeWrapper(targetCaller).stack;
+    ({ seenFiles, s, afterReset });
+    `,
+    ctx,
+    { filename: `${PROXY_BASE}/frame/v2/${TOKEN}/https://accounts.google.com/main.js` },
+  );
+
+  assert.equal(customFrames.seenFiles.some((f) => f.file.includes("v2-runtime.js")), false);
+  assert.equal(customFrames.seenFiles[0].file, "https://accounts.google.com/botguard.js");
+  assert.equal(customFrames.seenFiles[0].script, "https://accounts.google.com/botguard.js");
+  assert.ok(!customFrames.s.includes(TOKEN));
+  assert.ok(!customFrames.afterReset.includes("v2-runtime.js"));
+  assert.ok(!customFrames.afterReset.includes(TOKEN));
+
+  // Non-V8 / mock Error.prototype.stack accessor scrubbing
+  const { win } = createMockDomEnvironment();
+  class MockErr {
+    constructor(stack) {
+      this._s = stack;
+    }
+    get stack() {
+      return this._s;
+    }
+  }
+  win.Error = MockErr;
+  installWormholeRuntime(win, { proxyBase: PROXY_BASE, token: TOKEN, documentUrl: DOC_URL });
+  const mockErr = new MockErr(
+    [
+      "Error: fail",
+      `    at wrapped (${PROXY_BASE}/frame/v2-runtime.js:12:3)`,
+      `    at bg (${encodedScriptUrl}:44:9)`,
+    ].join("\n"),
+  );
+  assert.equal(
+    mockErr.stack,
+    "Error: fail\n    at bg (https://accounts.google.com/botguard.js:44:9)",
+  );
+});
+
+test("DOM & global bootstrap cleanup removes wormhole script tags and __wormholeConfig, and eval handles TrustedScript", () => {
+  const { win } = createMockDomEnvironment();
+  const doc = win.document;
+
+  const headEl = doc.createElement("HEAD");
+  const cfgScript = doc.createElement("SCRIPT");
+  cfgScript.setAttribute("data-wormhole-config", "1");
+  const rtScript = doc.createElement("SCRIPT");
+  rtScript.setAttribute("data-wormhole-runtime", "1");
+  const appScript = doc.createElement("SCRIPT");
+  appScript.setAttribute("src", "https://accounts.google.com/app.js");
+
+  headEl.appendChild(cfgScript);
+  headEl.appendChild(rtScript);
+  headEl.appendChild(appScript);
+  doc.head = headEl;
+  doc.querySelectorAll = (sel) => {
+    if (sel.includes("data-wormhole-config")) {
+      return headEl.children.filter(
+        (el) => el.getAttribute("data-wormhole-config") !== null || el.getAttribute("data-wormhole-runtime") !== null,
+      );
+    }
+    return [];
+  };
+
+  class MockTrustedScript {
+    constructor(s) {
+      this._s = s;
+    }
+    toString() {
+      return this._s;
+    }
+  }
+  win.TrustedScript = MockTrustedScript;
+  win.trustedTypes = {
+    isScript(v) {
+      return v instanceof MockTrustedScript;
+    },
+    defaultPolicy: {
+      createScript(s) {
+        return new MockTrustedScript(s);
+      },
+    },
+  };
+
+  win.__wormholeConfig = {
+    proxyBase: PROXY_BASE,
+    token: TOKEN,
+    documentUrl: DOC_URL,
+  };
+
+  const evalSeen = [];
+  const origEval = win.eval;
+  win.eval = (code) => {
+    evalSeen.push({ isTrusted: code instanceof MockTrustedScript, text: String(code) });
+    return origEval(String(code));
+  };
+
+  const rt = installWormholeRuntime(win, {
+    ...win.__wormholeConfig,
+    rewriteJs: mockRewriteJs,
+  });
+
+  // Bootstrap DOM tags and global config are completely removed
+  assert.equal(headEl.children.length, 1);
+  assert.equal(headEl.children[0], appScript);
+  assert.equal("__wormholeConfig" in win, false);
+  assert.equal(win.__wormholeConfig, undefined);
+  assert.equal(Object.keys(win).some((k) => k.toLowerCase().includes("wormhole") || k === "__wh$"), false);
+
+  // TrustedScript passed to eval, rewriteEval, and setTimeout gets rewritten
+  const ts = new MockTrustedScript("location.pathname");
+  const pathname = win.eval(ts);
+  assert.equal(pathname, "/dir/page.html");
+  assert.equal(evalSeen[0].isTrusted, true);
+  assert.ok(evalSeen[0].text.includes("__wh$.checkLoc(location).pathname"));
+
+  const rwTs = rt.rewriteEval(new MockTrustedScript("location.href = '/next'"));
+  assert.ok(rwTs instanceof MockTrustedScript);
+  assert.ok(String(rwTs).includes("__wh$.setLocHref('/next')"));
+});

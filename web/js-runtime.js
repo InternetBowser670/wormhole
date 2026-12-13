@@ -37,6 +37,84 @@ const REAL_LOC_FALLBACK = Object.freeze({
 let lazyLoadedJsRewriter = null;
 let attemptedLazyLoad = false;
 const wsClientModuleCache = new Map();
+const nativeFunctionStrings = new WeakMap();
+
+function makeNativeFunctionString(name) {
+  return `function ${name || ""}() { [native code] }`;
+}
+
+function isTrustedScriptFor(g, val) {
+  if (!val || typeof val !== "object" || !g) return false;
+  try {
+    if (g.trustedTypes && typeof g.trustedTypes.isScript === "function" && g.trustedTypes.isScript(val)) {
+      return true;
+    }
+    if (typeof g.TrustedScript === "function" && val instanceof g.TrustedScript) {
+      return true;
+    }
+  } catch {
+    // Ignore TrustedTypes checks.
+  }
+  return false;
+}
+
+function toTrustedScriptFor(g, rewritten) {
+  try {
+    const dp = g && g.trustedTypes && g.trustedTypes.defaultPolicy;
+    if (dp && typeof dp.createScript === "function") {
+      return dp.createScript(rewritten);
+    }
+  } catch {
+    // Fall back to string when no default policy or disallowed.
+  }
+  return rewritten;
+}
+
+function maskNativeFn(fn, origFn, fallbackName, fallbackLength) {
+  if (typeof fn !== "function") return fn;
+  const hasOrig = typeof origFn === "function";
+  const origName = hasOrig && typeof origFn.name === "string" ? origFn.name : "";
+  const isGenericOrigName =
+    origName === "" || origName === "get" || origName === "set" || origName === "value";
+  const targetName =
+    !isGenericOrigName
+      ? origName
+      : typeof fallbackName === "string"
+        ? fallbackName
+        : origName || fn.name || "";
+  const targetLength =
+    hasOrig && typeof origFn.length === "number"
+      ? origFn.length
+      : typeof fallbackLength === "number"
+        ? fallbackLength
+        : fn.length;
+  try {
+    if (fn.name !== targetName) {
+      Object.defineProperty(fn, "name", {
+        value: targetName,
+        writable: false,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+  } catch {
+    // Ignore non-configurable name.
+  }
+  try {
+    if (typeof targetLength === "number" && fn.length !== targetLength) {
+      Object.defineProperty(fn, "length", {
+        value: targetLength,
+        writable: false,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+  } catch {
+    // Ignore non-configurable length.
+  }
+  nativeFunctionStrings.set(fn, makeNativeFunctionString(targetName));
+  return fn;
+}
 
 function isNodeEnv() {
   return (
@@ -1421,14 +1499,26 @@ export function createWormholeRuntime(rawConfig = {}) {
   }
 
   function checkTop(val) {
+    if (arguments.length === 0) {
+      if (getWindowPopupMeta(globalObj)) return globalObj;
+      return wrapCrossWindowFn(resolveSandboxedTop(globalObj.top));
+    }
+    let isRealTop = false;
+    try {
+      isRealTop = val === globalObj.top;
+    } catch {
+      isRealTop = false;
+    }
+    if (!isRealTop && !isWindowLike(val)) {
+      return val;
+    }
     if (getWindowPopupMeta(globalObj)) {
       return globalObj;
     }
-    const candidate = arguments.length === 0 ? globalObj.top : val;
-    if (candidate === globalObj.top || arguments.length === 0) {
-      return wrapCrossWindowFn(resolveSandboxedTop(candidate));
+    if (isRealTop) {
+      return wrapCrossWindowFn(resolveSandboxedTop(val));
     }
-    return wrapCrossWindowFn(isProxiedWormholeWindow(candidate) ? candidate : globalObj);
+    return wrapCrossWindowFn(isProxiedWormholeWindow(val) ? val : globalObj);
   }
 
   function getTop(obj) {
@@ -1448,12 +1538,24 @@ export function createWormholeRuntime(rawConfig = {}) {
   }
 
   function checkParent(val) {
+    if (arguments.length === 0) {
+      if (getWindowPopupMeta(globalObj)) return globalObj;
+      const p = globalObj.parent;
+      return isProxiedWormholeWindow(p) ? wrapCrossWindowFn(p) : globalObj;
+    }
+    let isRealParent = false;
+    try {
+      isRealParent = val === globalObj.parent;
+    } catch {
+      isRealParent = false;
+    }
+    if (!isRealParent && !isWindowLike(val)) {
+      return val;
+    }
     if (getWindowPopupMeta(globalObj)) {
       return globalObj;
     }
-    const candidate = arguments.length === 0 ? globalObj.parent : val;
-    if (isProxiedWormholeWindow(candidate)) return wrapCrossWindowFn(candidate);
-    return globalObj;
+    return isProxiedWormholeWindow(val) ? wrapCrossWindowFn(val) : globalObj;
   }
 
   function getParent(obj) {
@@ -1470,6 +1572,103 @@ export function createWormholeRuntime(rawConfig = {}) {
   function getParentOpt(obj) {
     if (obj === null || obj === undefined) return undefined;
     return getParent(obj);
+  }
+
+  function toPropertyKey(prop) {
+    if (typeof prop === "string" || typeof prop === "symbol") return prop;
+    if (typeof prop !== "object" || prop === null) {
+      if (typeof prop !== "function") return String(prop);
+    }
+    return Reflect.ownKeys({ [prop]: 1 })[0];
+  }
+
+  function resolvePropKey(prop) {
+    if (typeof prop === "string") return prop;
+    if (typeof prop !== "object" && typeof prop !== "function") return prop;
+    if (prop === null) return prop;
+    return toPropertyKey(prop);
+  }
+
+  function getProp(obj, prop) {
+    if (obj === null || obj === undefined) {
+      return obj[prop];
+    }
+    const key = resolvePropKey(prop);
+    if (key === "location") return getLoc(obj);
+    if (key === "top") return getTop(obj);
+    if (key === "parent") return getParent(obj);
+    return obj[key];
+  }
+
+  function getPropOpt(obj, prop) {
+    if (obj === null || obj === undefined) return undefined;
+    return getProp(obj, prop);
+  }
+
+  function setProp(obj, prop, val) {
+    if (obj === null || obj === undefined) {
+      return (obj[prop] = val);
+    }
+    const key = resolvePropKey(prop);
+    if (key === "location") return setLoc(obj, val);
+    return (obj[key] = val);
+  }
+
+  function addProp(obj, prop, val) {
+    if (obj === null || obj === undefined) {
+      return (obj[prop] += val);
+    }
+    const key = resolvePropKey(prop);
+    if (key === "location") return addLoc(obj, val);
+    return (obj[key] += val);
+  }
+
+  function callProp(obj, prop, ...args) {
+    const fn = getProp(obj, prop);
+    return Reflect.apply(fn, obj, args);
+  }
+
+  function callPropOpt(obj, prop, ...args) {
+    if (obj === null || obj === undefined) return undefined;
+    const fn = getProp(obj, prop);
+    return Reflect.apply(fn, obj, args);
+  }
+
+  function callPropMaybe(obj, prop, ...args) {
+    const fn = getProp(obj, prop);
+    if (fn === null || fn === undefined) return undefined;
+    return Reflect.apply(fn, obj, args);
+  }
+
+  function callPropOptMaybe(obj, prop, ...args) {
+    if (obj === null || obj === undefined) return undefined;
+    const fn = getProp(obj, prop);
+    if (fn === null || fn === undefined) return undefined;
+    return Reflect.apply(fn, obj, args);
+  }
+
+  function isWormholeEngineAsset(rawUrl) {
+    if (typeof rawUrl !== "string" || !rawUrl) return false;
+    if (!/^(?:https?:)?\//i.test(rawUrl)) return false;
+    const parsed = parseProxyCandidate(rawUrl);
+    if (parsed && parsed.ok) return false;
+    let u;
+    try {
+      u = new URL(rawUrl, proxyOrigin || "https://wormhole.invalid");
+    } catch {
+      return false;
+    }
+    if (proxyOrigin && /^https?:/i.test(rawUrl) && u.origin !== proxyOrigin) {
+      return false;
+    }
+    const p = u.pathname || "";
+    return (
+      p.endsWith("/frame/v2-runtime.js") ||
+      p.endsWith("/frame/sw.js") ||
+      p.endsWith("/rewriter-wasm.js") ||
+      p.endsWith("/ws-client.js") ||
+      p.endsWith(".wasm")
+    );
   }
 
   function importUrl(specifier, baseUrl) {
@@ -1514,11 +1713,22 @@ export function createWormholeRuntime(rawConfig = {}) {
   }
 
   function rewriteEval(code, baseUrl, isModule) {
-    if (typeof code !== "string") return code;
-    return rewriteJsCode(code, {
-      baseUrl: baseUrl || getActiveBaseUrl(),
-      isModule: Boolean(isModule),
-    });
+    const targetBase = baseUrl || getActiveBaseUrl();
+    if (typeof code === "string") {
+      return rewriteJsCode(code, {
+        baseUrl: targetBase,
+        isModule: Boolean(isModule),
+      });
+    }
+    if (isTrustedScriptFor(globalObj, code)) {
+      const raw = String(code);
+      const rewritten = rewriteJsCode(raw, {
+        baseUrl: targetBase,
+        isModule: Boolean(isModule),
+      });
+      return rewritten === raw ? code : toTrustedScriptFor(globalObj, rewritten);
+    }
+    return code;
   }
 
   // --- Synchronous cookie store ---
@@ -1662,6 +1872,14 @@ export function createWormholeRuntime(rawConfig = {}) {
     checkParent,
     getParent,
     getParentOpt,
+    getProp,
+    getPropOpt,
+    setProp,
+    addProp,
+    callProp,
+    callPropOpt,
+    callPropMaybe,
+    callPropOptMaybe,
     importUrl,
     metaUrl,
     metaResolve,
@@ -1683,6 +1901,7 @@ export function createWormholeRuntime(rawConfig = {}) {
     _isProxiedWormholeWindow: isProxiedWormholeWindow,
     _isWindowLike: isWindowLike,
     _getRealSwController: getRealSwController,
+    _isWormholeEngineAsset: isWormholeEngineAsset,
     _setCrossWindowWrapper(fn) {
       if (typeof fn === "function") wrapCrossWindowFn = fn;
     },
@@ -1724,15 +1943,65 @@ function patchProperty(targets, prop, descriptorFactory) {
     const original = own || getPropDescriptor(Object.getPrototypeOf(target), prop)?.desc;
     const nextDesc = descriptorFactory(original || null);
     if (!nextDesc) continue;
+    if (typeof nextDesc.get === "function") {
+      maskNativeFn(nextDesc.get, original && original.get, `get ${prop}`, 0);
+    }
+    if (typeof nextDesc.set === "function") {
+      maskNativeFn(nextDesc.set, original && original.set, `set ${prop}`, 1);
+    }
+    if (typeof nextDesc.value === "function") {
+      maskNativeFn(nextDesc.value, original && original.value, prop);
+    }
     try {
       Object.defineProperty(target, prop, {
         configurable: true,
-        enumerable: own ? own.enumerable : true,
+        enumerable: own ? own.enumerable : original ? Boolean(original.enumerable) : true,
         ...nextDesc,
       });
       return true;
     } catch {
       // Try next target if this target rejects redefinition.
+    }
+  }
+  return false;
+}
+
+function patchMethod(targets, prop, wrapperFactory, fallbackLength) {
+  for (const target of targets) {
+    if (!target || (typeof target !== "object" && typeof target !== "function")) continue;
+    const found = getPropDescriptor(target, prop);
+    const owner = found ? found.owner : target;
+    const desc = found ? found.desc : null;
+    if (desc && !desc.configurable && !desc.writable) continue;
+    const origFn =
+      desc && typeof desc.value === "function"
+        ? desc.value
+        : typeof target[prop] === "function"
+          ? target[prop]
+          : null;
+    if (!origFn) continue;
+    const wrapped = wrapperFactory(origFn);
+    if (typeof wrapped !== "function") continue;
+    maskNativeFn(wrapped, origFn, prop, fallbackLength);
+    try {
+      if (desc && !desc.configurable) {
+        owner[prop] = wrapped;
+      } else {
+        Object.defineProperty(owner, prop, {
+          value: wrapped,
+          writable: desc ? Boolean(desc.writable) : true,
+          enumerable: desc ? Boolean(desc.enumerable) : true,
+          configurable: true,
+        });
+      }
+      return true;
+    } catch {
+      try {
+        target[prop] = wrapped;
+        return true;
+      } catch {
+        // Try next target.
+      }
     }
   }
   return false;
@@ -1892,9 +2161,8 @@ function installFramedTransitionScrollbarWorkaround(g) {
     const original = target && getPropDescriptor(target, "startViewTransition");
     const start = original?.desc.value;
     if (typeof start !== "function" || !original.desc.configurable) return;
-    Object.defineProperty(original.owner, "startViewTransition", {
-      ...original.desc,
-      value: function startViewTransition(...args) {
+    const wrappedStartViewTransition = {
+      startViewTransition(...args) {
         const release = inDocument(this) ? holdScrollbar() : null;
         try {
           const transition = Reflect.apply(start, this, args);
@@ -1905,6 +2173,11 @@ function installFramedTransitionScrollbarWorkaround(g) {
           throw error;
         }
       },
+    }.startViewTransition;
+    maskNativeFn(wrappedStartViewTransition, start, "startViewTransition", start.length);
+    Object.defineProperty(original.owner, "startViewTransition", {
+      ...original.desc,
+      value: wrappedStartViewTransition,
     });
   }
 
@@ -1932,6 +2205,49 @@ export function installWormholeRuntime(global, config = {}) {
   defineNonEnumerable(g, runtime.runtimeName, runtime);
   defineNonEnumerable(g, "__wormholeRuntime", runtime);
   defineNonEnumerable(g, INSTALLED_MARK, true);
+
+  // Capture & mask Function.prototype.toString early so every patched native fn/getter/setter/ctor
+  // (including Function.prototype.toString itself) reports "[native code]".
+  const EarlyFunction = typeof g.Function === "function" ? g.Function : null;
+  const earlyFnProto =
+    EarlyFunction &&
+    EarlyFunction.prototype &&
+    typeof EarlyFunction.prototype.toString === "function"
+      ? EarlyFunction.prototype
+      : null;
+  if (earlyFnProto) {
+    const toStringDesc = Object.getOwnPropertyDescriptor(earlyFnProto, "toString");
+    const origFnToString =
+      toStringDesc && typeof toStringDesc.value === "function"
+        ? toStringDesc.value
+        : earlyFnProto.toString;
+    if (
+      typeof origFnToString === "function" &&
+      !nativeFunctionStrings.has(origFnToString) &&
+      (!toStringDesc || toStringDesc.configurable)
+    ) {
+      const maskedToString = {
+        toString() {
+          if (typeof this === "function") {
+            const masked = nativeFunctionStrings.get(this);
+            if (masked !== undefined) return masked;
+          }
+          return origFnToString.call(this);
+        },
+      }.toString;
+      maskNativeFn(maskedToString, origFnToString, "toString", 0);
+      try {
+        Object.defineProperty(earlyFnProto, "toString", {
+          value: maskedToString,
+          writable: toStringDesc ? Boolean(toStringDesc.writable) : true,
+          enumerable: toStringDesc ? Boolean(toStringDesc.enumerable) : false,
+          configurable: true,
+        });
+      } catch {
+        // Ignore if Function.prototype.toString is non-configurable.
+      }
+    }
+  }
 
   installFramedTransitionScrollbarWorkaround(g);
 
@@ -2150,15 +2466,22 @@ export function installWormholeRuntime(global, config = {}) {
 
     let cachedProxy = null;
     const crossPostMessage = origPostMessage
-      ? function postMessage() {
-          const explicitTarget =
-            this &&
-            this !== cachedProxy &&
-            (this === g || wrappedToRawWindow.has(this) || runtime._isProxiedWormholeWindow(this))
-              ? this
-              : target;
-          return invokePostMessageFromCurrentRealm(explicitTarget, arguments);
-        }
+      ? maskNativeFn(
+          {
+            postMessage() {
+              const explicitTarget =
+                this &&
+                this !== cachedProxy &&
+                (this === g || wrappedToRawWindow.has(this) || runtime._isProxiedWormholeWindow(this))
+                  ? this
+                  : target;
+              return invokePostMessageFromCurrentRealm(explicitTarget, arguments);
+            },
+          }.postMessage,
+          origPostMessage,
+          "postMessage",
+          origPostMessage.length,
+        )
       : null;
 
     cachedProxy = new Proxy(target, {
@@ -2443,12 +2766,27 @@ export function installWormholeRuntime(global, config = {}) {
       "documentURI",
       () => ({ get: () => runtime.targetUrl }),
     );
+    const origBaseDesc = getPropDescriptor(doc, "baseURI");
+    const baseTargets = [
+      ...(Object.prototype.hasOwnProperty.call(doc, "baseURI") ? [doc] : []),
+      ...(origBaseDesc && origBaseDesc.owner && origBaseDesc.owner !== doc ? [origBaseDesc.owner] : []),
+      ...(nodeProto ? [nodeProto] : []),
+      doc,
+    ];
     patchProperty(
-      Object.prototype.hasOwnProperty.call(doc, "baseURI")
-        ? [doc]
-        : [doc, ...(nodeProto ? [nodeProto] : [])],
+      baseTargets,
       "baseURI",
-      () => ({ get: () => runtime.baseUrl }),
+      (origDesc) => ({
+        get() {
+          if (this === doc || (this && this.ownerDocument === doc)) {
+            return runtime.baseUrl;
+          }
+          if (origDesc && typeof origDesc.get === "function") {
+            return runtime.unwrapUrl(origDesc.get.call(this));
+          }
+          return runtime.baseUrl;
+        },
+      }),
     );
     patchProperty(
       Object.prototype.hasOwnProperty.call(doc, "referrer") ? [doc] : docTargets,
@@ -2459,17 +2797,21 @@ export function installWormholeRuntime(global, config = {}) {
     // origin regardless of host iframe sandboxing or third-party cookie blocking.
     if (typeof doc.hasStorageAccess === "function" || (docProto && typeof docProto.hasStorageAccess === "function")) {
       patchProperty(docTargets, "hasStorageAccess", () => ({
-        value: function hasStorageAccess() {
-          return Promise.resolve(true);
-        },
+        value: {
+          hasStorageAccess() {
+            return Promise.resolve(true);
+          },
+        }.hasStorageAccess,
         writable: true,
       }));
     }
     if (typeof doc.requestStorageAccess === "function" || (docProto && typeof docProto.requestStorageAccess === "function")) {
       patchProperty(docTargets, "requestStorageAccess", () => ({
-        value: function requestStorageAccess() {
-          return Promise.resolve();
-        },
+        value: {
+          requestStorageAccess() {
+            return Promise.resolve();
+          },
+        }.requestStorageAccess,
         writable: true,
       }));
     }
@@ -2503,32 +2845,22 @@ export function installWormholeRuntime(global, config = {}) {
 
     // document.write & document.writeln
     for (const methodName of ["write", "writeln"]) {
-      const origDesc = getPropDescriptor(doc, methodName);
-      const origFn =
-        origDesc && typeof origDesc.desc.value === "function"
-          ? origDesc.desc.value
-          : typeof doc[methodName] === "function"
-            ? doc[methodName]
-            : null;
-      if (origFn) {
-        const target = Object.prototype.hasOwnProperty.call(doc, methodName)
-          ? doc
-          : docProto || doc;
-        try {
-          Object.defineProperty(target, methodName, {
-            value(...args) {
+      const target = Object.prototype.hasOwnProperty.call(doc, methodName)
+        ? doc
+        : docProto || doc;
+      patchMethod(
+        [target, doc],
+        methodName,
+        (origFn) =>
+          ({
+            [methodName](...args) {
               const joined = args.map((a) => String(a ?? "")).join("");
               const rewritten = runtime.rewriteHtml(joined);
               return origFn.call(this, rewritten);
             },
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-        } catch {
-          // Ignore non-configurable write/writeln.
-        }
-      }
+          })[methodName],
+        1,
+      );
     }
   }
 
@@ -2591,6 +2923,7 @@ export function installWormholeRuntime(global, config = {}) {
     } catch {
       // Ignore.
     }
+    maskNativeFn(WrappedRequest, OrigRequest, "Request", 1);
     defineNonEnumerable(g, "Request", WrappedRequest);
   }
 
@@ -2607,86 +2940,100 @@ export function installWormholeRuntime(global, config = {}) {
   }
 
   if (typeof g.fetch === "function") {
-    const origFetch = g.fetch;
-    g.fetch = function fetch(input, init) {
-      let nextInput = input;
-      let nextInit = init;
-      if (typeof input === "string" || (typeof URL === "function" && input instanceof URL)) {
-        nextInput = runtime.rewriteUrl(String(input));
-      } else if (input && typeof input === "object") {
-        const rawUrl =
-          input[INTERNAL_REQ_URL] !== undefined
-            ? input[INTERNAL_REQ_URL]
-            : origReqUrlDesc &&
-                origReqUrlDesc.desc &&
-                typeof origReqUrlDesc.desc.get === "function" &&
-                OrigRequest &&
-                input instanceof OrigRequest
-              ? origReqUrlDesc.desc.get.call(input)
-              : typeof input.url === "string"
-                ? input.url
-                : null;
-        if (typeof rawUrl === "string") {
-          const proxied = runtime.rewriteUrl(rawUrl);
-          if (proxied !== rawUrl) {
-            if (OrigRequest) {
-              try {
-                nextInput =
-                  init !== undefined
-                    ? new OrigRequest(new OrigRequest(proxied, input), init)
-                    : new OrigRequest(proxied, input);
-                nextInit = undefined;
-              } catch {
-                nextInput = init !== undefined ? new OrigRequest(proxied, init) : new OrigRequest(proxied);
-                nextInit = undefined;
-              }
-            } else {
-              nextInput = proxied;
-            }
-          }
-        }
-      }
-      const resPromise =
-        nextInit !== undefined
-          ? origFetch.call(this === undefined ? g : this, nextInput, nextInit)
-          : origFetch.call(this === undefined ? g : this, nextInput);
-      if (resPromise && typeof resPromise.then === "function") {
-        return resPromise.then((res) => {
-          if (
-            res &&
-            typeof res === "object" &&
-            typeof res.url === "string" &&
-            Object.prototype.hasOwnProperty.call(res, "url")
-          ) {
-            const rawResUrl = res.url;
-            const unwrapped = runtime.unwrapUrl(rawResUrl, { stripFragment: true });
-            if (unwrapped !== rawResUrl) {
-              try {
-                Object.defineProperty(res, "url", {
-                  get: () => unwrapped,
-                  configurable: true,
-                });
-              } catch {
-                // Ignore non-configurable mock response url.
+    patchMethod(
+      [g],
+      "fetch",
+      (origFetch) =>
+        ({
+          fetch(input, init) {
+            let nextInput = input;
+            let nextInit = init;
+            if (typeof input === "string" || (typeof URL === "function" && input instanceof URL)) {
+              nextInput = runtime.rewriteUrl(String(input));
+            } else if (input && typeof input === "object") {
+              const rawUrl =
+                input[INTERNAL_REQ_URL] !== undefined
+                  ? input[INTERNAL_REQ_URL]
+                  : origReqUrlDesc &&
+                      origReqUrlDesc.desc &&
+                      typeof origReqUrlDesc.desc.get === "function" &&
+                      OrigRequest &&
+                      input instanceof OrigRequest
+                    ? origReqUrlDesc.desc.get.call(input)
+                    : typeof input.url === "string"
+                      ? input.url
+                      : null;
+              if (typeof rawUrl === "string") {
+                const proxied = runtime.rewriteUrl(rawUrl);
+                if (proxied !== rawUrl) {
+                  if (OrigRequest) {
+                    try {
+                      nextInput =
+                        init !== undefined
+                          ? new OrigRequest(new OrigRequest(proxied, input), init)
+                          : new OrigRequest(proxied, input);
+                      nextInit = undefined;
+                    } catch {
+                      nextInput = init !== undefined ? new OrigRequest(proxied, init) : new OrigRequest(proxied);
+                      nextInit = undefined;
+                    }
+                  } else {
+                    nextInput = proxied;
+                  }
+                }
               }
             }
-          }
-          return res;
-        });
-      }
-      return resPromise;
-    };
+            const resPromise =
+              nextInit !== undefined
+                ? origFetch.call(this === undefined ? g : this, nextInput, nextInit)
+                : origFetch.call(this === undefined ? g : this, nextInput);
+            if (resPromise && typeof resPromise.then === "function") {
+              return resPromise.then((res) => {
+                if (
+                  res &&
+                  typeof res === "object" &&
+                  typeof res.url === "string" &&
+                  Object.prototype.hasOwnProperty.call(res, "url")
+                ) {
+                  const rawResUrl = res.url;
+                  const unwrapped = runtime.unwrapUrl(rawResUrl, { stripFragment: true });
+                  if (unwrapped !== rawResUrl) {
+                    try {
+                      Object.defineProperty(res, "url", {
+                        get: maskNativeFn(() => unwrapped, null, "get url", 0),
+                        configurable: true,
+                      });
+                    } catch {
+                      // Ignore non-configurable mock response url.
+                    }
+                  }
+                }
+                return res;
+              });
+            }
+            return resPromise;
+          },
+        }).fetch,
+      1,
+    );
   }
 
   // --- 3. XMLHttpRequest ---
   if (typeof g.XMLHttpRequest === "function" && g.XMLHttpRequest.prototype) {
     const xhrProto = g.XMLHttpRequest.prototype;
     if (typeof xhrProto.open === "function") {
-      const origOpen = xhrProto.open;
-      xhrProto.open = function open(method, url, ...rest) {
-        const proxied = runtime.rewriteUrl(String(url ?? ""));
-        return origOpen.call(this, method, proxied, ...rest);
-      };
+      patchMethod(
+        [xhrProto],
+        "open",
+        (origOpen) =>
+          ({
+            open(method, url, ...rest) {
+              const proxied = runtime.rewriteUrl(String(url ?? ""));
+              return origOpen.call(this, method, proxied, ...rest);
+            },
+          }).open,
+        2,
+      );
     }
     const origRespUrlDesc = getPropDescriptor(xhrProto, "responseURL");
     if (origRespUrlDesc && origRespUrlDesc.desc && typeof origRespUrlDesc.desc.get === "function") {
@@ -2703,118 +3050,96 @@ export function installWormholeRuntime(global, config = {}) {
   if (g.navigator && typeof g.navigator === "object") {
     const navProto = g.Navigator && g.Navigator.prototype;
     if (typeof g.navigator.sendBeacon === "function") {
-      const origBeacon = g.navigator.sendBeacon;
-      const target = Object.prototype.hasOwnProperty.call(g.navigator, "sendBeacon")
-        ? g.navigator
-        : navProto || g.navigator;
-      try {
-        Object.defineProperty(target, "sendBeacon", {
-          value(url, data) {
-            return origBeacon.call(this, runtime.rewriteUrl(String(url ?? "")), data);
-          },
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      } catch {
-        // Ignore.
-      }
+      const beaconTargets = Object.prototype.hasOwnProperty.call(g.navigator, "sendBeacon")
+        ? [g.navigator]
+        : [navProto, g.navigator].filter(Boolean);
+      patchMethod(
+        beaconTargets,
+        "sendBeacon",
+        (origBeacon) =>
+          ({
+            sendBeacon(url, data) {
+              return origBeacon.call(this, runtime.rewriteUrl(String(url ?? "")), data);
+            },
+          }).sendBeacon,
+        1,
+      );
     }
 
-    const swTargets = [];
-    if (g.ServiceWorkerContainer && g.ServiceWorkerContainer.prototype) {
-      swTargets.push(g.ServiceWorkerContainer.prototype);
-    }
-    if (g.navigator.serviceWorker && typeof g.navigator.serviceWorker === "object") {
-      swTargets.push(g.navigator.serviceWorker);
-    }
-    for (const swObj of swTargets) {
-      if (typeof swObj.register === "function") {
-        try {
-          Object.defineProperty(swObj, "register", {
-            value() {
-              return Promise.reject(
-                makeSecurityError(
-                  g,
-                  "ServiceWorker registration is disabled inside Wormhole proxy sessions.",
-                ),
-              );
-            },
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-        } catch {
-          // Ignore non-configurable.
-        }
+    const swObj = g.navigator.serviceWorker;
+    const swProto = g.ServiceWorkerContainer && g.ServiceWorkerContainer.prototype;
+    if (swObj || swProto) {
+      const swMethodTargets = (prop) =>
+        swObj && Object.prototype.hasOwnProperty.call(swObj, prop)
+          ? [swObj]
+          : [swProto, swObj].filter(Boolean);
+
+      if ((swObj && typeof swObj.register === "function") || (swProto && typeof swProto.register === "function")) {
+        patchMethod(
+          swMethodTargets("register"),
+          "register",
+          () =>
+            ({
+              register() {
+                return Promise.reject(
+                  makeSecurityError(
+                    g,
+                    "ServiceWorker registration is disabled inside Wormhole proxy sessions.",
+                  ),
+                );
+              },
+            }).register,
+          1,
+        );
       }
-      for (const [methodName, returnVal] of [
-        ["getRegistration", () => Promise.resolve(undefined)],
-        ["getRegistrations", () => Promise.resolve([])],
+      for (const [methodName, returnVal, len] of [
+        ["getRegistration", () => Promise.resolve(undefined), 0],
+        ["getRegistrations", () => Promise.resolve([]), 0],
       ]) {
-        if (typeof swObj[methodName] === "function") {
-          try {
-            Object.defineProperty(swObj, methodName, {
-              value: returnVal,
-              writable: true,
-              enumerable: true,
-              configurable: true,
-            });
-          } catch {
-            // Ignore non-configurable.
-          }
+        if ((swObj && typeof swObj[methodName] === "function") || (swProto && typeof swProto[methodName] === "function")) {
+          patchMethod(
+            swMethodTargets(methodName),
+            methodName,
+            () => ({ [methodName]: returnVal })[methodName],
+            len,
+          );
         }
       }
       for (const [propName, getterFn] of [
         ["controller", () => null],
         ["ready", () => new Promise(() => {})],
       ]) {
-        try {
-          const own = Object.getOwnPropertyDescriptor(swObj, propName);
-          const protoDesc = getPropDescriptor(swObj, propName);
-          if ((own && own.configurable) || (!own && protoDesc && protoDesc.desc && protoDesc.desc.configurable)) {
-            Object.defineProperty(swObj, propName, {
-              get: getterFn,
-              configurable: true,
-            });
-          }
-        } catch {
-          // Ignore non-configurable.
-        }
+        patchProperty(swMethodTargets(propName), propName, () => ({ get: getterFn }));
       }
     }
 
     // Disable browser-native FedCM so Google/IdP OAuth uses proxied popup/redirect flows
     const creds = g.navigator.credentials;
     if (creds && typeof creds === "object" && typeof creds.get === "function") {
-      const credsTarget =
-        g.CredentialsContainer &&
-        g.CredentialsContainer.prototype &&
-        typeof g.CredentialsContainer.prototype.get === "function"
-          ? g.CredentialsContainer.prototype
-          : creds;
-      const origCredGet = credsTarget.get;
-      try {
-        Object.defineProperty(credsTarget, "get", {
-          value(options) {
-            if (options && typeof options === "object" && "identity" in options) {
-              const err =
-                typeof g.DOMException === "function"
-                  ? new g.DOMException("FedCM is not supported inside Wormhole proxy sessions.", "NotSupportedError")
-                  : Object.assign(new Error("FedCM is not supported inside Wormhole proxy sessions."), {
-                      name: "NotSupportedError",
-                    });
-              return Promise.reject(err);
-            }
-            return origCredGet.apply(this, arguments);
-          },
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      } catch {
-        // Ignore non-configurable credentials.get.
-      }
+      const credsProto = g.CredentialsContainer && g.CredentialsContainer.prototype;
+      const credsTargets = Object.prototype.hasOwnProperty.call(creds, "get")
+        ? [creds]
+        : [credsProto, creds].filter(Boolean);
+      patchMethod(
+        credsTargets,
+        "get",
+        (origCredGet) =>
+          ({
+            get(options) {
+              if (options && typeof options === "object" && "identity" in options) {
+                const err =
+                  typeof g.DOMException === "function"
+                    ? new g.DOMException("FedCM is not supported inside Wormhole proxy sessions.", "NotSupportedError")
+                    : Object.assign(new Error("FedCM is not supported inside Wormhole proxy sessions."), {
+                        name: "NotSupportedError",
+                      });
+                return Promise.reject(err);
+              }
+              return origCredGet.apply(this, arguments);
+            },
+          }).get,
+        0,
+      );
     }
   }
 
@@ -2838,29 +3163,22 @@ export function installWormholeRuntime(global, config = {}) {
 
   if (g.indexedDB && typeof g.indexedDB === "object") {
     const idbProto = g.IDBFactory && g.IDBFactory.prototype;
-    const idbTarget =
-      idbProto && typeof idbProto.databases === "function"
-        ? idbProto
-        : typeof g.indexedDB.databases === "function"
-          ? g.indexedDB
-          : null;
-    if (idbTarget && typeof idbTarget.databases === "function") {
-      const origDatabases = idbTarget.databases;
-      try {
-        Object.defineProperty(idbTarget, "databases", {
-          value() {
+    const idbTargets = Object.prototype.hasOwnProperty.call(g.indexedDB, "databases")
+      ? [g.indexedDB]
+      : [idbProto, g.indexedDB].filter(Boolean);
+    patchMethod(
+      idbTargets,
+      "databases",
+      (origDatabases) =>
+        ({
+          databases() {
             return Promise.resolve(origDatabases.apply(this, arguments)).then((list) =>
               Array.isArray(list) ? list.filter((d) => !d || d.name !== "wormhole_v2_sw") : list,
             );
           },
-          writable: true,
-          enumerable: true,
-          configurable: true,
-        });
-      } catch {
-        // Ignore.
-      }
-    }
+        }).databases,
+      0,
+    );
   }
 
   // Virtualize window.opener & window.close for OAuth popups (real or virtual modal)
@@ -2869,30 +3187,42 @@ export function installWormholeRuntime(global, config = {}) {
     const origOpenerGet = origOpenerProp.desc.get;
     const origOpenerVal = origOpenerProp.desc.value;
     const origOpenerSet = origOpenerProp.desc.set;
-    try {
-      Object.defineProperty(g, "opener", {
-        get() {
+    const openerGet = maskNativeFn(
+      function () {
+        const pm = getWindowPopupMeta(g);
+        if (pm) {
+          return pm.opener ? wrapCrossWindow(pm.opener) : null;
+        }
+        const raw =
+          typeof origOpenerGet === "function" ? origOpenerGet.call(this) : origOpenerVal;
+        if (!raw) return raw;
+        if (runtime._isProxiedWormholeWindow(raw)) {
+          return wrapCrossWindow(raw);
+        }
+        return null;
+      },
+      origOpenerGet,
+      "get opener",
+      0,
+    );
+    const openerSet = maskNativeFn(
+      function (val) {
+        if (val === null) {
           const pm = getWindowPopupMeta(g);
-          if (pm) {
-            return pm.opener ? wrapCrossWindow(pm.opener) : null;
-          }
-          const raw =
-            typeof origOpenerGet === "function" ? origOpenerGet.call(this) : origOpenerVal;
-          if (!raw) return raw;
-          if (runtime._isProxiedWormholeWindow(raw)) {
-            return wrapCrossWindow(raw);
-          }
-          return null;
-        },
-        set(val) {
-          if (val === null) {
-            const pm = getWindowPopupMeta(g);
-            if (pm) pm.opener = null;
-            if (typeof origOpenerSet === "function") origOpenerSet.call(this, null);
-          }
-        },
+          if (pm) pm.opener = null;
+          if (typeof origOpenerSet === "function") origOpenerSet.call(this, null);
+        }
+      },
+      origOpenerSet,
+      "set opener",
+      1,
+    );
+    try {
+      Object.defineProperty(origOpenerProp.owner, "opener", {
+        get: openerGet,
+        set: openerSet,
         configurable: true,
-        enumerable: true,
+        enumerable: Boolean(origOpenerProp.desc.enumerable),
       });
     } catch {
       // Ignore non-configurable opener.
@@ -2900,24 +3230,22 @@ export function installWormholeRuntime(global, config = {}) {
   }
 
   if (typeof g.close === "function") {
-    const origClose = g.close;
-    try {
-      Object.defineProperty(g, "close", {
-        value() {
-          const pm = getWindowPopupMeta(g);
-          if (pm && typeof pm.closePopup === "function") {
-            pm.closePopup();
-            return;
-          }
-          return origClose.apply(this === undefined ? g : this, arguments);
-        },
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    } catch {
-      // Ignore.
-    }
+    patchMethod(
+      [g],
+      "close",
+      (origClose) =>
+        ({
+          close() {
+            const pm = getWindowPopupMeta(g);
+            if (pm && typeof pm.closePopup === "function") {
+              pm.closePopup();
+              return;
+            }
+            return origClose.apply(this === undefined ? g : this, arguments);
+          },
+        }).close,
+      0,
+    );
   }
 
   // --- 5. EventSource ---
@@ -2948,7 +3276,7 @@ export function installWormholeRuntime(global, config = {}) {
         const rawEsUrl = es.url;
         try {
           Object.defineProperty(es, "url", {
-            get: () => runtime.unwrapUrl(rawEsUrl),
+            get: maskNativeFn(() => runtime.unwrapUrl(rawEsUrl), null, "get url", 0),
             configurable: true,
           });
         } catch {
@@ -2958,9 +3286,19 @@ export function installWormholeRuntime(global, config = {}) {
       return es;
     };
     WrappedEventSource.prototype = OrigEventSource.prototype;
+    try {
+      Object.defineProperty(OrigEventSource.prototype, "constructor", {
+        value: WrappedEventSource,
+        writable: true,
+        configurable: true,
+      });
+    } catch {
+      // Ignore.
+    }
     for (const k of ["CONNECTING", "OPEN", "CLOSED"]) {
       if (k in OrigEventSource) WrappedEventSource[k] = OrigEventSource[k];
     }
+    maskNativeFn(WrappedEventSource, OrigEventSource, "EventSource", 1);
     defineNonEnumerable(g, "EventSource", WrappedEventSource);
   }
 
@@ -3596,70 +3934,105 @@ export function installWormholeRuntime(global, config = {}) {
       });
     };
 
-    WrappedWebSocket.prototype.addEventListener = function addEventListener(type, listener, options) {
-      if (typeof listener !== "function") return;
-      const key = String(type);
-      let list = this._listeners.get(key);
-      if (!list) {
-        list = [];
-        this._listeners.set(key, list);
-      }
-      const once = Boolean(options && typeof options === "object" && options.once);
-      if (list.some((item) => item.listener === listener)) return;
-      list.push({ listener, once });
-    };
+    WrappedWebSocket.prototype.addEventListener = maskNativeFn(
+      {
+        addEventListener(type, listener, options) {
+          if (typeof listener !== "function") return;
+          const key = String(type);
+          let list = this._listeners.get(key);
+          if (!list) {
+            list = [];
+            this._listeners.set(key, list);
+          }
+          const once = Boolean(options && typeof options === "object" && options.once);
+          if (list.some((item) => item.listener === listener)) return;
+          list.push({ listener, once });
+        },
+      }.addEventListener,
+      null,
+      "addEventListener",
+      2,
+    );
 
-    WrappedWebSocket.prototype.removeEventListener = function removeEventListener(type, listener) {
-      const key = String(type);
-      const list = this._listeners.get(key);
-      if (!list) return;
-      const next = list.filter((item) => item.listener !== listener);
-      if (next.length === 0) this._listeners.delete(key);
-      else this._listeners.set(key, next);
-    };
+    WrappedWebSocket.prototype.removeEventListener = maskNativeFn(
+      {
+        removeEventListener(type, listener) {
+          const key = String(type);
+          const list = this._listeners.get(key);
+          if (!list) return;
+          const next = list.filter((item) => item.listener !== listener);
+          if (next.length === 0) this._listeners.delete(key);
+          else this._listeners.set(key, next);
+        },
+      }.removeEventListener,
+      null,
+      "removeEventListener",
+      2,
+    );
 
-    WrappedWebSocket.prototype.dispatchEvent = function dispatchEvent(event) {
-      if (!event || typeof event.type !== "string") return true;
-      this._dispatchInternal(event);
-      return true;
-    };
+    WrappedWebSocket.prototype.dispatchEvent = maskNativeFn(
+      {
+        dispatchEvent(event) {
+          if (!event || typeof event.type !== "string") return true;
+          this._dispatchInternal(event);
+          return true;
+        },
+      }.dispatchEvent,
+      null,
+      "dispatchEvent",
+      1,
+    );
 
-    WrappedWebSocket.prototype.send = function send(data) {
-      if (this._readyState === 0) {
-        throw makeWsDomError("InvalidStateError", "Still in CONNECTING state.");
-      }
-      if (this._readyState !== 1 || !this._inner) return;
-      this._inner.send(data);
-    };
+    WrappedWebSocket.prototype.send = maskNativeFn(
+      {
+        send(data) {
+          if (this._readyState === 0) {
+            throw makeWsDomError("InvalidStateError", "Still in CONNECTING state.");
+          }
+          if (this._readyState !== 1 || !this._inner) return;
+          this._inner.send(data);
+        },
+      }.send,
+      null,
+      "send",
+      1,
+    );
 
-    WrappedWebSocket.prototype.close = function close(code, reason) {
-      if (code !== undefined) {
-        const numCode = Number(code);
-        if (!Number.isInteger(numCode) || (numCode !== 1000 && (numCode < 3000 || numCode > 4999))) {
-          throw makeWsDomError(
-            "InvalidAccessError",
-            `The close code must be either 1000, or between 3000 and 4999 (got ${code}).`,
-          );
-        }
-      } else if (reason !== undefined && reason !== "") {
-        throw makeWsDomError("InvalidAccessError", "Close reason requires a close code.");
-      }
-      if (reason !== undefined && new TextEncoder().encode(String(reason)).byteLength > 123) {
-        throw makeWsDomError("SyntaxError", "The WebSocket close reason exceeds 123 UTF-8 bytes.", SyntaxError);
-      }
-      if (this._readyState === 2 || this._readyState === 3) return;
-      if (this._readyState === 0 && !this._inner) {
-        this._aborted = true;
-        this._readyState = 2;
-        return;
-      }
-      this._readyState = 2;
-      if (this._inner && typeof this._inner.close === "function") {
-        this._inner.close(code, reason);
-      }
-    };
+    WrappedWebSocket.prototype.close = maskNativeFn(
+      {
+        close(code, reason) {
+          if (code !== undefined) {
+            const numCode = Number(code);
+            if (!Number.isInteger(numCode) || (numCode !== 1000 && (numCode < 3000 || numCode > 4999))) {
+              throw makeWsDomError(
+                "InvalidAccessError",
+                `The close code must be either 1000, or between 3000 and 4999 (got ${code}).`,
+              );
+            }
+          } else if (reason !== undefined && reason !== "") {
+            throw makeWsDomError("InvalidAccessError", "Close reason requires a close code.");
+          }
+          if (reason !== undefined && new TextEncoder().encode(String(reason)).byteLength > 123) {
+            throw makeWsDomError("SyntaxError", "The WebSocket close reason exceeds 123 UTF-8 bytes.", SyntaxError);
+          }
+          if (this._readyState === 2 || this._readyState === 3) return;
+          if (this._readyState === 0 && !this._inner) {
+            this._aborted = true;
+            this._readyState = 2;
+            return;
+          }
+          this._readyState = 2;
+          if (this._inner && typeof this._inner.close === "function") {
+            this._inner.close(code, reason);
+          }
+        },
+      }.close,
+      null,
+      "close",
+      0,
+    );
 
-    Object.defineProperties(WrappedWebSocket.prototype, {
+    const wsProtoDescs = {
       url: {
         get() {
           return this._parsedUrl.href;
@@ -3746,7 +4119,12 @@ export function installWormholeRuntime(global, config = {}) {
         },
         configurable: true,
       },
-    });
+    };
+    for (const [k, d] of Object.entries(wsProtoDescs)) {
+      if (typeof d.get === "function") maskNativeFn(d.get, null, `get ${k}`, 0);
+      if (typeof d.set === "function") maskNativeFn(d.set, null, `set ${k}`, 1);
+    }
+    Object.defineProperties(WrappedWebSocket.prototype, wsProtoDescs);
 
     for (const [k, v] of [
       ["CONNECTING", 0],
@@ -3758,6 +4136,7 @@ export function installWormholeRuntime(global, config = {}) {
       WrappedWebSocket.prototype[k] = v;
     }
 
+    maskNativeFn(WrappedWebSocket, OrigWebSocket, "WebSocket", 1);
     defineNonEnumerable(g, "WebSocket", WrappedWebSocket);
   }
 
@@ -3771,19 +4150,36 @@ export function installWormholeRuntime(global, config = {}) {
         return options !== undefined ? new OrigWorker(rewritten, options) : new OrigWorker(rewritten);
       };
       WrappedWorker.prototype = OrigWorker.prototype;
+      try {
+        Object.defineProperty(OrigWorker.prototype, "constructor", {
+          value: WrappedWorker,
+          writable: true,
+          configurable: true,
+        });
+      } catch {
+        // Ignore.
+      }
+      maskNativeFn(WrappedWorker, OrigWorker, ctorName, 1);
       defineNonEnumerable(g, ctorName, WrappedWorker);
     }
   }
 
   if (typeof g.importScripts === "function") {
-    const origImportScripts = g.importScripts;
-    g.importScripts = function importScripts(...urls) {
-      const rewritten = urls.map((u) => {
-        const s = String(u ?? "");
-        return isLeftAloneScheme(s) ? s : runtime.rewriteUrl(s);
-      });
-      return origImportScripts.apply(this === undefined ? g : this, rewritten);
-    };
+    patchMethod(
+      [g],
+      "importScripts",
+      (origImportScripts) =>
+        ({
+          importScripts(...urls) {
+            const rewritten = urls.map((u) => {
+              const s = String(u ?? "");
+              return isLeftAloneScheme(s) ? s : runtime.rewriteUrl(s);
+            });
+            return origImportScripts.apply(this === undefined ? g : this, rewritten);
+          },
+        }).importScripts,
+      0,
+    );
   }
 
   // --- 7. window.open (with in-proxy virtual popup fallback for OAuth/sandboxed frames) ---
@@ -3960,98 +4356,105 @@ export function installWormholeRuntime(global, config = {}) {
   }
 
   if (typeof g.open === "function") {
-    const origOpen = g.open;
-    g.open = function open(url, target, features) {
-      const targetStr = typeof target === "string" ? target.trim() : "";
-      const lowerTarget = targetStr.toLowerCase();
-      const featuresStr = typeof features === "string" ? features.trim() : "";
-      const suppressOpener = Array.from(
-        featuresStr.matchAll(/(?:^|[\s,])(?:noopener|noreferrer)(?:\s*=\s*([^\s,]*))?(?=$|[\s,])/gi),
-      ).some(([, value]) =>
-        value === undefined || value === "" || /^(?:yes|true)$/i.test(value) || Boolean(parseInt(value, 10)),
-      );
-      const rawUrlStr = url === undefined || url === null ? "" : String(url).trim();
-      const isBlankTargetUrl = !rawUrlStr || /^about:blank$/i.test(rawUrlStr);
-      const inPlace = lowerTarget === "_self" || lowerTarget === "_top" || lowerTarget === "_parent";
-      const isNamedPopup = Boolean(targetStr && lowerTarget !== "_blank" && !inPlace);
-      const wantsPopupWindow = Boolean(
-        featuresStr || isNamedPopup || (isBlankTargetUrl && !inPlace),
-      );
+    patchMethod(
+      [g],
+      "open",
+      (origOpen) =>
+        ({
+          open(url, target, features) {
+            const targetStr = typeof target === "string" ? target.trim() : "";
+            const lowerTarget = targetStr.toLowerCase();
+            const featuresStr = typeof features === "string" ? features.trim() : "";
+            const suppressOpener = Array.from(
+              featuresStr.matchAll(/(?:^|[\s,])(?:noopener|noreferrer)(?:\s*=\s*([^\s,]*))?(?=$|[\s,])/gi),
+            ).some(([, value]) =>
+              value === undefined || value === "" || /^(?:yes|true)$/i.test(value) || Boolean(parseInt(value, 10)),
+            );
+            const rawUrlStr = url === undefined || url === null ? "" : String(url).trim();
+            const isBlankTargetUrl = !rawUrlStr || /^about:blank$/i.test(rawUrlStr);
+            const inPlace = lowerTarget === "_self" || lowerTarget === "_top" || lowerTarget === "_parent";
+            const isNamedPopup = Boolean(targetStr && lowerTarget !== "_blank" && !inPlace);
+            const wantsPopupWindow = Boolean(
+              featuresStr || isNamedPopup || (isBlankTargetUrl && !inPlace),
+            );
 
-      let rewrittenUrl = isBlankTargetUrl ? "about:blank" : url;
-      if (!isBlankTargetUrl && url !== undefined && url !== null) {
-        rewrittenUrl = runtime._rewriteAttrUrlOrJs(String(url));
-      }
-
-      if (bridgeEnabled && !wantsPopupWindow && url !== undefined && url !== null) {
-        if (rawUrlStr && !/^about:blank$/i.test(rawUrlStr) && !isLeftAloneScheme(rawUrlStr) && !isJavaScriptUrl(rawUrlStr)) {
-          try {
-            const unwrapped = runtime.unwrapUrl(rawUrlStr);
-            const resolved = new URL(unwrapped, runtime.targetUrl);
-            if (resolved.protocol === "http:" || resolved.protocol === "https:") {
-              postDemoBridge({
-                type: "wormhole:open-tab",
-                url: resolved.href,
-                title: "",
-                activate: true,
-                fallbackCurrentTab: true,
-              });
-              return null;
+            let rewrittenUrl = isBlankTargetUrl ? "about:blank" : url;
+            if (!isBlankTargetUrl && url !== undefined && url !== null) {
+              rewrittenUrl = runtime._rewriteAttrUrlOrJs(String(url));
             }
-          } catch {
-            // Fall through to normal window.open on invalid URL.
-          }
-        }
-      }
 
-      let safeTarget = target;
-      if (lowerTarget === "_top" || lowerTarget === "_parent") {
-        safeTarget = "_self";
-      }
-      // Inside an embedded iframe, a real window.open() popup can cross browser
-      // storage partitions (losing the iframe's Service Worker and cookie jar)
-      // and leaves the embedded browser. Always host OAuth/login popups inside
-      // an in-frame virtual popup modal so they share the exact same SW & jar.
-      if (
-        embeddedInHost &&
-        (wantsPopupWindow || (!bridgeEnabled && lowerTarget === "_blank")) &&
-        !inPlace &&
-        !suppressOpener
-      ) {
-        return openVirtualPopup(
-          typeof rewrittenUrl === "string" ? rewrittenUrl : "about:blank",
-          targetStr,
-          g,
-        );
-      }
-      let opened = null;
-      if (!(bridgeEnabled && !wantsPopupWindow)) {
-        try {
-          opened = origOpen.call(this === undefined ? g : this, rewrittenUrl, safeTarget, features);
-        } catch {
-          opened = null;
-        }
-      }
-      if (opened) {
-        if (isBlankTargetUrl && wantsPopupWindow && !suppressOpener) trackBlankPopup(opened, false);
-        return wrapCrossWindow(opened);
-      }
-      // A successful noopener open also returns null. Do not open a second window with an opener.
-      if (suppressOpener) return null;
-      if (wantsPopupWindow || lowerTarget === "_blank") {
-        return openVirtualPopup(
-          typeof rewrittenUrl === "string" ? rewrittenUrl : "about:blank",
-          targetStr,
-          g,
-        );
-      }
-      return opened;
-    };
+            if (bridgeEnabled && !wantsPopupWindow && url !== undefined && url !== null) {
+              if (rawUrlStr && !/^about:blank$/i.test(rawUrlStr) && !isLeftAloneScheme(rawUrlStr) && !isJavaScriptUrl(rawUrlStr)) {
+                try {
+                  const unwrapped = runtime.unwrapUrl(rawUrlStr);
+                  const resolved = new URL(unwrapped, runtime.targetUrl);
+                  if (resolved.protocol === "http:" || resolved.protocol === "https:") {
+                    postDemoBridge({
+                      type: "wormhole:open-tab",
+                      url: resolved.href,
+                      title: "",
+                      activate: true,
+                      fallbackCurrentTab: true,
+                    });
+                    return null;
+                  }
+                } catch {
+                  // Fall through to normal window.open on invalid URL.
+                }
+              }
+            }
+
+            let safeTarget = target;
+            if (lowerTarget === "_top" || lowerTarget === "_parent") {
+              safeTarget = "_self";
+            }
+            // Inside an embedded iframe, a real window.open() popup can cross browser
+            // storage partitions (losing the iframe's Service Worker and cookie jar)
+            // and leaves the embedded browser. Always host OAuth/login popups inside
+            // an in-frame virtual popup modal so they share the exact same SW & jar.
+            if (
+              embeddedInHost &&
+              (wantsPopupWindow || (!bridgeEnabled && lowerTarget === "_blank")) &&
+              !inPlace &&
+              !suppressOpener
+            ) {
+              return openVirtualPopup(
+                typeof rewrittenUrl === "string" ? rewrittenUrl : "about:blank",
+                targetStr,
+                g,
+              );
+            }
+            let opened = null;
+            if (!(bridgeEnabled && !wantsPopupWindow)) {
+              try {
+                opened = origOpen.call(this === undefined ? g : this, rewrittenUrl, safeTarget, features);
+              } catch {
+                opened = null;
+              }
+            }
+            if (opened) {
+              if (isBlankTargetUrl && wantsPopupWindow && !suppressOpener) trackBlankPopup(opened, false);
+              return wrapCrossWindow(opened);
+            }
+            // A successful noopener open also returns null. Do not open a second window with an opener.
+            if (suppressOpener) return null;
+            if (wantsPopupWindow || lowerTarget === "_blank") {
+              return openVirtualPopup(
+                typeof rewrittenUrl === "string" ? rewrittenUrl : "about:blank",
+                targetStr,
+                g,
+              );
+            }
+            return opened;
+          },
+        }).open,
+      0,
+    );
   }
 
   // --- 8. History pushState / replaceState + popstate/hashchange sync + embedded scroll containment ---
   const origHistoryMethods = { pushState: null, replaceState: null };
-  if (g.history && typeof g.history === "object") {
+    if (g.history && typeof g.history === "object") {
     const histProto = g.History && g.History.prototype;
     for (const methodName of ["pushState", "replaceState"]) {
       const origDesc = getPropDescriptor(g.history, methodName);
@@ -4066,45 +4469,44 @@ export function installWormholeRuntime(global, config = {}) {
         const target = Object.prototype.hasOwnProperty.call(g.history, methodName)
           ? g.history
           : histProto || g.history;
-        try {
-          Object.defineProperty(target, methodName, {
-            value(state, unused, url) {
-              if (url !== undefined && url !== null && String(url) !== "") {
-                const rawUrl = String(url);
-                const resolvedTarget = new URL(
-                  runtime.unwrapUrl(rawUrl),
-                  runtime.targetUrl,
-                );
-                if (resolvedTarget.protocol === "http:" || resolvedTarget.protocol === "https:") {
-                  if (resolvedTarget.origin !== runtime.location.origin) {
-                    throw makeSecurityError(
-                      g,
-                      `Failed to execute '${methodName}' on 'History': cross-origin URL '${resolvedTarget.href}'.`,
-                    );
-                  }
-                  const proxied = formatProxyUrl(
-                    runtime.proxyBase,
-                    runtime.proxyPrefix,
-                    runtime.token,
-                    resolvedTarget.href,
-                    runtime.encodeTarget,
+        patchMethod(
+          [target, g.history],
+          methodName,
+          () =>
+            ({
+              [methodName](state, unused, url) {
+                if (url !== undefined && url !== null && String(url) !== "") {
+                  const rawUrl = String(url);
+                  const resolvedTarget = new URL(
+                    runtime.unwrapUrl(rawUrl),
+                    runtime.targetUrl,
                   );
-                  runtime._updateTargetUrl(resolvedTarget.href);
-                  if (bridgeEnabled) {
-                    notifyDemoBridgeNavigated(methodName === "pushState" ? "push" : "replace", resolvedTarget.href);
+                  if (resolvedTarget.protocol === "http:" || resolvedTarget.protocol === "https:") {
+                    if (resolvedTarget.origin !== runtime.location.origin) {
+                      throw makeSecurityError(
+                        g,
+                        `Failed to execute '${methodName}' on 'History': cross-origin URL '${resolvedTarget.href}'.`,
+                      );
+                    }
+                    const proxied = formatProxyUrl(
+                      runtime.proxyBase,
+                      runtime.proxyPrefix,
+                      runtime.token,
+                      resolvedTarget.href,
+                      runtime.encodeTarget,
+                    );
+                    runtime._updateTargetUrl(resolvedTarget.href);
+                    if (bridgeEnabled) {
+                      notifyDemoBridgeNavigated(methodName === "pushState" ? "push" : "replace", resolvedTarget.href);
+                    }
+                    return origFn.call(this, state, unused, proxied);
                   }
-                  return origFn.call(this, state, unused, proxied);
                 }
-              }
-              return origFn.apply(this, arguments);
-            },
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-        } catch {
-          // Ignore.
-        }
+                return origFn.apply(this, arguments);
+              },
+            })[methodName],
+          2,
+        );
       }
     }
   }
@@ -4665,38 +5067,33 @@ export function installWormholeRuntime(global, config = {}) {
     if (typeof g.Element === "function" && g.Element.prototype) {
       const elProto = g.Element.prototype;
       if (typeof elProto.scrollIntoView === "function" || "scrollIntoView" in elProto) {
-        try {
-          Object.defineProperty(elProto, "scrollIntoView", {
-            value(arg) {
+        patchProperty([elProto], "scrollIntoView", () => ({
+          value: {
+            scrollIntoView(arg) {
               scrollIntoViewWithinEmbedded(this, arg);
             },
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-        } catch {
-          // Ignore non-configurable scrollIntoView.
-        }
+          }.scrollIntoView,
+          writable: true,
+        }));
       }
       if (typeof elProto.scrollIntoViewIfNeeded === "function") {
-        try {
-          Object.defineProperty(elProto, "scrollIntoViewIfNeeded", {
-            value(centerIfNeeded = true) {
-              if (!isElementScrollNeededInEmbedded(this)) return;
-              const center = arguments.length === 0 || Boolean(centerIfNeeded);
-              scrollIntoViewWithinEmbedded(this, {
-                behavior: "auto",
-                block: center ? "center" : "nearest",
-                inline: center ? "center" : "nearest",
-              });
-            },
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-        } catch {
-          // Ignore non-configurable scrollIntoViewIfNeeded.
-        }
+        patchMethod(
+          [elProto],
+          "scrollIntoViewIfNeeded",
+          () =>
+            ({
+              scrollIntoViewIfNeeded(centerIfNeeded = true) {
+                if (!isElementScrollNeededInEmbedded(this)) return;
+                const center = arguments.length === 0 || Boolean(centerIfNeeded);
+                scrollIntoViewWithinEmbedded(this, {
+                  behavior: "auto",
+                  block: center ? "center" : "nearest",
+                  inline: center ? "center" : "nearest",
+                });
+              },
+            }).scrollIntoViewIfNeeded,
+          0,
+        );
       }
     }
 
@@ -4716,10 +5113,9 @@ export function installWormholeRuntime(global, config = {}) {
       }
       patchedFocusOwners.add(focusDesc.owner);
       const origFocus = focusDesc.desc.value;
-      try {
-        Object.defineProperty(focusDesc.owner, "focus", {
-          ...focusDesc.desc,
-          value(options) {
+      const wrappedFocus = maskNativeFn(
+        {
+          focus(options) {
             const wantsScroll = !(options && typeof options === "object" && options.preventScroll);
             const nextOpts =
               options && typeof options === "object"
@@ -4744,6 +5140,15 @@ export function installWormholeRuntime(global, config = {}) {
             }
             return res;
           },
+        }.focus,
+        origFocus,
+        "focus",
+        origFocus.length,
+      );
+      try {
+        Object.defineProperty(focusDesc.owner, "focus", {
+          ...focusDesc.desc,
+          value: wrappedFocus,
         });
       } catch {
         // Ignore non-configurable focus.
@@ -4971,18 +5376,17 @@ export function installWormholeRuntime(global, config = {}) {
 
   // --- 9. postMessage & MessageEvent.prototype.origin / source ---
   if (winPostTarget && origPostMessage) {
-    try {
-      Object.defineProperty(winPostTarget, "postMessage", {
-        value() {
-          return invokePostMessageFromCurrentRealm(this === undefined ? g : this, arguments);
-        },
-        writable: true,
-        enumerable: true,
-        configurable: true,
-      });
-    } catch {
-      // Ignore.
-    }
+    patchMethod(
+      [winPostTarget],
+      "postMessage",
+      () =>
+        ({
+          postMessage() {
+            return invokePostMessageFromCurrentRealm(this === undefined ? g : this, arguments);
+          },
+        }).postMessage,
+      origPostMessage.length,
+    );
   }
 
   if (typeof g.MessageEvent === "function" && g.MessageEvent.prototype) {
@@ -5090,7 +5494,7 @@ export function installWormholeRuntime(global, config = {}) {
   // --- 10. Dynamic JS execution: Function, Async/Generator ctors, eval, setTimeout/setInterval ---
   const OrigFunction = typeof g.Function === "function" ? g.Function : null;
   if (OrigFunction) {
-    function wrapFunctionCtor(OrigCtor, kindPrefix) {
+    function wrapFunctionCtor(OrigCtor, kindPrefix, fallbackName) {
       const WrappedCtor = function (...args) {
         if (args.length === 0) {
           return OrigCtor();
@@ -5117,16 +5521,17 @@ export function installWormholeRuntime(global, config = {}) {
       } catch {
         // Ignore.
       }
+      maskNativeFn(WrappedCtor, OrigCtor, fallbackName || "Function", 1);
       return WrappedCtor;
     }
 
-    const WrappedFunction = wrapFunctionCtor(OrigFunction, "function");
+    const WrappedFunction = wrapFunctionCtor(OrigFunction, "function", "Function");
     defineNonEnumerable(g, "Function", WrappedFunction);
 
-    for (const [sample, syntax, prefix] of [
-      [async function () {}, "async function(){}", "async function"],
-      [function* () {}, "function*(){}", "function*"],
-      [async function* () {}, "async function*(){}", "async function*"],
+    for (const [sample, syntax, prefix, ctorLabel] of [
+      [async function () {}, "async function(){}", "async function", "AsyncFunction"],
+      [function* () {}, "function*(){}", "function*", "GeneratorFunction"],
+      [async function* () {}, "async function*(){}", "async function*", "AsyncGeneratorFunction"],
     ]) {
       try {
         // Use functions from this realm directly. A different realm, such
@@ -5135,7 +5540,7 @@ export function installWormholeRuntime(global, config = {}) {
           ? Object.getPrototypeOf(sample).constructor
           : new OrigFunction(`return Object.getPrototypeOf(${syntax}).constructor`)();
         if (typeof SpecialCtor === "function" && SpecialCtor !== OrigFunction) {
-          wrapFunctionCtor(SpecialCtor, prefix);
+          wrapFunctionCtor(SpecialCtor, prefix, ctorLabel);
         }
       } catch {
         // Ignore if runtime disables generator/async eval probe.
@@ -5145,30 +5550,38 @@ export function installWormholeRuntime(global, config = {}) {
 
   if (typeof g.eval === "function") {
     const origEval = g.eval;
-    const wrappedEval = function wormholeEval(code) {
-      if (typeof code !== "string") {
+    const wrappedEval = {
+      eval(code) {
+        if (typeof code === "string") {
+          return origEval.call(g, runtime.rewriteEval(code, runtime.baseUrl, false));
+        }
+        if (isTrustedScriptFor(g, code)) {
+          return origEval.call(g, runtime.rewriteEval(code, runtime.baseUrl, false));
+        }
         return origEval.call(g, code);
-      }
-      return origEval.call(g, runtime.rewriteEval(code, runtime.baseUrl, false));
-    };
-    try {
-      Object.defineProperty(wrappedEval, "name", { value: "eval", configurable: true });
-    } catch {
-      // Ignore.
-    }
+      },
+    }.eval;
+    maskNativeFn(wrappedEval, origEval, "eval", 1);
     defineNonEnumerable(g, "eval", wrappedEval);
   }
 
   for (const timerName of ["setTimeout", "setInterval"]) {
     if (typeof g[timerName] === "function") {
-      const origTimer = g[timerName];
-      g[timerName] = function (handler, timeout, ...rest) {
-        const nextHandler =
-          typeof handler === "string"
-            ? runtime.rewriteEval(handler, runtime.baseUrl, false)
-            : handler;
-        return origTimer.call(this === undefined ? g : this, nextHandler, timeout, ...rest);
-      };
+      patchMethod(
+        [g],
+        timerName,
+        (origTimer) =>
+          ({
+            [timerName](handler, timeout, ...rest) {
+              const nextHandler =
+                typeof handler === "string" || isTrustedScriptFor(g, handler)
+                  ? runtime.rewriteEval(handler, runtime.baseUrl, false)
+                  : handler;
+              return origTimer.call(this === undefined ? g : this, nextHandler, timeout, ...rest);
+            },
+          })[timerName],
+        1,
+      );
     }
   }
 
@@ -5214,66 +5627,89 @@ export function installWormholeRuntime(global, config = {}) {
     const origRemoveAttr = typeof elProto.removeAttribute === "function" ? elProto.removeAttribute : null;
 
     if (origSetAttr) {
-      elProto.setAttribute = function setAttribute(name, value) {
-        if (domHookDepth > 0) {
-          return origSetAttr.call(this, name, value);
-        }
-        const lower = String(name || "").toLowerCase();
-        if (lower === "integrity") {
-          if (origRemoveAttr) {
-            try {
-              origRemoveAttr.call(this, name);
-            } catch {
-              // Ignore.
-            }
-          }
-          return;
-        }
-        let nextVal = String(value ?? "");
-        if (lower === "style") {
-          nextVal = runtime.rewriteCss(nextVal);
-        } else if (lower === "srcset" || lower === "imagesrcset") {
-          nextVal = rewriteSrcsetValue(nextVal);
-        } else if (/^on[a-z]+$/.test(lower)) {
-          nextVal = runtime.rewriteJs(nextVal, { inlineEvent: true });
-        } else if (lower === "srcdoc" && String(this.tagName).toUpperCase() === "IFRAME") {
-          nextVal = runtime.rewriteHtml(nextVal, { bootstrap: true });
-        } else if (isUrlAttrForTag(this, lower)) {
-          nextVal = runtime._rewriteAttrUrlOrJs(nextVal);
-        }
-        return withDomHookGuard(() => origSetAttr.call(this, name, nextVal));
-      };
+      patchMethod(
+        [elProto],
+        "setAttribute",
+        () =>
+          ({
+            setAttribute(name, value) {
+              if (domHookDepth > 0) {
+                return origSetAttr.call(this, name, value);
+              }
+              const lower = String(name || "").toLowerCase();
+              if (lower === "integrity") {
+                if (origRemoveAttr) {
+                  try {
+                    origRemoveAttr.call(this, name);
+                  } catch {
+                    // Ignore.
+                  }
+                }
+                return;
+              }
+              let nextVal = String(value ?? "");
+              if (lower === "style") {
+                nextVal = runtime.rewriteCss(nextVal);
+              } else if (lower === "srcset" || lower === "imagesrcset") {
+                nextVal = rewriteSrcsetValue(nextVal);
+              } else if (/^on[a-z]+$/.test(lower)) {
+                nextVal = runtime.rewriteJs(nextVal, { inlineEvent: true });
+              } else if (lower === "srcdoc" && String(this.tagName).toUpperCase() === "IFRAME") {
+                nextVal = runtime.rewriteHtml(nextVal, { bootstrap: true });
+              } else if (isUrlAttrForTag(this, lower)) {
+                nextVal = runtime._rewriteAttrUrlOrJs(nextVal);
+              }
+              return withDomHookGuard(() => origSetAttr.call(this, name, nextVal));
+            },
+          }).setAttribute,
+        2,
+      );
     }
 
     if (origGetAttr) {
-      elProto.getAttribute = function getAttribute(name) {
-        const val = origGetAttr.call(this, name);
-        if (val === null || val === undefined) return val;
-        const lower = String(name || "").toLowerCase();
-        if (lower === "srcset" || lower === "imagesrcset") {
-          return unwrapSrcsetValue(String(val));
-        }
-        if (isUrlAttrForTag(this, lower)) {
-          return runtime.unwrapUrl(String(val));
-        }
-        return val;
-      };
+      patchMethod(
+        [elProto],
+        "getAttribute",
+        () =>
+          ({
+            getAttribute(name) {
+              const val = origGetAttr.call(this, name);
+              if (val === null || val === undefined) return val;
+              const lower = String(name || "").toLowerCase();
+              if (lower === "srcset" || lower === "imagesrcset") {
+                return unwrapSrcsetValue(String(val));
+              }
+              if (isUrlAttrForTag(this, lower)) {
+                return runtime.unwrapUrl(String(val));
+              }
+              return val;
+            },
+          }).getAttribute,
+        1,
+      );
     }
 
     if (typeof elProto.setAttributeNS === "function") {
-      const origSetAttrNS = elProto.setAttributeNS;
-      elProto.setAttributeNS = function setAttributeNS(ns, name, value) {
-        if (domHookDepth > 0) {
-          return origSetAttrNS.call(this, ns, name, value);
-        }
-        const lower = String(name || "").toLowerCase();
-        if (lower === "integrity") return;
-        let nextVal = String(value ?? "");
-        if (lower === "href" || lower === "xlink:href" || lower === "src") {
-          nextVal = runtime._rewriteAttrUrlOrJs(nextVal);
-        }
-        return withDomHookGuard(() => origSetAttrNS.call(this, ns, name, nextVal));
-      };
+      patchMethod(
+        [elProto],
+        "setAttributeNS",
+        (origSetAttrNS) =>
+          ({
+            setAttributeNS(ns, name, value) {
+              if (domHookDepth > 0) {
+                return origSetAttrNS.call(this, ns, name, value);
+              }
+              const lower = String(name || "").toLowerCase();
+              if (lower === "integrity") return;
+              let nextVal = String(value ?? "");
+              if (lower === "href" || lower === "xlink:href" || lower === "src") {
+                nextVal = runtime._rewriteAttrUrlOrJs(nextVal);
+              }
+              return withDomHookGuard(() => origSetAttrNS.call(this, ns, name, nextVal));
+            },
+          }).setAttributeNS,
+        3,
+      );
     }
 
     // innerHTML, outerHTML, insertAdjacentHTML
@@ -5325,37 +5761,60 @@ export function installWormholeRuntime(global, config = {}) {
     }
 
     if (typeof elProto.insertAdjacentHTML === "function") {
-      const origInsertAdj = elProto.insertAdjacentHTML;
-      elProto.insertAdjacentHTML = function insertAdjacentHTML(position, text) {
-        if (domHookDepth > 0) {
-          return origInsertAdj.call(this, position, text);
-        }
-        return withDomHookGuard(() => origInsertAdj.call(this, position, runtime.rewriteHtml(String(text ?? ""))));
-      };
+      patchMethod(
+        [elProto],
+        "insertAdjacentHTML",
+        (origInsertAdj) =>
+          ({
+            insertAdjacentHTML(position, text) {
+              if (domHookDepth > 0) {
+                return origInsertAdj.call(this, position, text);
+              }
+              return withDomHookGuard(() =>
+                origInsertAdj.call(this, position, runtime.rewriteHtml(String(text ?? ""))),
+              );
+            },
+          }).insertAdjacentHTML,
+        2,
+      );
     }
   }
 
   if (typeof g.Range === "function" && g.Range.prototype && typeof g.Range.prototype.createContextualFragment === "function") {
-    const origFrag = g.Range.prototype.createContextualFragment;
-    g.Range.prototype.createContextualFragment = function createContextualFragment(tagString) {
-      if (domHookDepth > 0) return origFrag.call(this, tagString);
-      return withDomHookGuard(() => origFrag.call(this, runtime.rewriteHtml(String(tagString ?? ""))));
-    };
+    patchMethod(
+      [g.Range.prototype],
+      "createContextualFragment",
+      (origFrag) =>
+        ({
+          createContextualFragment(tagString) {
+            if (domHookDepth > 0) return origFrag.call(this, tagString);
+            return withDomHookGuard(() => origFrag.call(this, runtime.rewriteHtml(String(tagString ?? ""))));
+          },
+        }).createContextualFragment,
+      1,
+    );
   }
 
   if (typeof g.DOMParser === "function" && g.DOMParser.prototype && typeof g.DOMParser.prototype.parseFromString === "function") {
-    const origParse = g.DOMParser.prototype.parseFromString;
-    g.DOMParser.prototype.parseFromString = function parseFromString(str, type) {
-      if (domHookDepth > 0) return origParse.call(this, str, type);
-      const media = String(type || "").trim().toLowerCase();
-      if (media === "text/html" || media === "application/xhtml+xml") {
-        const rewritten = runtime.rewriteHtml(String(str ?? ""), {
-          xml: media === "application/xhtml+xml",
-        });
-        return withDomHookGuard(() => origParse.call(this, rewritten, type));
-      }
-      return origParse.call(this, str, type);
-    };
+    patchMethod(
+      [g.DOMParser.prototype],
+      "parseFromString",
+      (origParse) =>
+        ({
+          parseFromString(str, type) {
+            if (domHookDepth > 0) return origParse.call(this, str, type);
+            const media = String(type || "").trim().toLowerCase();
+            if (media === "text/html" || media === "application/xhtml+xml") {
+              const rewritten = runtime.rewriteHtml(String(str ?? ""), {
+                xml: media === "application/xhtml+xml",
+              });
+              return withDomHookGuard(() => origParse.call(this, rewritten, type));
+            }
+            return origParse.call(this, str, type);
+          },
+        }).parseFromString,
+      2,
+    );
   }
 
   // Element URL property descriptors
@@ -5623,27 +6082,34 @@ export function installWormholeRuntime(global, config = {}) {
   hookUrlProp("HTMLFormElement", "action", "action");
   if (g.HTMLFormElement && g.HTMLFormElement.prototype && typeof g.HTMLFormElement.prototype.submit === "function") {
     const formProto = g.HTMLFormElement.prototype;
-    const origFormSubmit = formProto.submit;
-    formProto.submit = function submit() {
-      try {
-        const rawTarget = typeof this.getAttribute === "function" ? String(this.getAttribute("target") || "").trim() : "";
-        const lowerTarget = rawTarget.toLowerCase();
-        if (lowerTarget === "_top" || lowerTarget === "_parent") {
-          withDomHookGuard(() => this.setAttribute("target", "_self"));
-        } else if (rawTarget && lowerTarget !== "_self" && lowerTarget !== "_blank") {
-          const hostWin = unwrapCrossWindow(runtime.checkTop()) || g;
-          const openMap = hostWin && hostWin.__wormholeOpenPopups;
-          const popupMeta = openMap && openMap.get(rawTarget);
-          if (popupMeta && !popupMeta.closed && typeof this.getAttribute === "function") {
-            const rawAct = this.getAttribute("action") || runtime.targetUrl;
-            withDomHookGuard(() => this.setAttribute("action", markPopupProxyUrl(runtime.rewriteUrl(rawAct))));
-          }
-        }
-      } catch {
-        // Ignore form target normalization errors.
-      }
-      return origFormSubmit.call(this);
-    };
+    patchMethod(
+      [formProto],
+      "submit",
+      (origFormSubmit) =>
+        ({
+          submit() {
+            try {
+              const rawTarget = typeof this.getAttribute === "function" ? String(this.getAttribute("target") || "").trim() : "";
+              const lowerTarget = rawTarget.toLowerCase();
+              if (lowerTarget === "_top" || lowerTarget === "_parent") {
+                withDomHookGuard(() => this.setAttribute("target", "_self"));
+              } else if (rawTarget && lowerTarget !== "_self" && lowerTarget !== "_blank") {
+                const hostWin = unwrapCrossWindow(runtime.checkTop()) || g;
+                const openMap = hostWin && hostWin.__wormholeOpenPopups;
+                const popupMeta = openMap && openMap.get(rawTarget);
+                if (popupMeta && !popupMeta.closed && typeof this.getAttribute === "function") {
+                  const rawAct = this.getAttribute("action") || runtime.targetUrl;
+                  withDomHookGuard(() => this.setAttribute("action", markPopupProxyUrl(runtime.rewriteUrl(rawAct))));
+                }
+              }
+            } catch {
+              // Ignore form target normalization errors.
+            }
+            return origFormSubmit.call(this);
+          },
+        }).submit,
+      0,
+    );
   }
   hookUrlProp("HTMLButtonElement", "formAction", "formaction");
   hookUrlProp("HTMLInputElement", "formAction", "formaction");
@@ -5660,17 +6126,24 @@ export function installWormholeRuntime(global, config = {}) {
   if (typeof g.CSSStyleDeclaration === "function" && g.CSSStyleDeclaration.prototype) {
     const cssProto = g.CSSStyleDeclaration.prototype;
     if (typeof cssProto.setProperty === "function") {
-      const origSetProperty = cssProto.setProperty;
-      cssProto.setProperty = function setProperty(propName, value, priority) {
-        if (domHookDepth > 0) {
-          return origSetProperty.call(this, propName, value, priority);
-        }
-        let nextVal = value;
-        if (typeof value === "string" && /url\s*\(/i.test(value)) {
-          nextVal = runtime.rewriteCss(value);
-        }
-        return withDomHookGuard(() => origSetProperty.call(this, propName, nextVal, priority));
-      };
+      patchMethod(
+        [cssProto],
+        "setProperty",
+        (origSetProperty) =>
+          ({
+            setProperty(propName, value, priority) {
+              if (domHookDepth > 0) {
+                return origSetProperty.call(this, propName, value, priority);
+              }
+              let nextVal = value;
+              if (typeof value === "string" && /url\s*\(/i.test(value)) {
+                nextVal = runtime.rewriteCss(value);
+              }
+              return withDomHookGuard(() => origSetProperty.call(this, propName, nextVal, priority));
+            },
+          }).setProperty,
+        2,
+      );
     }
     patchProperty([cssProto], "cssText", (origDesc) => {
       if (!origDesc) return null;
@@ -5705,15 +6178,22 @@ export function installWormholeRuntime(global, config = {}) {
     ) {
       const scoped = createScopedStorage(realStorage, getStoragePrefix);
       realToScopedStorage.set(realStorage, scoped);
-      try {
-        Object.defineProperty(g, storageName, {
-          get: () => scoped,
-          configurable: true,
-          enumerable: true,
-        });
-      } catch {
-        // Ignore if storage property is non-configurable.
-      }
+      const origStorageDesc = getPropDescriptor(g, storageName);
+      const storageTarget =
+        origStorageDesc && origStorageDesc.owner && (!origStorageDesc.desc || origStorageDesc.desc.configurable)
+          ? origStorageDesc.owner
+          : g;
+      patchProperty([storageTarget, g], storageName, (origDesc) => ({
+        get() {
+          if (this === g || this === undefined || this === null) {
+            return scoped;
+          }
+          if (origDesc && typeof origDesc.get === "function") {
+            return origDesc.get.call(this);
+          }
+          return scoped;
+        },
+      }));
     }
   }
 
@@ -5771,8 +6251,6 @@ export function installWormholeRuntime(global, config = {}) {
     };
 
     if (typeof g.addEventListener === "function") {
-      const origAdd = g.addEventListener;
-      const origRemove = typeof g.removeEventListener === "function" ? g.removeEventListener : null;
       const wrappedStorageListeners = new WeakMap();
       const wrapStorageListener = (listener) => {
         if (!listener || (typeof listener !== "function" && typeof listener !== "object")) {
@@ -5789,23 +6267,40 @@ export function installWormholeRuntime(global, config = {}) {
         }
         return wrapped;
       };
-      try {
-        g.addEventListener = function addEventListener(type, listener, options) {
-          if (type === "storage") {
-            return origAdd.call(this, type, wrapStorageListener(listener), options);
-          }
-          return origAdd.call(this, type, listener, options);
-        };
-        if (origRemove) {
-          g.removeEventListener = function removeEventListener(type, listener, options) {
-            if (type === "storage" && listener && wrappedStorageListeners.has(listener)) {
-              return origRemove.call(this, type, wrappedStorageListeners.get(listener), options);
-            }
-            return origRemove.call(this, type, listener, options);
-          };
-        }
-      } catch {
-        // Ignore if addEventListener is non-writable.
+      patchMethod(
+        [g],
+        "addEventListener",
+        (origAdd) =>
+          ({
+            addEventListener(type, listener, options) {
+              if (type === "storage" && (this === g || this === undefined || this === null)) {
+                return origAdd.call(this, type, wrapStorageListener(listener), options);
+              }
+              return origAdd.call(this, type, listener, options);
+            },
+          }).addEventListener,
+        2,
+      );
+      if (typeof g.removeEventListener === "function") {
+        patchMethod(
+          [g],
+          "removeEventListener",
+          (origRemove) =>
+            ({
+              removeEventListener(type, listener, options) {
+                if (
+                  type === "storage" &&
+                  (this === g || this === undefined || this === null) &&
+                  listener &&
+                  wrappedStorageListeners.has(listener)
+                ) {
+                  return origRemove.call(this, type, wrappedStorageListeners.get(listener), options);
+                }
+                return origRemove.call(this, type, listener, options);
+              },
+            }).removeEventListener,
+          2,
+        );
       }
     }
   }
@@ -5814,20 +6309,567 @@ export function installWormholeRuntime(global, config = {}) {
   // channels stay isolated per target site.
   if (typeof g.BroadcastChannel === "function") {
     const OrigBroadcastChannel = g.BroadcastChannel;
+    const bcNames = new WeakMap();
     try {
       class WormholeBroadcastChannel extends OrigBroadcastChannel {
         constructor(name) {
           const cleanName = String(name ?? "");
           super(getStoragePrefix() + cleanName);
-          defineNonEnumerable(this, "__wormholeChannelName", cleanName);
+          bcNames.set(this, cleanName);
         }
         get name() {
-          return this.__wormholeChannelName !== undefined ? this.__wormholeChannelName : super.name;
+          return bcNames.has(this) ? bcNames.get(this) : super.name;
         }
       }
+      const nameGetDesc = Object.getOwnPropertyDescriptor(WormholeBroadcastChannel.prototype, "name");
+      if (nameGetDesc && typeof nameGetDesc.get === "function") {
+        maskNativeFn(
+          nameGetDesc.get,
+          getPropDescriptor(OrigBroadcastChannel.prototype, "name")?.desc?.get,
+          "get name",
+          0,
+        );
+      }
+      maskNativeFn(WormholeBroadcastChannel, OrigBroadcastChannel, "BroadcastChannel", 1);
       defineNonEnumerable(g, "BroadcastChannel", WormholeBroadcastChannel);
     } catch {
       // Ignore if BroadcastChannel cannot be subclassed or reassigned.
+    }
+  }
+
+  // --- 13. Performance API virtualization ---
+  const PerfEntryProto = g.PerformanceEntry && g.PerformanceEntry.prototype;
+  const origPerfNameDesc = PerfEntryProto ? getPropDescriptor(PerfEntryProto, "name") : null;
+  const origPerfNameGet =
+    origPerfNameDesc && origPerfNameDesc.desc && typeof origPerfNameDesc.desc.get === "function"
+      ? origPerfNameDesc.desc.get
+      : null;
+
+  function getRawPerfEntryName(entry) {
+    if (!entry || typeof entry !== "object") return undefined;
+    if (origPerfNameGet) {
+      try {
+        return origPerfNameGet.call(entry);
+      } catch {
+        // Fall through for plain mock objects.
+      }
+    }
+    return entry.name;
+  }
+
+  function getUnwrappedPerfEntryName(entry) {
+    const raw = getRawPerfEntryName(entry);
+    if (typeof raw !== "string") return raw;
+    const et = entry.entryType;
+    if (et === "mark" || et === "measure") return raw;
+    return runtime.unwrapUrl(raw);
+  }
+
+  function shouldKeepPerfEntry(entry) {
+    if (!entry || typeof entry !== "object") return true;
+    const et = entry.entryType;
+    if (et === "mark" || et === "measure") return true;
+    const raw = getRawPerfEntryName(entry);
+    if (typeof raw !== "string") return true;
+    return !runtime._isWormholeEngineAsset(raw);
+  }
+
+  function filterAndUnwrapPerfEntries(entries) {
+    if (!Array.isArray(entries)) return entries;
+    const out = [];
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      if (!shouldKeepPerfEntry(entry)) continue;
+      if (
+        entry &&
+        typeof entry === "object" &&
+        Object.prototype.hasOwnProperty.call(entry, "name") &&
+        typeof entry.name === "string" &&
+        entry.entryType !== "mark" &&
+        entry.entryType !== "measure"
+      ) {
+        const unwrapped = runtime.unwrapUrl(entry.name);
+        if (unwrapped !== entry.name) {
+          try {
+            const desc = Object.getOwnPropertyDescriptor(entry, "name");
+            if (desc && desc.configurable) {
+              Object.defineProperty(entry, "name", {
+                value: unwrapped,
+                writable: Boolean(desc.writable),
+                enumerable: Boolean(desc.enumerable),
+                configurable: true,
+              });
+            }
+          } catch {
+            // Ignore non-configurable mock entry.
+          }
+        }
+      }
+      out.push(entry);
+    }
+    return out;
+  }
+
+  if (PerfEntryProto) {
+    if (origPerfNameGet) {
+      patchProperty([origPerfNameDesc.owner], "name", () => ({
+        get() {
+          const raw = origPerfNameGet.call(this);
+          if (typeof raw !== "string") return raw;
+          const et = this.entryType;
+          if (et === "mark" || et === "measure") return raw;
+          return runtime.unwrapUrl(raw);
+        },
+      }));
+    }
+    if (typeof PerfEntryProto.toJSON === "function") {
+      patchMethod(
+        [PerfEntryProto],
+        "toJSON",
+        (origToJson) =>
+          ({
+            toJSON() {
+              const obj = origToJson.call(this);
+              if (
+                obj &&
+                typeof obj === "object" &&
+                typeof obj.name === "string" &&
+                obj.entryType !== "mark" &&
+                obj.entryType !== "measure"
+              ) {
+                obj.name = runtime.unwrapUrl(obj.name);
+              }
+              return obj;
+            },
+          }).toJSON,
+        0,
+      );
+    }
+  }
+
+  function patchPerformanceListHost(targets) {
+    for (const target of targets) {
+      if (!target || (typeof target !== "object" && typeof target !== "function")) continue;
+      const origGetEntries =
+        typeof target.getEntries === "function" ? target.getEntries : null;
+      const origGetByType =
+        typeof target.getEntriesByType === "function" ? target.getEntriesByType : null;
+      const origGetByName =
+        typeof target.getEntriesByName === "function" ? target.getEntriesByName : null;
+
+      if (origGetEntries) {
+        patchMethod(
+          [target],
+          "getEntries",
+          () =>
+            ({
+              getEntries() {
+                return filterAndUnwrapPerfEntries(origGetEntries.apply(this, arguments));
+              },
+            }).getEntries,
+          0,
+        );
+      }
+      if (origGetByType) {
+        patchMethod(
+          [target],
+          "getEntriesByType",
+          () =>
+            ({
+              getEntriesByType(entryType) {
+                return filterAndUnwrapPerfEntries(origGetByType.apply(this, arguments));
+              },
+            }).getEntriesByType,
+          1,
+        );
+      }
+      if (origGetByName) {
+        patchMethod(
+          [target],
+          "getEntriesByName",
+          () =>
+            ({
+              getEntriesByName(name, entryType) {
+                const wantName = String(name ?? "");
+                if (
+                  entryType !== "mark" &&
+                  entryType !== "measure" &&
+                  runtime._isWormholeEngineAsset(wantName)
+                ) {
+                  return [];
+                }
+                if (entryType !== undefined && origGetByType) {
+                  const list = filterAndUnwrapPerfEntries(origGetByType.call(this, entryType));
+                  const matched = Array.isArray(list)
+                    ? list.filter((e) => getUnwrappedPerfEntryName(e) === wantName)
+                    : [];
+                  if (matched.length > 0) return matched;
+                } else if (origGetEntries) {
+                  const list = filterAndUnwrapPerfEntries(origGetEntries.call(this));
+                  const matched = Array.isArray(list)
+                    ? list.filter(
+                        (e) =>
+                          getUnwrappedPerfEntryName(e) === wantName &&
+                          (entryType === undefined || e.entryType === String(entryType)),
+                      )
+                    : [];
+                  if (matched.length > 0) return matched;
+                }
+                const direct = filterAndUnwrapPerfEntries(origGetByName.apply(this, arguments));
+                if (Array.isArray(direct) && direct.length > 0) return direct;
+                const proxied = runtime.rewriteUrl(wantName);
+                if (proxied !== wantName) {
+                  return filterAndUnwrapPerfEntries(
+                    entryType !== undefined
+                      ? origGetByName.call(this, proxied, entryType)
+                      : origGetByName.call(this, proxied),
+                  );
+                }
+                return Array.isArray(direct) ? direct : [];
+              },
+            }).getEntriesByName,
+          1,
+        );
+      }
+    }
+  }
+
+  const perfTargets = [];
+  if (g.Performance && g.Performance.prototype) {
+    perfTargets.push(g.Performance.prototype);
+  } else if (g.performance && typeof g.performance === "object") {
+    perfTargets.push(g.performance);
+  }
+  if (g.PerformanceObserverEntryList && g.PerformanceObserverEntryList.prototype) {
+    perfTargets.push(g.PerformanceObserverEntryList.prototype);
+  }
+  if (perfTargets.length > 0) {
+    patchPerformanceListHost(perfTargets);
+  }
+
+  if (typeof g.PerformanceObserver === "function") {
+    const OrigPerfObs = g.PerformanceObserver;
+    if (OrigPerfObs.prototype && typeof OrigPerfObs.prototype.takeRecords === "function") {
+      patchMethod(
+        [OrigPerfObs.prototype],
+        "takeRecords",
+        (origTake) =>
+          ({
+            takeRecords() {
+              return filterAndUnwrapPerfEntries(origTake.apply(this, arguments));
+            },
+          }).takeRecords,
+        0,
+      );
+    }
+    const WrappedPerfObs = function PerformanceObserver(callback) {
+      if (!(this instanceof WrappedPerfObs)) {
+        throw new TypeError("Failed to construct 'PerformanceObserver': Please use the 'new' operator.");
+      }
+      if (typeof callback !== "function") {
+        return new OrigPerfObs(callback);
+      }
+      return new OrigPerfObs((list, observer) => {
+        if (list && typeof list.getEntries === "function") {
+          const kept = list.getEntries();
+          if (Array.isArray(kept) && kept.length === 0) return;
+        }
+        return callback.call(this, list, observer);
+      });
+    };
+    WrappedPerfObs.prototype = OrigPerfObs.prototype;
+    const supDesc = Object.getOwnPropertyDescriptor(OrigPerfObs, "supportedEntryTypes");
+    if (supDesc && typeof supDesc.get === "function") {
+      try {
+        Object.defineProperty(WrappedPerfObs, "supportedEntryTypes", {
+          get: maskNativeFn(() => supDesc.get.call(OrigPerfObs), supDesc.get, "get supportedEntryTypes", 0),
+          enumerable: Boolean(supDesc.enumerable),
+          configurable: true,
+        });
+      } catch {
+        // Ignore.
+      }
+    }
+    try {
+      Object.defineProperty(OrigPerfObs.prototype, "constructor", {
+        value: WrappedPerfObs,
+        writable: true,
+        configurable: true,
+      });
+    } catch {
+      // Ignore.
+    }
+    maskNativeFn(WrappedPerfObs, OrigPerfObs, "PerformanceObserver", 1);
+    defineNonEnumerable(g, "PerformanceObserver", WrappedPerfObs);
+  }
+
+  // --- 14. Error.prepareStackTrace & Error.prototype.stack scrubbing ---
+  const urlTokenRe = /(?:https?:\/\/|\/)[^\s)"'<>]+/g;
+
+  function scrubProxyUrlToken(rawToken) {
+    const m2 = /^(.*?)(:\d+:\d+)$/.exec(rawToken);
+    if (m2) {
+      const unwrapped = runtime.unwrapUrl(m2[1]);
+      if (unwrapped !== m2[1]) return unwrapped + m2[2];
+    }
+    const direct = runtime.unwrapUrl(rawToken);
+    if (direct !== rawToken) return direct;
+    const m1 = /^(.*?)(:\d+)$/.exec(rawToken);
+    if (m1) {
+      const unwrapped = runtime.unwrapUrl(m1[1]);
+      if (unwrapped !== m1[1]) return unwrapped + m1[2];
+    }
+    return rawToken;
+  }
+
+  function scrubProxyUrlsInText(text) {
+    if (typeof text !== "string" || !text.includes(runtime.proxyPrefix + "/")) {
+      return text;
+    }
+    return text.replace(urlTokenRe, (token) => scrubProxyUrlToken(token));
+  }
+
+  function isWormholeEngineStackFrame(frameText) {
+    if (typeof frameText !== "string" || !frameText) return false;
+    if (runtime._isWormholeEngineAsset(frameText)) return true;
+    const matches = frameText.match(urlTokenRe);
+    if (!matches) return false;
+    for (let i = 0; i < matches.length; i += 1) {
+      const tok = matches[i].replace(/:\d+(?::\d+)?$/, "");
+      if (runtime._isWormholeEngineAsset(tok)) return true;
+    }
+    return false;
+  }
+
+  function scrubStackString(stackStr) {
+    if (typeof stackStr !== "string" || !stackStr) return stackStr;
+    const lines = stackStr.split("\n");
+    const out = [];
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (i > 0 && isWormholeEngineStackFrame(line)) {
+        continue;
+      }
+      out.push(scrubProxyUrlsInText(line));
+    }
+    return out.join("\n");
+  }
+
+  if (typeof g.Error === "function" && (g === globalThis || g.Error !== Error)) {
+    const origPrepareDesc = Object.getOwnPropertyDescriptor(g.Error, "prepareStackTrace");
+    if (!origPrepareDesc || origPrepareDesc.configurable) {
+      let userPrepare =
+        typeof g.Error.prepareStackTrace === "function" ? g.Error.prepareStackTrace : undefined;
+      let inPrepare = false;
+
+      const wrapCallSite = (cs) => {
+        if (!cs || typeof cs !== "object") return cs;
+        return new Proxy(cs, {
+          get(target, prop) {
+            const val = Reflect.get(target, prop, target);
+            if (typeof val !== "function") return val;
+            if (
+              prop === "getFileName" ||
+              prop === "getScriptNameOrSourceURL" ||
+              prop === "getEvalOrigin" ||
+              prop === "toString"
+            ) {
+              return function () {
+                const res = val.apply(target, arguments);
+                return typeof res === "string" ? scrubProxyUrlsInText(res) : res;
+              };
+            }
+            return function () {
+              return val.apply(target, arguments);
+            };
+          },
+        });
+      };
+
+      const whPrepare = maskNativeFn(
+        function prepareStackTrace(err, structuredStackTrace) {
+          if (inPrepare) {
+            if (typeof userPrepare === "function") {
+              return userPrepare(err, structuredStackTrace);
+            }
+            return undefined;
+          }
+          inPrepare = true;
+          try {
+            const frames = Array.isArray(structuredStackTrace) ? structuredStackTrace : [];
+            const kept = [];
+            for (let i = 0; i < frames.length; i += 1) {
+              const cs = frames[i];
+              let file = "";
+              let scriptUrl = "";
+              let str = "";
+              try {
+                file = cs && typeof cs.getFileName === "function" ? cs.getFileName() || "" : "";
+                scriptUrl =
+                  cs && typeof cs.getScriptNameOrSourceURL === "function"
+                    ? cs.getScriptNameOrSourceURL() || ""
+                    : "";
+                if (!file && !scriptUrl && cs && typeof cs.toString === "function") {
+                  str = cs.toString() || "";
+                }
+              } catch {
+                // Ignore CallSite read errors.
+              }
+              if (
+                isWormholeEngineStackFrame(file) ||
+                isWormholeEngineStackFrame(scriptUrl) ||
+                (str && isWormholeEngineStackFrame(str))
+              ) {
+                continue;
+              }
+              kept.push(cs);
+            }
+            if (typeof userPrepare === "function") {
+              return userPrepare(err, kept.map(wrapCallSite));
+            }
+            let header = "Error";
+            try {
+              if (err && typeof err === "object") {
+                const errName = err.name === undefined ? "Error" : String(err.name);
+                const errMsg = err.message === undefined ? "" : String(err.message);
+                header = errName === "" ? errMsg : errMsg === "" ? errName : `${errName}: ${errMsg}`;
+              } else if (err !== undefined) {
+                header = String(err);
+              }
+            } catch {
+              header = "Error";
+            }
+            if (kept.length === 0) return header;
+            const lines = [header];
+            for (let i = 0; i < kept.length; i += 1) {
+              const cs = kept[i];
+              let line = "";
+              try {
+                line = cs && typeof cs.toString === "function" ? String(cs.toString()) : String(cs);
+              } catch {
+                line = "";
+              }
+              if (line) {
+                lines.push("    at " + scrubProxyUrlsInText(line));
+              }
+            }
+            return lines.join("\n");
+          } finally {
+            inPrepare = false;
+          }
+        },
+        null,
+        "prepareStackTrace",
+        2,
+      );
+
+      const getPrepare = maskNativeFn(() => whPrepare, null, "get prepareStackTrace", 0);
+      const setPrepare = maskNativeFn(
+        (v) => {
+          userPrepare = typeof v === "function" ? v : undefined;
+        },
+        null,
+        "set prepareStackTrace",
+        1,
+      );
+      try {
+        Object.defineProperty(g.Error, "prepareStackTrace", {
+          get: getPrepare,
+          set: setPrepare,
+          enumerable: false,
+          configurable: true,
+        });
+      } catch {
+        // Ignore if Error.prepareStackTrace cannot be defined.
+      }
+    }
+
+    const errProtoStackDesc = g.Error.prototype
+      ? getPropDescriptor(g.Error.prototype, "stack")
+      : null;
+    if (
+      errProtoStackDesc &&
+      errProtoStackDesc.desc &&
+      typeof errProtoStackDesc.desc.get === "function" &&
+      errProtoStackDesc.desc.configurable
+    ) {
+      const origStackGet = errProtoStackDesc.desc.get;
+      const origStackSet = errProtoStackDesc.desc.set;
+      let inStackGet = false;
+      patchProperty([errProtoStackDesc.owner], "stack", () => ({
+        get() {
+          if (inStackGet) return origStackGet.call(this);
+          inStackGet = true;
+          try {
+            const raw = origStackGet.call(this);
+            return typeof raw === "string" ? scrubStackString(raw) : raw;
+          } finally {
+            inStackGet = false;
+          }
+        },
+        ...(typeof origStackSet === "function"
+          ? {
+              set(val) {
+                return origStackSet.call(this, val);
+              },
+            }
+          : {}),
+      }));
+    }
+  }
+
+  // --- 15. Clean up DOM & global bootstrap fingerprints ---
+  if (doc && typeof doc === "object") {
+    try {
+      const toRemove = [];
+      if (typeof doc.querySelectorAll === "function") {
+        const nodes = doc.querySelectorAll(
+          "script[data-wormhole-config], script[data-wormhole-runtime]",
+        );
+        if (nodes && typeof nodes.length === "number") {
+          for (let i = 0; i < nodes.length; i += 1) {
+            toRemove.push(nodes[i]);
+          }
+        }
+      } else {
+        for (const container of [doc.head, doc.documentElement, doc.body]) {
+          const kids = container && container.children;
+          if (!kids || typeof kids.length !== "number") continue;
+          for (let i = 0; i < kids.length; i += 1) {
+            const el = kids[i];
+            if (
+              el &&
+              typeof el.getAttribute === "function" &&
+              (el.getAttribute("data-wormhole-config") !== null ||
+                el.getAttribute("data-wormhole-runtime") !== null)
+            ) {
+              toRemove.push(el);
+            }
+          }
+        }
+      }
+      for (let i = 0; i < toRemove.length; i += 1) {
+        const el = toRemove[i];
+        if (el && el.parentNode && typeof el.parentNode.removeChild === "function") {
+          el.parentNode.removeChild(el);
+        } else if (el && typeof el.remove === "function") {
+          el.remove();
+        }
+      }
+    } catch {
+      // Ignore DOM cleanup errors in partial mocks.
+    }
+  }
+
+  if ("__wormholeConfig" in g) {
+    try {
+      delete g.__wormholeConfig;
+    } catch {
+      try {
+        g.__wormholeConfig = undefined;
+      } catch {
+        // Ignore non-configurable __wormholeConfig.
+      }
     }
   }
 
