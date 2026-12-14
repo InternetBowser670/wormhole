@@ -8,6 +8,7 @@ import http.client
 import json
 import os
 import socket
+import socketserver
 import sqlite3
 import ssl
 import struct
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 
@@ -767,6 +769,91 @@ def encode_open(stream_id, host, port_num):
     return encode_mux(1, stream_id, struct.pack("!HH", port_num, len(raw)) + raw)
 
 
+@contextmanager
+def mux_peer(binary, handshake, inflight=16):
+    """Loopback CONNECT peer with a controllable handshake and echo stream."""
+    class Peer(socketserver.StreamRequestHandler):
+        def handle(self):
+            self.connection.settimeout(5)
+            line = self.rfile.readline()
+            expect(line.startswith(b"CONNECT "), line)
+            while self.rfile.readline() not in (b"\r\n", b""):
+                pass
+            handshake()
+            with suppress(ConnectionError):  # Reset and shutdown close the peer socket.
+                self.wfile.write(b"HTTP/1.1 200 OK\r\n\r\n")
+                while chunk := self.connection.recv(4096):
+                    self.wfile.write(chunk)
+
+    class Server(socketserver.ThreadingTCPServer):
+        request_queue_size = 128
+        daemon_threads = True
+
+    with Server(("127.0.0.1", 0), Peer) as peer, tempfile.TemporaryDirectory() as tmp:
+        threading.Thread(target=peer.serve_forever, daemon=True).start()
+        try:
+            args = base_args(os.path.join(tmp, "db"), [
+                "--allow", "https://fixture.local/page",
+                "--session", "mux,u,e,1000000",
+                "--fixture-upstream", "http://127.0.0.1:9999",
+                "--egress-peer", f"http://127.0.0.1:{peer.server_address[1]}",
+                "--inflight", str(inflight),
+            ])
+            proc, host, port = start_server(binary, args)
+            try:
+                yield host, port
+            finally:
+                stop_process(proc)
+        finally:
+            peer.shutdown()
+
+
+def test_mux_parallel_open(binary):
+    entered = threading.Event()
+    release = threading.Event()
+
+    def handshake():
+        if not entered.is_set():
+            entered.set()
+            release.wait(5)
+
+    with mux_peer(binary, handshake, inflight=2) as endpoint:
+        ws = RawWsClient(*endpoint, "/t/mux/mux", subprotocol="wormhole-tunnel-mux-v1")
+        try:
+            ws.sock.settimeout(2)
+            ws.send_binary(encode_open(1, "fixture.local", 443))
+            expect(entered.wait(2), "first handshake never reached peer")
+            ws.send_binary(encode_open(2, "fixture.local", 443))
+            ws.send_binary(encode_mux(4, 2, b"ping"))
+            expect(ws.recv_binary() == encode_mux(2, 2), "second open blocked")
+            expect(ws.recv_binary() == encode_mux(5, 2, struct.pack("!I", 4)), "missing credit")
+            expect(ws.recv_binary() == encode_mux(4, 2, b"ping"), "echo blocked")
+            ws.send_binary(encode_mux(7, 1))
+            ws.send_binary(encode_open(3, "fixture.local", 443))
+            error = ws.recv_binary()
+            expect(error.startswith(encode_mux(3, 3, struct.pack("!H", 503))), error)
+            release.set()
+            # Wait for the cancelled dial to release its slot. A late OpenOk
+            # for stream 1 would arrive before the replacement can succeed.
+            deadline = time.monotonic() + 2
+            while True:
+                ws.send_binary(encode_open(4, "fixture.local", 443))
+                reply = ws.recv_binary()
+                if reply == encode_mux(2, 4):
+                    break
+                expect(reply.startswith(encode_mux(3, 4, struct.pack("!H", 503))), reply)
+                expect(time.monotonic() < deadline, "cancelled dial retained its slot")
+                time.sleep(0.01)
+            ws.send_binary(encode_mux(4, 2, b"ok"))
+            expect(ws.recv_binary() == encode_mux(5, 2, struct.pack("!I", 2)), "missing credit")
+            expect(ws.recv_binary() == encode_mux(4, 2, b"ok"), "stream lost after reset")
+        finally:
+            release.set()
+            ws.send_close()
+            ws.close()
+    print("tunnel_mux_parallel_open ok")
+
+
 def test_mux_and_engine_cache(binary):
     with tempfile.TemporaryDirectory() as tmp:
         cert_path, key_path = generate_self_signed_cert(tmp, "fixture.local")
@@ -899,6 +986,7 @@ def main():
     test_v1_coexistence_and_sessions_api(binary)
     test_egress_ip_dial(binary)
     test_mux_and_engine_cache(binary)
+    test_mux_parallel_open(binary)
     print("tunnel_test.py: PASS")
 
 

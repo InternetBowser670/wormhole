@@ -14,6 +14,19 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.3.4",
+    date: "2026-12-14",
+    displayDate: "14 December 2026",
+    summary: "Open upstream connections concurrently on the shared v2 tunnel.",
+    notes: [
+      {
+        id: "v2-3-4-parallel-mux",
+        title: "Concurrent tunnel connections",
+        body: "A slow upstream connection no longer pauses traffic on established streams while the proxy waits for the connection to open.",
+      },
+    ],
+  },
+  {
     version: "2.3.3",
     date: "2026-12-14",
     displayDate: "14 December 2026",

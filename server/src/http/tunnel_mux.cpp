@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <semaphore>
+#include <thread>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -26,6 +28,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 #endif
 
@@ -158,6 +161,62 @@ struct ByteQueue {
   }
 };
 
+// Wake the relay when a connect finishes. WSAPoll only accepts sockets.
+// The notification carries no state. The relay checks each job's ready flag.
+class DialWake {
+ public:
+#ifdef _WIN32
+  Socket fd = INVALID_SOCKET;
+  DialWake() {
+    fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (fd == INVALID_SOCKET) return;
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int len = sizeof addr;
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), len) != 0 ||
+        ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0 ||
+        ::connect(fd, reinterpret_cast<sockaddr*>(&addr), len) != 0 || !set_sock_nonblocking(fd)) {
+      closesocket(fd);
+      fd = INVALID_SOCKET;
+    }
+  }
+  ~DialWake() { if (valid()) closesocket(fd); }
+  bool valid() const { return fd != INVALID_SOCKET; }
+  void notify() const { ::send(fd, "x", 1, 0); }
+  void drain() const {
+    char byte;
+    while (::recv(fd, &byte, 1, 0) > 0) {}
+  }
+#else
+  int fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  ~DialWake() { if (valid()) ::close(fd); }
+  bool valid() const { return fd >= 0; }
+  void notify() const {
+    const std::uint64_t one = 1;
+    while (::write(fd, &one, sizeof one) < 0 && errno == EINTR) {}
+  }
+  void drain() const {
+    std::uint64_t count;
+    while (::read(fd, &count, sizeof count) < 0 && errno == EINTR) {}
+  }
+#endif
+};
+
+// Bound concurrent connect threads across all mux sessions. A job owns its
+// in-flight grant until completion, even if the client resets it mid-connect.
+std::counting_semaphore<128> dial_slots(128);
+struct PendingDial {
+  std::uint32_t id;
+  proxy::TunnelGrant grant;
+  bool cancelled = false;
+  bool client_closed = false;
+  std::string early_data;
+  TunnelDialResult result;
+  std::atomic<bool> ready{false};
+  std::jthread worker;  // Destroy first so the result and grant outlive the worker.
+};
+
 struct MuxUp {
   std::uint32_t id = 0;
   proxy::TunnelGrant grant;
@@ -225,6 +284,8 @@ void serve_mux_connection(std::intptr_t client_fd_raw, proxy::Request request, s
   constexpr auto k_flush_interval = std::chrono::milliseconds(250);
   constexpr int k_max_streams = 64;
 
+  DialWake wake;
+  std::vector<std::unique_ptr<PendingDial>> dialing;
   std::vector<std::unique_ptr<MuxUp>> streams;
   std::size_t rr = 0;
   ByteQueue to_client(65536);
@@ -310,6 +371,13 @@ void serve_mux_connection(std::intptr_t client_fd_raw, proxy::Request request, s
     return nullptr;
   };
 
+  auto find_dial = [&](std::uint32_t id) -> PendingDial* {
+    for (auto& job : dialing) {
+      if (job->id == id) return job.get();
+    }
+    return nullptr;
+  };
+
   auto open_stream = [&](std::uint32_t id, std::string_view payload) {
     if (id == 0 || socket_error) return;
     std::string host;
@@ -322,11 +390,11 @@ void serve_mux_connection(std::intptr_t client_fd_raw, proxy::Request request, s
       queue_open_err(id, 403, "byte limit");
       return;
     }
-    if (find_stream(id) != nullptr) {
+    if (find_stream(id) || find_dial(id)) {
       queue_open_err(id, 409, "duplicate stream");
       return;
     }
-    if (static_cast<int>(streams.size()) >= k_max_streams) {
+    if (streams.size() + dialing.size() >= k_max_streams) {
       queue_open_err(id, 503, "busy");
       return;
     }
@@ -343,7 +411,63 @@ void serve_mux_connection(std::intptr_t client_fd_raw, proxy::Request request, s
     dial_req.connect_port = grant.connect_port;
     dial_req.resolved_addresses = grant.resolved_addresses;
     dial_req.session_key = grant.session_key;
-    TunnelDialResult dialed = dial_tunnel_upstream(dial_req, egress);
+    auto job = std::make_unique<PendingDial>();
+    job->id = id;
+    job->grant = std::move(grant);
+    if (!wake.valid() || !dial_slots.try_acquire()) {
+      queue_open_err(id, 503, "busy");
+      return;
+    }
+    try {
+      job->worker = std::jthread([ptr = job.get(), req = std::move(dial_req), egress, &wake] {
+        try {
+          ptr->result = dial_tunnel_upstream(req, egress);
+        } catch (...) {
+          // An empty result becomes a stream-local 502.
+        }
+        dial_slots.release();
+        ptr->ready.store(true, std::memory_order_release);
+        wake.notify();
+      });
+    } catch (const std::system_error&) {
+      dial_slots.release();
+      queue_open_err(id, 503, "busy");
+      return;
+    }
+    dialing.push_back(std::move(job));
+  };
+
+  auto accept_data = [&](MuxUp* s, std::string_view payload) {
+    if (!session.is_admin) {
+      const std::int64_t local = remaining_budget - (s->pending_up + s->pending_down);
+      if (local <= 0) {
+        kill_budget();
+        return;
+      }
+      if (static_cast<std::int64_t>(payload.size()) >= local) {
+        s->to_up.append(payload.data(), static_cast<std::size_t>(local));
+        s->pending_up += local;
+        s->recv_credit -= local;
+        kill_budget();
+        return;
+      }
+    }
+    s->to_up.append(payload);
+    s->pending_up += static_cast<std::int64_t>(payload.size());
+    s->recv_credit -= static_cast<std::int64_t>(payload.size());
+  };
+
+  auto finish_dial = [&](PendingDial& job) {
+    if (closing || job.cancelled) {
+      if (job.result.stream) ++orphan_reqs;
+      return;
+    }
+    const auto id = job.id;
+    if (budget_dead) {
+      queue_open_err(id, 403, "byte limit");
+      return;
+    }
+    auto& dialed = job.result;
     if (!dialed.stream) {
       queue_open_err(id, 502, dialed.error.empty() ? "upstream connect failed" : dialed.error);
       return;
@@ -354,10 +478,12 @@ void serve_mux_connection(std::intptr_t client_fd_raw, proxy::Request request, s
                reinterpret_cast<const char*>(&one), sizeof one);
     auto up = std::make_unique<MuxUp>();
     up->id = id;
-    up->grant = std::move(grant);
+    up->client_closed = job.client_closed;
+    up->grant = std::move(job.grant);
     up->upstream = std::move(dialed.stream);
     streams.push_back(std::move(up));
     queue_record(proxy::MuxType::OpenOk, id, {});
+    if (!job.early_data.empty()) accept_data(streams.back().get(), job.early_data);
     last_activity = std::chrono::steady_clock::now();
   };
 
@@ -372,7 +498,26 @@ void serve_mux_connection(std::intptr_t client_fd_raw, proxy::Request request, s
       return;
     }
     MuxUp* s = find_stream(rec.stream_id);
-    if (s == nullptr || s->reset) return;
+    if (!s) {
+      if (auto* job = find_dial(rec.stream_id); job && !job->cancelled) {
+        // Preserve pipelined writes and half-close, but never bill a failed dial.
+        if (rec.type == proxy::MuxType::Reset) {
+          job->cancelled = true;
+        } else if (rec.type == proxy::MuxType::Close) {
+          job->client_closed = true;
+        } else if (rec.type == proxy::MuxType::Data && !job->client_closed) {
+          if (rec.payload.size() > proxy::k_mux_max_data ||
+              job->early_data.size() + rec.payload.size() > proxy::k_mux_initial_window) {
+            job->cancelled = true;
+            queue_open_err(rec.stream_id, 400, "credit");
+          } else {
+            job->early_data.append(rec.payload);
+          }
+        }
+      }
+      return;
+    }
+    if (s->reset) return;
     switch (rec.type) {
       case proxy::MuxType::Data: {
         if (s->client_closed) break;
@@ -381,23 +526,7 @@ void serve_mux_connection(std::intptr_t client_fd_raw, proxy::Request request, s
           queue_reset(*s, 1002, "credit");
           break;
         }
-        if (!session.is_admin) {
-          const std::int64_t local = remaining_budget - (s->pending_up + s->pending_down);
-          if (local <= 0) {
-            kill_budget();
-            break;
-          }
-          if (static_cast<std::int64_t>(rec.payload.size()) >= local) {
-            s->to_up.append(rec.payload.data(), static_cast<std::size_t>(local));
-            s->pending_up += local;
-            s->recv_credit -= local;
-            kill_budget();
-            break;
-          }
-        }
-        s->to_up.append(rec.payload);
-        s->pending_up += static_cast<std::int64_t>(rec.payload.size());
-        s->recv_credit -= static_cast<std::int64_t>(rec.payload.size());
+        accept_data(s, rec.payload);
         break;
       }
       case proxy::MuxType::Window: {
@@ -462,6 +591,11 @@ void serve_mux_connection(std::intptr_t client_fd_raw, proxy::Request request, s
   };
 
   while (true) {
+    std::erase_if(dialing, [&](auto& job) {
+      if (!job->ready.load(std::memory_order_acquire)) return false;
+      finish_dial(*job);
+      return true;
+    });
     for (auto& s : streams) {
       if (!s || s->reset || s->up_eof) continue;
       while (s->to_up_off < s->to_up.size()) {
@@ -531,7 +665,7 @@ void serve_mux_connection(std::intptr_t client_fd_raw, proxy::Request request, s
     streams.erase(std::remove_if(streams.begin(), streams.end(),
                                  [](const std::unique_ptr<MuxUp>& s) { return !s || s->reset; }),
                   streams.end());
-    if (streams.empty()) {
+    if (streams.empty() && dialing.empty()) {
       if (idle_since.time_since_epoch().count() == 0) idle_since = std::chrono::steady_clock::now();
     } else {
       idle_since = std::chrono::steady_clock::time_point{};
@@ -600,6 +734,11 @@ void serve_mux_connection(std::intptr_t client_fd_raw, proxy::Request request, s
       events_raw.push_back(ev);
       polled.push_back(s.get());
     }
+    const auto wake_index = fds_raw.size();
+    if (!dialing.empty()) {
+      fds_raw.push_back(wake.fd);
+      events_raw.push_back(POLLIN);
+    }
     if (!want_client_read && !want_client_write && polled.empty()) {
       if (closing) break;
     }
@@ -631,6 +770,7 @@ void serve_mux_connection(std::intptr_t client_fd_raw, proxy::Request request, s
     const auto revents_at = [&](std::size_t i) { return pfds[i].revents; };
 #endif
 
+    if (wake_index < pfds.size() && (revents_at(wake_index) & POLLIN)) wake.drain();
     if (want_client_read && (revents_at(0) & (POLLIN | POLLHUP | POLLERR)) != 0) {
       char buf[65536];
       for (;;) {
@@ -689,6 +829,13 @@ void serve_mux_connection(std::intptr_t client_fd_raw, proxy::Request request, s
 
   flush_meter(true);
   streams.clear();
+  // Successful opens still consume a free-demo request if the socket went
+  // away during the handshake. Never publish a late result to the client.
+  for (auto& job : dialing) {
+    job->worker.join();
+    if (job->result.stream) ++orphan_reqs;
+  }
+  if (session.is_free_demo && orphan_reqs > 0) flush_meter(true);
 }
 
 }  // namespace wormhole::http
