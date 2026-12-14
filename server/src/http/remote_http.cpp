@@ -890,10 +890,13 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
   };
 
   auto set_device_metrics = [&]() {
+    const int screen_w = std::max(vp_width, 1920);
+    const int screen_h = std::max(vp_height, 1080);
     const std::string params = "{\"width\":" + std::to_string(vp_width) +
                                ",\"height\":" + std::to_string(vp_height) +
                                ",\"deviceScaleFactor\":" + std::to_string(vp_dpr) +
-                               ",\"mobile\":false}";
+                               ",\"mobile\":false,\"screenWidth\":" + std::to_string(screen_w) +
+                               ",\"screenHeight\":" + std::to_string(screen_h) + "}";
     send_cdp("Emulation.setDeviceMetricsOverride", params);
   };
 
@@ -901,6 +904,9 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
     cdp_ready = true;
     send_cdp("Network.enable", "{}");
     send_cdp("Page.enable", "{}");
+    if (opts.headless) {
+      send_cdp("Browser.getVersion", "{}");
+    }
     if (!init_cookies.empty()) {
       const std::string cjson = serialize_cdp_cookie_params(init_cookies);
       if (cjson != "[]") {
@@ -1110,6 +1116,47 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
         awaiting_target_attach = false;
         cdp_session_id = result->str("sessionId");
         begin_cdp_session();
+        return;
+      }
+      if (method == "Browser.getVersion") {
+        std::string ua = result->str("userAgent");
+        const std::size_t pos = ua.find("HeadlessChrome/");
+        if (pos != std::string::npos) {
+          ua.replace(pos, 15, "Chrome/");
+          std::string major = "159";
+          const std::size_t ver_start = pos + 7;
+          const std::size_t ver_dot = ua.find('.', ver_start);
+          if (ver_dot != std::string::npos && ver_dot > ver_start) {
+            major = ua.substr(ver_start, ver_dot - ver_start);
+          }
+          std::string full_ver = major + ".0.0.0";
+          const std::size_t ver_end = ua.find(' ', ver_start);
+          if (ver_end != std::string::npos && ver_end > ver_start) {
+            full_ver = ua.substr(ver_start, ver_end - ver_start);
+          }
+          std::string platform = "Linux";
+          std::string platform_ver = "6.8.0";
+          if (ua.find("Windows") != std::string::npos) {
+            platform = "Windows";
+            platform_ver = "10.0.0";
+          } else if (ua.find("Macintosh") != std::string::npos || ua.find("Mac OS X") != std::string::npos) {
+            platform = "macOS";
+            platform_ver = "14.0.0";
+          }
+          const std::string ua_params =
+              "{\"userAgent\":" + js_quote(ua) +
+              ",\"acceptLanguage\":\"en-US,en;q=0.9\",\"userAgentMetadata\":{\"brands\":["
+              "{\"brand\":\"Chromium\",\"version\":" + js_quote(major) + "},"
+              "{\"brand\":\"Google Chrome\",\"version\":" + js_quote(major) + "},"
+              "{\"brand\":\"Not=A?Brand\",\"version\":\"24\"}],"
+              "\"fullVersionList\":["
+              "{\"brand\":\"Chromium\",\"version\":" + js_quote(full_ver) + "},"
+              "{\"brand\":\"Google Chrome\",\"version\":" + js_quote(full_ver) + "},"
+              "{\"brand\":\"Not=A?Brand\",\"version\":\"24.0.0.0\"}],"
+              "\"platform\":" + js_quote(platform) + ",\"platformVersion\":" + js_quote(platform_ver) +
+              ",\"architecture\":\"x86\",\"model\":\"\",\"mobile\":false,\"bitness\":\"64\",\"wow64\":false}}";
+          send_cdp("Emulation.setUserAgentOverride", ua_params);
+        }
         return;
       }
       if (method == "Page.getNavigationHistory") {

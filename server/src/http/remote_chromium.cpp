@@ -926,6 +926,8 @@ bool ChromiumProcess::start(const RemoteChromiumOptions& opts, int egress_proxy_
   argv_list.push_back("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1");
   argv_list.push_back("--no-first-run");
   argv_list.push_back("--no-default-browser-check");
+  argv_list.push_back("--disable-blink-features=AutomationControlled");
+  argv_list.push_back("--window-size=1280,800");
   argv_list.push_back("--disable-sync");
   argv_list.push_back("--disable-background-networking");
   argv_list.push_back("--mute-audio");
