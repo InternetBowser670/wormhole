@@ -32,7 +32,7 @@ export const releases: readonly Release[] = [
     date: "2026-12-13",
     displayDate: "13 December 2026",
     summary:
-      "Fix JS/WASM rewriter trailing member/call chaining on new expressions and preserve optional-chaining short-circuiting for dynamic computed property reads and calls (fixing Discord /app blank white screen).",
+      "Fix JS/WASM rewriter new-expression chaining, short-circuiting optional computed-member traps, and mux WINDOW flow-control credit loss on transferred buffers (fixing Discord /app and /channels/@me).",
     notes: [
       {
         id: "v2-3-2-new-expression-chaining",
@@ -43,6 +43,11 @@ export const releases: readonly Release[] = [
         id: "v2-3-2-optional-chain-short-circuit",
         title: "Short-circuiting optional computed-member traps (optGet / optCall / callPropMaybeFn / optCallMaybe)",
         body: "Rewriting optional-chained computed accesses like t?.messages[s.current % t.messages.length] to eager helper calls evaluated the index and argument expressions even when the optional base was nullish. Both the JS and WASM rewriters now emit curried native optional-call helpers (__wh$.optGet(base)?.(idx), __wh$.optCall(base)?.(idx, ...args), __wh$.callPropMaybeFn(base, idx)?.(...args), and __wh$.optCallMaybe(base)?.(idx)?.(...args)) backed by web/js-runtime.js, preserving strict ECMAScript short-circuiting alongside await/yield/this/arguments support.",
+      },
+      {
+        id: "v2-3-2-mux-window-credit-transfer",
+        title: "Preserve mux WINDOW credit when SW bridge transfers ArrayBuffers",
+        body: "MuxStream._deliver() in web/mux.js read chunk.byteLength after invoking onData() listeners. Because web/frame/sw.js's attachMuxPort() transfers chunk.buffer over a MessagePort, chunk.byteLength detached to 0, sending WINDOW(0) and stalling proxied WebSockets (such as Discord's Gateway READY payload) at exactly 256 KiB. Capture byteLength before invoking listeners and copy outgoing send buffers in createMuxBridgeTransport() before transferring.",
       },
     ],
   },

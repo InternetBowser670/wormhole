@@ -3710,10 +3710,12 @@ export function installWormholeRuntime(global, config = {}) {
             closed: closedPromise,
             send(data) {
               if (stream.state === "closed") throw new Error("Cannot send on a closed mux bridge.");
-              const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+              const view = data instanceof Uint8Array ? data : new Uint8Array(data);
+              const bytes = view.slice();
+              const byteLength = bytes.byteLength;
               pending.push(bytes);
               flush();
-              return bytes.byteLength;
+              return byteLength;
             },
             read() {
               if (queueHead < queue.length) {

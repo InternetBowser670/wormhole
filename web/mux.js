@@ -175,7 +175,8 @@ class MuxStream {
   }
 
   _deliver(chunk) {
-    this.bytesReceived += chunk.byteLength;
+    const byteLength = chunk.byteLength;
+    this.bytesReceived += byteLength;
     if (this._readWaitersHead < this._readWaiters.length) {
       const waiter = this._readWaiters[this._readWaitersHead];
       this._readWaitersHead = advance(this._readWaiters, this._readWaitersHead);
@@ -190,7 +191,9 @@ class MuxStream {
         // Isolate listener errors.
       }
     }
-    this._session._sendRecord(encodeWindow(this.id, chunk.byteLength));
+    if (byteLength > 0) {
+      this._session._sendRecord(encodeWindow(this.id, byteLength));
+    }
   }
 
   _opened() {

@@ -112,3 +112,76 @@ test("mux records round-trip and two streams share one socket", async () => {
   assert.equal(closed.byteLimitExceeded, true);
   assert.equal(sockets[0].readyState, 1);
 });
+
+test("mux stream sends full WINDOW credit even when onData transfers/detaches chunk buffer", async () => {
+  const sockets = [];
+  class MockWebSocket {
+    constructor(url, protocol) {
+      this.url = url;
+      this.protocol = protocol;
+      this.readyState = 0;
+      this.sent = [];
+      this.listeners = new Map();
+      sockets.push(this);
+      queueMicrotask(() => {
+        this.readyState = 1;
+        this._emit("open", {});
+      });
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+      this.listeners.get(type).add(fn);
+    }
+    send(data) {
+      this.sent.push(new Uint8Array(data));
+    }
+    close() {
+      this.readyState = 3;
+      this._emit("close", { code: 1000, reason: "idle" });
+    }
+    _emit(type, ev) {
+      for (const fn of this.listeners.get(type) || []) fn(ev);
+    }
+  }
+
+  const session = new WormholeMuxSession({
+    url: "ws://wormhole.test/t/abc/mux",
+    WebSocketImpl: MockWebSocket,
+  });
+  const pending = session.openStream({ host: "gateway.discord.gg", port: 443 });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  const reply = (record) => sockets[0]._emit("message", { data: record.buffer });
+  reply(encodeMuxRecord(2, 1));
+  const stream = await pending.ready;
+
+  const ch = new MessageChannel();
+  const received = [];
+  ch.port2.onmessage = (ev) => {
+    received.push(new Uint8Array(ev.data).byteLength);
+  };
+  stream.onData((chunk) => {
+    // Mirrors sw.js attachMuxPort: transferring chunk.buffer detaches chunk in place!
+    ch.port1.postMessage(chunk.buffer, [chunk.buffer]);
+  });
+
+  const before = sockets[0].sent.length;
+  const payloadLen = 16384;
+  reply(encodeMuxRecord(4, 1, new Uint8Array(payloadLen).fill(7)));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  const winRecs = sockets[0].sent.slice(before).map((b) => decodeMuxRecord(b)).filter((r) => r.type === 5);
+  assert.equal(winRecs.length, 1);
+  const credit =
+    ((winRecs[0].payload[0] << 24) |
+      (winRecs[0].payload[1] << 16) |
+      (winRecs[0].payload[2] << 8) |
+      winRecs[0].payload[3]) >>>
+    0;
+  assert.equal(credit, payloadLen);
+  assert.equal(stream.bytesReceived, payloadLen);
+  assert.deepEqual(received, [payloadLen]);
+
+  ch.port1.close();
+  ch.port2.close();
+  stream.close(1000, "done");
+});
