@@ -1540,7 +1540,7 @@ export function rewriteJs(code, options = {}) {
       return true;
     }
     if (node.kind === "computed-member") {
-      const helper = node.optional ? "getPropOpt" : "getProp";
+      const optional = Boolean(node.optional);
       const baseEdits = node.baseEdits;
       const baseStart = node.baseStart;
       const baseEnd = node.baseEnd;
@@ -1558,7 +1558,9 @@ export function rewriteJs(code, options = {}) {
           const baseStr = render(baseStart, baseEnd, baseEdits, shadowedFn);
           let idxStr = idxLiteral || render(idxStart, idxEnd, idxEdits, shadowedFn);
           if (!idxLiteral && idxHasComma) idxStr = `(${idxStr})`;
-          const callStr = `${rt}.${helper}(${baseStr}, ${idxStr})`;
+          const callStr = optional
+            ? `${rt}.optGet(${baseStr})?.(${idxStr})`
+            : `${rt}.getProp(${baseStr}, ${idxStr})`;
           return wrapInNew ? `(${callStr})` : callStr;
         },
       });
@@ -1590,7 +1592,8 @@ export function rewriteJs(code, options = {}) {
     return false;
   }
 
-  function makeCallPropEdit(cm, helper, args, end) {
+  function makeCallPropEdit(cm, callOpt, args, end) {
+    const baseOpt = Boolean(cm.optional);
     return {
       start: cm.start,
       end,
@@ -1598,11 +1601,21 @@ export function rewriteJs(code, options = {}) {
         const baseStr = render(cm.baseStart, cm.baseEnd, cm.baseEdits, shadowedFn);
         let idxStr = cm.idxLiteral || render(cm.idxStart, cm.idxEnd, cm.idxEdits, shadowedFn);
         if (!cm.idxLiteral && cm.idxHasComma) idxStr = `(${idxStr})`;
-        let argsStr = "";
-        for (const a of args) {
-          argsStr += `, ${a.isSpread ? "..." : ""}${render(a.start, a.end, a.edits, shadowedFn)}`;
+        const renderedArgs = args.map(
+          (a) => `${a.isSpread ? "..." : ""}${render(a.start, a.end, a.edits, shadowedFn)}`,
+        );
+        const commaArgsStr = renderedArgs.length > 0 ? `, ${renderedArgs.join(", ")}` : "";
+        const bareArgsStr = renderedArgs.join(", ");
+        if (baseOpt && callOpt) {
+          return `${rt}.optCallMaybe(${baseStr})?.(${idxStr})?.(${bareArgsStr})`;
         }
-        return `${rt}.${helper}(${baseStr}, ${idxStr}${argsStr})`;
+        if (baseOpt) {
+          return `${rt}.optCall(${baseStr})?.(${idxStr}${commaArgsStr})`;
+        }
+        if (callOpt) {
+          return `${rt}.callPropMaybeFn(${baseStr}, ${idxStr})?.(${bareArgsStr})`;
+        }
+        return `${rt}.callProp(${baseStr}, ${idxStr}${commaArgsStr})`;
       },
     };
   }
@@ -1771,9 +1784,8 @@ export function rewriteJs(code, options = {}) {
             break;
           }
           if (curExpr.kind === "computed-member") {
-            const helper = curExpr.optional ? "callPropOptMaybe" : "callPropMaybe";
             const { args, end } = parseArguments();
-            addEdit(makeCallPropEdit(curExpr, helper, args, end));
+            addEdit(makeCallPropEdit(curExpr, true, args, end));
             curExpr = {
               start: curExpr.start,
               end,
@@ -1898,9 +1910,8 @@ export function rewriteJs(code, options = {}) {
         }
 
         if (curExpr.kind === "computed-member") {
-          const helper = curExpr.optional ? "callPropOpt" : "callProp";
           const { args, end } = parseArguments();
-          addEdit(makeCallPropEdit(curExpr, helper, args, end));
+          addEdit(makeCallPropEdit(curExpr, false, args, end));
           curExpr = {
             start: curExpr.start,
             end,
@@ -1942,7 +1953,7 @@ export function rewriteJs(code, options = {}) {
     return curExpr;
   }
 
-  function parseNewExpression() {
+  function parseNewExpression(allowCalls = true) {
     if (++parseDepth > MAX_PARSE_DEPTH) {
       depthExceeded = true;
       parseDepth -= 1;
@@ -1955,14 +1966,16 @@ export function rewriteJs(code, options = {}) {
       // `new.target`
       next(false);
       const id = next(false);
-      return { start, end: id.end };
-    }
-    if (isKeyword("new")) {
-      return parseNewExpression();
+      return parseMemberOrCallChain({ start, end: id.end }, allowCalls);
     }
     const calleeEdits = pushEditList();
-    const base = parsePrimaryExpression();
-    const callee = parseMemberOrCallChain(base, false);
+    let callee;
+    if (isKeyword("new")) {
+      callee = parseNewExpression(false);
+    } else {
+      const base = parsePrimaryExpression();
+      callee = parseMemberOrCallChain(base, false);
+    }
     commitReadIfNeeded(callee);
     popEditList();
     if (calleeEdits.length > 0 && calleeEdits[0].start === callee.start) {
@@ -1979,7 +1992,7 @@ export function rewriteJs(code, options = {}) {
     if (isPunct("(")) {
       const { args, end } = parseArguments();
       for (const a of args) appendEdits(a.edits);
-      return { start, end };
+      return parseMemberOrCallChain({ start, end }, allowCalls);
     }
     return { start, end: callee.end };
     } finally {
@@ -1989,7 +2002,7 @@ export function rewriteJs(code, options = {}) {
 
   function parseLeftHandSideExpression(allowCalls = true, inForHeader = false) {
     if (isKeyword("new")) {
-      return parseNewExpression();
+      return parseNewExpression(allowCalls);
     }
     const base = parsePrimaryExpression(inForHeader);
     return parseMemberOrCallChain(base, allowCalls);

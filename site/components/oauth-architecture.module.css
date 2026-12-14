@@ -1,0 +1,467 @@
+.wrap {
+  gap: 2.25rem;
+}
+
+.leadBlock {
+  max-inline-size: 46rem;
+}
+
+.diagram {
+  inline-size: 100%;
+  margin: 0;
+  padding: clamp(1rem, 2.4vw, 1.5rem);
+  border: 1.5px solid color-mix(in oklab, var(--accent-fill) 32%, var(--line-strong));
+  border-radius: 1.25rem;
+  background: var(--bg-raised);
+  background-image:
+    linear-gradient(to right, color-mix(in oklab, var(--grid) 65%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in oklab, var(--grid) 65%, transparent) 1px, transparent 1px);
+  background-size: 1.5rem 1.5rem;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 1.15rem;
+}
+
+.diagramHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 1rem;
+}
+
+.diagramTitleGroup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.55rem 0.75rem;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.16rem 0.58rem;
+  border-radius: var(--radius-pill);
+  background: var(--accent-tint);
+  border: 1px solid color-mix(in oklab, var(--accent-fill) 40%, var(--line));
+  color: var(--link);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+}
+
+.badgeOk {
+  background: var(--ok-tint);
+  border-color: color-mix(in oklab, var(--ok-ink) 38%, var(--line));
+  color: var(--ok-ink);
+}
+
+.diagramTitle {
+  font-size: 1.05rem;
+  font-weight: 600;
+  color: var(--ink);
+  letter-spacing: -0.02em;
+}
+
+.figNum {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+/* System Topology SVG */
+.svgFrame {
+  inline-size: 100%;
+  border: 1px solid var(--line);
+  border-radius: 0.9rem;
+  background:
+    radial-gradient(circle at 50% 42%, color-mix(in oklab, var(--accent-tint) 42%, transparent), transparent 70%),
+    var(--bg-sunken);
+  padding: clamp(0.5rem, 1.5vw, 1rem);
+  overflow: hidden;
+}
+
+.svgFrame svg {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+}
+
+.svgBox {
+  fill: var(--bg-raised);
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}
+
+.svgBoxAccent {
+  fill: color-mix(in oklab, var(--accent-tint) 68%, var(--bg-raised));
+  stroke: var(--accent-fill);
+  stroke-width: 1.6;
+}
+
+.svgBoxOk {
+  fill: color-mix(in oklab, var(--ok-tint) 65%, var(--bg-raised));
+  stroke: var(--ok-ink);
+  stroke-width: 1.5;
+}
+
+.svgBoxChrome {
+  fill: var(--chrome);
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}
+
+.svgLabel {
+  fill: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.svgLabelChrome {
+  fill: var(--chrome-ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.svgSub {
+  fill: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.svgSubChrome {
+  fill: var(--chrome-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.svgEyebrow {
+  fill: var(--link);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.svgEyebrowChrome {
+  fill: #ffad82;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.svgEyebrowOk {
+  fill: var(--ok-ink);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.svgEdge {
+  fill: none;
+  stroke: var(--line-strong);
+  stroke-width: 1.8;
+}
+
+.svgEdgeAccent {
+  fill: none;
+  stroke: var(--accent-fill);
+  stroke-width: 2;
+}
+
+.svgEdgeOk {
+  fill: none;
+  stroke: var(--ok-ink);
+  stroke-width: 2;
+}
+
+.svgEdgeDashed {
+  fill: none;
+  stroke: var(--accent-fill);
+  stroke-width: 1.75;
+  stroke-dasharray: 5 5;
+}
+
+.svgTag {
+  fill: var(--bg-raised);
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+.svgTagText {
+  fill: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  text-anchor: middle;
+}
+
+.legend {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.legendCard {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: var(--bg-raised);
+  min-inline-size: 0;
+}
+
+.legendCard strong {
+  font-size: 0.92rem;
+  color: var(--ink);
+}
+
+.legendCard p {
+  font-size: 0.85rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.legendCard code {
+  font-size: 0.8em;
+}
+
+/* Sequence & Cookie Boundary Diagram */
+.sequenceGrid {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 0.65rem;
+  inline-size: 100%;
+}
+
+.stage {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0.85rem 0.9rem;
+  border: 1px solid var(--line-strong);
+  border-radius: 0.75rem;
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-sm);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.stageAccent {
+  border-color: color-mix(in oklab, var(--accent-fill) 55%, var(--line));
+  background: color-mix(in oklab, var(--accent-tint) 58%, var(--bg-raised));
+}
+
+.stageOk {
+  border-color: color-mix(in oklab, var(--ok-ink) 45%, var(--line));
+  background: color-mix(in oklab, var(--ok-tint) 50%, var(--bg-raised));
+}
+
+.stageHead {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.35rem;
+}
+
+.stageNum {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 1.5rem;
+  block-size: 1.5rem;
+  border-radius: 50%;
+  background: var(--accent-fill);
+  color: var(--accent-ink);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-weight: 700;
+  flex: none;
+}
+
+.stageNumOk {
+  background: var(--ok-ink);
+  color: var(--bg-sunken);
+}
+
+.stageRoute {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.stage h3 {
+  font-size: 0.96rem;
+  line-height: 1.25;
+  color: var(--ink);
+}
+
+.stage p {
+  font-size: 0.82rem;
+  line-height: 1.48;
+  color: var(--muted);
+}
+
+.stage code {
+  font-size: 0.78em;
+}
+
+/* Cookie Isolation Boundary */
+.boundaryGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.75rem;
+}
+
+.boundaryBox {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.95rem 1.05rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background: var(--bg-sunken);
+  min-inline-size: 0;
+}
+
+.boundaryBoxIsolated {
+  border-color: color-mix(in oklab, var(--accent-fill) 48%, var(--line));
+  background: color-mix(in oklab, var(--accent-tint) 42%, var(--bg-sunken));
+}
+
+.boundaryBoxReturned {
+  border-color: color-mix(in oklab, var(--ok-ink) 42%, var(--line));
+  background: color-mix(in oklab, var(--ok-tint) 38%, var(--bg-sunken));
+}
+
+.boundaryTitle {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem 0.5rem;
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.boundaryTag {
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+  color: var(--link);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.boundaryTagOk {
+  color: var(--ok-ink);
+}
+
+.boundaryBox p {
+  font-size: 0.84rem;
+  line-height: 1.5;
+  color: var(--muted);
+}
+
+.boundaryList {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.boundaryList li {
+  padding: 0.14rem 0.48rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-pill);
+  background: var(--bg-raised);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  color: var(--ink);
+}
+
+/* Bottom 3-column mechanism cards */
+.detailGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1.25rem 2rem;
+  inline-size: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.detailCard {
+  display: grid;
+  gap: 0.6rem;
+  align-content: start;
+  padding-block: 1.2rem;
+  border-block-start: 1px solid var(--line);
+}
+
+.detailCard h3 {
+  font-size: 1.22rem;
+}
+
+.detailCard p {
+  color: var(--muted);
+  font-size: 0.95rem;
+  line-height: 1.65;
+}
+
+.detailCard code {
+  font-size: 0.84em;
+}
+
+.diagramFoot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem 1.25rem;
+  padding-block-start: 0.75rem;
+  border-block-start: 1px solid var(--line);
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.diagramFootLinks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1.15rem;
+}
+
+@media (width < 64rem) {
+  .sequenceGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .legend,
+  .boundaryGrid,
+  .detailGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (width < 36rem) {
+  .sequenceGrid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

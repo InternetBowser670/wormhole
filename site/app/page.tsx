@@ -3,6 +3,7 @@ import { EmbedDialog } from "@/components/embed-dialog";
 import { HomeMotion } from "@/components/home-motion";
 import { Hero } from "@/components/hero";
 import { HomeHighlights } from "@/components/home-highlights";
+import { OAuthArchitecture } from "@/components/oauth-architecture";
 import { SessionWalkthrough } from "@/components/session-walkthrough";
 import { Pricing } from "@/components/pricing";
 import { SITE_ORIGIN } from "@/lib/api-error";
@@ -43,6 +44,7 @@ export default function HomePage() {
       <div className="home-body">
         <HomeHighlights />
         <SessionWalkthrough />
+        <OAuthArchitecture />
         <Pricing />
         <EmbedDialog />
       </div>

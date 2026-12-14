@@ -398,9 +398,11 @@ describe("Wormhole site agent readiness (live built Next.js server)", () => {
     assert.doesNotMatch(html, /id="open-fixture"|href="#demo"|<iframe\b/i);
     const main = extractMainText(html);
     assert.match(main, /How a session works.*Embed.*Tunnel.*Rewrite/);
+    assert.match(main, /Google sign-in works inside the frame.*System Topology.*Handoff & Cookie Boundary/);
     assert.match(main, /\$12\s*\/ month.*200 GB.*10 min.*40 MB.*\$0\.03\s*\/ GB/);
     assert.doesNotMatch(html, /data-slot="accordion"/);
     assert.match(html, /id="how-title"/i);
+    assert.match(html, /id="oauth-title"/i);
     assert.match(html, /id="limits-title"/i);
     assert.match(html, /&lt;WormholeFrame sessionUrl=/);
 

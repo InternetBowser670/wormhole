@@ -14,6 +14,39 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.3.3",
+    date: "2026-12-14",
+    displayDate: "14 December 2026",
+    summary:
+      "Document in-frame Google OAuth and Hybrid Remote Chromium on the homepage with system topology and cookie-boundary diagrams.",
+    notes: [
+      {
+        id: "v2-3-3-homepage-oauth-diagrams",
+        title: "Homepage Google OAuth & Hybrid Remote Chromium architecture diagrams",
+        body: "Added a dedicated homepage section with a dual-path system topology diagram (/t/<token>/mux vs /r/<token>/ws), a 5-stage handoff sequence, and a cookie-isolation boundary breakdown covering CDP cookie hydration, AutomationControlled/HeadlessChrome hardening, loopback SSRF egress proxying, post-auth auto-return, v2 virtual popups, and the #google= fallback. Updated the homepage pricing sign-in boundary card and Markdown view to match.",
+      },
+    ],
+  },
+  {
+    version: "2.3.2",
+    date: "2026-12-13",
+    displayDate: "13 December 2026",
+    summary:
+      "Fix JS/WASM rewriter trailing member/call chaining on new expressions and preserve optional-chaining short-circuiting for dynamic computed property reads and calls (fixing Discord /app blank white screen).",
+    notes: [
+      {
+        id: "v2-3-2-new-expression-chaining",
+        title: "Chain member/call expressions after new expressions and new.target",
+        body: "parseNewExpression() in web/js-rewriter.js and server/src/wasm_rewriter/js_rewriter.cpp now continues through parseMemberOrCallChain() after new.target and parenthesized constructor calls (e.g. arr[new Date(r).getDay()], new Foo().location, new new Foo()[k]()), preventing premature expression termination and invalid SyntaxError output on complex bundles such as Discord's web.*.js.",
+      },
+      {
+        id: "v2-3-2-optional-chain-short-circuit",
+        title: "Short-circuiting optional computed-member traps (optGet / optCall / callPropMaybeFn / optCallMaybe)",
+        body: "Rewriting optional-chained computed accesses like t?.messages[s.current % t.messages.length] to eager helper calls evaluated the index and argument expressions even when the optional base was nullish. Both the JS and WASM rewriters now emit curried native optional-call helpers (__wh$.optGet(base)?.(idx), __wh$.optCall(base)?.(idx, ...args), __wh$.callPropMaybeFn(base, idx)?.(...args), and __wh$.optCallMaybe(base)?.(idx)?.(...args)) backed by web/js-runtime.js, preserving strict ECMAScript short-circuiting alongside await/yield/this/arguments support.",
+      },
+    ],
+  },
+  {
     version: "2.3.0",
     date: "2026-12-13",
     displayDate: "13 December 2026",

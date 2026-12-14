@@ -84,7 +84,7 @@ export function Pricing() {
           </svg>
           <div>
             <h3>Separate sign-in sessions</h3>
-            <p>Google sign-in opens in a new browser tab. The frame has its own cookies and stays signed out.</p>
+            <p>Your browser’s personal Google cookies stay outside Wormhole. When Remote Chromium is enabled, Google sign-in runs inside an isolated ephemeral frame session and returns only app cookies to v2; when disabled, it opens in a separate tab.</p>
           </div>
         </article>
       </div>

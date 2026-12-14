@@ -1724,6 +1724,40 @@ export function createWormholeRuntime(rawConfig = {}) {
     return Reflect.apply(fn, obj, args);
   }
 
+  function optGet(obj) {
+    if (obj === null || obj === undefined) return undefined;
+    return function (prop) {
+      return getProp(obj, prop);
+    };
+  }
+
+  function optCall(obj) {
+    if (obj === null || obj === undefined) return undefined;
+    return function (prop, ...args) {
+      const fn = getProp(obj, prop);
+      return Reflect.apply(fn, obj, args);
+    };
+  }
+
+  function callPropMaybeFn(obj, prop) {
+    const fn = getProp(obj, prop);
+    if (fn === null || fn === undefined) return undefined;
+    return function (...args) {
+      return Reflect.apply(fn, obj, args);
+    };
+  }
+
+  function optCallMaybe(obj) {
+    if (obj === null || obj === undefined) return undefined;
+    return function (prop) {
+      const fn = getProp(obj, prop);
+      if (fn === null || fn === undefined) return undefined;
+      return function (...args) {
+        return Reflect.apply(fn, obj, args);
+      };
+    };
+  }
+
   function isWormholeEngineAsset(rawUrl) {
     if (typeof rawUrl !== "string" || !rawUrl) return false;
     if (!/^(?:https?:)?\//i.test(rawUrl)) return false;
@@ -1957,6 +1991,10 @@ export function createWormholeRuntime(rawConfig = {}) {
     callPropOpt,
     callPropMaybe,
     callPropOptMaybe,
+    optGet,
+    optCall,
+    callPropMaybeFn,
+    optCallMaybe,
     importUrl,
     metaUrl,
     metaResolve,

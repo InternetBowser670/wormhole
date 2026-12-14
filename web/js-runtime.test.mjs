@@ -2599,6 +2599,23 @@ test("dynamic computed member traps (getProp/getPropOpt/setProp/addProp/callProp
   assert.equal(rt.callPropOptMaybe(bag, "missing", 1), undefined);
   assert.equal(rt.callPropOptMaybe(bag, "add", 5), 20);
 
+  // Curried short-circuiting optional helpers (optGet / optCall / callPropMaybeFn / optCallMaybe)
+  let shortHits = 0;
+  assert.equal(rt.optGet(null)?.((shortHits++, "x")), undefined);
+  assert.equal(rt.optGet(undefined)?.((shortHits++, "x")), undefined);
+  assert.equal(rt.optGet(win)?.(locKey), rt.location);
+  assert.equal(rt.optGet(bag)?.("x"), 15);
+  assert.equal(rt.optCall(null)?.((shortHits++, "add"), (shortHits++, 1)), undefined);
+  assert.equal(rt.optCall(bag)?.("add", 4), 19);
+  assert.throws(() => rt.optCall(bag)?.("missing"), TypeError);
+  assert.equal(rt.callPropMaybeFn(bag, "missing")?.((shortHits++, 1)), undefined);
+  assert.equal(rt.callPropMaybeFn(bag, "add")?.(6), 21);
+  assert.throws(() => rt.callPropMaybeFn(null, "add")?.(1), TypeError);
+  assert.equal(rt.optCallMaybe(null)?.((shortHits++, "missing"))?.((shortHits++, 1)), undefined);
+  assert.equal(rt.optCallMaybe(bag)?.("missing")?.((shortHits++, 1)), undefined);
+  assert.equal(rt.optCallMaybe(bag)?.("add")?.(2), 17);
+  assert.equal(shortHits, 0);
+
   // callProp(win, "eval", ...) hits wrappedEval and rewrites location
   assert.equal(rt.callProp(win, "eval", "location.pathname"), "/dynamic-nav");
 

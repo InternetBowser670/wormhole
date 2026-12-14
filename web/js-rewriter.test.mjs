@@ -512,7 +512,7 @@ function assertWasmAndJsParity(code, opts = BASE_OPTS) {
 test("dynamic computed member reads, static literal skips, calls, constructors, and WASM/JS parity", () => {
   const cases = [
     ["obj[k];", "__wh$.getProp(obj, k);"],
-    ["obj?.[k];", "__wh$.getPropOpt(obj, k);"],
+    ["obj?.[k];", "__wh$.optGet(obj)?.(k);"],
     ["obj[a + b];", "__wh$.getProp(obj, a + b);"],
     ["obj[a, b];", "__wh$.getProp(obj, (a, b));"],
     ["obj[(a, b)];", "__wh$.getProp(obj, (a, b));"],
@@ -525,9 +525,9 @@ test("dynamic computed member reads, static literal skips, calls, constructors, 
     ["obj.location[k];", "__wh$.getProp(__wh$.getLoc(obj), k);"],
     ["obj[k](a, b);", "__wh$.callProp(obj, k, a, b);"],
     ["obj[k](a, ...rest);", "__wh$.callProp(obj, k, a, ...rest);"],
-    ["obj?.[k](a, b);", "__wh$.callPropOpt(obj, k, a, b);"],
-    ["obj[k]?.(a, b);", "__wh$.callPropMaybe(obj, k, a, b);"],
-    ["obj?.[k]?.(a, b);", "__wh$.callPropOptMaybe(obj, k, a, b);"],
+    ["obj?.[k](a, b);", "__wh$.optCall(obj)?.(k, a, b);"],
+    ["obj[k]?.(a, b);", "__wh$.callPropMaybeFn(obj, k)?.(a, b);"],
+    ["obj?.[k]?.(a, b);", "__wh$.optCallMaybe(obj)?.(k)?.(a, b);"],
     ["(obj[k])(a);", "(__wh$.getProp(obj, k))(a);"],
     ["(0, obj[k])(a);", "(0, __wh$.getProp(obj, k))(a);"],
     ["new obj[k](a);", "new (__wh$.getProp(obj, k))(a);"],
@@ -568,12 +568,12 @@ test("dynamic computed member writes, updates, deletes, destructuring, for-of, a
     ["({ x: { y: obj[k] } } = src);", "({ x: { y: obj[k] } } = src);"],
     ["[[obj[k]]] = arr;", "[[obj[k]]] = arr;"],
     ["const { [k]: v } = obj; const o = { [k]: v };", "const { [k]: v } = obj; const o = { [k]: v };"],
-    ["a?.b[k];", "__wh$.getPropOpt(a?.b, k);"],
-    ["a?.b[k](1);", "__wh$.callPropOpt(a?.b, k, 1);"],
-    ["a?.[k].href;", "__wh$.getPropOpt(a, k)?.href;"],
-    ["a?.[k](1).href;", "__wh$.callPropOpt(a, k, 1)?.href;"],
-    ["a?.[k](1)(2);", "__wh$.callPropOpt(a, k, 1)?.(2);"],
-    ["a?.[k][0].href;", "__wh$.getPropOpt(a, k)?.[0].href;"],
+    ["a?.b[k];", "__wh$.optGet(a?.b)?.(k);"],
+    ["a?.b[k](1);", "__wh$.optCall(a?.b)?.(k, 1);"],
+    ["a?.[k].href;", "__wh$.optGet(a)?.(k)?.href;"],
+    ["a?.[k](1).href;", "__wh$.optCall(a)?.(k, 1)?.href;"],
+    ["a?.[k](1)(2);", "__wh$.optCall(a)?.(k, 1)?.(2);"],
+    ["a?.[k][0].href;", "__wh$.optGet(a)?.(k)?.[0].href;"],
     ["a?.b.location;", "__wh$.getLocOpt(a?.b);"],
     ["(a?.b)[k];", "__wh$.getProp((a?.b), k);"],
   ];
@@ -642,6 +642,20 @@ test("dynamic computed member traps execute accurately in node:vm (BotGuard-styl
     return fn == null ? undefined : Reflect.apply(fn, o, args);
   };
 
+  const optGet = (o) => (o == null ? undefined : (prop) => getProp(o, prop));
+  const optCall = (o) => (o == null ? undefined : (prop, ...args) => callProp(o, prop, ...args));
+  const callPropMaybeFn = (o, prop) => {
+    const fn = getProp(o, prop);
+    return fn == null ? undefined : (...args) => Reflect.apply(fn, o, args);
+  };
+  const optCallMaybe = (o) =>
+    o == null
+      ? undefined
+      : (prop) => {
+          const fn = getProp(o, prop);
+          return fn == null ? undefined : (...args) => Reflect.apply(fn, o, args);
+        };
+
   const rt = {
     realLoc,
     checkLoc: (v) => (v === realLoc ? virtLoc : v),
@@ -659,6 +673,10 @@ test("dynamic computed member traps execute accurately in node:vm (BotGuard-styl
     callPropOpt,
     callPropMaybe,
     callPropOptMaybe,
+    optGet,
+    optCall,
+    callPropMaybeFn,
+    optCallMaybe,
   };
 
   const script = [
@@ -688,13 +706,21 @@ test("dynamic computed member traps execute accurately in node:vm (BotGuard-styl
     "const opt4 = bag[missingKey]?.(1);",
     "const opt5 = nullObj?.[missingKey]?.(1);",
     "let shortHit = false;",
+    "const undefObj = undefined;",
+    "const optShort1 = undefObj?.messages[0 % undefObj.messages.length];",
+    "let optEvalHits = 0;",
+    "const optShort2 = nullObj?.[optEvalHits++, lk];",
+    "const optShort3 = nullObj?.b[optEvalHits++, incName]((optEvalHits++, 1));",
+    "const optShort4 = bag[missingKey]?.((optEvalHits++, 1));",
+    "const optShort5 = nullObj?.[optEvalHits++, missingKey]?.((optEvalHits++, 1));",
+    "const optShort6 = bag?.[missingKey]?.((optEvalHits++, 1));",
     "bag['x'] ||= (shortHit = true, 999);",
     "bag['x']++;",
     "const [d0] = [0];",
     "let target = {};",
     "const tKey = 'destr';",
     "[target[tKey]] = [42];",
-    "result = { dynLocPath, dynTopSelf, dynParentSelf, toStrCount, x: bag.x, boundCall, detachedCall, symRead, opt1, opt2, opt3, opt4, opt5, shortHit, d0, destr: target.destr };",
+    "result = { dynLocPath, dynTopSelf, dynParentSelf, toStrCount, x: bag.x, boundCall, detachedCall, symRead, opt1, opt2, opt3, opt4, opt5, optShort1, optShort2, optShort3, optShort4, optShort5, optShort6, optEvalHits, shortHit, d0, destr: target.destr };",
   ].join("\n");
 
   const wasmOut = assertWasmAndJsParity(script);
@@ -717,6 +743,7 @@ test("dynamic computed member traps execute accurately in node:vm (BotGuard-styl
     boundCall: 7,
     detachedCall: -1,
     symRead: 99,
+    optEvalHits: 0,
     shortHit: false,
     d0: 0,
     destr: 42,
@@ -726,10 +753,36 @@ test("dynamic computed member traps execute accurately in node:vm (BotGuard-styl
   assert.equal(sandbox.result.opt3, undefined);
   assert.equal(sandbox.result.opt4, undefined);
   assert.equal(sandbox.result.opt5, undefined);
+  assert.equal(sandbox.result.optShort1, undefined);
+  assert.equal(sandbox.result.optShort2, undefined);
+  assert.equal(sandbox.result.optShort3, undefined);
+  assert.equal(sandbox.result.optShort4, undefined);
+  assert.equal(sandbox.result.optShort5, undefined);
+  assert.equal(sandbox.result.optShort6, undefined);
   assert.deepEqual(calls, [
     ["setLoc", "https://next.example/"],
     ["addLoc", "#h"],
   ]);
+});
+
+test("new expressions chain trailing member/call/optional operations and preserve syntax in JS and WASM", () => {
+  const cases = [
+    ["s = arr[new Date(r).getDay()];", "s = __wh$.getProp(arr, new Date(r).getDay());"],
+    ["new Date(r).getDay();", "new Date(r).getDay();"],
+    ["new Foo().location;", "__wh$.getLoc(new Foo());"],
+    ["new Foo()[k];", "__wh$.getProp(new Foo(), k);"],
+    ["new Foo()?.bar[k];", "__wh$.optGet(new Foo()?.bar)?.(k);"],
+    ["function F() { return new.target.location; }", "function F() { return __wh$.getLoc(new.target); }"],
+    ["new new Foo(1).bar(2).baz();", "new new Foo(1).bar(2).baz();"],
+    ["new new Foo()[k]();", "new (__wh$.getProp(new Foo(), k))();"],
+    ["new a.location().top;", "new (__wh$.getLoc(a))().top;"],
+    ["async function f(a, p) { return a?.[await p]; }", "async function f(a, p) { return __wh$.optGet(a)?.(await p); }"],
+  ];
+  for (const [input, expected] of cases) {
+    const out = assertWasmAndJsParity(input);
+    assert.equal(out, expected);
+    assert.doesNotThrow(() => new vm.Script(out));
+  }
 });
 
 test("renderRange separates adjacent identifier tokens after keywords in JS and WASM", () => {

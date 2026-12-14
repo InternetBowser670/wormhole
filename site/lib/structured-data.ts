@@ -41,6 +41,7 @@ export function buildSoftwareApplicationJsonLd() {
       "v2 encrypted byte tunnel (/t/<token>/...) with browser-side TLS 1.2/1.3",
       "Browser-side C++20/WASM HTML, CSS, URL, and JavaScript rewriting & runtime virtualization",
       "Proxied ws:// and wss:// WebSockets over the encrypted byte tunnel",
+      "On-demand Hybrid Remote Chromium (/r/<token>/ws) for in-frame Google OAuth with two-way cookie handoff",
       "SSRF address guard with pinned public IP dialing and egress IP rotation",
       "Per-user browser-side and server-side cookie jars",
       "Atomic SQLite WAL and PostgreSQL byte metering with x402 v2 billing ($12 / 200 GB)",

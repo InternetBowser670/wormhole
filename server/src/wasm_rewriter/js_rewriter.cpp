@@ -2412,7 +2412,7 @@ class JsRewriter {
     return cur_expr;
   }
 
-  ExprInfo parse_new_expression() {
+  ExprInfo parse_new_expression(bool allow_calls = true) {
     DepthGuard depth(this);
     if (!depth.ok()) return ExprInfo{cur_.start, cur_.start};
     const std::uint32_t start = cur_.start;
@@ -2420,14 +2420,16 @@ class JsRewriter {
     if (is_punct(".")) {
       next(false);
       const Token id = next(false);
-      return ExprInfo{start, id.end};
-    }
-    if (is_kw("new")) {
-      return parse_new_expression();
+      return parse_member_or_call_chain(ExprInfo{start, id.end}, allow_calls);
     }
     push_edit_list();
-    const ExprInfo base = parse_primary_expression();
-    const ExprInfo callee = parse_member_or_call_chain(base, false);
+    ExprInfo callee;
+    if (is_kw("new")) {
+      callee = parse_new_expression(false);
+    } else {
+      const ExprInfo base = parse_primary_expression();
+      callee = parse_member_or_call_chain(base, false);
+    }
     commit_read_if_needed(callee);
     const EditSpan callee_edits = pop_edit_list();
     if (callee_edits.head != -1 && edits_[callee_edits.head].start == callee.start) {
@@ -2444,13 +2446,13 @@ class JsRewriter {
       std::vector<ArgSpan> args;
       const std::uint32_t end = parse_arguments(args);
       for (const auto& a : args) append_edits(a.edits);
-      return ExprInfo{start, end};
+      return parse_member_or_call_chain(ExprInfo{start, end}, allow_calls);
     }
     return ExprInfo{start, callee.end};
   }
 
   ExprInfo parse_left_hand_side_expression(bool allow_calls = true, bool in_for_header = false) {
-    if (is_kw("new")) return parse_new_expression();
+    if (is_kw("new")) return parse_new_expression(allow_calls);
     const ExprInfo base = parse_primary_expression(in_for_header);
     return parse_member_or_call_chain(base, allow_calls);
   }
@@ -3352,9 +3354,15 @@ class JsRewriter {
         const bool idx_eval_lit = (e.flags & 8u) != 0;
         if (wrap_new) out.push_back('(');
         out.append(rt_);
-        out.append(optional ? ".getPropOpt(" : ".getProp(");
-        render_range(base.start, base.end, base.edits, out);
-        out.append(", ");
+        if (optional) {
+          out.append(".optGet(");
+          render_range(base.start, base.end, base.edits, out);
+          out.append(")?.(");
+        } else {
+          out.append(".getProp(");
+          render_range(base.start, base.end, base.edits, out);
+          out.append(", ");
+        }
         if (idx_eval_lit) {
           out.append("\"eval\"");
         } else {
@@ -3391,28 +3399,82 @@ class JsRewriter {
         const bool call_opt = (e.flags & 2u) != 0;
         const bool idx_has_comma = (e.flags & 4u) != 0;
         const bool idx_eval_lit = (e.flags & 8u) != 0;
-        std::string_view helper = ".callProp(";
-        if (base_opt && call_opt) helper = ".callPropOptMaybe(";
-        else if (base_opt) helper = ".callPropOpt(";
-        else if (call_opt) helper = ".callPropMaybe(";
         out.append(rt_);
-        out.append(helper);
-        render_range(base.start, base.end, base.edits, out);
-        out.append(", ");
-        if (idx_eval_lit) {
-          out.append("\"eval\"");
-        } else {
-          if (idx_has_comma) out.push_back('(');
-          render_range(idx.start, idx.end, idx.edits, out);
-          if (idx_has_comma) out.push_back(')');
-        }
-        for (std::uint32_t k = 2; k < e.extra_count; ++k) {
-          const ArgSpan& a = extra_args_[e.extra_off + k];
+        if (base_opt && call_opt) {
+          out.append(".optCallMaybe(");
+          render_range(base.start, base.end, base.edits, out);
+          out.append(")?.(");
+          if (idx_eval_lit) {
+            out.append("\"eval\"");
+          } else {
+            if (idx_has_comma) out.push_back('(');
+            render_range(idx.start, idx.end, idx.edits, out);
+            if (idx_has_comma) out.push_back(')');
+          }
+          out.append(")?.(");
+          for (std::uint32_t k = 2; k < e.extra_count; ++k) {
+            const ArgSpan& a = extra_args_[e.extra_off + k];
+            if (k > 2) out.append(", ");
+            if (a.is_spread) out.append("...");
+            render_range(a.start, a.end, a.edits, out);
+          }
+          out.push_back(')');
+        } else if (base_opt) {
+          out.append(".optCall(");
+          render_range(base.start, base.end, base.edits, out);
+          out.append(")?.(");
+          if (idx_eval_lit) {
+            out.append("\"eval\"");
+          } else {
+            if (idx_has_comma) out.push_back('(');
+            render_range(idx.start, idx.end, idx.edits, out);
+            if (idx_has_comma) out.push_back(')');
+          }
+          for (std::uint32_t k = 2; k < e.extra_count; ++k) {
+            const ArgSpan& a = extra_args_[e.extra_off + k];
+            out.append(", ");
+            if (a.is_spread) out.append("...");
+            render_range(a.start, a.end, a.edits, out);
+          }
+          out.push_back(')');
+        } else if (call_opt) {
+          out.append(".callPropMaybeFn(");
+          render_range(base.start, base.end, base.edits, out);
           out.append(", ");
-          if (a.is_spread) out.append("...");
-          render_range(a.start, a.end, a.edits, out);
+          if (idx_eval_lit) {
+            out.append("\"eval\"");
+          } else {
+            if (idx_has_comma) out.push_back('(');
+            render_range(idx.start, idx.end, idx.edits, out);
+            if (idx_has_comma) out.push_back(')');
+          }
+          out.append(")?.(");
+          for (std::uint32_t k = 2; k < e.extra_count; ++k) {
+            const ArgSpan& a = extra_args_[e.extra_off + k];
+            if (k > 2) out.append(", ");
+            if (a.is_spread) out.append("...");
+            render_range(a.start, a.end, a.edits, out);
+          }
+          out.push_back(')');
+        } else {
+          out.append(".callProp(");
+          render_range(base.start, base.end, base.edits, out);
+          out.append(", ");
+          if (idx_eval_lit) {
+            out.append("\"eval\"");
+          } else {
+            if (idx_has_comma) out.push_back('(');
+            render_range(idx.start, idx.end, idx.edits, out);
+            if (idx_has_comma) out.push_back(')');
+          }
+          for (std::uint32_t k = 2; k < e.extra_count; ++k) {
+            const ArgSpan& a = extra_args_[e.extra_off + k];
+            out.append(", ");
+            if (a.is_spread) out.append("...");
+            render_range(a.start, a.end, a.edits, out);
+          }
+          out.push_back(')');
         }
-        out.push_back(')');
         break;
       }
       case EditKind::ImportUrl: {
