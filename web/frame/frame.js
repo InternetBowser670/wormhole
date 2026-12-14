@@ -266,24 +266,45 @@ export async function ensureV2ServiceWorker({
   const swUrl = `${cleanBase}/frame/sw.js`;
   const scope = `${cleanBase}/frame/`;
 
-  let registration = await serviceWorkerContainer.register(swUrl, {
-    type: "module",
-    scope,
-  });
-  let targetWorker =
-    serviceWorkerContainer.controller ||
-    (registration && registration.active) ||
-    null;
-  if (!targetWorker) {
-    const readyReg = serviceWorkerContainer.ready ? await serviceWorkerContainer.ready : registration;
-    const activeReg = readyReg || registration;
-    const controller = await waitForController(serviceWorkerContainer, activeReg);
+  const existingController = serviceWorkerContainer.controller || null;
+  let registration = null;
+  let targetWorker = existingController;
+  if (existingController) {
+    // Trigger SW registration/update without blocking an already-active controller.
+    try {
+      Promise.resolve(
+        serviceWorkerContainer.register(swUrl, {
+          type: "module",
+          scope,
+        }),
+      )
+        .then((reg) => {
+          registration = reg || null;
+        })
+        .catch(() => {});
+    } catch {
+      // Ignore background registration error when controller is already active.
+    }
+  } else {
+    registration = await serviceWorkerContainer.register(swUrl, {
+      type: "module",
+      scope,
+    });
     targetWorker =
-      controller ||
-      (activeReg && (activeReg.active || activeReg.waiting || activeReg.installing)) ||
+      serviceWorkerContainer.controller ||
+      (registration && registration.active) ||
       null;
-    if (!targetWorker) return { registration: activeReg, worker: null };
-    registration = activeReg;
+    if (!targetWorker) {
+      const readyReg = serviceWorkerContainer.ready ? await serviceWorkerContainer.ready : registration;
+      const activeReg = readyReg || registration;
+      const controller = await waitForController(serviceWorkerContainer, activeReg);
+      targetWorker =
+        controller ||
+        (activeReg && (activeReg.active || activeReg.waiting || activeReg.installing)) ||
+        null;
+      if (!targetWorker) return { registration: activeReg, worker: null };
+      registration = activeReg;
+    }
   }
 
   const initPayload = {
@@ -584,28 +605,38 @@ export function initFrame(options = {}) {
       docId: remoteDocId,
     });
 
-    let swWorker = null;
-    let initialCookies = [];
-    if (swContainer && (typeof swContainer.register === "function" || swContainer.controller)) {
+    let swWorker = swContainer?.controller || null;
+    const cookiesPromise = (async () => {
+      if (!swContainer || (typeof swContainer.register !== "function" && !swContainer.controller)) {
+        return [];
+      }
       try {
-        if (typeof swContainer.register === "function") {
+        if (swContainer.controller) {
+          swWorker = swContainer.controller;
+          if (typeof swContainer.register === "function") {
+            getSwReadyPromise()
+              .then((swInfo) => {
+                if (swInfo && swInfo.worker) swWorker = swInfo.worker;
+              })
+              .catch(() => {});
+          }
+        } else if (typeof swContainer.register === "function") {
           const swInfo = await getSwReadyPromise();
           swWorker = (swInfo && swInfo.worker) || swContainer.controller || null;
-        } else {
-          swWorker = swContainer.controller || null;
         }
-        if (swWorker) {
-          initialCookies = await exportV2Cookies({
-            proxyBase,
-            token,
-            encodeTarget,
-            worker: swWorker,
-          });
-        }
+        if (!swWorker) return [];
+        const exported = await exportV2Cookies({
+          proxyBase,
+          token,
+          encodeTarget,
+          worker: swWorker,
+        });
+        return Array.isArray(exported) ? exported : [];
       } catch {
         // Proceed without SW cookies if SW is unavailable.
+        return [];
       }
-    }
+    })();
 
     if (activeRemoteClient) {
       activeRemoteClient.close(1000, "restart");
@@ -622,7 +653,7 @@ export function initFrame(options = {}) {
       url: targetUrl,
       canvas: remoteCanvas,
       returnMode,
-      cookies: initialCookies,
+      cookiesPromise,
       win,
       WebSocketImpl: options.WebSocketImpl,
       ResizeObserverImpl: options.ResizeObserverImpl,

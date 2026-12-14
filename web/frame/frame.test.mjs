@@ -857,4 +857,61 @@ test("initFrame #remote= connects RemoteClient, syncs cookies/bridge, handles 10
   assert.equal(upgraded.els["#remote-viewport"].hidden, false);
   assert.equal(FakeWs.instances.length, 1);
   assert.equal(FakeWs.instances[0].sent[0].url, target);
+
+  // Startup overlaps WebSocket connect with slow SW registration/cookie export
+  FakeWs.instances = [];
+  let releaseRegister;
+  const slowRegisterGate = new Promise((r) => { releaseRegister = r; });
+  const slowEls = Object.fromEntries([
+    "#demo-mode", "#session-mode", "#result", "#browse-form", "#target-url",
+    "#google-accounts", "#google-link", "#open-fixture", "#remote-viewport",
+    "#remote-back", "#remote-forward", "#remote-reload", "#remote-return",
+    "#remote-status", "#remote-url", "#remote-banner", "#remote-canvas",
+  ].map((id) => [id, makeInteractiveEl(id)]));
+  const slowWorker = {
+    postMessage(msg, ports = []) {
+      if (msg.type === "wormhole:v2-init") {
+        ports[0]?.postMessage({ type: "wormhole:v2-ready", ok: true });
+      } else if (msg.type === "wormhole:v2-cookies-export") {
+        ports[0]?.postMessage({
+          type: "wormhole:v2-cookies-exported",
+          ok: true,
+          cookies: [{ name: "parallel_c", value: "v1", domain: "app.example", path: "/", secure: true, httpOnly: true, sameSite: "Lax", expires: 0 }],
+        });
+      }
+    },
+  };
+  const slowSwContainer = {
+    controller: null,
+    ready: slowRegisterGate.then(() => ({ active: slowWorker })),
+    register: async () => {
+      await slowRegisterGate;
+      slowSwContainer.controller = slowWorker;
+      return { active: slowWorker };
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  const parallelState = initFrame({
+    doc: { title: "Browse", documentElement: { dataset: {} }, querySelector: (s) => slowEls[s] || null },
+    loc: {
+      protocol: "https:",
+      origin: "https://wormhole.test",
+      pathname: "/frame/",
+      search: "?token=tok_par&transport=remote&url=" + encodeURIComponent(target),
+      hash: "",
+      assign() {},
+      replace() {},
+    },
+    win: { innerWidth: 1200, innerHeight: 800, devicePixelRatio: 1, addEventListener() {}, removeEventListener() {} },
+    nav: { serviceWorker: slowSwContainer },
+    WebSocketImpl: FakeWs,
+  });
+  // WebSocket must be created immediately before SW registration finishes.
+  assert.equal(FakeWs.instances.length, 1);
+  assert.equal(FakeWs.instances[0].sent.length, 0);
+  releaseRegister();
+  await parallelState.autoNavPromise;
+  assert.equal(FakeWs.instances[0].sent[0].type, "init");
+  assert.equal(FakeWs.instances[0].sent[0].cookies[0].name, "parallel_c");
 });

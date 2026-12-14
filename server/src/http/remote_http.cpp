@@ -10,7 +10,6 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <memory>
 #include <optional>
 #include <string>
@@ -797,8 +796,23 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
 
   std::int64_t next_rpc_id = 1;
   std::unordered_map<std::int64_t, std::string> rpc_methods;
+  const int target_fps = std::clamp(opts.fps, 1, 60);
+  const auto frame_interval = std::chrono::microseconds(1000000 / target_fps);
+  constexpr std::uint32_t k_max_unacked_client_frames = 6;
+  constexpr std::size_t k_max_client_write_queue_bytes = 512 * 1024;
   std::uint32_t next_frame_id = 1;
-  std::deque<std::pair<std::uint32_t, std::int64_t>> ack_queue;
+  std::uint32_t last_sent_frame_id = 0;
+  std::uint32_t last_acked_frame_id = 0;
+  struct PendingScreencastFrame {
+    bool active = false;
+    std::string b64_data;
+    std::int64_t cdp_sid = 0;
+    std::uint16_t width = 0;
+    std::uint16_t height = 0;
+  };
+  PendingScreencastFrame pending_frame;
+  std::chrono::steady_clock::time_point next_frame_at{};
+  bool pending_init_navigate = false;
 
   std::int64_t pending_ws_bytes = 0;
   std::int64_t remaining_budget = grant.remaining_budget;
@@ -871,21 +885,63 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
     proxy::append_ws_frame(to_client, proxy::WsOpcode::Binary, bin, true);
   };
 
-  auto send_cdp = [&](std::string_view method, std::string_view params_json) -> std::int64_t {
+  auto send_cdp = [&](std::string_view method, std::string_view params_json, bool track_reply = false) -> std::int64_t {
     const std::int64_t id = next_rpc_id++;
-    if (rpc_methods.size() > 256) rpc_methods.clear();
-    rpc_methods.emplace(id, std::string(method));
+    if (track_reply) {
+      if (rpc_methods.size() > 256) rpc_methods.clear();
+      rpc_methods.emplace(id, std::string(method));
+    }
     const std::string msg = build_cdp_request(id, method, params_json, cdp_session_id);
     cdp.send_text(msg);
     return id;
   };
 
+  auto send_cdp_frame_ack = [&](std::int64_t cdp_sid) {
+    send_cdp("Page.screencastFrameAck", "{\"sessionId\":" + std::to_string(cdp_sid) + "}");
+  };
+
+  auto client_backed_up = [&]() -> bool {
+    const std::uint32_t unacked = last_sent_frame_id - last_acked_frame_id;
+    const std::size_t queued = to_client.size() - to_client_off;
+    return unacked >= k_max_unacked_client_frames || queued >= k_max_client_write_queue_bytes;
+  };
+
+  auto dispatch_screencast_frame = [&](std::string_view b64, std::int64_t cdp_sid,
+                                       std::uint16_t fw, std::uint16_t fh,
+                                       std::chrono::steady_clock::time_point now) {
+    std::string jpeg_bytes;
+    if (!b64.empty() && decode_base64_string(b64, jpeg_bytes) && !jpeg_bytes.empty()) {
+      const std::uint32_t fid = next_frame_id++;
+      last_sent_frame_id = fid;
+      const std::string packet =
+          proxy::encode_remote_frame(proxy::RemoteFrameFormat::Jpeg, fid, fw, fh, jpeg_bytes);
+      queue_ws_binary(packet);
+      if (next_frame_at == std::chrono::steady_clock::time_point{} ||
+          next_frame_at + frame_interval <= now) {
+        next_frame_at = now + frame_interval;
+      } else {
+        next_frame_at += frame_interval;
+      }
+    }
+    if (!closing) {
+      send_cdp_frame_ack(cdp_sid);
+    }
+  };
+
+  auto flush_pending_frame = [&](std::chrono::steady_clock::time_point now) -> bool {
+    if (closing || !pending_frame.active || client_backed_up()) return false;
+    if (next_frame_at != std::chrono::steady_clock::time_point{} && now < next_frame_at) return false;
+    PendingScreencastFrame frame = std::move(pending_frame);
+    pending_frame = PendingScreencastFrame{};
+    dispatch_screencast_frame(frame.b64_data, frame.cdp_sid, frame.width, frame.height, now);
+    return true;
+  };
+
   auto start_screencast = [&]() {
-    const int every_nth = (opts.fps > 0 && opts.fps <= 15) ? 2 : 1;
     const std::string params = "{\"format\":\"jpeg\",\"quality\":" + std::to_string(std::clamp(opts.jpeg_quality, 10, 100)) +
                                ",\"maxWidth\":" + std::to_string(vp_width) +
                                ",\"maxHeight\":" + std::to_string(vp_height) +
-                               ",\"everyNthFrame\":" + std::to_string(every_nth) + "}";
+                               ",\"everyNthFrame\":1}";
     send_cdp("Page.startScreencast", params);
   };
 
@@ -904,9 +960,6 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
     cdp_ready = true;
     send_cdp("Network.enable", "{}");
     send_cdp("Page.enable", "{}");
-    if (opts.headless) {
-      send_cdp("Browser.getVersion", "{}");
-    }
     if (!init_cookies.empty()) {
       const std::string cjson = serialize_cdp_cookie_params(init_cookies);
       if (cjson != "[]") {
@@ -915,8 +968,13 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
       init_cookies.clear();
     }
     set_device_metrics();
-    send_cdp("Page.navigate", "{\"url\":" + js_quote(init_url) + "}");
     start_screencast();
+    if (opts.headless) {
+      pending_init_navigate = true;
+      send_cdp("Browser.getVersion", "{}", true);
+    } else {
+      send_cdp("Page.navigate", "{\"url\":" + js_quote(init_url) + "}");
+    }
     queue_ws_text("{\"type\":\"ready\",\"url\":" + js_quote(init_url) +
                   ",\"width\":" + std::to_string(vp_width) +
                   ",\"height\":" + std::to_string(vp_height) + "}");
@@ -963,7 +1021,7 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
       initialized = true;
       if (cdp_ws_url.find("/devtools/browser/") != std::string::npos) {
         awaiting_target_create = true;
-        send_cdp("Target.createTarget", "{\"url\":\"about:blank\"}");
+        send_cdp("Target.createTarget", "{\"url\":\"about:blank\"}", true);
       } else {
         begin_cdp_session();
       }
@@ -973,13 +1031,11 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
     if (!initialized || !cdp_ready) return;
 
     if (type == "ack") {
-      const std::uint32_t fid = static_cast<std::uint32_t>(std::max<std::int64_t>(0, msg.as_i64("frameId", 0)));
-      for (auto it = ack_queue.begin(); it != ack_queue.end(); ++it) {
-        if (it->first == fid) {
-          const std::int64_t cdp_sid = it->second;
-          ack_queue.erase(it);
-          send_cdp("Page.screencastFrameAck", "{\"sessionId\":" + std::to_string(cdp_sid) + "}");
-          break;
+      const std::int64_t raw_fid = msg.as_i64("frameId", 0);
+      if (raw_fid > 0 && raw_fid <= static_cast<std::int64_t>(last_sent_frame_id)) {
+        const std::uint32_t fid = static_cast<std::uint32_t>(raw_fid);
+        if (fid > last_acked_frame_id) {
+          last_acked_frame_id = fid;
         }
       }
     } else if (type == "mouse") {
@@ -1049,12 +1105,21 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
     } else if (type == "resize") {
       const int max_w = std::max(320, opts.max_width);
       const int max_h = std::max(240, opts.max_height);
-      vp_width = static_cast<int>(std::clamp<std::int64_t>(msg.as_i64("width", vp_width), 320, max_w));
-      vp_height = static_cast<int>(std::clamp<std::int64_t>(msg.as_i64("height", vp_height), 240, max_h));
-      vp_dpr = std::clamp(msg.as_double("dpr", vp_dpr), 1.0, 3.0);
-      set_device_metrics();
-      send_cdp("Page.stopScreencast", "{}");
-      start_screencast();
+      const int new_w = static_cast<int>(std::clamp<std::int64_t>(msg.as_i64("width", vp_width), 320, max_w));
+      const int new_h = static_cast<int>(std::clamp<std::int64_t>(msg.as_i64("height", vp_height), 240, max_h));
+      const double new_dpr = std::clamp(msg.as_double("dpr", vp_dpr), 1.0, 3.0);
+      if (new_w != vp_width || new_h != vp_height || new_dpr != vp_dpr) {
+        vp_width = new_w;
+        vp_height = new_h;
+        vp_dpr = new_dpr;
+        if (pending_frame.active) {
+          send_cdp_frame_ack(pending_frame.cdp_sid);
+          pending_frame = PendingScreencastFrame{};
+        }
+        set_device_metrics();
+        send_cdp("Page.stopScreencast", "{}");
+        start_screencast();
+      }
     } else if (type == "navigate") {
       const std::string nav_url = msg.str("url");
       if (is_http_or_https_url(nav_url)) {
@@ -1064,18 +1129,18 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
       }
     } else if (type == "back") {
       pending_nav_step = -1;
-      send_cdp("Page.getNavigationHistory", "{}");
+      send_cdp("Page.getNavigationHistory", "{}", true);
     } else if (type == "forward") {
       pending_nav_step = 1;
-      send_cdp("Page.getNavigationHistory", "{}");
+      send_cdp("Page.getNavigationHistory", "{}", true);
     } else if (type == "reload") {
       send_cdp("Page.reload", "{}");
     } else if (type == "handoff_request") {
       if (!handoff_pending) {
         handoff_pending = true;
         handoff_url = current_url;
-        send_cdp("Page.getNavigationHistory", "{}");
-        send_cdp("Network.getAllCookies", "{}");
+        send_cdp("Page.getNavigationHistory", "{}", true);
+        send_cdp("Network.getAllCookies", "{}", true);
       }
     }
   };
@@ -1101,6 +1166,53 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
         rpc_methods.erase(it);
       }
       const RemoteJson* result = msg.find("result");
+      if (method == "Browser.getVersion") {
+        if (result != nullptr && result->type == RemoteJson::Type::Object) {
+          std::string ua = result->str("userAgent");
+          const std::size_t pos = ua.find("HeadlessChrome/");
+          if (pos != std::string::npos) {
+            ua.replace(pos, 15, "Chrome/");
+            std::string major = "159";
+            const std::size_t ver_start = pos + 7;
+            const std::size_t ver_dot = ua.find('.', ver_start);
+            if (ver_dot != std::string::npos && ver_dot > ver_start) {
+              major = ua.substr(ver_start, ver_dot - ver_start);
+            }
+            std::string full_ver = major + ".0.0.0";
+            const std::size_t ver_end = ua.find(' ', ver_start);
+            if (ver_end != std::string::npos && ver_end > ver_start) {
+              full_ver = ua.substr(ver_start, ver_end - ver_start);
+            }
+            std::string platform = "Linux";
+            std::string platform_ver = "6.8.0";
+            if (ua.find("Windows") != std::string::npos) {
+              platform = "Windows";
+              platform_ver = "10.0.0";
+            } else if (ua.find("Macintosh") != std::string::npos || ua.find("Mac OS X") != std::string::npos) {
+              platform = "macOS";
+              platform_ver = "14.0.0";
+            }
+            const std::string ua_params =
+                "{\"userAgent\":" + js_quote(ua) +
+                ",\"acceptLanguage\":\"en-US,en;q=0.9\",\"userAgentMetadata\":{\"brands\":["
+                "{\"brand\":\"Chromium\",\"version\":" + js_quote(major) + "},"
+                "{\"brand\":\"Google Chrome\",\"version\":" + js_quote(major) + "},"
+                "{\"brand\":\"Not=A?Brand\",\"version\":\"24\"}],"
+                "\"fullVersionList\":["
+                "{\"brand\":\"Chromium\",\"version\":" + js_quote(full_ver) + "},"
+                "{\"brand\":\"Google Chrome\",\"version\":" + js_quote(full_ver) + "},"
+                "{\"brand\":\"Not=A?Brand\",\"version\":\"24.0.0.0\"}],"
+                "\"platform\":" + js_quote(platform) + ",\"platformVersion\":" + js_quote(platform_ver) +
+                ",\"architecture\":\"x86\",\"model\":\"\",\"mobile\":false,\"bitness\":\"64\",\"wow64\":false}}";
+            send_cdp("Emulation.setUserAgentOverride", ua_params);
+          }
+        }
+        if (pending_init_navigate) {
+          pending_init_navigate = false;
+          send_cdp("Page.navigate", "{\"url\":" + js_quote(init_url) + "}");
+        }
+        return;
+      }
       if (result == nullptr || result->type != RemoteJson::Type::Object) return;
 
       if (awaiting_target_create && method == "Target.createTarget") {
@@ -1108,7 +1220,7 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
         const std::string tid = result->str("targetId");
         if (!tid.empty()) {
           awaiting_target_attach = true;
-          send_cdp("Target.attachToTarget", "{\"targetId\":" + js_quote(tid) + ",\"flatten\":true}");
+          send_cdp("Target.attachToTarget", "{\"targetId\":" + js_quote(tid) + ",\"flatten\":true}", true);
         }
         return;
       }
@@ -1116,47 +1228,6 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
         awaiting_target_attach = false;
         cdp_session_id = result->str("sessionId");
         begin_cdp_session();
-        return;
-      }
-      if (method == "Browser.getVersion") {
-        std::string ua = result->str("userAgent");
-        const std::size_t pos = ua.find("HeadlessChrome/");
-        if (pos != std::string::npos) {
-          ua.replace(pos, 15, "Chrome/");
-          std::string major = "159";
-          const std::size_t ver_start = pos + 7;
-          const std::size_t ver_dot = ua.find('.', ver_start);
-          if (ver_dot != std::string::npos && ver_dot > ver_start) {
-            major = ua.substr(ver_start, ver_dot - ver_start);
-          }
-          std::string full_ver = major + ".0.0.0";
-          const std::size_t ver_end = ua.find(' ', ver_start);
-          if (ver_end != std::string::npos && ver_end > ver_start) {
-            full_ver = ua.substr(ver_start, ver_end - ver_start);
-          }
-          std::string platform = "Linux";
-          std::string platform_ver = "6.8.0";
-          if (ua.find("Windows") != std::string::npos) {
-            platform = "Windows";
-            platform_ver = "10.0.0";
-          } else if (ua.find("Macintosh") != std::string::npos || ua.find("Mac OS X") != std::string::npos) {
-            platform = "macOS";
-            platform_ver = "14.0.0";
-          }
-          const std::string ua_params =
-              "{\"userAgent\":" + js_quote(ua) +
-              ",\"acceptLanguage\":\"en-US,en;q=0.9\",\"userAgentMetadata\":{\"brands\":["
-              "{\"brand\":\"Chromium\",\"version\":" + js_quote(major) + "},"
-              "{\"brand\":\"Google Chrome\",\"version\":" + js_quote(major) + "},"
-              "{\"brand\":\"Not=A?Brand\",\"version\":\"24\"}],"
-              "\"fullVersionList\":["
-              "{\"brand\":\"Chromium\",\"version\":" + js_quote(full_ver) + "},"
-              "{\"brand\":\"Google Chrome\",\"version\":" + js_quote(full_ver) + "},"
-              "{\"brand\":\"Not=A?Brand\",\"version\":\"24.0.0.0\"}],"
-              "\"platform\":" + js_quote(platform) + ",\"platformVersion\":" + js_quote(platform_ver) +
-              ",\"architecture\":\"x86\",\"model\":\"\",\"mobile\":false,\"bitness\":\"64\",\"wow64\":false}}";
-          send_cdp("Emulation.setUserAgentOverride", ua_params);
-        }
         return;
       }
       if (method == "Page.getNavigationHistory") {
@@ -1214,7 +1285,7 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
     if (params == nullptr || params->type != RemoteJson::Type::Object) return;
 
     if (method == "Page.screencastFrame") {
-      const std::string b64 = params->str("data");
+      std::string b64 = params->str("data");
       const std::int64_t cdp_sid = params->as_i64("sessionId", 0);
       std::uint16_t fw = static_cast<std::uint16_t>(std::clamp(vp_width, 1, 65535));
       std::uint16_t fh = static_cast<std::uint16_t>(std::clamp(vp_height, 1, 65535));
@@ -1224,16 +1295,23 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
         if (mw > 0 && mw <= 65535) fw = static_cast<std::uint16_t>(mw);
         if (mh > 0 && mh <= 65535) fh = static_cast<std::uint16_t>(mh);
       }
-      std::string jpeg_bytes;
-      if (!b64.empty() && decode_base64_string(b64, jpeg_bytes) && !jpeg_bytes.empty()) {
-        const std::uint32_t fid = next_frame_id++;
-        if (ack_queue.size() >= 64) ack_queue.pop_front();
-        ack_queue.emplace_back(fid, cdp_sid);
-        const std::string packet =
-            proxy::encode_remote_frame(proxy::RemoteFrameFormat::Jpeg, fid, fw, fh, jpeg_bytes);
-        queue_ws_binary(packet);
+      if (b64.empty()) {
+        send_cdp_frame_ack(cdp_sid);
+        return;
+      }
+      const auto now = std::chrono::steady_clock::now();
+      if (!pending_frame.active && !client_backed_up() &&
+          (next_frame_at == std::chrono::steady_clock::time_point{} || now >= next_frame_at)) {
+        dispatch_screencast_frame(b64, cdp_sid, fw, fh, now);
       } else {
-        send_cdp("Page.screencastFrameAck", "{\"sessionId\":" + std::to_string(cdp_sid) + "}");
+        if (pending_frame.active) {
+          send_cdp_frame_ack(pending_frame.cdp_sid);
+        }
+        pending_frame.active = true;
+        pending_frame.b64_data = std::move(b64);
+        pending_frame.cdp_sid = cdp_sid;
+        pending_frame.width = fw;
+        pending_frame.height = fh;
       }
     } else if (method == "Page.frameNavigated") {
       const RemoteJson* frame = params->find("frame");
@@ -1245,11 +1323,11 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
       if (!handoff_emitted && return_mode != "stay" && proxy::should_handoff_to_v2(url, opts.stay_origins)) {
         handoff_pending = true;
         handoff_url = url;
-        send_cdp("Page.getNavigationHistory", "{}");
-        send_cdp("Network.getAllCookies", "{}");
+        send_cdp("Page.getNavigationHistory", "{}", true);
+        send_cdp("Network.getAllCookies", "{}", true);
       } else {
         pending_nav_emit = true;
-        send_cdp("Page.getNavigationHistory", "{}");
+        send_cdp("Page.getNavigationHistory", "{}", true);
       }
     } else if (method == "Page.navigatedWithinDocument") {
       const std::string url = params->str("url");
@@ -1258,16 +1336,16 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
       if (!handoff_emitted && return_mode != "stay" && proxy::should_handoff_to_v2(url, opts.stay_origins)) {
         handoff_pending = true;
         handoff_url = url;
-        send_cdp("Page.getNavigationHistory", "{}");
-        send_cdp("Network.getAllCookies", "{}");
+        send_cdp("Page.getNavigationHistory", "{}", true);
+        send_cdp("Network.getAllCookies", "{}", true);
       } else {
         pending_nav_emit = true;
-        send_cdp("Page.getNavigationHistory", "{}");
+        send_cdp("Page.getNavigationHistory", "{}", true);
       }
     } else if (method == "Page.loadEventFired") {
       if (!handoff_pending && !handoff_emitted) {
         pending_nav_emit = true;
-        send_cdp("Page.getNavigationHistory", "{}");
+        send_cdp("Page.getNavigationHistory", "{}", true);
       }
     }
   };
@@ -1311,28 +1389,7 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
   constexpr auto k_flush_interval = std::chrono::milliseconds(200);
   const auto init_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
 
-  while (true) {
-    wake.drain();
-    chromium.drain_logs();
-
-    if (initialized && opts.cdp_url.empty() && !chromium.running() && !closing) {
-      queue_ws_text("{\"type\":\"error\",\"code\":\"BROWSER_EXITED\",\"message\":\"Remote browser exited.\"}");
-      begin_close(1011, "browser exited");
-    }
-
-    if (egress_budget_exhausted.load(std::memory_order_acquire) && !closing) {
-      flush_ws_meter(true);
-      begin_close(1008, "byte limit");
-    }
-
-    if (initialized && cdp.connected()) {
-      if (!cdp.flush_writes() && !closing) {
-        queue_ws_text("{\"type\":\"error\",\"code\":\"CDP_CLOSED\",\"message\":\"CDP connection closed.\"}");
-        begin_close(1011, "cdp closed");
-      }
-    }
-
-    // Drain outbound WebSocket frames to the browser client.
+  auto drain_to_client = [&]() {
     while (to_client_off < to_client.size()) {
 #ifdef _WIN32
       constexpr int k_flags = 0;
@@ -1365,6 +1422,37 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
     } else if (to_client_off >= 32768) {
       to_client.erase(0, to_client_off);
       to_client_off = 0;
+    }
+  };
+
+  while (true) {
+    wake.drain();
+    chromium.drain_logs();
+
+    if (initialized && opts.cdp_url.empty() && !chromium.running() && !closing) {
+      queue_ws_text("{\"type\":\"error\",\"code\":\"BROWSER_EXITED\",\"message\":\"Remote browser exited.\"}");
+      begin_close(1011, "browser exited");
+    }
+
+    if (egress_budget_exhausted.load(std::memory_order_acquire) && !closing) {
+      flush_ws_meter(true);
+      begin_close(1008, "byte limit");
+    }
+
+    // Drain outbound WebSocket frames to the browser client first to clear socket backpressure.
+    drain_to_client();
+
+    // Dispatch any coalesced pending frame once pacing interval & backpressure allow.
+    if (flush_pending_frame(std::chrono::steady_clock::now())) {
+      drain_to_client();
+    }
+
+    if (initialized && cdp.connected()) {
+      if (!cdp.flush_writes() && !closing) {
+        queue_ws_text("{\"type\":\"error\",\"code\":\"CDP_CLOSED\",\"message\":\"CDP connection closed.\"}");
+        begin_close(1011, "cdp closed");
+        drain_to_client();
+      }
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -1401,6 +1489,17 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
     const Socket cdp_fd = initialized ? static_cast<Socket>(cdp.native_fd()) : k_bad;
     const bool want_cdp = initialized && cdp.connected() && cdp_fd != k_bad && !closing;
 
+    int poll_timeout_ms = 150;
+    if (!closing && pending_frame.active && !client_backed_up()) {
+      if (next_frame_at == std::chrono::steady_clock::time_point{} || now >= next_frame_at) {
+        poll_timeout_ms = 0;
+      } else {
+        const auto wait_us = std::chrono::duration_cast<std::chrono::microseconds>(next_frame_at - now).count();
+        const int wait_ms = static_cast<int>((wait_us + 999) / 1000);
+        poll_timeout_ms = std::clamp(wait_ms, 1, 150);
+      }
+    }
+
 #ifdef _WIN32
     WSAPOLLFD fds[3]{};
     ULONG nfds = 0;
@@ -1418,7 +1517,7 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
       fds[nfds].events = static_cast<SHORT>(POLLIN | (cdp.want_write() ? POLLOUT : 0));
       ++nfds;
     }
-    const int ready = WSAPoll(fds, nfds, 150);
+    const int ready = WSAPoll(fds, nfds, poll_timeout_ms);
     if (ready < 0) break;
     if (ready == 0) continue;
     const bool client_readable = (fds[idx_client].revents & (POLLIN | POLLHUP | POLLERR)) != 0;
@@ -1440,7 +1539,7 @@ void serve_remote_ws_connection(std::intptr_t client_fd_raw, Incoming incoming, 
       fds[nfds].events = static_cast<short>(POLLIN | (cdp.want_write() ? POLLOUT : 0));
       ++nfds;
     }
-    const int ready = ::poll(fds, nfds, 150);
+    const int ready = ::poll(fds, nfds, poll_timeout_ms);
     if (ready < 0) {
       if (errno == EINTR) continue;
       break;

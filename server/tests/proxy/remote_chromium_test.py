@@ -144,7 +144,8 @@ class HttpFixtureServer:
 class MockCdpServer:
     """Mock Chrome DevTools Protocol HTTP + RFC 6455 WebSocket server."""
 
-    def __init__(self):
+    def __init__(self, user_agent=None):
+        self.user_agent = user_agent
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.sock.bind(("127.0.0.1", 0))
@@ -404,7 +405,10 @@ class MockCdpServer:
             method = msg.get("method", "")
             params = msg.get("params", {})
 
-            if method == "Page.getNavigationHistory":
+            if method == "Browser.getVersion":
+                res = {"userAgent": self.user_agent} if self.user_agent else {}
+                self._send_ws_text(conn, {"id": cid, "result": res})
+            elif method == "Page.getNavigationHistory":
                 with self.lock:
                     result = {"currentIndex": self.current_index, "entries": list(self.history)}
                 self._send_ws_text(conn, {"id": cid, "result": result})
@@ -1087,6 +1091,237 @@ def test_process_launch_and_egress_proxy(binary, tmp_dir):
         fixture.close()
 
 
+def test_screencast_pipelining_without_client_ack_and_ua_before_nav(binary, tmp_dir):
+    cdp = MockCdpServer(
+        user_agent="Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/132.0.0.0 Safari/537.36"
+    )
+    db_path = os.path.join(tmp_dir, "pipeline.sqlite")
+    proc, host, port = start_server(
+        binary,
+        base_args(
+            db_path,
+            [
+                "--allow",
+                "https://accounts.google.com/",
+                "--session",
+                "tok_pipe,u_pipe,e_pipe,1000000",
+                "--remote-chromium",
+                "--remote-chromium-cdp-url",
+                f"http://127.0.0.1:{cdp.port}",
+                "--remote-chromium-fps",
+                "60",
+            ],
+        ),
+    )
+    try:
+        ws = RemoteWsClient(host, port, "/r/tok_pipe/ws")
+        expect(ws.status == 101, f"ws failed: {ws.status} {ws.body}")
+        ws.send_json({"type": "init", "url": "https://accounts.google.com/signin", "width": 1024, "height": 768})
+
+        # Receive initial frame without EVER sending client {"type":"ack"}.
+        got_frame_1 = None
+        for _ in range(10):
+            kind, msg = ws.recv_message()
+            if kind == "binary":
+                got_frame_1 = msg
+                break
+        expect(got_frame_1 is not None, "did not receive initial frame")
+        _, fid1, _, _, _ = parse_remote_frame(got_frame_1)
+        expect(fid1 == 1, f"expected frameId=1, got {fid1}")
+
+        # Verify Emulation.setUserAgentOverride was sent BEFORE Page.navigate.
+        with cdp.lock:
+            methods = [c.get("method") for c in cdp.commands]
+        expect("Browser.getVersion" in methods, f"missing Browser.getVersion: {methods}")
+        expect("Emulation.setUserAgentOverride" in methods, f"missing Emulation.setUserAgentOverride: {methods}")
+        expect("Page.navigate" in methods, f"missing Page.navigate: {methods}")
+        expect(
+            methods.index("Browser.getVersion") < methods.index("Emulation.setUserAgentOverride") < methods.index("Page.navigate"),
+            f"UA override must precede Page.navigate: {methods}",
+        )
+
+        # Page.screencastFrameAck for initial frame (sessionId=42) must arrive WITHOUT client paint ack.
+        wait_for_cmd_pred(
+            cdp,
+            lambda c: c.get("method") == "Page.screencastFrameAck" and c.get("params", {}).get("sessionId") == 42,
+            "screencastFrameAck sid=42 without client ack",
+        )
+
+        # Emit additional frames while client sends zero acks; server must ack Chrome promptly.
+        for sid, tag in [(101, b"F101"), (102, b"F102")]:
+            time.sleep(0.03)
+            cdp.emit_screencast_frame(image_bytes=FAKE_JPEG + tag, session_id=sid)
+            kind, pkt = ws.recv_message()
+            while kind != "binary":
+                kind, pkt = ws.recv_message()
+            _, _, _, _, payload = parse_remote_frame(pkt)
+            expect(payload == FAKE_JPEG + tag, f"unexpected payload for sid={sid}")
+            wait_for_cmd_pred(
+                cdp,
+                lambda c, s=sid: c.get("method") == "Page.screencastFrameAck" and c.get("params", {}).get("sessionId") == s,
+                f"screencastFrameAck sid={sid} without client ack",
+            )
+        ws.close()
+    finally:
+        stop_process(proc)
+        cdp.close()
+
+
+def test_remote_chromium_fps_cap(binary, tmp_dir):
+    cdp = MockCdpServer()
+    db_path = os.path.join(tmp_dir, "fps_cap.sqlite")
+    proc, host, port = start_server(
+        binary,
+        base_args(
+            db_path,
+            [
+                "--allow",
+                "https://accounts.google.com/",
+                "--session",
+                "tok_fps,u_fps,e_fps,1000000",
+                "--remote-chromium",
+                "--remote-chromium-cdp-url",
+                f"http://127.0.0.1:{cdp.port}",
+                "--remote-chromium-fps",
+                "5",
+            ],
+        ),
+    )
+    try:
+        ws = RemoteWsClient(host, port, "/r/tok_fps/ws")
+        expect(ws.status == 101, f"ws failed: {ws.status} {ws.body}")
+        ws.send_json({"type": "init", "url": "https://accounts.google.com/signin", "width": 800, "height": 600})
+
+        # Drain and ack initial frame (frameId=1), then wait for a clean pacing interval (220ms for 5fps).
+        for _ in range(10):
+            kind, msg = ws.recv_message()
+            if kind == "binary":
+                _, fid, _, _, _ = parse_remote_frame(msg)
+                ws.send_json({"type": "ack", "frameId": fid})
+                break
+        time.sleep(0.22)
+
+        # Burst 15 frames rapidly in ~60ms; at 5 FPS (200ms/frame), client must receive <= 3 frames,
+        # coalescing superseded frames so the final delivered frame carries the newest payload.
+        for i in range(15):
+            cdp.emit_screencast_frame(image_bytes=FAKE_JPEG + f"BURST-{i}".encode("ascii"), session_id=200 + i)
+            time.sleep(0.004)
+
+        received = []
+        ws.sock.settimeout(0.28)
+        deadline = time.time() + 0.30
+        while time.time() < deadline:
+            try:
+                kind, msg = ws.recv_message()
+            except socket.timeout:
+                break
+            if kind == "binary":
+                _, fid, _, _, payload = parse_remote_frame(msg)
+                received.append((fid, payload))
+                ws.send_json({"type": "ack", "frameId": fid})
+            elif kind in ("close", "eof"):
+                break
+
+        expect(1 <= len(received) <= 3, f"expected 1..3 frames at 5 FPS over ~300ms, got {len(received)}")
+        expect(received[-1][1] == FAKE_JPEG + b"BURST-14", f"expected coalesced latest frame BURST-14, got {received[-1][1]!r}")
+        ws.close()
+    finally:
+        stop_process(proc)
+        cdp.close()
+
+
+def test_slow_client_backpressure_and_cumulative_ack(binary, tmp_dir):
+    cdp = MockCdpServer()
+    db_path = os.path.join(tmp_dir, "slow_client.sqlite")
+    proc, host, port = start_server(
+        binary,
+        base_args(
+            db_path,
+            [
+                "--allow",
+                "https://accounts.google.com/",
+                "--session",
+                "tok_slow,u_slow,e_slow,1000000",
+                "--remote-chromium",
+                "--remote-chromium-cdp-url",
+                f"http://127.0.0.1:{cdp.port}",
+                "--remote-chromium-fps",
+                "60",
+            ],
+        ),
+    )
+    try:
+        ws = RemoteWsClient(host, port, "/r/tok_slow/ws")
+        expect(ws.status == 101, f"ws failed: {ws.status} {ws.body}")
+        ws.send_json({"type": "init", "url": "https://accounts.google.com/signin", "width": 800, "height": 600})
+
+        received_frames = []
+        ws.sock.settimeout(0.35)
+        # Read initial frame (and ready/nav) WITHOUT sending any client ack.
+        for _ in range(10):
+            kind, msg = ws.recv_message()
+            if kind == "binary":
+                _, fid, _, _, payload = parse_remote_frame(msg)
+                received_frames.append((fid, payload))
+                break
+
+        # Emit 20 more frames spaced by 20ms while client NEVER sends {"type":"ack"}.
+        for i in range(20):
+            cdp.emit_screencast_frame(image_bytes=FAKE_JPEG + f"SLOW-{i}".encode("ascii"), session_id=300 + i)
+            time.sleep(0.02)
+
+        while True:
+            try:
+                kind, msg = ws.recv_message()
+            except socket.timeout:
+                break
+            if kind == "binary":
+                _, fid, _, _, payload = parse_remote_frame(msg)
+                received_frames.append((fid, payload))
+            elif kind in ("close", "eof"):
+                break
+
+        # Unacked frames must be bounded (6 max) instead of piling up all 21 frames.
+        expect(2 <= len(received_frames) <= 6, f"expected bounded 2..6 unacked frames, got {len(received_frames)}")
+        last_unacked_fid = received_frames[-1][0]
+
+        # The final held frame (sessionId=319) must NOT have Page.screencastFrameAck yet while backed up.
+        with cdp.lock:
+            acked_319 = any(
+                c.get("method") == "Page.screencastFrameAck" and c.get("params", {}).get("sessionId") == 319
+                for c in cdp.commands
+            )
+        expect(not acked_319, "server should withhold Page.screencastFrameAck for newest held frame while client is backed up")
+
+        # One cumulative client ack for the latest received frameId must clear all earlier frames and flush SLOW-19.
+        ws.send_json({"type": "ack", "frameId": last_unacked_fid})
+        ws.sock.settimeout(2.0)
+        resumed = []
+        while True:
+            try:
+                kind, msg = ws.recv_message()
+            except socket.timeout:
+                break
+            if kind == "binary":
+                _, fid, _, _, payload = parse_remote_frame(msg)
+                resumed.append((fid, payload))
+                ws.sock.settimeout(0.2)
+            elif kind in ("close", "eof"):
+                break
+
+        expect(len(resumed) == 1, f"expected exactly 1 coalesced resumed frame after cumulative ack, got {len(resumed)}")
+        expect(resumed[0][1] == FAKE_JPEG + b"SLOW-19", f"expected latest coalesced frame SLOW-19, got {resumed[0][1]!r}")
+        wait_for_cmd_pred(
+            cdp,
+            lambda c: c.get("method") == "Page.screencastFrameAck" and c.get("params", {}).get("sessionId") == 319,
+            "screencastFrameAck sid=319 after cumulative client ack",
+        )
+        ws.close()
+    finally:
+        stop_process(proc)
+        cdp.close()
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: remote_chromium_test.py <wormhole-binary>", file=sys.stderr)
@@ -1099,6 +1334,9 @@ def main():
         test_mock_cdp_lifecycle_and_handoff(binary, tmp_dir)
         test_custom_domain_max_sessions_and_byte_limit(binary, tmp_dir)
         test_process_launch_and_egress_proxy(binary, tmp_dir)
+        test_screencast_pipelining_without_client_ack_and_ua_before_nav(binary, tmp_dir)
+        test_remote_chromium_fps_cap(binary, tmp_dir)
+        test_slow_client_backpressure_and_cumulative_ack(binary, tmp_dir)
     print("remote_chromium_test.py: all tests passed")
     return 0
 

@@ -1075,7 +1075,7 @@ bool ChromiumProcess::start(const RemoteChromiumOptions& opts, int egress_proxy_
       stop();
       return false;
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(25));
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
 
   if (browser_ws.empty()) {

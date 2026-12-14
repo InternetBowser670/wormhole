@@ -14,6 +14,25 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.3.5",
+    date: "2026-12-14",
+    displayDate: "14 December 2026",
+    summary:
+      "Pipeline Hybrid Remote Chromium screencast frames, coalesce client decoding and input, and enforce server-side FPS pacing with slow-client backpressure.",
+    notes: [
+      {
+        id: "v2-3-5-remote-screencast-pipelining",
+        title: "Pipelined Remote Chromium screencast, FPS pacing, and backpressure",
+        body: "Decoupled CDP Page.screencastFrameAck from the visitor browser's decode/paint round-trip while enforcing --remote-chromium-fps (1..60) via server-side frame interval pacing and bounding slow clients (at most 6 unacked frames and 512 KiB outbound queue) with single-slot frame coalescing and cumulative ack handling. Also orders headless Emulation.setUserAgentOverride ahead of the initial Page.navigate and reduces DevTools startup polling to 10 ms.",
+      },
+      {
+        id: "v2-3-5-remote-client-coalescing",
+        title: "Client-side latest-frame coalescing, input throttling, and parallel startup",
+        body: "Updated web/remote-client.js and web/frame/frame.js to drop superseded frames while a decode/draw is in flight, resize the canvas right before drawImage on an opaque 2D context, throttle mousemove (16 ms) and debounce ResizeObserver (80 ms), and open the /r/<token>/ws WebSocket in parallel with Service Worker readiness and cookie export.",
+      },
+    ],
+  },
+  {
     version: "2.3.4",
     date: "2026-12-14",
     displayDate: "14 December 2026",

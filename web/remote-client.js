@@ -158,7 +158,31 @@ export class WormholeRemoteClient {
     this._ws = null;
     this._resizeObserver = null;
     this._detachCanvasListeners = null;
-    this._renderChain = Promise.resolve();
+    this._rendering = false;
+    this._pendingPacket = null;
+    this._nextBinarySeq = 0;
+    this._latestBinarySeq = -1;
+    this._mouseMoveIntervalMs =
+      typeof options.mouseMoveIntervalMs === "number" && options.mouseMoveIntervalMs >= 0
+        ? options.mouseMoveIntervalMs
+        : 16;
+    this._lastMouseMoveSentAt = 0;
+    this._lastMouseMoveKey = "";
+    this._pendingMouseMove = null;
+    this._mouseMoveTimer = null;
+    this._resizeDebounceMs =
+      typeof options.resizeDebounceMs === "number" && options.resizeDebounceMs >= 0
+        ? options.resizeDebounceMs
+        : 80;
+    this._lastResizeSentAt = 0;
+    this._pendingResize = null;
+    this._resizeTimer = null;
+    this._cookiesPromise =
+      options.cookiesPromise && typeof options.cookiesPromise.then === "function"
+        ? options.cookiesPromise
+        : options.cookies && typeof options.cookies.then === "function"
+          ? options.cookies
+          : null;
     this._closed = false;
     this._connected = false;
     this._closedInfo = null;
@@ -297,7 +321,7 @@ export class WormholeRemoteClient {
     this._canvas = canvas || null;
     this._ctx =
       canvas && typeof canvas.getContext === "function"
-        ? canvas.getContext("2d")
+        ? canvas.getContext("2d", { alpha: false })
         : null;
     if (!canvas) return;
 
@@ -308,19 +332,50 @@ export class WormholeRemoteClient {
 
     const onMouseMove = (ev) => {
       const pt = this._canvasPoint(ev);
-      this.send({
+      const buttons = Number(ev?.buttons || 0);
+      const modifiers = getModifiers(ev);
+      const key = `${pt.x},${pt.y},${buttons},${modifiers}`;
+      const msg = {
         type: "mouse",
         action: "move",
         x: pt.x,
         y: pt.y,
         button: "none",
-        buttons: Number(ev?.buttons || 0),
+        buttons,
         clickCount: 0,
-        modifiers: getModifiers(ev),
-      });
+        modifiers,
+      };
+      if (this._mouseMoveIntervalMs === 0) {
+        if (key === this._lastMouseMoveKey) return;
+        this._lastMouseMoveKey = key;
+        this.send(msg);
+        return;
+      }
+      if (this._pendingMouseMove) {
+        this._pendingMouseMove = msg;
+        return;
+      }
+      if (key === this._lastMouseMoveKey) return;
+      const now = Date.now();
+      const elapsed = now - this._lastMouseMoveSentAt;
+      if (elapsed >= this._mouseMoveIntervalMs) {
+        this._lastMouseMoveSentAt = now;
+        this._lastMouseMoveKey = key;
+        this.send(msg);
+        return;
+      }
+      this._pendingMouseMove = msg;
+      const delay = Math.max(1, this._mouseMoveIntervalMs - elapsed);
+      this._mouseMoveTimer = setTimeout(() => {
+        this._mouseMoveTimer = null;
+        this._flushMouseMove();
+      }, delay);
+      this._mouseMoveTimer.unref?.();
     };
 
     const onMouseDown = (ev) => {
+      this._flushMouseMove();
+      this._lastMouseMoveKey = "";
       if (typeof canvas.focus === "function") {
         try {
           canvas.focus({ preventScroll: true });
@@ -342,6 +397,8 @@ export class WormholeRemoteClient {
     };
 
     const onMouseUp = (ev) => {
+      this._flushMouseMove();
+      this._lastMouseMoveKey = "";
       const pt = this._canvasPoint(ev);
       this.send({
         type: "mouse",
@@ -360,6 +417,7 @@ export class WormholeRemoteClient {
     };
 
     const onWheel = (ev) => {
+      this._flushMouseMove();
       ev?.preventDefault?.();
       const pt = this._canvasPoint(ev);
       this.send({
@@ -462,11 +520,42 @@ export class WormholeRemoteClient {
           height: box && box.height > 0 ? box.height : undefined,
         });
         if (
-          size.width !== this._width ||
-          size.height !== this._height ||
-          size.dpr !== this._dpr
+          size.width === this._width &&
+          size.height === this._height &&
+          size.dpr === this._dpr
         ) {
+          return;
+        }
+        if (!this._connected || this._resizeDebounceMs === 0) {
           this.resize(size.width, size.height, size.dpr);
+          return;
+        }
+        const now = Date.now();
+        const elapsed = now - this._lastResizeSentAt;
+        if (!this._resizeTimer && elapsed >= this._resizeDebounceMs) {
+          this._lastResizeSentAt = now;
+          this.resize(size.width, size.height, size.dpr);
+          return;
+        }
+        this._pendingResize = size;
+        if (!this._resizeTimer) {
+          const delay = Math.max(1, this._resizeDebounceMs - elapsed);
+          this._resizeTimer = setTimeout(() => {
+            this._resizeTimer = null;
+            const next = this._pendingResize;
+            this._pendingResize = null;
+            if (
+              !this._closed &&
+              next &&
+              (next.width !== this._width ||
+                next.height !== this._height ||
+                next.dpr !== this._dpr)
+            ) {
+              this._lastResizeSentAt = Date.now();
+              this.resize(next.width, next.height, next.dpr);
+            }
+          }, delay);
+          this._resizeTimer.unref?.();
         }
       });
       if (typeof observer.observe === "function") {
@@ -476,16 +565,33 @@ export class WormholeRemoteClient {
     }
   }
 
+  _flushMouseMove() {
+    if (this._mouseMoveTimer) {
+      clearTimeout(this._mouseMoveTimer);
+      this._mouseMoveTimer = null;
+    }
+    const msg = this._pendingMouseMove;
+    this._pendingMouseMove = null;
+    if (!msg || this._closed) return;
+    const key = `${msg.x},${msg.y},${msg.buttons},${msg.modifiers}`;
+    if (key === this._lastMouseMoveKey) return;
+    this._lastMouseMoveKey = key;
+    this._lastMouseMoveSentAt = Date.now();
+    this.send(msg);
+  }
+
+  _syncCanvasSize(width, height) {
+    if (!this._canvas || width <= 0 || height <= 0) return;
+    if (this._canvas.width !== width) {
+      this._canvas.width = width;
+    }
+    if (this._canvas.height !== height) {
+      this._canvas.height = height;
+    }
+  }
+
   async _renderPacket(packet) {
     if (this._closed) return;
-    if (this._canvas && this._ctx && packet.width > 0 && packet.height > 0) {
-      if (this._canvas.width !== packet.width) {
-        this._canvas.width = packet.width;
-      }
-      if (this._canvas.height !== packet.height) {
-        this._canvas.height = packet.height;
-      }
-    }
 
     let drew = false;
     if (this._canvas && this._ctx && packet.payload.byteLength > 0 && this._BlobImpl) {
@@ -495,6 +601,7 @@ export class WormholeRemoteClient {
         try {
           bitmap = await this._createImageBitmap(blob);
           if (!this._closed && bitmap) {
+            this._syncCanvasSize(packet.width, packet.height);
             this._ctx.drawImage(
               bitmap,
               0,
@@ -520,6 +627,7 @@ export class WormholeRemoteClient {
             const img = new this._ImageImpl();
             img.onload = () => {
               if (!this._closed && this._ctx) {
+                this._syncCanvasSize(packet.width, packet.height);
                 this._ctx.drawImage(
                   img,
                   0,
@@ -546,12 +654,37 @@ export class WormholeRemoteClient {
     }
   }
 
-  _handleBinaryMessage(raw) {
+  async _drainRenderLoop() {
+    try {
+      while (!this._closed && this._pendingPacket) {
+        const packet = this._pendingPacket;
+        this._pendingPacket = null;
+        await this._renderPacket(packet);
+      }
+    } catch {
+      // Isolate unexpected render errors.
+    } finally {
+      this._rendering = false;
+      if (!this._closed && this._pendingPacket) {
+        this._rendering = true;
+        this._drainRenderLoop();
+      }
+    }
+  }
+
+  _handleBinaryMessage(raw, seq) {
+    if (this._closed) return;
+    if (typeof seq === "number") {
+      if (seq < this._latestBinarySeq) return;
+      this._latestBinarySeq = seq;
+    }
     const packet = parseRemoteFramePacket(raw);
     if (!packet) return;
-    this._renderChain = this._renderChain
-      .then(() => this._renderPacket(packet))
-      .catch(() => {});
+    this._pendingPacket = packet;
+    if (!this._rendering) {
+      this._rendering = true;
+      this._drainRenderLoop();
+    }
   }
 
   _handleJsonMessage(rawText) {
@@ -617,8 +750,8 @@ export class WormholeRemoteClient {
     this._connectPromise = new Promise((resolve, reject) => {
       let settled = false;
 
-      const onOpen = () => {
-        this._connected = true;
+      const sendInit = (cookies) => {
+        if (this._closed) return;
         const size = this._measureViewport(this._canvas, {
           width: this._width,
           height: this._height,
@@ -634,12 +767,27 @@ export class WormholeRemoteClient {
           height: this._height,
           dpr: this._dpr,
           returnMode: this.returnMode,
-          cookies: this.cookies,
+          cookies: Array.isArray(cookies) ? cookies : [],
         });
         if (!settled) {
           settled = true;
           resolve(this);
         }
+      };
+
+      const onOpen = () => {
+        this._connected = true;
+        if (this._cookiesPromise) {
+          Promise.resolve(this._cookiesPromise)
+            .then((resolved) => {
+              const list = Array.isArray(resolved) ? resolved : this.cookies;
+              this.cookies = list;
+              sendInit(list);
+            })
+            .catch(() => sendInit(this.cookies));
+          return;
+        }
+        sendInit(this.cookies);
       };
 
       const onMessage = (event) => {
@@ -649,13 +797,15 @@ export class WormholeRemoteClient {
           return;
         }
         if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
-          this._handleBinaryMessage(data);
+          const seq = this._nextBinarySeq++;
+          this._handleBinaryMessage(data, seq);
           return;
         }
         if (data && typeof data.arrayBuffer === "function") {
+          const seq = this._nextBinarySeq++;
           data
             .arrayBuffer()
-            .then((buf) => this._handleBinaryMessage(buf))
+            .then((buf) => this._handleBinaryMessage(buf, seq))
             .catch(() => {});
         }
       };
@@ -676,6 +826,7 @@ export class WormholeRemoteClient {
         const byteLimitExceeded = code === 1008;
         this._closed = true;
         this._connected = false;
+        this._pendingPacket = null;
         this._closedInfo = { code, reason, byteLimitExceeded };
         this._cleanupListeners();
         if (!settled) {
@@ -754,6 +905,17 @@ export class WormholeRemoteClient {
   }
 
   _cleanupListeners() {
+    if (this._mouseMoveTimer) {
+      clearTimeout(this._mouseMoveTimer);
+      this._mouseMoveTimer = null;
+    }
+    this._pendingMouseMove = null;
+    this._lastMouseMoveKey = "";
+    if (this._resizeTimer) {
+      clearTimeout(this._resizeTimer);
+      this._resizeTimer = null;
+    }
+    this._pendingResize = null;
     if (this._detachCanvasListeners) {
       this._detachCanvasListeners();
       this._detachCanvasListeners = null;
@@ -768,6 +930,7 @@ export class WormholeRemoteClient {
     if (this._closed && this._closedInfo) return;
     this._closed = true;
     this._connected = false;
+    this._pendingPacket = null;
     this._cleanupListeners();
     if (this._ws && typeof this._ws.close === "function") {
       try {
