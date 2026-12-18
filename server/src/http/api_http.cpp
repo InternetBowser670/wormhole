@@ -1,6 +1,7 @@
 #include "api_http.hpp"
 #include "x402_facilitator.hpp"
 
+#include "proxy/custom_domain.hpp"
 #include "rewriter/charset.hpp"
 #include "session/session.hpp"
 #include "x402/store_ledger.hpp"
@@ -638,8 +639,37 @@ HttpResponse handle_create_session(AuthContext& auth, const store::EmbedderIdent
     }
   }
 
+  bool has_requested_host = false;
+  std::string requested_host;
+  if (const Json* host_field = root.find("host")) {
+    if (host_field->type != Json::Type::String) {
+      return make_json_error(
+          400, "host must be a non-empty string", "INVALID_HOST",
+          "Field host must be a non-empty custom-domain hostname string.",
+          "Omit host to use your default verified custom domain (or primary origin), or pass a verified hostname such as \"browse.mirror2.org\".",
+          head);
+    }
+    const std::string_view trimmed_host = trim_ows(host_field->text);
+    if (trimmed_host.empty()) {
+      return make_json_error(
+          400, "host must be a non-empty string", "INVALID_HOST",
+          "Field host must be a non-empty custom-domain hostname string.",
+          "Omit host to use your default verified custom domain (or primary origin), or pass a verified hostname such as \"browse.mirror2.org\".",
+          head);
+    }
+    std::string host_err;
+    if (!proxy::validate_custom_domain_host(trimmed_host, "", requested_host, host_err)) {
+      return make_json_error(
+          400, host_err, "INVALID_HOST", host_err,
+          "Pass a valid verified custom-domain hostname such as \"browse.mirror2.org\".",
+          head);
+    }
+    has_requested_host = true;
+  }
+
   std::string raw_token;
   std::chrono::system_clock::time_point expiry{};
+  store::CustomDomain selected_domain;
   {
     std::lock_guard<std::mutex> lock(auth.db_mutex);
     const std::optional<store::UserAccount> user = auth.db->get_user(user_field->text);
@@ -650,19 +680,43 @@ HttpResponse handle_create_session(AuthContext& auth, const store::EmbedderIdent
           "Create an end user with POST /v1/users using this embedder secret and pass the returned id as userId.",
           head);
     }
+    if (has_requested_host) {
+      const auto found_dom = auth.db->get_embedder_custom_domain(embedder.subject, requested_host);
+      if (!found_dom || !found_dom->configured()) {
+        return make_json_error(
+            404, "custom domain not found", "CUSTOM_DOMAIN_NOT_FOUND",
+            "No custom domain matching the supplied host is configured on this embedder account.",
+            "Add and verify the subdomain in /dashboard before minting sessions for it.",
+            head);
+      }
+      if (!found_dom->verified) {
+        return make_json_error(
+            400, "custom domain not verified", "CUSTOM_DOMAIN_UNVERIFIED",
+            "The supplied custom domain has not completed ownership verification yet.",
+            "Complete DNS TXT or HTTP challenge verification in /dashboard before minting sessions for this host.",
+            head);
+      }
+      selected_domain = *found_dom;
+    } else {
+      const auto def_dom = auth.db->get_default_embedder_custom_domain(embedder.subject);
+      if (def_dom && def_dom->is_default && def_dom->active()) {
+        selected_domain = *def_dom;
+      }
+    }
     raw_token = session::generate_browse_token();
     const auto now = std::chrono::system_clock::now();
     expiry = now + std::chrono::seconds(ttl_seconds);
-    auth.db->insert_session(raw_token, embedder.subject, user->id, expiry, true, now);
+    const std::string bound_host = selected_domain.active() ? selected_domain.host : std::string{};
+    auth.db->insert_session(raw_token, embedder.subject, user->id, expiry, true, now, bound_host);
   }
 
   const std::string expires_at = session::format_iso8601_utc(expiry);
   const std::string& origin = incoming.effective_origin.empty() ? auth.public_origin : incoming.effective_origin;
   std::string public_base = origin;
   bool encode_targets = false;
-  if (embedder.custom_domain.active()) {
-    public_base = embedder.custom_domain.public_base();
-    encode_targets = embedder.custom_domain.encode_targets;
+  if (selected_domain.active()) {
+    public_base = selected_domain.public_base();
+    encode_targets = selected_domain.encode_targets;
   }
   const std::string iframe_url = session::build_iframe_url(public_base, raw_token, encode_targets);
   std::string ws_base = public_base;

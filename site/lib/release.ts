@@ -14,6 +14,30 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.3.6",
+    date: "2026-12-16",
+    displayDate: "16 December 2026",
+    summary:
+      "Support multiple verified CNAME subdomains per embedder account with per-session host selection and strict cross-domain session isolation.",
+    notes: [
+      {
+        id: "v2-3-6-multi-domain-storage",
+        title: "Multi-domain custom-domain ledger, migration, and /internal/tls-check",
+        body: "Added the embedder_custom_domains table (SQLite WAL and PostgreSQL) with per-embedder multi-domain support, global uniqueness on verified hostnames (409 Conflict), startup backfill from legacy embedders.custom_domain_* columns with is_default = 1, and sessions.custom_domain_host binding. Updated lookup_embedder_by_custom_domain_host, AuthContext's custom-domain cache, and Caddy's GET /internal/tls-check to serve any verified CNAME subdomain.",
+      },
+      {
+        id: "v2-3-6-session-host-selection",
+        title: "Per-session host selection on POST /v1/sessions and strict host enforcement",
+        body: "POST /v1/sessions now accepts an optional host string to mint sessions bound to any verified custom domain owned by the authenticated embedder (returning 404 CUSTOM_DOMAIN_NOT_FOUND or 400 CUSTOM_DOMAIN_UNVERIFIED otherwise), falling back to the embedder's default verified domain or primary origin when omitted. /frame/*, /p/*, /t/* (including /t/<token>/mux), /r/<token>/capabilities, /r/<token>/ws, and v2 static assets enforce Host / trusted X-Forwarded-Host against the session's bound host (403 on cross-subdomain or primary-origin mismatch).",
+      },
+      {
+        id: "v2-3-6-dashboard-multi-domain",
+        title: "Multi-domain dashboard endpoints and UI",
+        body: "Extended /dashboard/session with customDomains (while preserving customDomain for backward compatibility) and added multi-domain add/remove/verify/default management (/dashboard/domains, /dashboard/domain/verify with host, /dashboard/domain/default, and DELETE /dashboard/domain) with a 25-domain cap for non-admin accounts (unlimited for admins), reflected in site/components/embedder-dashboard.tsx and the self-hosted /dashboard/ UI.",
+      },
+    ],
+  },
+  {
     version: "2.3.5",
     date: "2026-12-14",
     displayDate: "14 December 2026",

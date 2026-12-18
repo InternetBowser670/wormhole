@@ -993,26 +993,47 @@ std::string render_signed_in(const store::EmbedderIdentity& who, bool admin, std
   html += who.has_secret ? "Rotate API secret" : "Generate API secret";
   html += "</button>";
   html += "<p id=\"secret-status\" aria-live=\"polite\"></p></form></section>";
-  html += "<section id=\"custom-domain\"><h2 id=\"custom-domain-heading\">Custom domain</h2>";
-  if (who.custom_domain.configured()) {
-    const std::string mode_label =
-        who.custom_domain.mode == "path_rewrite" ? "Path rewrite" : "Dedicated subdomain";
-    html += "<p id=\"custom-domain-status\">Mode: " + mode_label + " · Base: <code>" +
-            html_escape(who.custom_domain.public_base()) + "</code> · Status: " +
-            (who.custom_domain.verified ? "Verified" : "Pending verification") + "</p>";
-    if (!who.custom_domain.verified && !who.custom_domain.verify_token.empty()) {
-      std::string bare = who.custom_domain.host;
-      const auto colon = bare.rfind(':');
-      if (colon != std::string::npos && bare.find(':') == colon) bare.resize(colon);
-      html += "<p>Verify ownership by adding DNS TXT record <code>_wormhole-verify." + html_escape(bare) +
-              "</code> = <code>wormhole-verify=" + html_escape(who.custom_domain.verify_token) +
-              "</code> or serving <code>wormhole-verify=" + html_escape(who.custom_domain.verify_token) +
-              "</code> at <code>" + html_escape(who.custom_domain.origin()) +
-              "/.well-known/wormhole-verify.txt</code>.</p>";
-      html += "<form id=\"custom-domain-verify\" method=\"post\" action=\"/dashboard/domain/verify\">";
+  html += "<section id=\"custom-domain\"><h2 id=\"custom-domain-heading\">Custom domains</h2>";
+  std::vector<store::CustomDomain> domains = who.custom_domains;
+  if (domains.empty() && who.custom_domain.configured()) {
+    domains.push_back(who.custom_domain);
+  }
+  if (!domains.empty()) {
+    html += "<ul id=\"custom-domain-list\">";
+    for (const store::CustomDomain& cd : domains) {
+      const std::string mode_label =
+          cd.mode == "path_rewrite" ? "Path rewrite" : "Dedicated subdomain";
+      const std::string host_esc = html_escape(cd.host);
+      html += "<li><p><strong>" + host_esc + "</strong> · Mode: " + mode_label + " · Base: <code>" +
+              html_escape(cd.public_base()) + "</code> · Status: " +
+              (cd.verified ? "Verified" : "Pending verification") +
+              (cd.is_default ? " · <strong>Default</strong>" : "") + "</p>";
+      if (!cd.verified && !cd.verify_token.empty()) {
+        std::string bare = cd.host;
+        const auto colon = bare.rfind(':');
+        if (colon != std::string::npos && bare.find(':') == colon) bare.resize(colon);
+        html += "<p>Verify ownership by adding DNS TXT record <code>_wormhole-verify." + html_escape(bare) +
+                "</code> = <code>wormhole-verify=" + html_escape(cd.verify_token) +
+                "</code> or serving <code>wormhole-verify=" + html_escape(cd.verify_token) +
+                "</code> at <code>" + html_escape(cd.origin()) +
+                "/.well-known/wormhole-verify.txt</code>.</p>";
+        html += "<form method=\"post\" action=\"/dashboard/domain/verify\">";
+        html += "<input type=\"hidden\" name=\"csrf\" value=\"" + csrf_esc + "\">";
+        html += "<input type=\"hidden\" name=\"host\" value=\"" + host_esc + "\">";
+        html += "<button type=\"submit\" name=\"method\" value=\"auto\">Verify</button></form>";
+      }
+      if (cd.verified && !cd.is_default) {
+        html += "<form method=\"post\" action=\"/dashboard/domain/default\">";
+        html += "<input type=\"hidden\" name=\"csrf\" value=\"" + csrf_esc + "\">";
+        html += "<input type=\"hidden\" name=\"host\" value=\"" + host_esc + "\">";
+        html += "<button type=\"submit\">Set default</button></form>";
+      }
+      html += "<form method=\"post\" action=\"/dashboard/domain\">";
       html += "<input type=\"hidden\" name=\"csrf\" value=\"" + csrf_esc + "\">";
-      html += "<button type=\"submit\" name=\"method\" value=\"auto\">Verify custom domain</button></form>";
+      html += "<input type=\"hidden\" name=\"host\" value=\"" + host_esc + "\">";
+      html += "<button type=\"submit\" name=\"action\" value=\"remove\">Remove</button></form></li>";
     }
+    html += "</ul>";
   } else {
     html += "<p id=\"custom-domain-status\">Using Wormhole default origin.</p>";
   }
@@ -1023,22 +1044,16 @@ std::string render_signed_in(const store::EmbedderIdentity& who, bool admin, std
   html += "<input type=\"hidden\" name=\"csrf\" value=\"" + csrf_esc + "\">";
   html += "<label for=\"custom-domain-mode\">Mode</label>";
   html += "<select id=\"custom-domain-mode\" name=\"mode\">";
-  html += std::string("<option value=\"subdomain\"") +
-          (who.custom_domain.mode != "path_rewrite" ? " selected" : "") + ">Dedicated subdomain</option>";
-  html += std::string("<option value=\"path_rewrite\"") +
-          (who.custom_domain.mode == "path_rewrite" ? " selected" : "") + ">Same-domain path rewrite</option></select>";
+  html += "<option value=\"subdomain\" selected>Dedicated subdomain</option>";
+  html += "<option value=\"path_rewrite\">Same-domain path rewrite</option></select>";
   html += "<label for=\"custom-domain-host\">Hostname</label>";
-  html += "<input id=\"custom-domain-host\" name=\"host\" type=\"text\" value=\"" +
-          html_escape(who.custom_domain.host) + "\" placeholder=\"browse.example.com\">";
+  html += "<input id=\"custom-domain-host\" name=\"host\" type=\"text\" value=\"\" placeholder=\"browse.example.com\">";
   html += "<label for=\"custom-domain-prefix\">Neutral path prefix</label>";
-  html += "<input id=\"custom-domain-prefix\" name=\"prefix\" type=\"text\" value=\"" +
-          html_escape(who.custom_domain.prefix) + "\" placeholder=\"/portal\">";
-  html += "<label><input type=\"checkbox\" name=\"encodeTargets\" value=\"1\"";
-  if (who.custom_domain.encode_targets) html += " checked";
-  html += "> Encode target URLs in path segments</label>";
-  html += "<button type=\"submit\" name=\"action\" value=\"save\">Save custom domain</button>";
-  if (who.custom_domain.configured()) {
-    html += "<button type=\"submit\" name=\"action\" value=\"clear\">Reset to default</button>";
+  html += "<input id=\"custom-domain-prefix\" name=\"prefix\" type=\"text\" value=\"\" placeholder=\"/portal\">";
+  html += "<label><input type=\"checkbox\" name=\"encodeTargets\" value=\"1\"> Encode target URLs in path segments</label>";
+  html += "<button type=\"submit\" name=\"action\" value=\"save\">Add custom domain</button>";
+  if (!domains.empty()) {
+    html += "<button type=\"submit\" name=\"action\" value=\"clear\">Clear all domains</button>";
   }
   html += "</form></section>";
   if (admin) {

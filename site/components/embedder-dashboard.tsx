@@ -102,7 +102,8 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
   const [domainPrefix, setDomainPrefix] = useState("");
   const [domainEncodeTargets, setDomainEncodeTargets] = useState(false);
   const [savingDomain, setSavingDomain] = useState(false);
-  const [verifyingDomain, setVerifyingDomain] = useState(false);
+  const [verifyingDomainHost, setVerifyingDomainHost] = useState<string | null>(null);
+  const [mutatingDomainHost, setMutatingDomainHost] = useState<string | null>(null);
   const [domainStatus, setDomainStatus] = useState("");
   const [domainError, setDomainError] = useState("");
   const [topupPlan, setTopupPlan] = useState<"operator" | "overage">("operator");
@@ -118,12 +119,15 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
 
   function syncDomainForm(next: DashboardSessionPayload) {
     if (!next.signedIn) return;
-    const cd = next.embedder.customDomain;
-    if (cd && (cd.mode === "path_rewrite" || cd.mode === "subdomain")) {
-      setDomainMode(cd.mode);
-      setDomainHost(cd.host);
-      setDomainPrefix(cd.prefix);
-      setDomainEncodeTargets(cd.encodeTargets);
+    const list = next.embedder.customDomains ?? [];
+    if (list.length === 0) {
+      const cd = next.embedder.customDomain;
+      if (cd && (cd.mode === "path_rewrite" || cd.mode === "subdomain")) {
+        setDomainMode(cd.mode);
+        setDomainHost(cd.host);
+        setDomainPrefix(cd.prefix);
+        setDomainEncodeTargets(cd.encodeTargets);
+      }
     }
   }
 
@@ -236,14 +240,15 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
   async function onSaveCustomDomain(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!session || !session.signedIn || !origin) return;
+    const submittedHost = domainHost.trim();
     setSavingDomain(true);
     setDomainError("");
     setDomainStatus("");
-    const result = await postDashboardAction(origin, "/dashboard/domain", {
+    const result = await postDashboardAction(origin, "/dashboard/domains", {
       csrf: session.csrf,
       action: "save",
       mode: domainMode,
-      host: domainHost.trim(),
+      host: submittedHost,
       prefix: domainPrefix.trim(),
       encodeTargets: domainEncodeTargets ? "1" : "0",
     });
@@ -253,14 +258,56 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
       return;
     }
     setSession(result.session);
-    syncDomainForm(result.session);
-    const verified =
-      result.session.signedIn && result.session.embedder.customDomain?.verified;
+    setDomainHost("");
+    if (domainMode === "subdomain") setDomainPrefix("");
+    const saved =
+      result.session.signedIn
+        ? (result.session.embedder.customDomains ?? []).find(
+            (d) => d.host.toLowerCase() === submittedHost.toLowerCase(),
+          ) ?? result.session.embedder.customDomain
+        : undefined;
     setDomainStatus(
-      verified
-        ? "Custom domain settings updated."
-        : "Saved. Complete DNS TXT or HTTP challenge verification below to activate.",
+      saved?.verified
+        ? `Updated ${saved.host}.`
+        : `Added ${saved?.host ?? submittedHost}. Complete DNS TXT or HTTP challenge verification below to activate.`,
     );
+  }
+
+  async function onRemoveCustomDomain(host: string) {
+    if (!session || !session.signedIn || !origin) return;
+    setMutatingDomainHost(host);
+    setDomainError("");
+    setDomainStatus("");
+    const result = await postDashboardAction(origin, "/dashboard/domain", {
+      csrf: session.csrf,
+      action: "remove",
+      host,
+    });
+    setMutatingDomainHost(null);
+    if (!result.ok) {
+      setDomainError(result.error);
+      return;
+    }
+    setSession(result.session);
+    setDomainStatus(`Removed ${host}.`);
+  }
+
+  async function onSetDefaultCustomDomain(host: string) {
+    if (!session || !session.signedIn || !origin) return;
+    setMutatingDomainHost(host);
+    setDomainError("");
+    setDomainStatus("");
+    const result = await postDashboardAction(origin, "/dashboard/domain/default", {
+      csrf: session.csrf,
+      host,
+    });
+    setMutatingDomainHost(null);
+    if (!result.ok) {
+      setDomainError(result.error);
+      return;
+    }
+    setSession(result.session);
+    setDomainStatus(`Set ${host} as your default domain for POST /v1/sessions when host is omitted.`);
   }
 
   async function onClearCustomDomain() {
@@ -281,26 +328,26 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
     setDomainHost("");
     setDomainPrefix("");
     setDomainEncodeTargets(false);
-    setDomainStatus("Reset to Wormhole default origin.");
+    setDomainStatus("Cleared all custom domains and reverted to Wormhole default origin.");
   }
 
-  async function onVerifyCustomDomain(method: "auto" | "dns" | "http") {
+  async function onVerifyCustomDomain(host: string, method: "auto" | "dns" | "http") {
     if (!session || !session.signedIn || !origin) return;
-    setVerifyingDomain(true);
+    setVerifyingDomainHost(host);
     setDomainError("");
     setDomainStatus("");
     const result = await postDashboardAction(origin, "/dashboard/domain/verify", {
       csrf: session.csrf,
+      host,
       method,
     });
-    setVerifyingDomain(false);
+    setVerifyingDomainHost(null);
     if (!result.ok) {
       setDomainError(result.error);
       return;
     }
     setSession(result.session);
-    syncDomainForm(result.session);
-    setDomainStatus("Custom domain verified and active. New /v1/sessions calls now emit iframeUrl under your domain.");
+    setDomainStatus(`Verified ${host}. You can now mint sessions for it via POST /v1/sessions.`);
   }
 
   async function onRotateSecret() {
@@ -859,286 +906,339 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
               ) : null}
             </section>
 
-            <section
-              className="surface-card"
-              id="custom-domain"
-              aria-labelledby="custom-domain-heading"
-            >
-              <div className="card-head">
-                <h2 id="custom-domain-heading">Custom domain</h2>
-                <span
-                  className="status-chip"
-                  data-tone={
-                    session.embedder.customDomain?.verified
-                      ? "ok"
-                      : session.embedder.customDomain?.host
-                        ? "warn"
-                        : "muted"
-                  }
-                >
-                  {session.embedder.customDomain?.verified
-                    ? "Verified"
-                    : session.embedder.customDomain?.host
-                      ? "Pending verification"
-                      : "Default origin"}
-                </span>
-              </div>
-              <p className="aside">
-                Serve the iframe shell and proxied pages on your own domain with
-                zero custom backend code. <code>&lt;WormholeFrame sessionUrl=&#123;session.iframeUrl&#125; /&gt;</code>{" "}
-                stays unchanged—<code>POST /v1/sessions</code> automatically
-                emits <code>iframeUrl</code> under your verified base. Custom
-                domains serve only the iframe shell and proxy routes;{" "}
-                <code>/dashboard</code>, <code>/admin</code>, and OAuth stay on
-                Wormhole’s primary origin.
-              </p>
-
-              {session.embedder.customDomain?.host ? (
-                <dl className="dash-fields">
-                  <dt>Active mode</dt>
-                  <dd>
-                    {session.embedder.customDomain.mode === "path_rewrite"
-                      ? "Same-domain path rewrite"
-                      : "Dedicated subdomain"}
-                  </dd>
-                  <dt>Public proxy base</dt>
-                  <dd>
-                    <code>{session.embedder.customDomain.publicBase}</code>
-                  </dd>
-                  <dt>Encoded targets</dt>
-                  <dd>
-                    {session.embedder.customDomain.encodeTargets
-                      ? "Enabled (/p/<token>/e/<base64url>)"
-                      : "Cleartext (/p/<token>/<url>)"}
-                  </dd>
-                </dl>
-              ) : null}
-
-              <div className="domain-mode-tabs" role="group" aria-label="Custom domain mode">
-                <button
-                  type="button"
-                  className={
-                    domainMode === "subdomain"
-                      ? "button compact primary"
-                      : "button compact"
-                  }
-                  onClick={() => onSelectDomainMode("subdomain")}
-                >
-                  Dedicated subdomain (CNAME)
-                </button>
-                <button
-                  type="button"
-                  className={
-                    domainMode === "path_rewrite"
-                      ? "button compact primary"
-                      : "button compact"
-                  }
-                  onClick={() => onSelectDomainMode("path_rewrite")}
-                >
-                  Same-domain path rewrite
-                </button>
-              </div>
-
-              {domainMode === "path_rewrite" ? (
-                <div className="domain-warning-box" role="note">
-                  <strong>Trade-offs for same-domain path rewrites</strong>
-                  <span>
-                    Proxied documents share your site’s origin—exposing
-                    non-<code>HttpOnly</code> cookies, <code>localStorage</code>,
-                    and same-origin APIs on your domain to scripts in proxied
-                    pages unless isolated via iframe sandboxing. Incoming{" "}
-                    <code>Cookie</code> and <code>Authorization</code> headers
-                    are still stripped by Wormhole before every upstream fetch.
-                  </span>
-                  <span>
-                    Traffic is also subject to your host’s reverse-proxy rewrite
-                    timeouts, payload limits, egress billing, and lack of
-                    WebSocket/v2 tunnel proxying. Pure static hosts without
-                    reverse-proxy rewrites (such as GitHub Pages) cannot use
-                    path rewrites—use a dedicated subdomain instead.
-                  </span>
-                </div>
-              ) : (
-                <p className="aside">
-                  Point a neutral subdomain (such as{" "}
-                  <code>browse.example.com</code>) at Wormhole with a{" "}
-                  <code>CNAME</code> record. Works with pure static hosts
-                  (including GitHub Pages), keeps proxied documents off your
-                  main origin (keep your own site cookies host-only, not scoped
-                  to <code>.example.com</code>), and supports WebSockets and v2
-                  tunnels. Self-hosted single-box deploys can pair this with
-                  Caddy on-demand TLS via <code>GET /internal/tls-check</code>.
-                </p>
-              )}
-
-              <form
-                className="dash-form"
-                onSubmit={(e) => void onSaveCustomDomain(e)}
-              >
-                <label htmlFor="custom-domain-host-input">
-                  {domainMode === "path_rewrite"
-                    ? "Your site hostname (or base URL)"
-                    : "Dedicated subdomain hostname"}
-                </label>
-                <input
-                  id="custom-domain-host-input"
-                  name="host"
-                  type="text"
-                  required
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={domainHost}
-                  onChange={(e) => setDomainHost(e.target.value)}
-                  placeholder={
-                    domainMode === "path_rewrite"
-                      ? "embedder.com"
-                      : "browse.embedder.com"
-                  }
-                />
-
-                <label htmlFor="custom-domain-prefix-input">
-                  {domainMode === "path_rewrite"
-                    ? "Neutral path prefix (required — avoid /proxy)"
-                    : "Optional neutral path prefix (leave blank for subdomain root)"}
-                </label>
-                <input
-                  id="custom-domain-prefix-input"
-                  name="prefix"
-                  type="text"
-                  required={domainMode === "path_rewrite"}
-                  autoComplete="off"
-                  spellCheck={false}
-                  value={domainPrefix}
-                  onChange={(e) => setDomainPrefix(e.target.value)}
-                  placeholder={domainMode === "path_rewrite" ? "/portal" : ""}
-                />
-
-                <label className="dash-checkbox">
-                  <input
-                    type="checkbox"
-                    checked={domainEncodeTargets}
-                    onChange={(e) => setDomainEncodeTargets(e.target.checked)}
-                  />
-                  <span>
-                    Encode target URLs in path segments (
-                    <code>/p/&lt;token&gt;/e/&lt;base64url&gt;</code> — hides
-                    cleartext target hostnames in URLs)
-                  </span>
-                </label>
-
-                <div className="actions">
-                  <button
-                    type="submit"
-                    className="button primary"
-                    disabled={savingDomain}
-                  >
-                    {savingDomain ? "Saving…" : "Save custom domain"}
-                  </button>
-                  {session.embedder.customDomain?.host ? (
-                    <button
-                      type="button"
-                      className="button"
-                      disabled={savingDomain}
-                      onClick={() => void onClearCustomDomain()}
-                    >
-                      Reset to default
-                    </button>
-                  ) : null}
-                </div>
-              </form>
-
-              {domainMode === "path_rewrite" ? (
-                <div className="code-card dash-code-card">
-                  <div className="code-card-head">
-                    <span className="code-card-label">
-                      Declarative host rewrite config
-                    </span>
-                  </div>
-                  <pre className="code-card-pre">
-                    <code>{buildPathRewriteSnippet(origin, domainPrefix)}</code>
-                  </pre>
-                </div>
-              ) : null}
-
-              {session.embedder.customDomain?.host &&
-              !session.embedder.customDomain.verified ? (
-                <div
-                  className="secret-reveal-box"
-                  role="region"
-                  aria-labelledby="domain-verify-heading"
+            {(() => {
+              const configuredDomains =
+                session.embedder.customDomains && session.embedder.customDomains.length > 0
+                  ? session.embedder.customDomains
+                  : session.embedder.customDomain?.host
+                    ? [session.embedder.customDomain]
+                    : [];
+              const verifiedCount = configuredDomains.filter((d) => d.verified).length;
+              return (
+                <section
+                  className="surface-card"
+                  id="custom-domain"
+                  aria-labelledby="custom-domain-heading"
                 >
                   <div className="card-head">
-                    <h3 id="domain-verify-heading">Verify domain ownership</h3>
-                    <span className="status-chip" data-tone="warn">
-                      Action required
+                    <h2 id="custom-domain-heading">Custom domains</h2>
+                    <span
+                      className="status-chip"
+                      data-tone={
+                        verifiedCount > 0
+                          ? "ok"
+                          : configuredDomains.length > 0
+                            ? "warn"
+                            : "muted"
+                      }
+                    >
+                      {verifiedCount > 0
+                        ? `${verifiedCount} verified`
+                        : configuredDomains.length > 0
+                          ? "Pending verification"
+                          : "Default origin"}
                     </span>
                   </div>
                   <p className="aside">
-                    Prove ownership of{" "}
-                    <code>{session.embedder.customDomain.host}</code> using
-                    either option below, then click Verify:
+                    Serve the iframe shell and proxied pages on one or more of your
+                    own domains with a single <code>WORMHOLE_API_SECRET</code> and
+                    zero custom backend code.{" "}
+                    <code>&lt;WormholeFrame sessionUrl=&#123;session.iframeUrl&#125; /&gt;</code>{" "}
+                    stays unchanged—<code>POST /v1/sessions</code> uses your default
+                    verified domain when <code>host</code> is omitted, or pass{" "}
+                    <code>&#123;&quot;userId&quot;: &quot;...&quot;, &quot;host&quot;: &quot;browse.mirror2.org&quot;&#125;</code>{" "}
+                    to target a specific verified subdomain. Custom domains serve
+                    only the iframe shell and proxy routes;{" "}
+                    <code>/dashboard</code>, <code>/admin</code>, and OAuth stay on
+                    Wormhole’s primary origin.
                   </p>
-                  <dl className="dash-fields">
-                    <dt>Option 1 · DNS TXT</dt>
-                    <dd>
-                      Host:{" "}
-                      <code>{session.embedder.customDomain.txtRecordName}</code>
-                      <br />
-                      Value:{" "}
-                      <code>
-                        {session.embedder.customDomain.txtRecordValue}
-                      </code>
-                    </dd>
-                    <dt>Option 2 · HTTP file</dt>
-                    <dd>
-                      Serve{" "}
-                      <code>
-                        {session.embedder.customDomain.txtRecordValue}
-                      </code>{" "}
-                      at{" "}
-                      <code>{session.embedder.customDomain.challengeUrl}</code>
-                    </dd>
-                  </dl>
-                  <div className="actions">
+
+                  {configuredDomains.length > 0 ? (
+                    <div className="stack" aria-label="Configured custom domains">
+                      {configuredDomains.map((dom) => {
+                        const isVerifying = verifyingDomainHost === dom.host;
+                        const isMutating = mutatingDomainHost === dom.host;
+                        return (
+                          <div
+                            key={dom.host}
+                            className="secret-reveal-box"
+                            role="region"
+                            aria-label={`Custom domain ${dom.host}`}
+                          >
+                            <div className="card-head">
+                              <h3>
+                                <code>{dom.host}</code>
+                              </h3>
+                              <div className="row-actions">
+                                {dom.isDefault ? (
+                                  <span className="status-chip" data-tone="on">
+                                    Default
+                                  </span>
+                                ) : null}
+                                <span
+                                  className="status-chip"
+                                  data-tone={dom.verified ? "ok" : "warn"}
+                                >
+                                  {dom.verified ? "Verified" : "Pending verification"}
+                                </span>
+                              </div>
+                            </div>
+                            <dl className="dash-fields">
+                              <dt>Mode</dt>
+                              <dd>
+                                {dom.mode === "path_rewrite"
+                                  ? "Same-domain path rewrite"
+                                  : "Dedicated subdomain (CNAME)"}
+                              </dd>
+                              <dt>Public proxy base</dt>
+                              <dd>
+                                <code>{dom.publicBase}</code>
+                              </dd>
+                              <dt>Encoded targets</dt>
+                              <dd>
+                                {dom.encodeTargets
+                                  ? "Enabled (/p/<token>/e/<base64url>)"
+                                  : "Cleartext (/p/<token>/<url>)"}
+                              </dd>
+                              {!dom.verified ? (
+                                <>
+                                  <dt>Option 1 · DNS TXT</dt>
+                                  <dd>
+                                    Host: <code>{dom.txtRecordName}</code>
+                                    <br />
+                                    Value: <code>{dom.txtRecordValue}</code>
+                                  </dd>
+                                  <dt>Option 2 · HTTP file</dt>
+                                  <dd>
+                                    Serve <code>{dom.txtRecordValue}</code> at{" "}
+                                    <code>{dom.challengeUrl}</code>
+                                  </dd>
+                                </>
+                              ) : null}
+                            </dl>
+                            <div className="actions">
+                              {!dom.verified ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="button compact primary"
+                                    disabled={isVerifying || isMutating}
+                                    onClick={() =>
+                                      void onVerifyCustomDomain(dom.host, "auto")
+                                    }
+                                  >
+                                    {isVerifying ? "Verifying…" : "Verify now"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="button compact"
+                                    disabled={isVerifying || isMutating}
+                                    onClick={() =>
+                                      void onVerifyCustomDomain(dom.host, "dns")
+                                    }
+                                  >
+                                    Check DNS TXT
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="button compact"
+                                    disabled={isVerifying || isMutating}
+                                    onClick={() =>
+                                      void onVerifyCustomDomain(dom.host, "http")
+                                    }
+                                  >
+                                    Check HTTP challenge
+                                  </button>
+                                </>
+                              ) : null}
+                              {dom.verified && !dom.isDefault ? (
+                                <button
+                                  type="button"
+                                  className="button compact"
+                                  disabled={isVerifying || isMutating}
+                                  onClick={() =>
+                                    void onSetDefaultCustomDomain(dom.host)
+                                  }
+                                >
+                                  {isMutating ? "Updating…" : "Set default"}
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                className="button compact"
+                                disabled={isVerifying || isMutating}
+                                onClick={() => void onRemoveCustomDomain(dom.host)}
+                              >
+                                {isMutating ? "Removing…" : "Remove"}
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+
+                  <div className="domain-mode-tabs" role="group" aria-label="Custom domain mode">
                     <button
                       type="button"
-                      className="button primary"
-                      disabled={verifyingDomain}
-                      onClick={() => void onVerifyCustomDomain("auto")}
+                      className={
+                        domainMode === "subdomain"
+                          ? "button compact primary"
+                          : "button compact"
+                      }
+                      onClick={() => onSelectDomainMode("subdomain")}
                     >
-                      {verifyingDomain ? "Verifying…" : "Verify now"}
+                      Dedicated subdomain (CNAME)
                     </button>
                     <button
                       type="button"
-                      className="button compact"
-                      disabled={verifyingDomain}
-                      onClick={() => void onVerifyCustomDomain("dns")}
+                      className={
+                        domainMode === "path_rewrite"
+                          ? "button compact primary"
+                          : "button compact"
+                      }
+                      onClick={() => onSelectDomainMode("path_rewrite")}
                     >
-                      Check DNS TXT
-                    </button>
-                    <button
-                      type="button"
-                      className="button compact"
-                      disabled={verifyingDomain}
-                      onClick={() => void onVerifyCustomDomain("http")}
-                    >
-                      Check HTTP challenge
+                      Same-domain path rewrite
                     </button>
                   </div>
-                </div>
-              ) : null}
 
-              {domainError ? (
-                <p className="row-status" role="alert">
-                  {domainError}
-                </p>
-              ) : null}
-              {domainStatus ? (
-                <p className="row-status" role="status">
-                  {domainStatus}
-                </p>
-              ) : null}
-            </section>
+                  {domainMode === "path_rewrite" ? (
+                    <div className="domain-warning-box" role="note">
+                      <strong>Trade-offs for same-domain path rewrites</strong>
+                      <span>
+                        Proxied documents share your site’s origin—exposing
+                        non-<code>HttpOnly</code> cookies, <code>localStorage</code>,
+                        and same-origin APIs on your domain to scripts in proxied
+                        pages unless isolated via iframe sandboxing. Incoming{" "}
+                        <code>Cookie</code> and <code>Authorization</code> headers
+                        are still stripped by Wormhole before every upstream fetch.
+                      </span>
+                      <span>
+                        Traffic is also subject to your host’s reverse-proxy rewrite
+                        timeouts, payload limits, egress billing, and lack of
+                        WebSocket/v2 tunnel proxying. Pure static hosts without
+                        reverse-proxy rewrites (such as GitHub Pages) cannot use
+                        path rewrites—use a dedicated subdomain instead.
+                      </span>
+                    </div>
+                  ) : (
+                    <p className="aside">
+                      Point one or more neutral subdomains (such as{" "}
+                      <code>browse.mirror1.com</code>,{" "}
+                      <code>browse.mirror2.org</code>) at Wormhole with{" "}
+                      <code>CNAME</code> records (up to 25 domains per account;
+                      unlimited for admins). Works with pure static hosts
+                      (including GitHub Pages), keeps proxied documents off your
+                      main origin (keep your own site cookies host-only), and
+                      supports WebSockets, v2 tunnels, and Hybrid Remote Chromium.
+                      Self-hosted deploys can pair this with Caddy on-demand TLS via{" "}
+                      <code>GET /internal/tls-check</code>.
+                    </p>
+                  )}
+
+                  <form
+                    className="dash-form"
+                    onSubmit={(e) => void onSaveCustomDomain(e)}
+                  >
+                    <label htmlFor="custom-domain-host-input">
+                      {domainMode === "path_rewrite"
+                        ? "Your site hostname (or base URL)"
+                        : "Dedicated subdomain hostname"}
+                    </label>
+                    <input
+                      id="custom-domain-host-input"
+                      name="host"
+                      type="text"
+                      required
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={domainHost}
+                      onChange={(e) => setDomainHost(e.target.value)}
+                      placeholder={
+                        domainMode === "path_rewrite"
+                          ? "embedder.com"
+                          : "browse.embedder.com"
+                      }
+                    />
+
+                    <label htmlFor="custom-domain-prefix-input">
+                      {domainMode === "path_rewrite"
+                        ? "Neutral path prefix (required — avoid /proxy)"
+                        : "Optional neutral path prefix (leave blank for subdomain root)"}
+                    </label>
+                    <input
+                      id="custom-domain-prefix-input"
+                      name="prefix"
+                      type="text"
+                      required={domainMode === "path_rewrite"}
+                      autoComplete="off"
+                      spellCheck={false}
+                      value={domainPrefix}
+                      onChange={(e) => setDomainPrefix(e.target.value)}
+                      placeholder={domainMode === "path_rewrite" ? "/portal" : ""}
+                    />
+
+                    <label className="dash-checkbox">
+                      <input
+                        type="checkbox"
+                        checked={domainEncodeTargets}
+                        onChange={(e) => setDomainEncodeTargets(e.target.checked)}
+                      />
+                      <span>
+                        Encode target URLs in path segments (
+                        <code>/p/&lt;token&gt;/e/&lt;base64url&gt;</code> — hides
+                        cleartext target hostnames in URLs)
+                      </span>
+                    </label>
+
+                    <div className="actions">
+                      <button
+                        type="submit"
+                        className="button primary"
+                        disabled={savingDomain}
+                      >
+                        {savingDomain ? "Adding…" : "Add custom domain"}
+                      </button>
+                      {configuredDomains.length > 0 ? (
+                        <button
+                          type="button"
+                          className="button"
+                          disabled={savingDomain}
+                          onClick={() => void onClearCustomDomain()}
+                        >
+                          Clear all domains
+                        </button>
+                      ) : null}
+                    </div>
+                  </form>
+
+                  {domainMode === "path_rewrite" ? (
+                    <div className="code-card dash-code-card">
+                      <div className="code-card-head">
+                        <span className="code-card-label">
+                          Declarative host rewrite config
+                        </span>
+                      </div>
+                      <pre className="code-card-pre">
+                        <code>{buildPathRewriteSnippet(origin, domainPrefix)}</code>
+                      </pre>
+                    </div>
+                  ) : null}
+
+                  {domainError ? (
+                    <p className="row-status" role="alert">
+                      {domainError}
+                    </p>
+                  ) : null}
+                  {domainStatus ? (
+                    <p className="row-status" role="status">
+                      {domainStatus}
+                    </p>
+                  ) : null}
+                </section>
+              );
+            })()}
 
             <section
               className="surface-card"

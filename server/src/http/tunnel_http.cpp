@@ -253,9 +253,11 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
   enlarge_socket_buffers(client_fd);
 
   // Resolve custom domain prefix if this tunnel arrived on a verified embedder custom domain.
+  bool matched_custom_domain = false;
   if (auth != nullptr && !incoming.request_host.empty() && incoming.request_host != primary_host) {
     const std::optional<store::EmbedderIdentity> custom_owner = auth->lookup_custom_domain(incoming.request_host);
     if (custom_owner) {
+      matched_custom_domain = true;
       if (!custom_owner->custom_domain.active()) {
         write_http_error(client_fd, 403, "CUSTOM_DOMAIN_UNVERIFIED", "Custom domain is not verified.");
         return;
@@ -280,7 +282,8 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
   auth_req.public_origin = incoming.effective_origin.empty() ? public_origin : incoming.effective_origin;
   auth_req.client_ip = std::move(incoming.client_ip);
   auth_req.request_host = std::move(incoming.request_host);
-  auth_req.primary_host = incoming.has_forwarded_host ? incoming.effective_host : primary_host;
+  auth_req.primary_host =
+      matched_custom_domain ? primary_host : (incoming.has_forwarded_host ? incoming.effective_host : primary_host);
 
   {
     std::string mux_token;

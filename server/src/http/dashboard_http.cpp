@@ -228,6 +228,10 @@ std::string custom_domain_json(const store::CustomDomain& domain, bool include_v
   out += domain.verified ? "true" : "false";
   out += ",\"encodeTargets\":";
   out += domain.encode_targets ? "true" : "false";
+  out += ",\"isDefault\":";
+  out += domain.is_default ? "true" : "false";
+  out += ",\"createdAt\":";
+  out += std::to_string(domain.created_at);
   out += ",\"txtRecordName\":";
   out += js_quote(domain.host.empty() ? std::string{} : proxy::domain_txt_record_name(domain.host));
   out += ",\"challengeUrl\":";
@@ -337,6 +341,12 @@ std::string embedder_json(const store::EmbedderIdentity& row, const x402::Billin
   out += js_quote(row.secret_prefix);
   out += ",\"customDomain\":";
   out += custom_domain_json(row.custom_domain, include_verify_token);
+  out += ",\"customDomains\":[";
+  for (std::size_t i = 0; i < row.custom_domains.size(); ++i) {
+    if (i > 0) out.push_back(',');
+    out += custom_domain_json(row.custom_domains[i], include_verify_token);
+  }
+  out += "]";
   out += ",\"trial\":";
   out += trial_json(row, billing, now_ns);
   out += "}";
@@ -591,7 +601,8 @@ bool dashboard_path(std::string_view path) {
 bool dashboard_api_path(std::string_view path) {
   return path == "/dashboard/session" || path == "/dashboard/grant" || path == "/dashboard/users" ||
          path == "/dashboard/admin" || path == "/dashboard/balance" || path == "/dashboard/trial" ||
-         path == "/dashboard/secret" || path == "/dashboard/domain" || path == "/dashboard/domain/verify" ||
+         path == "/dashboard/secret" || path == "/dashboard/domain" || path == "/dashboard/domains" ||
+         path == "/dashboard/domain/verify" || path == "/dashboard/domain/default" ||
          path == "/dashboard/logout" || path == "/dashboard/demo/status" || path == "/dashboard/demo/session" ||
          path == "/dashboard/feedback";
 }
@@ -615,7 +626,7 @@ HttpResponse handle_dashboard_options(const AuthContext& auth, const Incoming& i
   }
   proxy::Headers extra;
   append_cors_headers(auth, incoming, extra);
-  extra.emplace_back("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  extra.emplace_back("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
   extra.emplace_back("Access-Control-Allow-Headers", "Content-Type, Accept");
   extra.emplace_back("Access-Control-Max-Age", "600");
   return make_response(204, "text/plain; charset=utf-8", std::move(extra), "", true);
@@ -1243,13 +1254,21 @@ HttpResponse handle_embedder_domain(AuthContext& auth, const Incoming& incoming,
   if (!origin_allowed_for_post(auth, incoming)) {
     return make_dashboard_error(auth, incoming, 403, "Origin not allowed.", head);
   }
+  std::string_view raw_form = incoming.body;
+  if (incoming.method == "DELETE" && raw_form.empty()) {
+    const auto q = incoming.target.find('?');
+    if (q != std::string::npos) {
+      raw_form = std::string_view(incoming.target).substr(q + 1);
+    }
+  }
   std::vector<std::pair<std::string, std::string>> fields;
-  if (!parse_form(incoming.body, fields)) {
+  if (!parse_form(raw_form, fields)) {
     return make_dashboard_error(auth, incoming, 400, "The form was unreadable.", head);
   }
   const std::string* csrf = form_field(fields, "csrf");
   const std::string* action_field = form_field(fields, "action");
-  const std::string action = action_field == nullptr || action_field->empty() ? std::string("save") : *action_field;
+  const std::string default_action = incoming.method == "DELETE" ? std::string("remove") : std::string("save");
+  const std::string action = action_field == nullptr || action_field->empty() ? default_action : *action_field;
   const bool json = wants_json(incoming.headers);
 
   std::string response_body;
@@ -1268,9 +1287,28 @@ HttpResponse handle_embedder_domain(AuthContext& auth, const Incoming& incoming,
     }
 
     if (action == "clear") {
-      if (!auth.db->clear_embedder_custom_domain(who->subject)) {
-        return make_dashboard_error(auth, incoming, 404, "That embedder is not on file.", head);
+      const std::string* host_field = form_field(fields, "host");
+      if (host_field != nullptr && !host_field->empty()) {
+        const std::string norm_host = proxy::canonical_host(*host_field);
+        if (!auth.db->remove_embedder_custom_domain(who->subject, norm_host)) {
+          return make_dashboard_error(auth, incoming, 404, "That custom domain is not configured on this account.", head);
+        }
+      } else {
+        if (!auth.db->clear_embedder_custom_domain(who->subject)) {
+          return make_dashboard_error(auth, incoming, 404, "That embedder is not on file.", head);
+        }
       }
+      auth.invalidate_custom_domain_cache();
+    } else if (action == "remove" || action == "delete") {
+      const std::string* host_field = form_field(fields, "host");
+      if (host_field == nullptr || host_field->empty()) {
+        return make_dashboard_error(auth, incoming, 400, "Specify a host to remove.", head);
+      }
+      const std::string norm_host = proxy::canonical_host(*host_field);
+      if (norm_host.empty() || !auth.db->remove_embedder_custom_domain(who->subject, norm_host)) {
+        return make_dashboard_error(auth, incoming, 404, "That custom domain is not configured on this account.", head);
+      }
+      auth.invalidate_custom_domain_cache();
     } else if (action == "save") {
       const std::string* mode_field = form_field(fields, "mode");
       const std::string* host_field = form_field(fields, "host");
@@ -1279,7 +1317,8 @@ HttpResponse handle_embedder_domain(AuthContext& auth, const Incoming& incoming,
       const std::string* scheme_field = form_field(fields, "scheme");
       const std::string* encode_field = form_field(fields, "encodeTargets");
 
-      const std::string_view mode_sv = mode_field == nullptr ? std::string_view{} : std::string_view(*mode_field);
+      const std::string_view mode_sv =
+          (mode_field == nullptr || mode_field->empty()) ? std::string_view("subdomain") : std::string_view(*mode_field);
       const std::string_view host_sv = host_field == nullptr ? std::string_view{} : std::string_view(*host_field);
       const std::string_view prefix_sv = prefix_field == nullptr ? std::string_view{} : std::string_view(*prefix_field);
       const std::string_view scheme_sv = scheme_field == nullptr ? std::string_view{} : std::string_view(*scheme_field);
@@ -1313,21 +1352,32 @@ HttpResponse handle_embedder_domain(AuthContext& auth, const Incoming& incoming,
       next.prefix = spec.prefix;
       next.encode_targets = spec.encode_targets;
 
+      const auto existing = auth.db->get_embedder_custom_domain(who->subject, next.host);
       const bool same_verified_target =
-          who->custom_domain.verified && who->custom_domain.mode == next.mode &&
-          who->custom_domain.scheme == next.scheme && who->custom_domain.host == next.host &&
-          who->custom_domain.prefix == next.prefix;
+          existing.has_value() && existing->verified && existing->mode == next.mode &&
+          existing->scheme == next.scheme && existing->host == next.host && existing->prefix == next.prefix;
       if (same_verified_target) {
         next.verified = true;
-        next.verify_token = who->custom_domain.verify_token;
+        next.verify_token = existing->verify_token;
+        next.is_default = existing->is_default;
       } else {
         next.verified = false;
         next.verify_token = session::generate_domain_verify_token();
+        next.is_default = existing.has_value() ? existing->is_default : false;
       }
 
-      const store::CustomDomainWriteResult written = auth.db->set_embedder_custom_domain(who->subject, next);
+      constexpr std::size_t k_max_custom_domains = 25;
+      const bool is_admin_user = auth::is_admin(*auth.db, who->subject);
+      const std::size_t cap = is_admin_user ? 0 : k_max_custom_domains;
+      const store::CustomDomainWriteResult written =
+          auth.db->upsert_embedder_custom_domain(who->subject, next, cap);
       if (written == store::CustomDomainWriteResult::conflict) {
         return make_dashboard_error(auth, incoming, 409, "That domain is already verified by another embedder.", head);
+      }
+      if (written == store::CustomDomainWriteResult::limit_exceeded) {
+        return make_dashboard_error(
+            auth, incoming, 400,
+            "You have reached the maximum of 25 custom domains for this account.", head);
       }
       if (written != store::CustomDomainWriteResult::ok) {
         return make_dashboard_error(auth, incoming, 404, "That embedder is not on file.", head);
@@ -1364,6 +1414,7 @@ HttpResponse handle_embedder_domain_verify(AuthContext& auth, const Incoming& in
   }
   const std::string* csrf = form_field(fields, "csrf");
   const std::string* method_field = form_field(fields, "method");
+  const std::string* host_field = form_field(fields, "host");
   const std::string method = method_field == nullptr || method_field->empty() ? std::string("auto") : *method_field;
   const bool json = wants_json(incoming.headers);
 
@@ -1385,12 +1436,21 @@ HttpResponse handle_embedder_domain_verify(AuthContext& auth, const Incoming& in
     if (csrf == nullptr || *csrf != session->csrf) {
       return make_dashboard_error(auth, incoming, 403, "The form token does not match.", head);
     }
-    if (!who->custom_domain.configured()) {
-      return make_dashboard_error(auth, incoming, 400, "Save a custom domain configuration before verifying.", head);
+    if (host_field != nullptr && !host_field->empty()) {
+      const std::string norm_host = proxy::canonical_host(*host_field);
+      const auto found = auth.db->get_embedder_custom_domain(who->subject, norm_host);
+      if (!found || !found->configured()) {
+        return make_dashboard_error(auth, incoming, 404, "That custom domain is not configured on this account.", head);
+      }
+      pending = *found;
+    } else {
+      if (!who->custom_domain.configured()) {
+        return make_dashboard_error(auth, incoming, 400, "Save a custom domain configuration before verifying.", head);
+      }
+      pending = who->custom_domain;
     }
     subject = who->subject;
     session_csrf = session->csrf;
-    pending = who->custom_domain;
     if (pending.verified) {
       already_verified = true;
       if (json) {
@@ -1446,6 +1506,62 @@ HttpResponse handle_embedder_domain_verify(AuthContext& auth, const Incoming& in
   }
   extra.emplace_back("Location", "/dashboard/");
   return make_response(302, "text/html; charset=utf-8", std::move(extra), html_page("Custom domain verified."), head);
+}
+
+HttpResponse handle_embedder_domain_default(AuthContext& auth, const Incoming& incoming, bool head) {
+  if (!origin_allowed_for_post(auth, incoming)) {
+    return make_dashboard_error(auth, incoming, 403, "Origin not allowed.", head);
+  }
+  std::vector<std::pair<std::string, std::string>> fields;
+  if (!parse_form(incoming.body, fields)) {
+    return make_dashboard_error(auth, incoming, 400, "The form was unreadable.", head);
+  }
+  const std::string* csrf = form_field(fields, "csrf");
+  const std::string* host_field = form_field(fields, "host");
+  const bool json = wants_json(incoming.headers);
+
+  std::string response_body;
+  {
+    std::lock_guard<std::mutex> lock(auth.db_mutex);
+    const std::optional<store::DashboardSession> session = dashboard_session_locked(*auth.db, incoming.headers);
+    if (!session) {
+      return make_dashboard_error(auth, incoming, 403, "Sign in required.", head);
+    }
+    const std::optional<store::EmbedderIdentity> who = auth.db->get_embedder(session->embedder_id);
+    if (!who) {
+      return make_dashboard_error(auth, incoming, 403, "Sign in required.", head);
+    }
+    if (csrf == nullptr || *csrf != session->csrf) {
+      return make_dashboard_error(auth, incoming, 403, "The form token does not match.", head);
+    }
+    if (host_field == nullptr || host_field->empty()) {
+      return make_dashboard_error(auth, incoming, 400, "Specify a custom domain host to set as default.", head);
+    }
+    const std::string norm_host = proxy::canonical_host(*host_field);
+    const store::CustomDomainWriteResult res = auth.db->set_default_custom_domain(who->subject, norm_host);
+    if (res == store::CustomDomainWriteResult::unverified) {
+      return make_dashboard_error(auth, incoming, 400, "Verify this custom domain before setting it as default.", head);
+    }
+    if (res != store::CustomDomainWriteResult::ok) {
+      return make_dashboard_error(auth, incoming, 404, "That custom domain is not configured on this account.", head);
+    }
+    auth.invalidate_custom_domain_cache();
+    if (json) {
+      const std::optional<store::EmbedderIdentity> fresh = auth.db->get_embedder(who->subject);
+      const bool admin = auth::is_admin(*auth.db, who->subject);
+      response_body = signed_in_json_locked(auth, fresh ? *fresh : *who, session->csrf, admin, true);
+    }
+  }
+
+  proxy::Headers extra;
+  extra.emplace_back("Cache-Control", "no-store");
+  if (json) {
+    append_cors_headers(auth, incoming, extra);
+    return make_response(200, "application/json; charset=utf-8", std::move(extra), std::move(response_body), head);
+  }
+  extra.emplace_back("Location", "/dashboard/");
+  return make_response(302, "text/html; charset=utf-8", std::move(extra), html_page("Default custom domain updated."),
+                       head);
 }
 
 HttpResponse handle_demo_status(AuthContext& auth, const Incoming& incoming, bool head) {

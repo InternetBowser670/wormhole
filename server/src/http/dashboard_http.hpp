@@ -106,6 +106,7 @@ HttpResponse handle_embedder_trial(AuthContext& auth, const Incoming& incoming, 
 HttpResponse handle_embedder_secret(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_embedder_domain(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_embedder_domain_verify(AuthContext& auth, const Incoming& incoming, bool head);
+HttpResponse handle_embedder_domain_default(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_demo_status(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse handle_demo_session(AuthContext& auth, const Incoming& incoming, bool head);
 HttpResponse make_dashboard_error(const AuthContext& auth, const Incoming& incoming, int status,

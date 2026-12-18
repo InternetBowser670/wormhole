@@ -4,9 +4,11 @@ blocked /dashboard /admin /auth /v1 on custom domains, Cookie/Authorization stri
 internal Caddy on-demand TLS check)."""
 
 import base64
+import hashlib
 import http.client
 import json
 import os
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -15,6 +17,8 @@ import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -252,7 +256,63 @@ def dash_post(host, port, path, cookie, origin, fields):
     )
 
 
-def mint_user_and_session(host, port, secret):
+def ws_upgrade_probe(host, port, path, extra_headers=None, subprotocol="wormhole-tunnel-mux-v1"):
+    sock = socket.create_connection((host, port), timeout=5)
+    sock.settimeout(5)
+    try:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        expected_accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode("ascii")).digest()).decode("ascii")
+        host_hdr = (extra_headers or {}).get("Host") or (extra_headers or {}).get("host") or f"{host}:{port}"
+        lines = [
+            f"GET {path} HTTP/1.1",
+            f"Host: {host_hdr}",
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            f"Sec-WebSocket-Key: {key}",
+            "Sec-WebSocket-Version: 13",
+        ]
+        if subprotocol:
+            lines.append(f"Sec-WebSocket-Protocol: {subprotocol}")
+        for k, v in (extra_headers or {}).items():
+            if k.lower() == "host":
+                continue
+            lines.append(f"{k}: {v}")
+        sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii"))
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            buf += chunk
+        head = buf.split(b"\r\n\r\n", 1)[0].decode("ascii", errors="replace").split("\r\n")
+        status = int(head[0].split(" ", 2)[1])
+        hdrs = {}
+        for line in head[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                hdrs[k.strip().lower()] = v.strip()
+        if status == 101:
+            expect(hdrs.get("sec-websocket-accept") == expected_accept, f"bad ws accept: {hdrs}")
+        return status, hdrs
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def mint_session_raw(host, port, secret, user_id, req_host=None):
+    payload = {"userId": user_id}
+    if req_host is not None:
+        payload["host"] = req_host
+    return http_exchange(
+        host, port, "POST", "/v1/sessions",
+        body=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json"},
+    )
+
+
+def mint_user_and_session(host, port, secret, req_host=None):
     u_st, _, u_body = http_exchange(
         host, port, "POST", "/v1/users",
         body=b'{"remainingBytes": 1048576}',
@@ -260,11 +320,7 @@ def mint_user_and_session(host, port, secret):
     )
     expect(u_st == 201, f"POST /v1/users got {u_st} {u_body!r}")
     user_id = json.loads(u_body)["id"]
-    s_st, _, s_body = http_exchange(
-        host, port, "POST", "/v1/sessions",
-        body=json.dumps({"userId": user_id}).encode("utf-8"),
-        headers={"Authorization": "Bearer " + secret, "Content-Type": "application/json"},
-    )
+    s_st, _, s_body = mint_session_raw(host, port, secret, user_id, req_host=req_host)
     expect(s_st == 201, f"POST /v1/sessions got {s_st} {s_body!r}")
     return json.loads(s_body)
 
@@ -597,10 +653,192 @@ def run_tests(binary, token_port, upstream_port, challenge_port):
                 host, port, "/dashboard/domain", admin_cookie, dashboard_origin,
                 {"csrf": admin_csrf, "action": "clear"},
             )
-            expect(cl_st == 200 and json.loads(cl_body)["embedder"]["customDomain"]["host"] == "",
+            expect(cl_st == 200 and json.loads(cl_body)["embedder"]["customDomain"]["host"] == ""
+                   and json.loads(cl_body)["embedder"]["customDomains"] == [],
                    f"clear domain failed: {cl_st} {cl_body!r}")
             t7, _, _ = http_exchange(host, port, "GET", "/internal/tls-check?domain=browse.embedder-b.test")
             expect(t7 == 403, f"cleared subdomain should no longer pass tls-check: {t7}")
+
+            # 11. Multi-domain Mode 2 (multiple CNAME subdomains under one embedder & API secret)
+            for path in ("/dashboard/domains", "/dashboard/domain/default"):
+                opt_st, opt_hdrs, _ = http_exchange(host, port, "OPTIONS", path, headers={"Origin": dashboard_origin})
+                expect(opt_st == 204 and header_values(opt_hdrs, "Access-Control-Allow-Origin") == [dashboard_origin],
+                       f"OPTIONS {path} failed: {opt_st} {opt_hdrs}")
+
+            # Admin adds browse.a.test, browse.b.test, and an unverified browse.pending.test
+            for sub_host in ("browse.a.test", "browse.b.test", "browse.pending.test"):
+                st, _, body = dash_post(
+                    host, port, "/dashboard/domains", admin_cookie, dashboard_origin,
+                    {"csrf": admin_csrf, "action": "save", "mode": "subdomain", "host": sub_host, "encodeTargets": "0"},
+                )
+                expect(st == 200, f"add {sub_host} got {st} {body!r}")
+
+            admin_state = dash_get(host, port, admin_cookie, dashboard_origin)
+            dom_map = {d["host"]: d for d in admin_state["embedder"]["customDomains"]}
+            expect(set(dom_map.keys()) == {"browse.a.test", "browse.b.test", "browse.pending.test"},
+                   f"unexpected customDomains: {dom_map!r}")
+            expect(dom_map["browse.a.test"]["isDefault"] is True, f"first domain should be default: {dom_map!r}")
+            expect(admin_state["embedder"]["customDomain"]["host"] == "browse.a.test",
+                   f"customDomain should mirror default: {admin_state['embedder']['customDomain']!r}")
+
+            # Publish DNS TXT records for browse.a.test and browse.b.test (leave browse.pending.test unverified)
+            Path(dns_file).write_text(
+                f"{dom_map['browse.a.test']['txtRecordName']} {dom_map['browse.a.test']['txtRecordValue']}\n"
+                f"{dom_map['browse.b.test']['txtRecordName']} {dom_map['browse.b.test']['txtRecordValue']}\n",
+                encoding="utf-8",
+            )
+            for sub_host in ("browse.a.test", "browse.b.test"):
+                vst, _, vbody = dash_post(
+                    host, port, "/dashboard/domain/verify", admin_cookie, dashboard_origin,
+                    {"csrf": admin_csrf, "host": sub_host, "method": "dns"},
+                )
+                expect(vst == 200, f"verify {sub_host} failed: {vst} {vbody!r}")
+
+            # Unverified domain cannot be set as default
+            def_bad_st, _, _ = dash_post(
+                host, port, "/dashboard/domain/default", admin_cookie, dashboard_origin,
+                {"csrf": admin_csrf, "host": "browse.pending.test"},
+            )
+            expect(def_bad_st == 400, f"expected 400 setting unverified domain as default, got {def_bad_st}")
+
+            # Minting sessions: default fallback -> browse.a.test; explicit host -> browse.b.test
+            multi_user_st, _, multi_user_body = http_exchange(
+                host, port, "POST", "/v1/users",
+                body=b'{"remainingBytes": 2097152}',
+                headers={"Authorization": "Bearer " + admin_secret, "Content-Type": "application/json"},
+            )
+            expect(multi_user_st == 201, f"create multi user got {multi_user_st}")
+            multi_uid = json.loads(multi_user_body)["id"]
+
+            st_def, _, body_def = mint_session_raw(host, port, admin_secret, multi_uid)
+            expect(st_def == 201, f"default session mint got {st_def} {body_def!r}")
+            sess_ma = json.loads(body_def)
+            tok_ma = sess_ma["token"]
+            expect(sess_ma["iframeUrl"] == f"https://browse.a.test/frame/?token={tok_ma}",
+                   f"default session iframeUrl mismatch: {sess_ma!r}")
+            expect(sess_ma["tunnelUrl"] == f"wss://browse.a.test/t/{tok_ma}",
+                   f"default session tunnelUrl mismatch: {sess_ma!r}")
+
+            st_exp, _, body_exp = mint_session_raw(host, port, admin_secret, multi_uid, req_host="BROWSE.B.TEST:443")
+            expect(st_exp == 201, f"explicit host session mint got {st_exp} {body_exp!r}")
+            sess_mb = json.loads(body_exp)
+            tok_mb = sess_mb["token"]
+            expect(sess_mb["iframeUrl"] == f"https://browse.b.test/frame/?token={tok_mb}",
+                   f"explicit host iframeUrl mismatch: {sess_mb!r}")
+            expect(sess_mb["tunnelUrl"] == f"wss://browse.b.test/t/{tok_mb}",
+                   f"explicit host tunnelUrl mismatch: {sess_mb!r}")
+
+            # Reject unverified host (400 CUSTOM_DOMAIN_UNVERIFIED) and unowned/other embedder's host (404 CUSTOM_DOMAIN_NOT_FOUND)
+            st_unv, _, body_unv = mint_session_raw(host, port, admin_secret, multi_uid, req_host="browse.pending.test")
+            expect(st_unv == 400 and json.loads(body_unv)["code"] == "CUSTOM_DOMAIN_UNVERIFIED",
+                   f"expected 400 CUSTOM_DOMAIN_UNVERIFIED, got {st_unv} {body_unv!r}")
+
+            st_other, _, body_other = mint_session_raw(host, port, admin_secret, multi_uid, req_host="embedder-a.test")
+            expect(st_other == 404 and json.loads(body_other)["code"] == "CUSTOM_DOMAIN_NOT_FOUND",
+                   f"expected 404 CUSTOM_DOMAIN_NOT_FOUND for other embedder's host, got {st_other} {body_other!r}")
+
+            st_miss, _, body_miss = mint_session_raw(host, port, admin_secret, multi_uid, req_host="nope.mirror.test")
+            expect(st_miss == 404 and json.loads(body_miss)["code"] == "CUSTOM_DOMAIN_NOT_FOUND",
+                   f"expected 404 CUSTOM_DOMAIN_NOT_FOUND for unknown host, got {st_miss} {body_miss!r}")
+
+            # Cross-domain session isolation: tok_ma works on browse.a.test, rejected 403 on browse.b.test and primary!
+            hdr_a = {"Host": "browse.a.test"}
+            hdr_b = {"Host": "browse.b.test"}
+            hdr_b_fwd = {"X-Forwarded-Host": "browse.b.test", "X-Forwarded-Proto": "https"}
+
+            expect(http_exchange(host, port, "GET", f"/frame/?token={tok_ma}", headers=hdr_a)[0] == 200,
+                   "tok_ma should succeed on browse.a.test /frame/")
+            expect(http_exchange(host, port, "GET", f"/p/{tok_ma}/http://fixture.test/page", headers=hdr_a)[0] == 200,
+                   "tok_ma should succeed on browse.a.test /p/")
+            expect(ws_upgrade_probe(host, port, f"/t/{tok_ma}/mux", extra_headers=hdr_a)[0] == 101,
+                   "tok_ma should succeed on browse.a.test /t/<tok>/mux")
+
+            for bad_hdrs in (hdr_b, hdr_b_fwd, {}):
+                expect(http_exchange(host, port, "GET", f"/frame/?token={tok_ma}", headers=bad_hdrs)[0] == 403,
+                       f"tok_ma /frame/ should be 403 on {bad_hdrs}")
+                expect(http_exchange(host, port, "GET", f"/p/{tok_ma}/http://fixture.test/page", headers=bad_hdrs)[0] == 403,
+                       f"tok_ma /p/ should be 403 on {bad_hdrs}")
+                expect(ws_upgrade_probe(host, port, f"/t/{tok_ma}/mux", extra_headers=bad_hdrs)[0] == 403,
+                       f"tok_ma /t/<tok>/mux should be 403 on {bad_hdrs}")
+
+            # Non-default subdomain tok_mb works on browse.b.test (/frame/, /p/, /t/<tok>/mux, v2 static assets), rejected 403 on browse.a.test!
+            expect(http_exchange(host, port, "GET", f"/frame/?token={tok_mb}", headers=hdr_b)[0] == 200,
+                   "tok_mb should succeed on browse.b.test /frame/")
+            expect(http_exchange(host, port, "GET", f"/frame/?token={tok_mb}", headers=hdr_b_fwd)[0] == 200,
+                   "tok_mb should succeed on X-Forwarded-Host browse.b.test /frame/")
+            for v2_asset in ("/frame/sw.js", "/mux.js", "/remote-client.js", "/backend.js"):
+                ast, _, abody = http_exchange(host, port, "GET", v2_asset, headers=hdr_b)
+                expect(ast == 200, f"v2 asset {v2_asset} on non-default subdomain got {ast}")
+                if v2_asset == "/backend.js":
+                    expect(b'"https://browse.b.test"' in abody, f"unexpected backend.js on browse.b.test: {abody!r}")
+            expect(http_exchange(host, port, "GET", f"/p/{tok_mb}/http://fixture.test/page", headers=hdr_b)[0] == 200,
+                   "tok_mb should succeed on browse.b.test /p/")
+            expect(ws_upgrade_probe(host, port, f"/t/{tok_mb}/mux", extra_headers=hdr_b)[0] == 101,
+                   "tok_mb should succeed on browse.b.test /t/<tok>/mux")
+            expect(ws_upgrade_probe(host, port, f"/t/{tok_mb}/mux", extra_headers=hdr_b_fwd)[0] == 101,
+                   "tok_mb should succeed on X-Forwarded-Host browse.b.test /t/<tok>/mux")
+            for bad_hdrs in (hdr_a, {}):
+                expect(http_exchange(host, port, "GET", f"/frame/?token={tok_mb}", headers=bad_hdrs)[0] == 403,
+                       f"tok_mb /frame/ should be 403 on {bad_hdrs}")
+                expect(ws_upgrade_probe(host, port, f"/t/{tok_mb}/mux", extra_headers=bad_hdrs)[0] == 403,
+                       f"tok_mb /t/<tok>/mux should be 403 on {bad_hdrs}")
+
+            # Unbound primary-origin session pre_sess must be rejected with 403 on custom subdomains (including X-Forwarded-Host)
+            tok_prim = pre_sess["token"]
+            expect(ws_upgrade_probe(host, port, f"/t/{tok_prim}/mux", extra_headers=hdr_b_fwd)[0] == 403,
+                   "unbound primary session /t/<tok>/mux should be 403 on X-Forwarded-Host custom subdomain")
+
+            # Switch default to browse.b.test via POST /dashboard/domain/default
+            def_st, _, def_body = dash_post(
+                host, port, "/dashboard/domain/default", admin_cookie, dashboard_origin,
+                {"csrf": admin_csrf, "host": "browse.b.test"},
+            )
+            expect(def_st == 200 and json.loads(def_body)["embedder"]["customDomain"]["host"] == "browse.b.test",
+                   f"set default to browse.b.test failed: {def_st} {def_body!r}")
+            st_def2, _, body_def2 = mint_session_raw(host, port, admin_secret, multi_uid)
+            expect(st_def2 == 201 and json.loads(body_def2)["iframeUrl"].startswith("https://browse.b.test/frame/"),
+                   f"new default session should use browse.b.test: {body_def2!r}")
+
+            # /internal/tls-check allows BOTH verified subdomains and rejects pending/removed ones
+            expect(http_exchange(host, port, "GET", "/internal/tls-check?domain=browse.a.test")[0] == 200,
+                   "tls-check should allow browse.a.test")
+            expect(http_exchange(host, port, "GET", "/internal/tls-check?domain=browse.b.test")[0] == 200,
+                   "tls-check should allow browse.b.test")
+            expect(http_exchange(host, port, "GET", "/internal/tls-check?domain=browse.pending.test")[0] == 403,
+                   "tls-check should reject unverified browse.pending.test")
+
+            # Remove browse.b.test via DELETE /dashboard/domain -> tls-check rejects it, browse.a.test remains allowed & promoted to default
+            del_st, _, del_body = http_exchange(
+                host, port, "DELETE", "/dashboard/domain",
+                body=urllib.parse.urlencode({"csrf": admin_csrf, "host": "browse.b.test"}).encode("utf-8"),
+                headers={
+                    "Cookie": "wh_dashboard=" + admin_cookie,
+                    "Origin": dashboard_origin,
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "application/json",
+                },
+            )
+            expect(del_st == 200, f"DELETE /dashboard/domain got {del_st} {del_body!r}")
+            del_emb = json.loads(del_body)["embedder"]
+            expect(del_emb["customDomain"]["host"] == "browse.a.test" and del_emb["customDomain"]["isDefault"] is True,
+                   f"browse.a.test should be promoted back to default: {del_emb!r}")
+            expect(http_exchange(host, port, "GET", "/internal/tls-check?domain=browse.b.test")[0] == 403,
+                   "removed browse.b.test should fail tls-check")
+            expect(http_exchange(host, port, "GET", "/internal/tls-check?domain=browse.a.test")[0] == 200,
+                   "remaining browse.a.test should still pass tls-check")
+
+            # Non-admin per-embedder cap (25 domains; member already has embedder-a.test -> 24 more succeed, 26th returns 400)
+            for idx in range(24):
+                cap_st, _, cap_body = dash_post(
+                    host, port, "/dashboard/domains", member_cookie, dashboard_origin,
+                    {"csrf": member_csrf, "mode": "subdomain", "host": f"m{idx}.cap.test"},
+                )
+                expect(cap_st == 200, f"member domain #{idx + 2} failed: {cap_st} {cap_body!r}")
+            over_st, _, over_body = dash_post(
+                host, port, "/dashboard/domains", member_cookie, dashboard_origin,
+                {"csrf": member_csrf, "mode": "subdomain", "host": "overflow.cap.test"},
+            )
+            expect(over_st == 400, f"expected 400 on 26th non-admin domain, got {over_st} {over_body!r}")
         finally:
             stop_process(proc)
 

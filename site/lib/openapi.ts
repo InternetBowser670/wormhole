@@ -210,7 +210,7 @@ export function buildOpenApiSpec() {
               },
             },
             "400": {
-              description: "Malformed JSON body, missing userId, or ttlSeconds out of range (60..86400).",
+              description: "Malformed JSON body, missing userId, ttlSeconds out of range (60..86400), invalid host (INVALID_HOST), or unverified custom domain (CUSTOM_DOMAIN_UNVERIFIED).",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },
@@ -234,7 +234,7 @@ export function buildOpenApiSpec() {
               },
             },
             "404": {
-              description: "End user does not exist or does not belong to the authenticated embedder.",
+              description: "End user does not exist or does not belong to the authenticated embedder (USER_NOT_FOUND), or requested host is not configured on this embedder (CUSTOM_DOMAIN_NOT_FOUND).",
               content: {
                 "application/json": {
                   schema: { $ref: "#/components/schemas/ErrorResponse" },
@@ -679,6 +679,13 @@ export function buildOpenApiSpec() {
               default: 3600,
               description: "Browse session lifetime in seconds (60 to 86400, default 3600).",
             },
+            host: {
+              type: "string",
+              minLength: 1,
+              description:
+                "Optional verified custom-domain hostname owned by this embedder (for example, browse.mirror2.org). When provided, binds the session and emits iframeUrl and tunnelUrl under that domain; when omitted, uses the embedder's default verified custom domain or falls back to Wormhole's primary origin.",
+              example: "browse.mirror2.org",
+            },
           },
         },
         BrowseSession: {
@@ -708,7 +715,7 @@ export function buildOpenApiSpec() {
               type: "string",
               format: "uri",
               description:
-                "Opaque URL to pass verbatim as sessionUrl into <WormholeFrame />. Defaults to <public_origin>/frame/?token=<token> (v2 browser engine with v1 fallback), and automatically uses the embedder's verified custom proxy base (<scheme>://<host>[<prefix>]/frame/?token=<token>[&enc=1]) when active.",
+                "Opaque URL to pass verbatim as sessionUrl into <WormholeFrame />. Uses the requested verified host, the embedder's default verified custom proxy base (<scheme>://<host>[<prefix>]/frame/?token=<token>[&enc=1]), or falls back to <public_origin>/frame/?token=<token>.",
             },
             tunnelUrl: {
               type: "string",

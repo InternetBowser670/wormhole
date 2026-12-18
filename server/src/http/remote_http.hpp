@@ -19,7 +19,7 @@ bool is_remote_ws_path(std::string_view target, AuthContext* auth, std::string_v
 // Handles GET /r/<token>/capabilities (JSON capability & origin metadata for the frame/SW).
 HttpResponse handle_remote_capabilities(const Incoming& incoming, proxy::Service& service,
                                         const RemoteChromiumManager& manager, std::string_view custom_prefix,
-                                        bool head);
+                                        std::string_view primary_host, bool head);
 
 // Runs a full Remote Chromium WebSocket session (/r/<token>/ws, subprotocol "wormhole-remote-v1"):
 // authorizes session/budget, acquires a RemoteChromiumManager slot, spawns an isolated

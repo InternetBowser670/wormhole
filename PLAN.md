@@ -92,7 +92,7 @@ The hot path is a C++20 server. Visitor TLS stays on a reverse proxy.
 <details>
 <summary>Dashboard endpoints the website calls</summary>
 
-`/dashboard/session`, `/dashboard/logout`, `/dashboard/secret`, `/dashboard/balance`, `/dashboard/trial`, `/dashboard/grant`, `/dashboard/admin`, `/dashboard/users`, `/dashboard/domain`, `/dashboard/domain/verify`, `/dashboard/feedback`, `/dashboard/demo/status`, `/dashboard/demo/session`.
+`/dashboard/session`, `/dashboard/logout`, `/dashboard/secret`, `/dashboard/balance`, `/dashboard/trial`, `/dashboard/grant`, `/dashboard/admin`, `/dashboard/users`, `/dashboard/domain`, `/dashboard/domains`, `/dashboard/domain/verify`, `/dashboard/domain/default`, `/dashboard/feedback`, `/dashboard/demo/status`, `/dashboard/demo/session`.
 
 </details>
 
@@ -457,14 +457,14 @@ Both modes hide Wormhole's hostname and server IP from network, DNS, and IP filt
 
 | Server rule | Contract |
 | --- | --- |
-| Stored on the embedder | `mode` (`path_rewrite` or `subdomain`), `scheme`, `host`, optional neutral `prefix`, `verified`, `verify_token`, `encode_targets`. Default is `--public-origin` and `/p`. |
+| Stored per embedder | `embedder_custom_domains` rows keyed by `(embedder_id, host)` with `mode` (`path_rewrite` or `subdomain`), `scheme`, `host`, optional neutral `prefix`, `verified`, `verify_token`, `encode_targets`, `is_default`, `created_at` (up to 25 domains per non-admin embedder; globally unique per verified `host`). Legacy `embedders.custom_domain_*` rows backfill on startup with `is_default = 1`. Default is `--public-origin` and `/p`. |
 | Path shapes | `/p/<token>/<target>` and unpadded base64url `/p/<token>/e/<base64url>[#fragment]` |
 | Proxies | Prefix-stripped rewrites (Vercel, Netlify, with `X-Forwarded-Host`) and prefix-preserving proxies (`/<prefix>/frame/...`, `/<prefix>/p/...`) both work. |
-| Host check | The session's embedder picks the public base. A mismatched `Host` or trusted `X-Forwarded-Host` is HTTP 403. |
-| Emitted URLs | Rewritten HTML and CSS, `Location`, `web/frame/`, and `iframeUrl` from `POST /v1/sessions` use that base. `<WormholeFrame sessionUrl>` does not change. |
+| Host check | `POST /v1/sessions` accepts optional `"host"` (selecting any verified domain owned by the embedder, else the embedder's `is_default = 1` verified domain, else primary origin) and records `custom_domain_host` on the session. `/frame/*`, `/p/*`, `/t/*`, `/r/*/capabilities`, and `/r/*/ws` enforce `Host` / trusted `X-Forwarded-Host` against that session's bound host (HTTP 403 on mismatch, including cross-subdomain mismatches within the same embedder). |
+| Emitted URLs | Rewritten HTML and CSS, `Location`, `web/frame/`, and `iframeUrl` / `tunnelUrl` from `POST /v1/sessions` use that resolved base. `<WormholeFrame sessionUrl>` does not change. |
 | Allowed paths | `/frame/*`, `/backend.js`, `is_custom_domain_static_path` engine/client assets (`/url.js`, `/rewriter.js`, `/js-rewriter.js`, `/js-runtime.js`, `/runtime-bundle.js`, `/tunnel.js`, `/ws-client.js`, `/remote-client.js`, `/x509.js`, `/ca-roots.pem`, `/tls.js`, `/cookie-jar.js`, `/http-client.js`, `/h2-client.js`, `/mux.js`, and `*-wasm.js` / `*.wasm`), `/p/*`, `/t/*`, and `/r/*` only. `/dashboard*`, `/admin*`, `/v1/*`, `/internal/*`, and dashboard `/auth/*` stay on Wormhole's primary origin and return 403 on a custom domain. |
 | Credentials | Incoming `Cookie` and `Authorization` are stripped before every upstream fetch, including a same-domain path rewrite. |
-| TLS ask | `GET /internal/tls-check?domain=<host>` is loopback-only, or allowed with `--tls-check-token`. HTTP 200 only for Wormhole's primary host or a verified `subdomain` host. |
+| TLS ask | `GET /internal/tls-check?domain=<host>` is loopback-only, or allowed with `--tls-check-token`. HTTP 200 only for Wormhole's primary host or any verified `subdomain` row in `embedder_custom_domains`. |
 
 ## Egress IP rotation & browser-aligned upstream transport
 

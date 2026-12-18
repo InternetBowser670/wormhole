@@ -623,15 +623,28 @@ def parse_remote_frame(packet):
     return fmt, frame_id, width, height, packet[12:]
 
 
-def seed_custom_domain(db_path, embedder_id, host, prefix):
+def seed_custom_domain(db_path, embedder_id, host, prefix, token=None, mode="path_rewrite", scheme="http", is_default=1):
     con = sqlite3.connect(db_path)
     try:
         con.execute(
-            "UPDATE embedders SET custom_domain_mode='path_rewrite', custom_domain_scheme='http', "
-            "custom_domain_host=?, custom_domain_prefix=?, custom_domain_encode_targets=0, "
-            "custom_domain_verify_token='tok123', custom_domain_verified=1 WHERE id=?",
-            (host, prefix, embedder_id),
+            "INSERT OR REPLACE INTO embedder_custom_domains "
+            "(embedder_id, mode, scheme, host, prefix, verified, verify_token, encode_targets, is_default, created_at) "
+            "VALUES (?, ?, ?, ?, ?, 1, 'tok123', 0, ?, 1)",
+            (embedder_id, mode, scheme, host.lower(), prefix, is_default),
         )
+        if is_default:
+            con.execute(
+                "UPDATE embedders SET custom_domain_mode=?, custom_domain_scheme=?, "
+                "custom_domain_host=?, custom_domain_prefix=?, custom_domain_encode_targets=0, "
+                "custom_domain_verify_token='tok123', custom_domain_verified=1 WHERE id=?",
+                (mode, scheme, host.lower(), prefix, embedder_id),
+            )
+        if token is not None:
+            tok_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            con.execute(
+                "UPDATE sessions SET custom_domain_host=? WHERE token_hash=?",
+                (host.lower(), tok_hash),
+            )
         con.commit()
     finally:
         con.close()
@@ -841,7 +854,7 @@ def test_custom_domain_max_sessions_and_byte_limit(binary, tmp_dir):
     )
     try:
         custom_host = f"proxy.example.test:{port}"
-        seed_custom_domain(db_path, "e_cap", custom_host, "/portal")
+        seed_custom_domain(db_path, "e_cap", custom_host, "/portal", token="tok_cap")
 
         # Custom domain allows /portal/remote-client.js and /portal/r/<token>/capabilities.
         st, _, _ = http_get(host, port, "/portal/remote-client.js", headers={"Host": custom_host})
@@ -1322,6 +1335,108 @@ def test_slow_client_backpressure_and_cumulative_ack(binary, tmp_dir):
         cdp.close()
 
 
+def test_multi_subdomain_remote_chromium(binary, tmp_dir):
+    cdp = MockCdpServer()
+    db_path = os.path.join(tmp_dir, "multi_sub_remote.sqlite")
+    proc, host, port = start_server(
+        binary,
+        base_args(
+            db_path,
+            [
+                "--allow",
+                "https://accounts.google.com/",
+                "--session",
+                "tok_seed,u_ms,e_ms,1000000",
+                "--trust-proxy",
+                "127.0.0.0/8",
+                "--remote-chromium",
+                "--remote-chromium-cdp-url",
+                f"http://127.0.0.1:{cdp.port}",
+            ],
+        ),
+    )
+    try:
+        raw_secret = "whk_remote_multi_domain_secret_0001"
+        secret_hash = hashlib.sha256(raw_secret.encode("utf-8")).hexdigest()
+        con = sqlite3.connect(db_path)
+        try:
+            con.execute(
+                "UPDATE embedders SET secret_hash=?, secret_prefix='whk_remote_m' WHERE id='e_ms'",
+                (secret_hash,),
+            )
+            con.commit()
+        finally:
+            con.close()
+
+        # Seed two verified Mode 2 subdomains under the same embedder: browse.a.test (default) and browse.b.test (non-default).
+        seed_custom_domain(db_path, "e_ms", "browse.a.test", "", mode="subdomain", scheme="https", is_default=1)
+        seed_custom_domain(db_path, "e_ms", "browse.b.test", "", mode="subdomain", scheme="https", is_default=0)
+
+        # Mint a session explicitly bound to the non-default subdomain browse.b.test.
+        conn = http.client.HTTPConnection(host, port, timeout=5)
+        conn.request(
+            "POST",
+            "/v1/sessions",
+            body=json.dumps({"userId": "u_ms", "host": "browse.b.test"}).encode("utf-8"),
+            headers={"Authorization": f"Bearer {raw_secret}", "Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        sess = json.loads(resp.read().decode("utf-8"))
+        conn.close()
+        expect(resp.status == 201, f"mint session for browse.b.test got {resp.status} {sess}")
+        tok_b = sess["token"]
+        expect(sess["iframeUrl"] == f"https://browse.b.test/frame/?token={tok_b}", f"bad iframeUrl: {sess}")
+
+        # /r/<tok_b>/capabilities succeeds on browse.b.test (Host and X-Forwarded-Host), fails 403 on browse.a.test and primary!
+        st_ok, _, body_ok = http_get(host, port, f"/r/{tok_b}/capabilities", headers={"Host": "browse.b.test"})
+        expect(st_ok == 200, f"capabilities on browse.b.test got {st_ok} {body_ok!r}")
+        caps = json.loads(body_ok.decode("utf-8"))
+        expect(caps["enabled"] is True and caps["wsPath"] == f"/r/{tok_b}/ws", f"bad caps: {caps}")
+
+        st_fwd, _, _ = http_get(
+            host, port, f"/r/{tok_b}/capabilities",
+            headers={"X-Forwarded-Host": "browse.b.test", "X-Forwarded-Proto": "https"},
+        )
+        expect(st_fwd == 200, f"capabilities on X-Forwarded-Host browse.b.test got {st_fwd}")
+
+        for wrong_hdrs in (
+            {"Host": "browse.a.test"},
+            {"X-Forwarded-Host": "browse.a.test", "X-Forwarded-Proto": "https"},
+            {},
+        ):
+            st_bad, _, _ = http_get(host, port, f"/r/{tok_b}/capabilities", headers=wrong_hdrs)
+            expect(st_bad == 403, f"capabilities for tok_b on {wrong_hdrs} expected 403, got {st_bad}")
+            ws_bad = RemoteWsClient(host, port, f"/r/{tok_b}/ws", extra_headers=wrong_hdrs)
+            expect(ws_bad.status == 403, f"/r/<tok_b>/ws on {wrong_hdrs} expected 403, got {ws_bad.status}")
+
+        # Unbound primary session tok_seed must be rejected 403 on browse.b.test via X-Forwarded-Host.
+        st_prim_bad, _, _ = http_get(
+            host, port, "/r/tok_seed/capabilities",
+            headers={"X-Forwarded-Host": "browse.b.test", "X-Forwarded-Proto": "https"},
+        )
+        expect(st_prim_bad == 403, f"unbound tok_seed capabilities on browse.b.test expected 403, got {st_prim_bad}")
+
+        # Full /r/<tok_b>/ws session succeeds on the non-default subdomain browse.b.test!
+        ws = RemoteWsClient(host, port, f"/r/{tok_b}/ws", extra_headers={"Host": "browse.b.test"})
+        expect(ws.status == 101, f"/r/<tok_b>/ws on browse.b.test got {ws.status} {ws.body!r}")
+        ws.send_json({"type": "init", "url": "https://accounts.google.com/signin", "width": 1024, "height": 768})
+        got_ready = False
+        got_frame = False
+        for _ in range(10):
+            kind, msg = ws.recv_message()
+            if kind == "json" and msg.get("type") == "ready":
+                got_ready = True
+            elif kind == "binary":
+                got_frame = True
+            if got_ready and got_frame:
+                break
+        expect(got_ready and got_frame, f"remote chromium session on non-default subdomain failed: ready={got_ready} frame={got_frame}")
+        ws.close()
+    finally:
+        stop_process(proc)
+        cdp.close()
+
+
 def main():
     if len(sys.argv) < 2:
         print("usage: remote_chromium_test.py <wormhole-binary>", file=sys.stderr)
@@ -1333,6 +1448,7 @@ def main():
         test_disabled_by_default(binary, tmp_dir)
         test_mock_cdp_lifecycle_and_handoff(binary, tmp_dir)
         test_custom_domain_max_sessions_and_byte_limit(binary, tmp_dir)
+        test_multi_subdomain_remote_chromium(binary, tmp_dir)
         test_process_launch_and_egress_proxy(binary, tmp_dir)
         test_screencast_pipelining_without_client_ack_and_ua_before_nav(binary, tmp_dir)
         test_remote_chromium_fps_cap(binary, tmp_dir)

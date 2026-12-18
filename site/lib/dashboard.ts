@@ -18,6 +18,8 @@ export type CustomDomainConfig = {
   publicBase: string;
   verified: boolean;
   encodeTargets: boolean;
+  isDefault?: boolean;
+  createdAt?: number;
   verifyToken?: string;
   txtRecordName: string;
   txtRecordValue?: string;
@@ -54,6 +56,7 @@ export type EmbedderAccount = {
   hasSecret?: boolean;
   secretPrefix?: string;
   customDomain?: CustomDomainConfig;
+  customDomains?: CustomDomainConfig[];
   trial?: TrialState;
 };
 
@@ -211,6 +214,8 @@ function parseCustomDomain(raw: unknown): CustomDomainConfig | undefined {
     publicBase: typeof cd.publicBase === "string" ? cd.publicBase : "",
     verified: cd.verified === true,
     encodeTargets: cd.encodeTargets === true,
+    isDefault: cd.isDefault === true,
+    createdAt: typeof cd.createdAt === "number" ? cd.createdAt : 0,
     verifyToken: typeof cd.verifyToken === "string" ? cd.verifyToken : undefined,
     txtRecordName: typeof cd.txtRecordName === "string" ? cd.txtRecordName : "",
     txtRecordValue:
@@ -274,6 +279,11 @@ function parseEmbedderAccount(raw: unknown): EmbedderAccount | null {
     hasSecret: typeof emb.hasSecret === "boolean" ? emb.hasSecret : false,
     secretPrefix: typeof emb.secretPrefix === "string" ? emb.secretPrefix : "",
     customDomain: parseCustomDomain(emb.customDomain),
+    customDomains: Array.isArray(emb.customDomains)
+      ? emb.customDomains
+          .map(parseCustomDomain)
+          .filter((item): item is CustomDomainConfig => item !== undefined && item.host !== "")
+      : undefined,
     trial: parseTrialState(emb.trial),
   };
 }
@@ -402,7 +412,9 @@ export async function postDashboardAction(
     | "/dashboard/balance"
     | "/dashboard/trial"
     | "/dashboard/domain"
+    | "/dashboard/domains"
     | "/dashboard/domain/verify"
+    | "/dashboard/domain/default"
     | "/dashboard/logout",
   fields: Record<string, string>,
 ): Promise<DashboardActionResult> {

@@ -109,22 +109,24 @@ embedder.com {
 :::
 ::::
 
-## Mode 2: Dedicated subdomain (`https://browse.embedder.com`)
+## Mode 2: Dedicated subdomains (`https://browse.embedder.com`)
 
-A dedicated subdomain preserves origin isolation, works with pure static hosts (including GitHub Pages), and works natively with WebSockets and the v2 encrypted tunnel.
+A dedicated subdomain preserves origin isolation, works with pure static hosts (including GitHub Pages), and works natively with WebSockets, the v2 encrypted tunnel, and Hybrid Remote Chromium.
 
-### 1. Save and verify your subdomain
+A single embedder account (and single `WORMHOLE_API_SECRET`) can verify and serve **multiple CNAME subdomains** (for example `browse.mirror1.com` and `browse.mirror2.org` — up to 25 domains per account, unlimited for admins). One verified domain can be marked as the **default** for `POST /v1/sessions` calls that omit `host`, and you can select any verified subdomain per session by passing `"host"`.
 
-1. Sign in at `/dashboard` and open **Custom domain**.
-2. Choose **Dedicated subdomain (CNAME)** and enter a neutral subdomain (for example `browse.embedder.com`). Leave the path prefix blank unless you also want a custom prefix.
-3. Click **Save custom domain**.
-4. Add the DNS `TXT` record `_wormhole-verify.browse.embedder.com` = `wormhole-verify=<whv_...>` (recommended — works before switching your `CNAME` so there is no TLS chicken-and-egg issue), or serve the HTTP challenge file.
-5. Click **Verify now**.
+### 1. Add and verify one or more subdomains
+
+1. Sign in at `/dashboard` and open **Custom domains**.
+2. Choose **Dedicated subdomain (CNAME)** and enter a neutral subdomain (for example `browse.mirror1.com`). Leave the path prefix blank unless you also want a custom prefix.
+3. Click **Add custom domain**. Repeat for additional mirror subdomains (for example `browse.mirror2.org`).
+4. For each domain, add its DNS `TXT` record `_wormhole-verify.<host>` = `wormhole-verify=<whv_...>` (recommended — works before switching your `CNAME` so there is no TLS chicken-and-egg issue), or serve the HTTP challenge file.
+5. Click **Verify now** on each domain. Use **Set default** on any verified domain to control which base `POST /v1/sessions` emits when `host` is omitted.
 
 ### 2. Point DNS and terminate TLS
 
-- **Hosted / shared-IP edge:** Point `browse.embedder.com` via `CNAME` to the shared-IP edge hostname (such as a Cloudflare for SaaS fallback origin) rather than a raw VPS IP.
-- **Self-hosted single-box with Caddy on-demand TLS:** Point `browse.embedder.com` via `CNAME` to your Wormhole host and configure Caddy's `on_demand_tls` `ask` endpoint to query Wormhole's internal ledger check (`GET /internal/tls-check?domain=<host>`):
+- **Hosted / shared-IP edge:** Point each verified subdomain via `CNAME` to the shared-IP edge hostname (such as a Cloudflare for SaaS fallback origin) rather than a raw VPS IP.
+- **Self-hosted single-box with Caddy on-demand TLS:** Point each verified subdomain via `CNAME` to your Wormhole host and configure Caddy's `on_demand_tls` `ask` endpoint to query Wormhole's internal ledger check (`GET /internal/tls-check?domain=<host>`):
 
 ```caddy title="/etc/caddy/Caddyfile (on-demand TLS for verified subdomains)"
 {
@@ -150,25 +152,32 @@ Pass `--trust-proxy 127.0.0.1` on the Wormhole server so forwarded headers from 
 When running a dedicated subdomain like `browse.embedder.com`, keep your application's own authentication cookies on `embedder.com` **host-only** (omit `Domain=.embedder.com`) so proxied pages on the subdomain cannot read them.
 :::
 
-## Zero code changes in your app
+## Zero code changes in your app (with optional per-session `host`)
 
-Your server-side integration and `<WormholeFrame />` component stay identical:
+Your server-side integration and `<WormholeFrame />` component stay identical. Omit `host` to mint under your default verified domain (or Wormhole's primary origin), or pass `"host"` to mint under any verified subdomain on your account:
 
-```ts title="Your backend still calls POST /v1/sessions as usual"
+```ts title="Mint a session using your default domain or an explicit verified subdomain"
 const session = await fetch("https://wormhole-api.internetbowser.com/v1/sessions", {
   method: "POST",
   headers: {
     Authorization: `Bearer ${process.env.WORMHOLE_API_SECRET}`,
     "Content-Type": "application/json",
   },
-  body: JSON.stringify({ userId, ttlSeconds: 3600 }),
+  body: JSON.stringify({
+    userId,
+    ttlSeconds: 3600,
+    host: "browse.mirror2.org", // optional — omit to use your default verified domain
+  }),
 }).then((r) => r.json());
 
-// With verified path-rewrite https://embedder.com/portal + encoded targets:
+// With explicit host "browse.mirror2.org":
+//   session.iframeUrl === "https://browse.mirror2.org/frame/?token=<tok>"
+//   session.tunnelUrl === "wss://browse.mirror2.org/t/<tok>"
+// With default verified path-rewrite https://embedder.com/portal + encoded targets (host omitted):
 //   session.iframeUrl === "https://embedder.com/portal/frame/?token=<tok>&enc=1"
-// With verified subdomain https://browse.embedder.com:
-//   session.iframeUrl === "https://browse.embedder.com/frame/?token=<tok>"
 ```
+
+If `host` is not configured on your embedder account, `POST /v1/sessions` returns `404` (`CUSTOM_DOMAIN_NOT_FOUND`). If `host` is configured but has not completed verification yet, it returns `400` (`CUSTOM_DOMAIN_UNVERIFIED`).
 
 ```tsx title="No change to <WormholeFrame />"
 <WormholeFrame sessionUrl={session.iframeUrl} title="Browse" />
@@ -191,7 +200,7 @@ https://<public-base>/p/<token>/e/<base64url-target-url>[#fragment]
 
 Wormhole enforces strict multi-tenant host isolation at the HTTP and proxy layers:
 
-- **Session-to-host binding:** Every `/p/<token>/*` and `/frame/?token=<token>` request validates the incoming `Host` (or trusted `X-Forwarded-Host`) against the session embedder's expected host (its verified `custom_domain_host` when active, otherwise Wormhole's primary origin host). Mismatched hosts are rejected with HTTP `403` before any upstream fetch or billing occurs.
+- **Per-session host binding:** Each minted session records its bound `custom_domain_host` (or empty for the primary origin). Every `/frame/?token=<token>`, `/p/<token>/*`, `/t/<token>/*`, `/r/<token>/capabilities`, and `/r/<token>/ws` request validates the incoming `Host` (or trusted `X-Forwarded-Host`) against that session's bound host. Mismatched hosts — including using a token minted for `browse.mirror1.com` on `browse.mirror2.org` or on the primary origin — are rejected with HTTP `403` before any upstream fetch or billing occurs.
 - **Primary-origin restriction:** Custom domains serve **only** the iframe shell (`/frame/*`, `/url.js`, `/backend.js`, `/remote-client.js`, and the v2 client modules `/tunnel.js`, `/mux.js`, `/tls.js`, `/x509.js`, `/cookie-jar.js`, `/http-client.js`, `/h2-client.js`, `/proto-wasm.js`, `/ws-client.js`, `/rewriter.js`, `/js-rewriter.js`, `/js-runtime.js`, `/runtime-bundle.js`), v1 proxy routes (`/p/*`), v2 WebSocket byte-tunnel routes (`/t/*`), and Remote Chromium routes (`/r/*`), with or without the embedder's verified path prefix. Requests to `/dashboard*`, `/admin*`, `/auth/*`, `/v1/*`, `/internal/*`, `/status`, or `/` on a custom domain return HTTP `403`.
 - **Credential stripping:** Incoming `Cookie` and `Authorization` headers are always stripped before dialing any upstream target, even under same-domain path rewrites. Only the end user's per-target cookies from Wormhole's server-side cookie jar are sent upstream.
 - **Single-tenant ownership:** Once a domain is verified by one embedder, another embedder attempting to claim the same hostname receives HTTP `409 Conflict`.

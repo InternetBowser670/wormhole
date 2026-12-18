@@ -58,7 +58,8 @@ class Db {
   // raw_token is hashed before it is stored. Prunes expired sessions as of now.
   void insert_session(std::string_view raw_token, std::string_view embedder_id, std::string_view user_id,
                       std::chrono::system_clock::time_point expiry, bool unrestricted = false,
-                      std::chrono::system_clock::time_point now = std::chrono::system_clock::now());
+                      std::chrono::system_clock::time_point now = std::chrono::system_clock::now(),
+                      std::string_view custom_domain_host = "");
 
   struct Session {
     std::string embedder_id;
@@ -66,6 +67,7 @@ class Db {
     std::chrono::system_clock::time_point expiry;
     bool unrestricted = false;
     std::string token_hash;
+    std::string custom_domain_host;
   };
 
   // nullopt when the token is unknown or expiry is not strictly after now.
@@ -81,6 +83,8 @@ class Db {
     bool verified = false;
     std::string verify_token;       // "whv_..."
     bool encode_targets = false;
+    bool is_default = false;
+    std::int64_t created_at = 0;    // epoch seconds
 
     bool configured() const noexcept {
       return !host.empty() && (mode == "path_rewrite" || mode == "subdomain");
@@ -118,12 +122,13 @@ class Db {
     bool has_secret = false;
     std::string secret_prefix;
     CustomDomain custom_domain;
+    std::vector<CustomDomain> custom_domains;
     std::int64_t trial_started_ns = 0;
     std::int64_t trial_remaining_bytes = 0;
     bool trial_ended = false;
   };
 
-  enum class CustomDomainWriteResult { ok, missing, conflict };
+  enum class CustomDomainWriteResult { ok, missing, conflict, limit_exceeded, unverified };
   enum class TrialStartResult { ok, missing, already_used, disabled };
 
   // id is the Google subject. New row: balance 0, unlimited 0, admin 0.
@@ -150,10 +155,17 @@ class Db {
   // nullopt if raw_secret is empty or not found.
   std::optional<EmbedderIdentity> lookup_embedder_by_secret(std::string_view raw_secret) const;
 
-  // Custom-domain configuration and verification state per embedder.
+  // Custom-domain configuration and verification state per embedder (multi-domain).
+  std::vector<CustomDomain> list_embedder_custom_domains(std::string_view subject) const;
+  std::optional<CustomDomain> get_embedder_custom_domain(std::string_view subject, std::string_view host) const;
+  std::optional<CustomDomain> get_default_embedder_custom_domain(std::string_view subject) const;
+  CustomDomainWriteResult upsert_embedder_custom_domain(std::string_view subject, const CustomDomain& domain,
+                                                        std::size_t max_domains = 0);
   CustomDomainWriteResult set_embedder_custom_domain(std::string_view subject, const CustomDomain& domain);
   CustomDomainWriteResult mark_custom_domain_verified(std::string_view subject, std::string_view expected_host,
                                                       std::string_view expected_token);
+  CustomDomainWriteResult set_default_custom_domain(std::string_view subject, std::string_view host);
+  bool remove_embedder_custom_domain(std::string_view subject, std::string_view host);
   bool clear_embedder_custom_domain(std::string_view subject);
   std::optional<EmbedderIdentity> lookup_embedder_by_custom_domain_host(std::string_view host) const;
   bool is_verified_subdomain_host(std::string_view domain) const;
@@ -322,7 +334,16 @@ class Db {
   mutable sqlite3_stmt* stmt_mark_domain_upd_ = nullptr;
   mutable sqlite3_stmt* stmt_clear_custom_domain_ = nullptr;
   mutable sqlite3_stmt* stmt_lookup_custom_domain_host_ = nullptr;
+  mutable sqlite3_stmt* stmt_lookup_custom_domain_legacy_ = nullptr;
   mutable sqlite3_stmt* stmt_is_verified_subdomain_host_ = nullptr;
+  mutable sqlite3_stmt* stmt_list_custom_domains_ = nullptr;
+  mutable sqlite3_stmt* stmt_get_custom_domain_ = nullptr;
+  mutable sqlite3_stmt* stmt_count_custom_domains_ = nullptr;
+  mutable sqlite3_stmt* stmt_upsert_custom_domain_ = nullptr;
+  mutable sqlite3_stmt* stmt_clear_default_domains_ = nullptr;
+  mutable sqlite3_stmt* stmt_set_default_domain_ = nullptr;
+  mutable sqlite3_stmt* stmt_delete_custom_domain_ = nullptr;
+  mutable sqlite3_stmt* stmt_delete_all_custom_domains_ = nullptr;
   mutable sqlite3_stmt* stmt_remember_admin_ = nullptr;
   mutable sqlite3_stmt* stmt_forget_admin_ = nullptr;
   mutable sqlite3_stmt* stmt_is_saved_admin_ = nullptr;

@@ -1645,7 +1645,7 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
     }
     if (std::string remote_tok;
         res.remote_chromium != nullptr && proxy::parse_remote_capabilities_target(path, remote_tok)) {
-      return handle_remote_capabilities(incoming, res.service, *res.remote_chromium, cd.prefix, head);
+      return handle_remote_capabilities(incoming, res.service, *res.remote_chromium, cd.prefix, res.primary_host, head);
     }
     if (path == "/frame") {
       if (!read_method) {
@@ -1669,7 +1669,9 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
       if (!tok.empty() && tok != "demo" && auth != nullptr) {
         std::lock_guard<std::mutex> lock(auth->db_mutex);
         const auto sess = auth->db->lookup_session(tok, std::chrono::system_clock::now());
-        allowed_session = sess.has_value() && sess->embedder_id == custom_owner->subject;
+        allowed_session =
+            sess.has_value() && sess->embedder_id == custom_owner->subject && !sess->custom_domain_host.empty() &&
+            proxy::canonical_host(sess->custom_domain_host, cd.scheme) == proxy::canonical_host(cd.host, cd.scheme);
       }
       if (!allowed_session) {
         return make_simple_response(403, "text/html; charset=utf-8", {},
@@ -1713,11 +1715,12 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
                                 html_page("Feedback is only available on Wormhole's primary origin."), head);
   }
 
-  // Reject direct access to dashboard/admin/OAuth routes when Host is an unregistered non-primary domain.
+  // Reject direct access to dashboard/admin/OAuth/frame/v2-static routes when Host is an unregistered non-primary domain.
   if (!incoming.has_forwarded_host && !incoming.request_host.empty() && incoming.request_host != res.primary_host &&
       !proxy::is_loopback_host(incoming.request_host)) {
     if (dashboard_path(path) || dashboard_api_path(path) || path == "/admin" || path.rfind("/admin/", 0) == 0 ||
-        path.rfind("/auth/", 0) == 0) {
+        path.rfind("/auth/", 0) == 0 || path == "/frame" || path == "/frame/" || path == "/frame/index.html" ||
+        is_custom_domain_static_path(path)) {
       return make_simple_response(403, "text/html; charset=utf-8", {},
                                   html_page("This route is only available on Wormhole's primary origin."), head);
     }
@@ -1728,7 +1731,7 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
   }
   if (std::string remote_tok;
       res.remote_chromium != nullptr && proxy::parse_remote_capabilities_target(path, remote_tok)) {
-    return handle_remote_capabilities(incoming, res.service, *res.remote_chromium, "", head);
+    return handle_remote_capabilities(incoming, res.service, *res.remote_chromium, "", effective_primary_host, head);
   }
 
   if (auth != nullptr && api_v1_path(path)) {
@@ -1800,8 +1803,8 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
     }
     return handle_embedder_secret(*auth, incoming, false);
   }
-  if (auth != nullptr && path == "/dashboard/domain") {
-    if (incoming.method != "POST") {
+  if (auth != nullptr && (path == "/dashboard/domain" || path == "/dashboard/domains")) {
+    if (incoming.method != "POST" && incoming.method != "DELETE") {
       return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
     }
     return handle_embedder_domain(*auth, incoming, false);
@@ -1811,6 +1814,12 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
       return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
     }
     return handle_embedder_domain_verify(*auth, incoming, false);
+  }
+  if (auth != nullptr && path == "/dashboard/domain/default") {
+    if (incoming.method != "POST") {
+      return make_dashboard_error(*auth, incoming, 405, "Method not allowed.", false);
+    }
+    return handle_embedder_domain_default(*auth, incoming, false);
   }
   if (auth != nullptr && path == "/dashboard/demo/status") {
     if (!read_method) {
@@ -1847,7 +1856,7 @@ HttpResponse handle_request(Incoming incoming, const ServerResources& res) {
           demo_found = auth->db->lookup_free_demo_session(tok, now);
         }
       }
-      if (found && found->custom_domain.active()) {
+      if (found && (!found->session.custom_domain_host.empty() || found->custom_domain.active())) {
         return make_simple_response(403, "text/html; charset=utf-8", {},
                                     html_page("Host does not match this browse session."), head);
       }

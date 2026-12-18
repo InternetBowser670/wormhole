@@ -170,11 +170,13 @@ Mints a 256-bit cryptographic browse token bound to the authenticated embedder a
   ```json
   {
     "userId": "usr_0123456789abcdef",
-    "ttlSeconds": 3600
+    "ttlSeconds": 3600,
+    "host": "browse.mirror2.org"
   }
   ```
-  - `userId`: required string. Must belong to the authenticated embedder (returns `404` otherwise).
+  - `userId`: required string. Must belong to the authenticated embedder (returns `404` `USER_NOT_FOUND` otherwise).
   - `ttlSeconds`: optional integer in `60..86400`. Defaults to `3600` (1 hour).
+  - `host`: optional verified custom-domain hostname owned by the authenticated embedder (e.g. `"browse.mirror2.org"`). When supplied, binds the session to that host and emits `iframeUrl` and `tunnelUrl` under it (`404` `CUSTOM_DOMAIN_NOT_FOUND` if not owned, `400` `CUSTOM_DOMAIN_UNVERIFIED` if unverified). When omitted, uses the embedder's default verified custom domain or falls back to Wormhole's primary origin.
 - **Response (`201 Created`, `Cache-Control: no-store`):**
   ```json
   {
@@ -247,13 +249,13 @@ Embedders can serve the iframe shell and proxied resources on their own domain w
    - Verify ownership via DNS TXT (`_wormhole-verify.<host>` = `wormhole-verify=<whv_...>`) or static HTTP file (`https://embedder.com/.well-known/wormhole-verify.txt`).
    - Enable encoded target-URL path segments (`/p/<token>/e/<base64url>[#fragment]`, on by default for path rewrites) so target hostnames do not appear in cleartext.
    - **Trade-offs:** proxied pages share `embedder.com`'s origin (exposing non-`HttpOnly` cookies, `localStorage`, and same-origin APIs unless sandboxed; incoming `Cookie` and `Authorization` headers are still stripped before every upstream fetch) and traffic is subject to your host's rewrite timeouts, payload limits, egress billing, and lack of WebSockets/v2 tunnel. Pure static hosts without rewrites (such as GitHub Pages) cannot use path rewrites.
-2. **Dedicated subdomain (`https://<sub.embedder.com>`):**
-   - Point a neutral subdomain at Wormhole via `CNAME` and verify ownership via DNS TXT (`_wormhole-verify.<sub.embedder.com>`) or HTTP challenge.
-   - Preserves origin isolation (keep your main site's cookies host-only, without `Domain=.embedder.com`), works with pure static hosts including GitHub Pages, and supports WebSockets and the v2 tunnel. Self-hosted single-box deploys can terminate TLS with Caddy `on_demand_tls` querying `GET /internal/tls-check?domain=<host>`.
+2. **Dedicated subdomains (`https://<sub.embedder.com>`):**
+   - Point one or more neutral subdomains (such as `browse.mirror1.com`, `browse.mirror2.org` — up to 25 per account, unlimited for admins) at Wormhole via `CNAME` under a single `WORMHOLE_API_SECRET`, and verify each via DNS TXT (`_wormhole-verify.<host>`) or HTTP challenge (`POST /dashboard/domains`, `POST /dashboard/domain/verify`, `POST /dashboard/domain/default`).
+   - Preserves origin isolation (keep your main site's cookies host-only, without `Domain=.embedder.com`), works with pure static hosts including GitHub Pages, and supports WebSockets, the v2 tunnel, and Hybrid Remote Chromium. Self-hosted single-box deploys can terminate TLS with Caddy `on_demand_tls` querying `GET /internal/tls-check?domain=<host>`, which returns `200` for any verified subdomain in `embedder_custom_domains`.
 
 **Isolation guarantees:**
-- Once verified, `POST /v1/sessions` automatically emits `iframeUrl` under your custom proxy base (with `&enc=1` when target encoding is on). Keep calling `/v1/*` on Wormhole's primary API origin.
-- Every `/p/<token>/*` and `/frame/?token=<token>` request enforces `Host` / trusted `X-Forwarded-Host` against the session embedder's expected host (`403` on mismatch).
+- `POST /v1/sessions` binds each session to the requested verified `host` (or your default verified custom domain when `host` is omitted) and emits `iframeUrl` and `tunnelUrl` under that base (with `&enc=1` when target encoding is on). Keep calling `/v1/*` on Wormhole's primary API origin.
+- Every `/frame/?token=<token>`, `/p/<token>/*`, `/t/<token>/*`, `/r/<token>/capabilities`, and `/r/<token>/ws` request enforces `Host` / trusted `X-Forwarded-Host` against the **session's bound `custom_domain_host`** (or primary host when unbound), returning `403` on mismatch — including across two different verified subdomains on the same embedder account.
 - Custom domains serve only `/frame/*`, `/url.js`, `/backend.js`, `/remote-client.js`, `/p/*`, `/t/*`, `/r/*`, and the v2 browser engine modules (`/rewriter.js`, `/js-rewriter.js`, `/js-runtime.js`, `/runtime-bundle.js`, `/tunnel.js`, `/mux.js`, `/ws-client.js`, `/x509.js`, `/ca-roots.pem`, `/tls.js`, `/cookie-jar.js`, `/http-client.js`, `/h2-client.js`, `/rewriter-wasm.*`, `/net-wasm.js`, `/net-wasm.wasm`, `/net-wasm-simd.wasm`, `/proto-wasm.*`); `/dashboard*`, `/admin*`, `/auth/*`, `/v1/*`, and `/internal/*` stay strictly on Wormhole's primary origin (`403` on custom domains).
 
 ---

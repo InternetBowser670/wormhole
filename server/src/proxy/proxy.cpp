@@ -765,6 +765,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   std::string embedder;
   std::string user;
   std::string session_key;
+  std::string session_bound_host;
   store::CustomDomain custom_domain;
   bool free_demo = false;
   bool unrestricted = false;
@@ -780,6 +781,7 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
       user = found->session.user_id;
       unrestricted = found->session.unrestricted;
       session_key = found->session.token_hash;
+      session_bound_host = found->session.custom_domain_host;
       custom_domain = found->custom_domain;
       if (!is_admin) {
         if (found->budgets.user_remaining <= 0) return page(403, "byte limit");
@@ -818,7 +820,11 @@ Response Service::handle(const Request& request, const Upstream& fetch) {
   const std::string& effective_dashboard_origin =
       request.dashboard_origin.empty() ? settings_.dashboard_origin : request.dashboard_origin;
 
-  const bool use_custom_domain = !free_demo && custom_domain.active();
+  const bool bound_to_custom_domain = !free_demo && !session_bound_host.empty();
+  if (bound_to_custom_domain && !custom_domain.active()) {
+    return page(403, "Host does not match this browse session.");
+  }
+  const bool use_custom_domain = bound_to_custom_domain && custom_domain.active();
   const std::string effective_base = use_custom_domain ? custom_domain.public_base() : effective_origin;
   const bool encode_targets = use_custom_domain && custom_domain.encode_targets;
   const std::string expected_host =
@@ -1311,6 +1317,7 @@ TunnelGrant Service::authorize_tunnel(const Request& request) {
   std::string embedder;
   std::string user;
   std::string session_key;
+  std::string session_bound_host;
   store::CustomDomain custom_domain;
   store::Db::Budgets budgets{0, 0, false};
   bool free_demo = false;
@@ -1330,6 +1337,7 @@ TunnelGrant Service::authorize_tunnel(const Request& request) {
       user = found->session.user_id;
       unrestricted = found->session.unrestricted;
       session_key = found->session.token_hash;
+      session_bound_host = found->session.custom_domain_host;
       custom_domain = found->custom_domain;
     } else {
       const auto demo_found = db_.lookup_free_demo_session(token, now);
@@ -1351,7 +1359,11 @@ TunnelGrant Service::authorize_tunnel(const Request& request) {
 
   const std::string& effective_origin =
       request.public_origin.empty() ? settings_.public_origin : request.public_origin;
-  const bool use_custom_domain = !free_demo && custom_domain.active();
+  const bool bound_to_custom_domain = !free_demo && !session_bound_host.empty();
+  if (bound_to_custom_domain && !custom_domain.active()) {
+    return deny_tunnel(403, "HOST_MISMATCH", "Host does not match this browse session.");
+  }
+  const bool use_custom_domain = bound_to_custom_domain && custom_domain.active();
   const std::string expected_host =
       use_custom_domain
           ? canonical_host(custom_domain.host, custom_domain.scheme)
@@ -1500,6 +1512,7 @@ bool Service::authorize_session_core(const Request& request, std::string_view to
   std::string embedder;
   std::string user;
   std::string session_key;
+  std::string session_bound_host;
   store::CustomDomain custom_domain;
   store::Db::Budgets budgets{0, 0, false};
   bool free_demo = false;
@@ -1519,6 +1532,7 @@ bool Service::authorize_session_core(const Request& request, std::string_view to
       user = found->session.user_id;
       unrestricted = found->session.unrestricted;
       session_key = found->session.token_hash;
+      session_bound_host = found->session.custom_domain_host;
       custom_domain = found->custom_domain;
     } else {
       const auto demo_found = db_.lookup_free_demo_session(token, now);
@@ -1543,7 +1557,12 @@ bool Service::authorize_session_core(const Request& request, std::string_view to
       request.public_origin.empty() ? settings_.public_origin : request.public_origin;
   const std::string dashboard_origin =
       request.dashboard_origin.empty() ? settings_.dashboard_origin : request.dashboard_origin;
-  const bool use_custom_domain = !free_demo && custom_domain.active();
+  const bool bound_to_custom_domain = !free_demo && !session_bound_host.empty();
+  if (bound_to_custom_domain && !custom_domain.active()) {
+    out_grant = deny_tunnel(403, "HOST_MISMATCH", "Host does not match this browse session.");
+    return false;
+  }
+  const bool use_custom_domain = bound_to_custom_domain && custom_domain.active();
   const std::string expected_host =
       use_custom_domain
           ? canonical_host(custom_domain.host, custom_domain.scheme)

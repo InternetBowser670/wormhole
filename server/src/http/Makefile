@@ -81,8 +81,8 @@ wormhole$(EXE): $(OBJS)
 $(BUILD)/forwarded_test$(EXE): $(BUILD)/forwarded.o ../../tests/proxy/forwarded_test.cpp ../proxy/forwarded.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) ../../tests/proxy/forwarded_test.cpp $(BUILD)/forwarded.o -o $@
 
-$(BUILD)/custom_domain_test$(EXE): $(BUILD)/custom_domain.o $(BUILD)/forwarded.o $(BUILD)/charset.o $(BUILD)/css.o $(BUILD)/html.o $(BUILD)/rewriter.o $(BUILD)/url.o ../../tests/proxy/custom_domain_test.cpp ../proxy/custom_domain.hpp ../rewriter/rewriter.hpp ../rewriter/url.hpp | $(BUILD)
-	$(CXX) $(CXXFLAGS) ../../tests/proxy/custom_domain_test.cpp $(BUILD)/custom_domain.o $(BUILD)/forwarded.o $(BUILD)/charset.o $(BUILD)/css.o $(BUILD)/html.o $(BUILD)/rewriter.o $(BUILD)/url.o -o $@
+$(BUILD)/custom_domain_test$(EXE): $(BUILD)/custom_domain.o $(BUILD)/forwarded.o $(BUILD)/charset.o $(BUILD)/css.o $(BUILD)/html.o $(BUILD)/rewriter.o $(BUILD)/url.o $(BUILD)/db.o ../../tests/proxy/custom_domain_test.cpp ../proxy/custom_domain.hpp ../rewriter/rewriter.hpp ../rewriter/url.hpp ../store/db.hpp | $(BUILD)
+	$(CXX) $(CXXFLAGS) ../../tests/proxy/custom_domain_test.cpp $(BUILD)/custom_domain.o $(BUILD)/forwarded.o $(BUILD)/charset.o $(BUILD)/css.o $(BUILD)/html.o $(BUILD)/rewriter.o $(BUILD)/url.o $(BUILD)/db.o -o $@ $(LDLIBS)
 
 $(BUILD)/egress_test$(EXE): $(BUILD)/egress.o ../../tests/proxy/egress_test.cpp egress.hpp | $(BUILD)
 	$(CXX) $(CXXFLAGS) ../../tests/proxy/egress_test.cpp $(BUILD)/egress.o -o $@

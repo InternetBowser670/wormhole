@@ -119,11 +119,11 @@ Content-Type: application/json
 
 | Status | Meaning |
 | --- | --- |
-| `201` | Browse session minted. Pass `iframeUrl` verbatim to `<WormholeFrame />` (automatically uses your verified custom proxy base with optional `&enc=1` when active). |
-| `400` | Malformed JSON, missing `userId`, or `ttlSeconds` outside `60..86400`. |
+| `201` | Browse session minted. Pass `iframeUrl` verbatim to `<WormholeFrame />` (uses the requested verified `host`, your default verified custom domain, or Wormhole's primary origin). |
+| `400` | Malformed JSON, missing `userId`, `ttlSeconds` outside `60..86400`, invalid `host` (`INVALID_HOST`), or unverified custom domain (`CUSTOM_DOMAIN_UNVERIFIED`). |
 | `401` | Missing or invalid embedder secret. |
 | `403` | Sent to a custom proxy domain instead of Wormhole's primary API origin (`CUSTOM_DOMAIN_FORBIDDEN`). |
-| `404` | `userId` does not exist or belongs to a different embedder. |
+| `404` | `userId` does not exist or belongs to a different embedder (`USER_NOT_FOUND`), or requested `host` is not configured on this embedder (`CUSTOM_DOMAIN_NOT_FOUND`). |
 | `405` | Non-`POST` HTTP method. |
 
 ## `GET | POST /p/<token>/<target-url>` (and `/p/<token>/e/<base64url>`)
@@ -188,10 +188,11 @@ These routes authenticate via the `HttpOnly` `wh_dashboard` Google OAuth session
 
 | Method & Path | Who | Purpose |
 | --- | --- | --- |
-| `GET /dashboard/session` | Signed-in / signed-out | Returns session identity, `hasSecret`, `secretPrefix`, `customDomain`, `ownUsers`, and (for saved admins only) `admins`, `embedders`, and global `users`. |
+| `GET /dashboard/session` | Signed-in / signed-out | Returns session identity, `hasSecret`, `secretPrefix`, `customDomain` (default domain), `customDomains` (all configured domains), `ownUsers`, and (for saved admins only) `admins`, `embedders`, and global `users`. |
 | `POST /dashboard/secret` | Signed-in embedder | Generates or rotates the embedder API secret (`whk_...`) and returns it once. |
-| `POST /dashboard/domain` | Signed-in embedder | Saves (`action=save`, with `mode`, `host`, optional `prefix`, `encodeTargets`) or clears (`action=clear`) the embedder's custom proxy base (`409` if already verified by another embedder). |
-| `POST /dashboard/domain/verify` | Signed-in embedder | Verifies ownership of the saved custom domain via DNS TXT (`_wormhole-verify.<host>`) and/or HTTP challenge (`/.well-known/wormhole-verify.txt`), returning `422` if not yet matched. |
+| `POST /dashboard/domain` / `POST /dashboard/domains` / `DELETE /dashboard/domain` | Signed-in embedder | Adds or updates a custom domain (`action=save`, up to 25 per account; unlimited for admins; `409` if already verified by another embedder), removes a specific host (`action=remove` or `DELETE` with `host`), or clears all domains (`action=clear` without `host`). |
+| `POST /dashboard/domain/verify` | Signed-in embedder | Verifies ownership of the specified `host` (or default domain if omitted) via DNS TXT (`_wormhole-verify.<host>`) and/or HTTP challenge (`/.well-known/wormhole-verify.txt`), returning `422` if not yet matched. |
+| `POST /dashboard/domain/default` | Signed-in embedder | Marks a verified custom domain (`host`) as the embedder's default domain for `POST /v1/sessions` when `host` is omitted (`400` if unverified, `404` if not found). |
 | `POST /dashboard/trial` | Signed-in embedder | Activates the once-per-account Operator Trial (10 minutes or 40 MB, whichever comes first). |
 | `POST /dashboard/logout` | Signed-in embedder | Deletes the dashboard session cookie and revokes active free-demo sessions. |
 | `POST /dashboard/balance` | Saved admin | Sets remaining byte balance on a stored embedder (`404` if missing). |
