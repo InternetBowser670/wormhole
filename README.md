@@ -1,7 +1,10 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
 Licensed under the [PolyForm Strict License 1.0.0](LICENSE). Noncommercial use is allowed. Copies, changes, and forks are not.
+Commercial sites are permitted on the hosted service under its [Terms](https://wormhole.internetbowser.com/terms). The source code and self-hosting remain noncommercial under PolyForm Strict 1.0.0.
 InternetBowser, https://internetbowser.com
+
+Support: [internetbowsergd@gmail.com](mailto:internetbowsergd@gmail.com) for integration and general help. [Feedback](https://wormhole.internetbowser.com/feedback) for bug reports and feature requests. [/abuse](https://wormhole.internetbowser.com/abuse) for abuse reports.
 
 # Wormhole
 

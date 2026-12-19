@@ -4,6 +4,8 @@ Official command-line tool for interacting with the [Wormhole](https://wormhole.
 
 ## Usage from a Repository Checkout
 
+`@internetbowser/wormhole-cli` is not currently published on npm (`npm install` / `npx` from the registry is unavailable). Clone the repository and link it locally:
+
 ```bash
 git clone https://github.com/InternetBowser670/wormhole.git
 cd wormhole
@@ -51,3 +53,4 @@ wormhole lb status
 - HTTP API reference: https://wormhole.internetbowser.com/docs/api
 - OpenAPI 3.1 schema: https://wormhole.internetbowser.com/openapi.json
 - Agent instructions: https://wormhole.internetbowser.com/llms.txt
+- Support: internetbowsergd@gmail.com

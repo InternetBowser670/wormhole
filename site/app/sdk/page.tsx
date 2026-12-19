@@ -98,8 +98,11 @@ const session = await sessionRes.json(); // pass session.iframeUrl to <WormholeF
         <section className="section" aria-labelledby="sdk-files-heading">
           <h2 id="sdk-files-heading">SDK &amp; embed files in the repository</h2>
           <p>
-            Wormhole ships typed React source, zero-bundler ESM +{" "}
-            <code>.d.ts</code> declarations, and plain static-site DOM helpers:
+            <code>@wormhole/embed</code> is private to the repository and is not
+            published on npm. Copy the file you need directly from{" "}
+            <code>web/embed/</code> or <code>web/react/</code>—Wormhole ships
+            typed React source, zero-bundler ESM + <code>.d.ts</code>{" "}
+            declarations, and plain static-site DOM helpers:
           </p>
           <ul>
             <li>
@@ -130,7 +133,12 @@ const session = await sessionRes.json(); // pass session.iframeUrl to <WormholeF
             <Link href="/docs/api">Wormhole HTTP API Reference</Link>,{" "}
             <Link href="/docs/agent-prompts">AI Agent Setup Prompts</Link>,{" "}
             <a href="/openapi.json">OpenAPI 3.1 Spec</a>, and{" "}
-            <a href={GITHUB_ORG_URL}>InternetBowser670 on GitHub</a>.
+            <a href={GITHUB_ORG_URL}>InternetBowser670 on GitHub</a>. For direct
+            support, email{" "}
+            <a href="mailto:internetbowsergd@gmail.com">
+              internetbowsergd@gmail.com
+            </a>
+            .
           </p>
         </section>
       </article>

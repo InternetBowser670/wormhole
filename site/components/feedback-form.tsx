@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { useState, type FormEvent } from "react";
+import { CONTACT_EMAIL } from "@/lib/legal";
 
 export function FeedbackForm({ origin }: { origin: string }) {
   const [pending, setPending] = useState(false);
@@ -44,6 +45,11 @@ export function FeedbackForm({ origin }: { origin: string }) {
 
   return (
     <section className="surface-card feedback-form-card" aria-label="Feedback form">
+      <p className="aside">
+        Need integration help or have a broken site? Email{" "}
+        <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>. For abuse or privacy requests,
+        use <Link href="/abuse">Report abuse</Link>.
+      </p>
       {receipt ? (
         <div className="dash-form">
           <h2>Feedback received</h2>

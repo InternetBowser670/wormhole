@@ -51,8 +51,9 @@ export default function CliPage() {
         <section className="section" aria-labelledby="cli-install-heading">
           <h2 id="cli-install-heading">Run from repository checkout</h2>
           <p>
-            Requires Node.js 18 or newer with zero external npm dependencies.
-            Link the <code>wormhole</code> binary locally from a repository clone:
+            <code>@internetbowser/wormhole-cli</code> is not currently published
+            on npm, so install or run it from a repository clone. It requires
+            Node.js 18 or newer with zero external npm dependencies:
           </p>
           <pre className="code-card-pre">
             <code>{`git clone ${GITHUB_REPO_URL}.git
@@ -121,7 +122,12 @@ wormhole lb add ubuntu@10.0.0.12 --origin https://wormhole-api.example.com --lb-
             <Link href="/docs">Wormhole API Documentation</Link>,{" "}
             <a href="/openapi.json">OpenAPI 3.1 Specification</a>,{" "}
             <a href="/llms.txt">/llms.txt</a>, and{" "}
-            <a href={GITHUB_ORG_URL}>InternetBowser670 on GitHub</a>.
+            <a href={GITHUB_ORG_URL}>InternetBowser670 on GitHub</a>. For direct
+            support, email{" "}
+            <a href="mailto:internetbowsergd@gmail.com">
+              internetbowsergd@gmail.com
+            </a>
+            .
           </p>
         </section>
       </article>

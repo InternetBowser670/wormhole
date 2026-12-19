@@ -1,9 +1,9 @@
 import { SITE_ORIGIN } from "@/lib/api-error";
 
-export const CONTACT_EMAIL = "internetbowser670@gmail.com";
+export const CONTACT_EMAIL = "internetbowsergd@gmail.com";
 export const OPERATOR_NAME = "InternetBowser";
-export const POLICY_UPDATED = "2026-12-07";
-export const POLICY_UPDATED_LABEL = "7 December 2026";
+export const POLICY_UPDATED = "2026-12-19";
+export const POLICY_UPDATED_LABEL = "19 December 2026";
 
 export type Inline =
   | string
@@ -104,7 +104,7 @@ export const termsDocument: LegalDoc = {
           "An embedder is the person who signs in with Google or calls the API with an embedder secret. A visitor is a person who opens a page through an embedder's session. Visitors are not Wormhole accounts and do not get a Wormhole password.",
         ),
         p(
-          "A copy of the software you run yourself is your service. These terms cover InternetBowser's hosted service. The source code remains under the ",
+          "A copy of the software you run yourself is your service. These terms cover InternetBowser's hosted service. Commercial sites are permitted on the hosted service under these terms. The source code and self-hosting remain under the ",
           {
             t: "a",
             href: "https://polyformproject.org/licenses/strict/1.0.0",
@@ -131,7 +131,7 @@ export const termsDocument: LegalDoc = {
           "v2 is the default. The visitor's browser speaks TLS to the target through Wormhole's tunnel. Wormhole records the destination and the byte count. v1 is the fallback: the server fetches the page and rewrites HTML and CSS. v1 leaves script source unchanged.",
         ),
         p(
-          "The service refuses loopback, link-local, and private addresses. Signing in to Google inside a proxied page, and a fallback when a target refuses to be framed, are still open. The dashboard's Google sign-in is separate and works today.",
+          "The service refuses loopback, link-local, and private addresses. v2 supports in-proxy OAuth and Google sign-in inside the iframe, with optional Hybrid Remote Chromium viewport handoff when enabled on the server or an external-tab fallback when disabled. Target sites can still block embedding or sign-in. The dashboard's Google sign-in is separate.",
         ),
       ],
     },

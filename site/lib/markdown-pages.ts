@@ -284,6 +284,8 @@ function buildCliMarkdown(): string {
     "",
     "## Run from Repository Checkout",
     "",
+    "`@internetbowser/wormhole-cli` is not currently published on npm. Clone the repository and link it locally or run `node cli/bin/wormhole.mjs` directly.",
+    "",
     "```bash",
     `git clone ${GITHUB_REPO_URL}.git`,
     "cd wormhole",
@@ -310,6 +312,7 @@ function buildCliMarkdown(): string {
     `- [Wormhole SDK & React Embed](${SITE_ORIGIN}/sdk)`,
     `- [OpenAPI 3.1 Specification](${SITE_ORIGIN}/openapi.json)`,
     `- [GitHub CLI Source](${GITHUB_REPO_URL}/tree/main/cli)`,
+    "- Direct support: [internetbowsergd@gmail.com](mailto:internetbowsergd@gmail.com)",
     "",
   ].join("\n");
 }
@@ -332,6 +335,8 @@ function buildSdkMarkdown(): string {
     "",
     "## Repository Files",
     "",
+    "`@wormhole/embed` is private to the repository and not published on npm. Copy the source file you need directly from `web/embed/` or `web/react/`.",
+    "",
     "- `web/embed/WormholeFrame.tsx` — React TypeScript component",
     "- `web/react/WormholeFrame.js` + `web/react/WormholeFrame.d.ts` — Zero-bundler ESM module & declarations",
     "- `web/embed/wormhole-frame.js` — Vanilla DOM mount helper",
@@ -343,6 +348,7 @@ function buildSdkMarkdown(): string {
     `- [Code Examples](${SITE_ORIGIN}/docs/examples)`,
     `- [Wormhole CLI](${SITE_ORIGIN}/cli)`,
     `- [GitHub Embed Source](${GITHUB_REPO_URL}/tree/main/web/embed)`,
+    "- Direct support: [internetbowsergd@gmail.com](mailto:internetbowsergd@gmail.com)",
     "",
   ].join("\n");
 }
@@ -455,6 +461,7 @@ export async function renderPageMarkdown(
         "",
         `Use the [feedback form](${SITE_ORIGIN}/feedback) to report a bug or suggest an improvement.`,
         `For programmatic submissions, see the [HTTP API and MCP guide](${SITE_ORIGIN}/docs/feedback).`,
+        "For direct integration or account support, email [internetbowsergd@gmail.com](mailto:internetbowsergd@gmail.com).",
         "",
       ].join("\n"),
       cacheControl: "public, max-age=300",

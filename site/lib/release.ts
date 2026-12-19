@@ -14,6 +14,30 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.3.7",
+    date: "2026-12-19",
+    displayDate: "19 December 2026",
+    summary:
+      "Update Terms for v2.3.x sign-in and commercial hosted use, clarify npm package status, and switch contact/support email to internetbowsergd@gmail.com.",
+    notes: [
+      {
+        id: "v2-3-7-terms-update",
+        title: "Updated Terms copy",
+        body: "Updated /terms to reflect v2 in-proxy OAuth/Google sign-in and optional Hybrid Remote Chromium handoff, and updated POLICY_UPDATED to 19 December 2026.",
+      },
+      {
+        id: "v2-3-7-commercial-license-and-support",
+        title: "Commercial hosted-service licensing clarity and direct support",
+        body: "Clarified across README.md, PLAN.md, /terms, and the site footer that commercial sites are permitted on the hosted service under /terms while source code and self-hosting remain under PolyForm Strict 1.0.0. Updated the contact/support/abuse email to internetbowsergd@gmail.com and added direct mailto links in the footer, /feedback form, /cli, /sdk, /llms.txt, and Markdown pages.",
+      },
+      {
+        id: "v2-3-7-package-install-clarity",
+        title: "CLI and SDK install status alignment",
+        body: "Clarified across cli/README.md, /cli, /sdk, site/content/docs/react-embed.md, and agent/Markdown docs that @internetbowser/wormhole-cli and @wormhole/embed are not currently published on npm (use a repo checkout for the CLI and copy from web/embed/ or web/react/ for the embed component).",
+      },
+    ],
+  },
+  {
     version: "2.3.6",
     date: "2026-12-16",
     displayDate: "16 December 2026",

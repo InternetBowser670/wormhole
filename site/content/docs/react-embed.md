@@ -37,7 +37,7 @@ export function WormholeFrame({ sessionUrl, title }: WormholeFrameProps): ReactE
 
 ## Repository files
 
-The repo ships both TypeScript and zero-bundler ESM browser files:
+`@wormhole/embed` is private to the repository and is not published on npm. Copy the file you need directly from `web/embed/` or `web/react/`—the repo ships both TypeScript and zero-bundler ESM browser files:
 
 - `web/embed/WormholeFrame.tsx` + `web/embed/package.json` — TypeScript React component.
 - `web/react/WormholeFrame.js` + `web/react/WormholeFrame.d.ts` — ESM component + TypeScript declarations for zero-bundler environments.
