@@ -63,6 +63,18 @@
     --font-mono: ui-monospace, "Cascadia Code", "Segoe UI Mono", monospace;
     --header-height: clamp(4.5rem, 5.4vw, 5.5rem);
     --site-width: 64rem;
+    --landscape-fade: linear-gradient(
+      to bottom,
+      transparent 0%,
+      rgb(0 0 0 / 0.62) 4%,
+      black 9% 73%,
+      rgb(0 0 0 / 0.9) 79%,
+      rgb(0 0 0 / 0.64) 85%,
+      rgb(0 0 0 / 0.34) 90%,
+      rgb(0 0 0 / 0.11) 95%,
+      rgb(0 0 0 / 0.02) 98%,
+      transparent 100%
+    );
     accent-color: var(--accent-fill);
     scrollbar-color: var(--scrollbar-thumb) var(--bg);
   }
@@ -74,7 +86,18 @@
     --horizon-sky: radial-gradient(ellipse 60% 43% at 50% 60%,
       transparent 34%, #ffae6659 42%, #ffcb99cf 56%, #f9e2cbed 76%, var(--bg) 100%),
       url("/horizon.webp");
-    --landscape-fade: linear-gradient(transparent 12%, #0009 35%, black 45% 84%, transparent);
+    --landscape-fade: linear-gradient(
+      to bottom,
+      transparent 12%,
+      rgb(0 0 0 / 0.6) 35%,
+      black 45% 75%,
+      rgb(0 0 0 / 0.9) 80%,
+      rgb(0 0 0 / 0.64) 86%,
+      rgb(0 0 0 / 0.34) 91%,
+      rgb(0 0 0 / 0.11) 95%,
+      rgb(0 0 0 / 0.02) 98%,
+      transparent 100%
+    );
     --ridge-filter: invert(1) hue-rotate(180deg) brightness(.89) sepia(.2);
     --horizon-reveal: 48%;
     --bg-raised: #fffaf3;

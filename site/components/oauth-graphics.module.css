@@ -1,0 +1,519 @@
+.diagramSvg {
+  display: block;
+  inline-size: 100%;
+  block-size: auto;
+  overflow: hidden;
+}
+
+/* Surfaces */
+.panel {
+  fill: var(--bg-raised);
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}
+
+.panelOk {
+  fill: color-mix(in oklab, var(--ok-tint) 62%, var(--bg-raised));
+  stroke: var(--ok-ink);
+  stroke-width: 1.5;
+}
+
+.panelAccent {
+  fill: color-mix(in oklab, var(--accent-tint) 64%, var(--bg-raised));
+  stroke: var(--accent-fill);
+  stroke-width: 1.5;
+}
+
+.panelSandbox {
+  fill: color-mix(in oklab, var(--accent-tint) 48%, var(--bg-raised));
+  stroke: var(--accent-fill);
+  stroke-width: 1.6;
+  stroke-dasharray: 6 4;
+}
+
+/* Dark hardware/relay surface kept dark in both color schemes */
+.chromeScope {
+  --wh-chrome-ink: var(--chrome-ink);
+  --wh-chrome-muted: var(--chrome-muted);
+  --wh-chrome-accent: #ffad82;
+  --wh-chrome-ok: #7ed99b;
+  --wh-chrome-inset: color-mix(in oklab, #000 32%, var(--chrome));
+  --wh-chrome-line: color-mix(in oklab, #fff 16%, var(--chrome));
+}
+
+.panelChrome {
+  fill: var(--chrome);
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}
+
+.chromeInsetOk {
+  fill: var(--wh-chrome-inset);
+  stroke: color-mix(in oklab, var(--wh-chrome-ok) 60%, var(--wh-chrome-line));
+  stroke-width: 1.35;
+}
+
+.chromeInsetAccent {
+  fill: var(--wh-chrome-inset);
+  stroke: color-mix(in oklab, var(--wh-chrome-accent) 62%, var(--wh-chrome-line));
+  stroke-width: 1.35;
+}
+
+.chromeDivider {
+  fill: none;
+  stroke: var(--wh-chrome-line);
+  stroke-width: 1;
+}
+
+.chromeTitle {
+  fill: var(--wh-chrome-ink);
+  font-family: var(--font-sans);
+  font-size: 13.5px;
+  font-weight: 600;
+  text-anchor: middle;
+}
+
+.chromeLaneLabel {
+  fill: var(--wh-chrome-ink);
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.chromeRouteOk {
+  fill: var(--wh-chrome-ok);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-anchor: end;
+}
+
+.chromeRouteAccent {
+  fill: var(--wh-chrome-accent);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-anchor: end;
+}
+
+/* Browser chrome details */
+.windowLine {
+  fill: none;
+  stroke: var(--line);
+  stroke-width: 1.25;
+}
+
+.windowDot {
+  fill: var(--muted);
+  stroke: none;
+}
+
+.headerMono {
+  fill: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-anchor: middle;
+}
+
+/* Typography */
+.label {
+  fill: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+.labelCenter {
+  fill: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 14.5px;
+  font-weight: 600;
+  text-anchor: middle;
+}
+
+.sub {
+  fill: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.subCenter {
+  fill: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  text-anchor: middle;
+}
+
+.subOkCenter {
+  fill: var(--ok-ink);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  text-anchor: middle;
+}
+
+.eyebrowOk {
+  fill: var(--ok-ink);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.eyebrowAccent {
+  fill: var(--link);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.gateCaption {
+  fill: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-anchor: middle;
+  text-transform: uppercase;
+}
+
+/* Tag pills (always opaque backdrop where crossing edges) */
+.pill {
+  fill: var(--bg-raised);
+  stroke: var(--line-strong);
+  stroke-width: 1.1;
+}
+
+.pillOk {
+  fill: var(--ok-tint);
+  stroke: color-mix(in oklab, var(--ok-ink) 55%, var(--line));
+  stroke-width: 1.15;
+}
+
+.pillAccent {
+  fill: var(--accent-tint);
+  stroke: color-mix(in oklab, var(--accent-fill) 55%, var(--line));
+  stroke-width: 1.15;
+}
+
+.pillBad {
+  fill: var(--bad-tint);
+  stroke: color-mix(in oklab, var(--bad-ink) 58%, var(--line));
+  stroke-width: 1.15;
+}
+
+.pillText {
+  fill: var(--ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-anchor: middle;
+}
+
+.pillTextOk {
+  fill: var(--ok-ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-anchor: middle;
+}
+
+.pillTextAccent {
+  fill: var(--link);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-anchor: middle;
+}
+
+.pillTextBad {
+  fill: var(--bad-ink);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-anchor: middle;
+}
+
+/* Connectors */
+.edgeOk {
+  fill: none;
+  stroke: var(--ok-ink);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.edgeAccent {
+  fill: none;
+  stroke: var(--accent-fill);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.edgeSwitch {
+  fill: none;
+  stroke: var(--accent-fill);
+  stroke-width: 1.6;
+  stroke-dasharray: 4 4;
+}
+
+.edgeBlocked {
+  fill: none;
+  stroke: var(--bad-ink);
+  stroke-width: 1.85;
+  stroke-dasharray: 4 3;
+  stroke-linecap: round;
+}
+
+/* Miniature tunnel rings + padlock (Wormhole signature motif) */
+.tunnelAxis {
+  fill: none;
+  stroke: color-mix(in oklab, var(--wh-chrome-ok) 45%, transparent);
+  stroke-width: 1.25;
+  stroke-dasharray: 2 4;
+}
+
+.tunnelRing {
+  fill: none;
+  stroke: var(--wh-chrome-ok);
+  stroke-width: 1.2;
+  opacity: 0.72;
+}
+
+.lockBackdrop {
+  fill: var(--wh-chrome-inset);
+  stroke: var(--wh-chrome-ok);
+  stroke-width: 1.25;
+}
+
+.lockShackle {
+  fill: none;
+  stroke: var(--wh-chrome-ink);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+}
+
+.lockBody {
+  fill: var(--wh-chrome-ink);
+  stroke: none;
+}
+
+.lockKeyhole {
+  fill: var(--wh-chrome-inset);
+  stroke: none;
+}
+
+/* Chrome lane icons (viewport, shield, meter) */
+.chromeIcon {
+  fill: none;
+  stroke: var(--wh-chrome-accent);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.chromeIconSub {
+  fill: none;
+  stroke: var(--wh-chrome-muted);
+  stroke-width: 1.25;
+  stroke-linecap: round;
+}
+
+.chromePlay {
+  fill: var(--wh-chrome-accent);
+  stroke: none;
+}
+
+.chromeDash {
+  fill: none;
+  stroke: var(--wh-chrome-accent);
+  stroke-width: 1.4;
+  stroke-dasharray: 3 3;
+  opacity: 0.85;
+}
+
+/* Cookie jar + discs + filter gate */
+.jarBody {
+  fill: var(--bg-sunken);
+  stroke: var(--line-strong);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+}
+
+.jarBodyOk {
+  fill: color-mix(in oklab, var(--ok-tint) 60%, var(--bg-raised));
+  stroke: var(--ok-ink);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+}
+
+.cookieApp {
+  fill: var(--ok-tint);
+  stroke: var(--ok-ink);
+  stroke-width: 1.7;
+}
+
+.cookieAppDot {
+  fill: var(--ok-ink);
+  stroke: none;
+}
+
+.cookieGoogle {
+  fill: var(--accent-tint);
+  stroke: var(--accent-fill);
+  stroke-width: 1.7;
+}
+
+.cookieGoogleMark {
+  fill: none;
+  stroke: var(--link);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+}
+
+.gateBar {
+  fill: var(--bg-raised);
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}
+
+.gateSlot {
+  fill: color-mix(in oklab, var(--ok-tint) 75%, var(--bg-raised));
+  stroke: var(--ok-ink);
+  stroke-width: 1.3;
+}
+
+.gateHatch {
+  fill: none;
+  stroke: var(--line-strong);
+  stroke-width: 1.15;
+  opacity: 0.65;
+}
+
+.stopBadge {
+  fill: var(--bad-tint);
+  stroke: var(--bad-ink);
+  stroke-width: 1.7;
+}
+
+.stopX {
+  fill: none;
+  stroke: var(--bad-ink);
+  stroke-width: 2;
+  stroke-linecap: round;
+}
+
+.checkBadge {
+  fill: var(--ok-ink);
+  stroke: var(--bg-raised);
+  stroke-width: 1.5;
+}
+
+.checkMark {
+  fill: none;
+  stroke: var(--bg-sunken);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.nodeBackdrop {
+  fill: var(--bg-raised);
+  stroke: var(--line);
+  stroke-width: 1;
+}
+
+/* Status dots */
+.dotOk {
+  fill: var(--ok-ink);
+  stroke: none;
+}
+
+.dotAccent {
+  fill: var(--accent-fill);
+  stroke: none;
+}
+
+/* Handoff step vignettes (64x48) */
+.stepIcon {
+  display: block;
+  inline-size: 4rem;
+  block-size: 3rem;
+  overflow: visible;
+}
+
+.stepStroke {
+  fill: none;
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.stepSurface {
+  fill: var(--bg-raised);
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+}
+
+.stepOk {
+  fill: none;
+  stroke: var(--ok-ink);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.stepOkFill {
+  fill: var(--ok-tint);
+  stroke: var(--ok-ink);
+  stroke-width: 1.5;
+}
+
+.stepOkSolid {
+  fill: var(--ok-ink);
+  stroke: none;
+}
+
+.stepAccent {
+  fill: none;
+  stroke: var(--accent-fill);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.stepAccentFill {
+  fill: var(--accent-tint);
+  stroke: var(--accent-fill);
+  stroke-width: 1.5;
+}
+
+.stepAccentSolid {
+  fill: var(--accent-fill);
+  stroke: none;
+}
+
+.stepBad {
+  fill: none;
+  stroke: var(--bad-ink);
+  stroke-width: 1.6;
+  stroke-linecap: round;
+}
+
+/* Feature callout icons (24x24) */
+.featureIcon {
+  display: block;
+  inline-size: 1.5rem;
+  block-size: 1.5rem;
+  color: var(--link);
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.65;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}

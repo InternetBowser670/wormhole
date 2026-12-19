@@ -1,6 +1,6 @@
 .cover {
   position: relative;
-  overflow: hidden;
+  overflow: clip;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -100,7 +100,7 @@
   max-inline-size: 42rem;
   inline-size: calc(100% - 2.75rem);
   margin-inline: auto;
-  padding-block-start: clamp(2rem, 3.25cqi, 4rem);
+  padding-block-start: clamp(1.25rem, 2.2cqi, 2.75rem);
   color: var(--muted);
   font-size: clamp(1.0625rem, 1.32cqi, 1.1875rem);
   line-height: 1.7;
