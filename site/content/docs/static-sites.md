@@ -6,7 +6,7 @@ eyebrow: Integration & Code
 
 If your site is pure static HTML, CSS, and JavaScript (hosted on **GitHub Pages, Cloudflare Pages, Netlify, Vercel, Neocities, or S3**), you do **not** need a full VPS or backend framework to integrate Wormhole.
 
-You only need **one tiny serverless function** (about 50 lines of JavaScript) to keep your `WORMHOLE_API_SECRET` off the browser and mint `iframeUrl` sessions for visitors.
+You only need **one small serverless function** to keep your `WORMHOLE_API_SECRET` off the browser and mint `iframeUrl` sessions for visitors.
 
 :::caution Why you cannot call `/v1/sessions` directly from static HTML
 Your `whk_...` embedder secret authorizes creating end users and minting sessions billed against your embedder balance. If you put `whk_...` in client-side JavaScript, anyone opening DevTools can copy it and exhaust your account.
@@ -34,7 +34,7 @@ Static Page mounts <iframe src={iframeUrl} title="Browse">
 
 ## Pick your serverless backend
 
-Choose whichever host fits your static site. **Cloudflare Pages Functions**, **Netlify Functions**, and **Vercel Functions** run on the *same origin* as your static files (zero CORS setup). **Cloudflare Workers** works with *any* static host — including **GitHub Pages**, **Neocities**, and **S3**.
+Choose whichever host fits your static site. Cloudflare Pages Functions, Netlify Functions, and Vercel Functions run on the *same origin* as your static files (zero CORS setup). Cloudflare Workers works with *any* static host, including GitHub Pages, Neocities, and S3.
 
 ::::tabs
 :::tab Cloudflare Worker (GitHub Pages / Any Static Host)

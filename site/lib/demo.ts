@@ -100,7 +100,7 @@ export function buildSearchResolution(
     kind: "search",
     query,
     url: meta.buildUrl(query),
-    label: `${query} — ${meta.label}`,
+    label: `${query} · ${meta.label}`,
   };
 }
 
@@ -316,7 +316,7 @@ export function resolveNavigatedUrl(
           kind: "search",
           query: q,
           url: parsed.toString(),
-          label: cleanTitle || `${q} — Google`,
+          label: cleanTitle || `${q} · Google`,
         };
       }
     }
@@ -330,7 +330,7 @@ export function resolveNavigatedUrl(
           kind: "search",
           query: q,
           url: parsed.toString(),
-          label: cleanTitle || `${q} — DuckDuckGo`,
+          label: cleanTitle || `${q} · DuckDuckGo`,
         };
       }
     }

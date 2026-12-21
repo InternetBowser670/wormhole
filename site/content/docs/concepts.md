@@ -28,7 +28,7 @@ Before opening an upstream socket, the server evaluates:
 | Actor / State | Allowed to start fetch? |
 | --- | --- |
 | Saved admin account (`admins` table) | **Always allowed** (usage counters still record; SSRF guard still runs). |
-| End user `remaining <= 0` | **Refused (`403 byte limit`)** — even if the embedder has `unlimited` enabled. |
+| End user `remaining <= 0` | **Refused (`403 byte limit`)**, even if the embedder has `unlimited` enabled. |
 | Embedder `balance <= 0` and `unlimited = false` | **Refused (`403 byte limit`)**. |
 | Embedder `unlimited = true` and user `remaining > 0` | **Allowed** (embedder balance check skipped). |
 
@@ -43,7 +43,7 @@ Two caps bound that overshoot:
 
 ## Per-user, per-site cookie jar
 
-- Cookies are stored server-side keyed by `(end_user_id, target_host)` — **not** by browse token — so a visitor stays logged in across 1-hour session renewals as long as your backend reuses their `usr_...` ID.
+- Cookies are stored server-side keyed by `(end_user_id, target_host)` (**not** by browse token), so a visitor stays logged in across 1-hour session renewals as long as your backend reuses their `usr_...` ID.
 - Upstream `Set-Cookie` headers are parsed into the jar and **stripped** from responses sent to the iframe. The visitor's browser never receives target-site cookies.
 - When attaching cookies to an upstream fetch, Wormhole honors `Domain`, `Path`, `Expires`, `Max-Age`, and `Secure` (`Secure` cookies attach only to `https://` targets) and prunes expired entries on read.
 - Incoming browser `Cookie`, `Authorization`, and Wormhole dashboard cookies are **never** forwarded to upstream targets.
@@ -79,7 +79,7 @@ When the iframe shell runs in v2 mode (`?transport=v2`), requests route through 
 
 ## SSRF address guard
 
-Every upstream dial — and every `3xx` redirect `Location` before it is returned to the iframe — runs through `server/src/guard/`:
+Every upstream dial, and every `3xx` redirect `Location` before it is returned to the iframe, runs through `server/src/guard/`:
 
 - Only `http://` and `https://` schemes are accepted.
 - Hostnames are resolved and **every returned IP address** is checked (and literal IPs are checked directly).

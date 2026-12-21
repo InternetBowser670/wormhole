@@ -246,7 +246,7 @@ function renderDiagramHtml(kind: string, title: string | null): string {
 
   if (kind === "architecture-v1") {
     return (
-      `<figure class="doc-diagram doc-diagram-flow" role="img" aria-label="Wormhole v1 request flow from visitor browser through your backend and the Wormhole C++20 server to the target website">` +
+      `<figure class="doc-diagram doc-diagram-flow" aria-label="Wormhole v1 request flow from visitor browser through your backend and the Wormhole C++20 server to the target website">` +
       heading +
       `<div class="doc-flow-grid">` +
       `<div class="doc-flow-node">` +
@@ -288,7 +288,7 @@ function renderDiagramHtml(kind: string, title: string | null): string {
 
   if (kind === "static-serverless") {
     return (
-      `<figure class="doc-diagram" role="img" aria-label="Static site serverless session minting flow">` +
+      `<figure class="doc-diagram" aria-label="Static site serverless session minting flow">` +
       heading +
       `<div class="doc-pipeline">` +
       `<div class="doc-pipe-stage"><span class="doc-pipe-num">1</span><div><strong>Static HTML / JS Page</strong><p>Hosted on GitHub Pages, Cloudflare, Netlify, or S3. Calls <code>POST /api/wormhole-session</code> with zero secrets in client code.</p></div></div>` +
@@ -302,7 +302,7 @@ function renderDiagramHtml(kind: string, title: string | null): string {
 
   if (kind === "custom-domain-modes") {
     return (
-      `<figure class="doc-diagram" role="img" aria-label="Comparison of Same-domain path rewrite vs Dedicated subdomain custom-domain modes">` +
+      `<figure class="doc-diagram" aria-label="Comparison of Same-domain path rewrite vs Dedicated subdomain custom-domain modes">` +
       heading +
       `<div class="doc-compare-grid">` +
       `<div class="doc-compare-card">` +
@@ -312,7 +312,7 @@ function renderDiagramHtml(kind: string, title: string | null): string {
       `<ul class="doc-compare-list">` +
       `<li>Visitor connects only to <code>embedder.com</code>’s existing IP.</li>` +
       `<li>Requires Vercel, Netlify, Cloudflare, Nginx, or Caddy rewrite rule.</li>` +
-      `<li>Shares origin with <code>embedder.com</code> — isolate with iframe sandboxing.</li>` +
+      `<li>Shares origin with <code>embedder.com</code>; isolate with iframe sandboxing.</li>` +
       `</ul>` +
       `</div>` +
       `<div class="doc-compare-card is-isolated">` +
@@ -322,7 +322,7 @@ function renderDiagramHtml(kind: string, title: string | null): string {
       `<ul class="doc-compare-list">` +
       `<li>Works everywhere, including pure static hosts like GitHub Pages.</li>` +
       `<li>Preserves strict origin isolation from your main app’s cookies.</li>` +
-      `<li>Supports Caddy <code>on_demand_tls</code> and future WebSockets / v2 tunnel.</li>` +
+      `<li>Supports Caddy <code>on_demand_tls</code>, WebSockets, and the v2 tunnel.</li>` +
       `</ul>` +
       `</div>` +
       `</div>` +
@@ -332,7 +332,7 @@ function renderDiagramHtml(kind: string, title: string | null): string {
 
   if (kind === "metering-pipeline") {
     return (
-      `<figure class="doc-diagram" role="img" aria-label="Wormhole per-request metering, SSRF guard, and cookie jar pipeline">` +
+      `<figure class="doc-diagram" aria-label="Wormhole per-request metering, SSRF guard, and cookie jar pipeline">` +
       heading +
       `<div class="doc-meter-formula"><code>billed_bytes</code> = <span>upstream_request_body_bytes</span> + <span>upstream_response_body_bytes_received</span> <small>(headers &amp; URL length excluded)</small></div>` +
       `<div class="doc-pipeline doc-pipeline-3">` +
@@ -353,17 +353,17 @@ function renderDiagramHtml(kind: string, title: string | null): string {
 function enhanceRenderedDocHtml(html: string): string {
   let out = html;
 
-  // 1. Wrap Markdown tables in a horizontal-scroll card container so narrow tables fill 100% width cleanly.
+  // Wrap Markdown tables in a horizontal-scroll container.
   out = out.replace(/<table>([\s\S]*?)<\/table>/g, '<div class="doc-table-wrap"><table>$1</table></div>');
 
-  // 2. Add crisp semantic SVG icons to callout titles.
+  // Add semantic SVG icons to callout titles.
   out = out.replace(
     /<aside class="doc-callout doc-callout-(info|tip|warning|caution)" role="note"><p class="doc-callout-title">([\s\S]*?)<\/p>/g,
     (_m, kind: string, titleHtml: string) =>
       `<aside class="doc-callout doc-callout-${kind}" role="note"><p class="doc-callout-title">${calloutIconSvg(kind)}<span>${titleHtml}</span></p>`,
   );
 
-  // 3. Style HTTP method prefixes inside API reference <h2><code>METHOD /path</code></h2> headings.
+  // Style HTTP method prefixes inside API reference headings.
   out = out.replace(
     /<h2 id="([^"]+)"><code>((?:GET|POST|PUT|PATCH|DELETE|HEAD)(?:\s*\|\s*(?:GET|POST|PUT|PATCH|DELETE|HEAD))*)\s+([^<]+)<\/code>(.*?)<\/h2>/g,
     (_m, id: string, methodsRaw: string, routePath: string, rest: string) => {
@@ -377,14 +377,14 @@ function enhanceRenderedDocHtml(html: string): string {
     },
   );
 
-  // 4. Add hover-reveal anchor links to h2 and h3 headings.
+  // Add hover-reveal anchor links to h2 and h3 headings.
   out = out.replace(
     /<h([23])([^>]*)id="([^"]+)"([^>]*)>([\s\S]*?)<\/h\1>/g,
     (_m, level: string, before: string, id: string, after: string, inner: string) =>
       `<h${level}${before}id="${id}"${after}>${inner}<a class="doc-heading-anchor" href="#${id}" aria-label="Direct link to section">#</a></h${level}>`,
   );
 
-  // 5. Enhance HTTP status codes and status labels in table cells.
+  // Style HTTP status codes and status labels in table cells.
   out = out.replace(
     /<tr>\s*<td><code>(2\d\d|2xx|3\d\d|3xx|4\d\d|4xx|5\d\d|5xx)<\/code><\/td>/g,
     (_m, code: string) => {
@@ -404,11 +404,11 @@ function enhanceRenderedDocHtml(html: string): string {
     (_m, suffix: string) => `<td><span class="doc-status-pill is-ok">Live${suffix}</span></td>`,
   );
   out = out.replace(
-    /<td><strong>Unmounted \(<code>404<\/code>\) — v2<\/strong><\/td>/g,
+    /<td><strong>Unmounted \(<code>404<\/code>\) · v2<\/strong><\/td>/g,
     '<td><span class="doc-status-pill is-neutral">Unmounted (404) · v2</span></td>',
   );
   out = out.replace(
-    /<td><strong>Planned — v2<\/strong><\/td>/g,
+    /<td><strong>Planned · v2<\/strong><\/td>/g,
     '<td><span class="doc-status-pill is-info">Planned · v2</span></td>',
   );
 
@@ -441,7 +441,7 @@ async function renderMarkdownWithDirectives(
   while (i < lines.length) {
     const line = lines[i];
 
-    // 1. Tab group: ::::tabs ... ::::
+    // Tab group: ::::tabs ... ::::
     if (line.trim() === "::::tabs") {
       state.tabGroupCounter += 1;
       const groupId = `doc-tabs-${state.tabGroupCounter}`;
@@ -507,7 +507,7 @@ async function renderMarkdownWithDirectives(
       continue;
     }
 
-    // 2. Card grid: ::::cards ... :::card title="..." href="..." tag="..." icon="..." ... ::: ... ::::
+    // Card grid: ::::cards ... ::::
     if (line.trim() === "::::cards") {
       i += 1;
       const cards: Array<{
@@ -583,7 +583,7 @@ async function renderMarkdownWithDirectives(
       continue;
     }
 
-    // 3. Numbered steps timeline: ::::steps ... :::step title="..." ... ::: ... ::::
+    // Numbered steps timeline: ::::steps ... ::::
     if (line.trim() === "::::steps") {
       i += 1;
       const steps: Array<{ title: string; body: string }> = [];
@@ -639,7 +639,7 @@ async function renderMarkdownWithDirectives(
       continue;
     }
 
-    // 4. Visual diagram block: :::diagram kind="..." title="..." ... :::
+    // Visual diagram block: :::diagram ... :::
     const diagramMatch = line.match(/^:::diagram\s*(.*)$/);
     if (diagramMatch) {
       const attrs = diagramMatch[1];
@@ -666,7 +666,7 @@ async function renderMarkdownWithDirectives(
       continue;
     }
 
-    // 5. Agent prompt block: :::prompt title="..." agents="..."
+    // Agent prompt block: :::prompt ... :::
     const promptMatch = line.match(/^:::prompt\s*(.*)$/);
     if (promptMatch) {
       const attrs = promptMatch[1];
@@ -707,7 +707,7 @@ async function renderMarkdownWithDirectives(
       continue;
     }
 
-    // 6. Callout block: :::warning|info|tip|caution Optional Title
+    // Callout block: :::warning|info|tip|caution Optional Title
     const calloutMatch = line.match(/^:::(warning|info|tip|caution)(?:\s+(.*))?$/);
     if (calloutMatch) {
       const kind = calloutMatch[1];
@@ -872,7 +872,7 @@ export async function buildLlmsTxt(): Promise<string> {
     "- **Embed third-party websites inside an iframe safely**: Render public `http` or `https` pages inside a site or app via `<WormholeFrame>` on Wormhole's isolated origin (or a verified custom domain) so proxied pages cannot read your site's cookies or `localStorage`.",
     "- **Use v2 browser-side TLS, JS rewriting & proxied WebSockets without building a proxy engine**: Default `/frame/?token=<token>` sessions run an encrypted byte tunnel (`/t/<token>/...`) with browser-side TLS 1.2/1.3, HTML/CSS/JS/WASM rewriting, proxied `ws://`/`wss://` WebSockets (`web/ws-client.js`), and browser-side cookies, falling back cleanly to server-side v1 (`/p/*`) when needed.",
     "- **Delegate SSRF defense and atomic byte metering**: Wormhole validates target hosts and redirects against private/loopback/link-local IP ranges (with pinned DNS IP dialing) and meters request + response bytes atomically against user and embedder budgets.",
-    "- **Provision browse sessions from any backend or script**: Authenticate server-side with `WORMHOLE_API_SECRET` (`whk_...`) against `https://wormhole-api.internetbowser.com`, call `POST /v1/users` then `POST /v1/sessions`, and pass only `iframeUrl` to the frontend—or use the `wormhole` CLI (`wormhole status`, `wormhole users create`, `wormhole sessions create`).",
+    "- **Provision browse sessions from any backend or script**: Authenticate server-side with `WORMHOLE_API_SECRET` (`whk_...`) against `https://wormhole-api.internetbowser.com`, call `POST /v1/users` then `POST /v1/sessions`, and pass only `iframeUrl` to the frontend, or use the `wormhole` CLI (`wormhole status`, `wormhole users create`, `wormhole sessions create`).",
     "- **Self-host a single-binary C++20 web proxy**: Deploy `server/src/http/wormhole` with SQLite WAL or PostgreSQL and `wormhole-lb`.",
     "",
     "When **not** to use Wormhole today:",

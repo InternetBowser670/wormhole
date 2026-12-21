@@ -507,7 +507,7 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
   };
 
   while (true) {
-    // 1. Drain outbound writes to upstream TCP socket.
+    // Drain outbound writes to upstream TCP socket.
     while (to_upstream_off < to_upstream.size()) {
       const std::size_t rem = to_upstream.size() - to_upstream_off;
       const int n = dialed.stream->write_some(to_upstream.data() + to_upstream_off,
@@ -530,7 +530,7 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
       upstream_write_closed = true;
     }
 
-    // 2. Drain outbound WebSocket frames to client.
+    // Drain outbound WebSocket frames to client.
     while (!to_client.empty()) {
 #ifdef _WIN32
       constexpr int k_flags = 0;
@@ -555,7 +555,7 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
       break;
     }
 
-    // 3. Periodic ledger flush and live budget check.
+    // Periodic ledger flush and live budget check.
     const auto now = std::chrono::steady_clock::now();
     if (!closing && ((pending_up + pending_down >= k_flush_bytes) ||
                      ((pending_up > 0 || pending_down > 0) && (now - last_flush >= k_flush_interval)))) {
@@ -581,7 +581,7 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
       continue;
     }
 
-    // 4. Pull upstream bytes that are already buffered (kernel or an https peer) before polling.
+    // Pull upstream bytes already buffered (kernel or an https peer) before polling.
     if (!closing && !upstream_eof && to_client.size() < k_max_buf) {
       const std::size_t before = to_client.size();
       for (;;) {
@@ -591,7 +591,7 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
       if (to_client.size() > before) continue;
     }
 
-    // 5. Wait for socket readiness with poll()/WSAPoll().
+    // Wait for socket readiness with poll()/WSAPoll().
     const bool want_client_read = !closing && !client_eof && (to_upstream.size() - to_upstream_off) < k_max_buf;
     const bool want_client_write = !to_client.empty();
     const bool want_up_read = !closing && !upstream_eof && to_client.size() < k_max_buf;
@@ -661,7 +661,6 @@ void serve_tunnel_connection(std::intptr_t client_fd_raw, Incoming incoming, std
     }
   }
 
-  // Final atomic debit of any remaining un-flushed ciphertext bytes before releasing the slot.
   flush_meter(true);
   dialed.stream->close();
 }

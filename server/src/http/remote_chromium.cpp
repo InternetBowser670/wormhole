@@ -864,7 +864,6 @@ bool resolve_cdp_ws_url(std::string_view cdp_url, std::string& ws_url_out, std::
     return true;
   }
 
-  // http:// CDP endpoint: discover a page target via /json/list or /json/new, else /json/version.
   std::string ws = try_http_json("GET", "/json/list", true);
   if (ws.empty()) ws = try_http_json("PUT", "/json/new?about:blank", false);
   if (ws.empty()) ws = try_http_json("GET", "/json/new?about:blank", false);

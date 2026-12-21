@@ -7,7 +7,7 @@
   --ink: #1c1612;
   --muted: #52473d;
   --line: #d4c8b6;
-  --line-strong: #b7a68f;
+  --line-strong: #85745f;
   --grid: #e6dccb;
   --accent-fill: #9a3412;
   --accent-hover: #7f2a0e;
@@ -25,7 +25,7 @@
     --ink: #f5eee3;
     --muted: #c5b8a6;
     --line: #342c25;
-    --line-strong: #53473c;
+    --line-strong: #75685b;
     --grid: #221d18;
     --accent-fill: #e8894f;
     --accent-hover: #f39d66;
@@ -47,10 +47,6 @@ body {
   place-items: center;
   padding: 1.75rem 1.5rem;
   background-color: var(--bg);
-  background-image:
-    linear-gradient(to right, var(--grid) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--grid) 1px, transparent 1px);
-  background-size: 2rem 2rem;
   color: var(--ink);
   font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
   line-height: 1.55;
@@ -63,7 +59,6 @@ main {
   border: 1px solid var(--line-strong);
   border-radius: 0.85rem;
   background: var(--bg-raised);
-  box-shadow: var(--shadow);
 }
 
 h1,
@@ -85,17 +80,9 @@ p {
 }
 
 .eyebrow {
-  display: inline-flex;
-  align-items: center;
-  margin: 0 0 0.85rem;
-  padding: 0.2rem 0.65rem;
-  border: 1px solid color-mix(in oklab, var(--accent-fill) 42%, var(--line));
-  border-radius: 999px;
-  background: var(--accent-tint);
+  margin: 0 0 0.55rem;
   color: var(--accent-fill);
-  font: 700 0.72rem/1.2 ui-monospace, "Cascadia Code", monospace;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
+  font: 600 0.8rem/1.2 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 
 [hidden] {
@@ -137,10 +124,18 @@ p {
   border-block-start: 1px solid var(--line);
 }
 
+.url-label {
+  display: block;
+  flex: 1 0 100%;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
 #target-url {
   flex: 1 1 15rem;
   min-inline-size: 0;
-  min-block-size: 2.5rem;
+  min-block-size: 2.75rem;
   padding: 0.45rem 0.8rem;
   border: 1px solid var(--line-strong);
   border-radius: 0.55rem;
@@ -168,7 +163,7 @@ button,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-block-size: 2.5rem;
+  min-block-size: 2.75rem;
   padding: 0.45rem 1.2rem;
   border: 1px solid var(--accent-fill);
   border-radius: 999px;
@@ -179,10 +174,20 @@ button,
   cursor: pointer;
 }
 
-button:hover,
+button:hover:not(:disabled),
 #google-link:hover {
   border-color: var(--accent-hover);
   background: var(--accent-hover);
+}
+
+button:active:not(:disabled),
+#google-link:active {
+  transform: scale(0.98);
+}
+
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 :where(button, input, a):focus-visible {
@@ -266,9 +271,9 @@ button:hover,
 }
 
 .remote-toolbar button {
-  min-block-size: 1.95rem;
-  padding: 0.25rem 0.75rem;
-  font-size: 0.82rem;
+  min-block-size: 2.75rem;
+  padding: 0.25rem 0.85rem;
+  font-size: 0.84rem;
 }
 
 .remote-nav-buttons button {
@@ -352,7 +357,14 @@ button:hover,
   .eyebrow,
   button,
   input,
-  code {
+  code,
+  .remote-location,
+  .remote-banner {
     border: 1px solid CanvasText;
+  }
+
+  #remote-canvas:focus-visible {
+    outline: 2px solid CanvasText;
+    outline-offset: -2px;
   }
 }

@@ -215,7 +215,7 @@ function FreeTierSpecsList({ limits }: { limits: DemoLimits }) {
       </div>
       <div className="demo-limit-item">
         <dt>Rewriter scope</dt>
-        <dd>HTML &amp; CSS only (scripts unchanged)</dd>
+        <dd>v2 tunnel &amp; browser-side HTML/CSS/JS rewriter</dd>
       </div>
     </dl>
   );
@@ -767,10 +767,10 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
           </h1>
           <p className="lede">
             {isAdminUnlimited
-              ? "Signed in as an admin. Browse with DuckDuckGo or Google search, unlimited tabs, a unified search & address bar, and live HTML/CSS rewriting with all usage limits waived."
+              ? "Signed in as an admin. Browse with DuckDuckGo or Google search, unlimited tabs, a unified search & address bar, and the v2 encrypted tunnel with browser-side HTML/CSS/JS rewriting and all usage limits waived."
               : status?.signedIn
-                ? "An interactive multi-tab browser inside Wormhole for signed-in embed accounts, with DuckDuckGo & Google search, a unified search & address bar, and live HTML/CSS rewriting."
-                : "Sign in with your Google embed account to unlock the multi-tab browser demo, or try the original built-in fixture demo below."}
+                ? "An interactive multi-tab browser inside Wormhole for signed-in embed accounts, with DuckDuckGo & Google search, a unified search & address bar, and the v2 encrypted tunnel with browser-side HTML/CSS/JS rewriting."
+                : "Sign in with your Google embed account to open the multi-tab browser demo, or try the original built-in fixture demo below."}
           </p>
         </header>
 
@@ -831,6 +831,7 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
               className="surface-card demo-gate-card"
               aria-labelledby="demo-gate-heading"
               aria-live="polite"
+              aria-busy={loading}
             >
               <div className="card-head">
                 <div>
@@ -857,15 +858,16 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                 </span>
               </div>
               <p className="aside">
-                Already have an embed account? Sign in with Google to unlock the
+                Already have an embed account? Sign in with Google to open the
                 multi-tab browser demo with DuckDuckGo (default) &amp; Google
-                search, an omnibox search/address bar, and live HTML/CSS
-                rewriting under free-tier limits (admins have no usage limits).
+                search, an omnibox search/address bar, and the v2 encrypted tunnel
+                with browser-side HTML/CSS/JS rewriting under free-tier limits
+                (admins have no usage limits).
               </p>
 
               <div className="demo-gate-columns">
                 <div className="demo-gate-box">
-                  <h3>What is unlocked</h3>
+                  <h3>What is included</h3>
                   <ul className="demo-feature-list">
                     <li>
                       DuckDuckGo (default) &amp; Google search from the
@@ -880,8 +882,8 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                       detection
                     </li>
                     <li>
-                      Same server-side HTML &amp; CSS rewriter used by embedded
-                      frames
+                      Same v2 encrypted tunnel and browser-side HTML/CSS/JS
+                      rewriter used by embedded frames
                     </li>
                   </ul>
                 </div>
@@ -1142,12 +1144,8 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                     <span className="dot dot-stone" />
                   </span>
 
-                  <div
-                    className="browser-tabs"
-                    role="tablist"
-                    aria-label="Browser tabs"
-                  >
-                    {tabs.map((tab) => {
+                  <div className="browser-tabs" aria-label="Browser tabs">
+                    {tabs.map((tab, tabIdx) => {
                       const entry = currentTabEntry(tab);
                       const isActive = tab.id === activeTab.id;
                       return (
@@ -1157,12 +1155,25 @@ export function EmbedderDemoBrowser({ origin }: { origin: string }) {
                         >
                           <button
                             type="button"
-                            role="tab"
                             id={`demo-tab-${tab.id}`}
-                            aria-selected={isActive}
+                            aria-pressed={isActive}
                             aria-controls={`demo-panel-${tab.id}`}
                             className="browser-tab-btn"
                             onClick={() => onSelectTab(tab.id)}
+                            onKeyDown={(event) => {
+                              if (tabs.length < 2) return;
+                              let nextIdx = -1;
+                              if (event.key === "ArrowRight") nextIdx = (tabIdx + 1) % tabs.length;
+                              else if (event.key === "ArrowLeft") nextIdx = (tabIdx - 1 + tabs.length) % tabs.length;
+                              else if (event.key === "Home") nextIdx = 0;
+                              else if (event.key === "End") nextIdx = tabs.length - 1;
+                              if (nextIdx >= 0) {
+                                event.preventDefault();
+                                const nextTab = tabs[nextIdx];
+                                onSelectTab(nextTab.id);
+                                document.getElementById(`demo-tab-${nextTab.id}`)?.focus();
+                              }
+                            }}
                             onMouseDown={(event) => {
                               if (event.button === 1) event.preventDefault();
                             }}

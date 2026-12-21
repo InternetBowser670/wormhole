@@ -197,7 +197,7 @@ export function rewriteImportMap(jsonText, options = {}) {
   return changed ? JSON.stringify(parsed) : jsonText;
 }
 
-// --- ECMAScript Tokenizer ---
+// ECMAScript tokenizer.
 
 function createTokenizer(source) {
   const len = source.length;
@@ -635,7 +635,7 @@ function createTokenizer(source) {
   return { readToken, save, restore };
 }
 
-// --- Edit tree rendering ---
+// Edit tree rendering.
 
 function renderRange(src, start, end, edits, isShadowed) {
   if (!edits || edits.length === 0) return src.slice(start, end);
@@ -674,7 +674,7 @@ function renderRange(src, start, end, edits, isShadowed) {
   return out;
 }
 
-// --- Scope & Parser/Rewriter ---
+// Scope and parser/rewriter.
 
 export function rewriteJs(code, options = {}) {
   const src = String(code ?? "");

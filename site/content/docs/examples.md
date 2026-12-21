@@ -94,7 +94,7 @@ export async function POST() {
   }
 }
 
-// Placeholder helpers — replace with Prisma, Drizzle, Postgres, Redis, etc.
+// Placeholder helpers; replace with Prisma, Drizzle, Postgres, Redis, etc.
 const mem = new Map<string, string>();
 async function findStoredWormholeUser(id: string) {
   return mem.get(id) ?? null;

@@ -37,11 +37,11 @@ export function WormholeFrame({ sessionUrl, title }: WormholeFrameProps): ReactE
 
 ## Repository files
 
-`@wormhole/embed` is private to the repository and is not published on npm. Copy the file you need directly from `web/embed/` or `web/react/`—the repo ships both TypeScript and zero-bundler ESM browser files:
+`@wormhole/embed` is private to the repository and is not published on npm. Copy the file you need directly from `web/embed/` or `web/react/`. The repo ships both TypeScript and zero-bundler ESM browser files:
 
-- `web/embed/WormholeFrame.tsx` + `web/embed/package.json` — TypeScript React component.
-- `web/react/WormholeFrame.js` + `web/react/WormholeFrame.d.ts` — ESM component + TypeScript declarations for zero-bundler environments.
-- `web/embed/wormhole-frame.js` — plain DOM helper for static HTML pages.
+- `web/embed/WormholeFrame.tsx` + `web/embed/package.json`: TypeScript React component.
+- `web/react/WormholeFrame.js` + `web/react/WormholeFrame.d.ts`: ESM component + TypeScript declarations for zero-bundler environments.
+- `web/embed/wormhole-frame.js`: plain DOM helper for static HTML pages.
 
 ## Recommended container CSS
 
@@ -74,7 +74,7 @@ Because `<WormholeFrame>` renders an unstyled `<iframe>`, give its wrapper an ex
 2. **Live browse session mode** (`?token=<minted-token>`):
    - Renders an address-bar form (`#browse-form`, `#target-url`) matching light/dark color schemes.
    - Resolves the proxy origin from `location.origin` (with `backendOrigin` fallback) so custom-domain serving will work without changing the shell.
-   - Normalizes bare domains (e.g. `example.com` → `https://example.com/`), rejects non-`http`/`https` schemes (`javascript:`, `data:`, `file:`, `blob:`, `mailto:`), and routes through the v2 Service Worker + encrypted byte tunnel `/t/<token>/...` by default (or `/p/<token>/<target-url>` when `transport=v1`). When `--remote-chromium` is enabled on the server, navigating to `accounts.google.com`, any configured `--remote-chromium-origin`, or `?mode=remote` / `?transport=remote` transitions seamlessly into `#remote-viewport` inside the same iframe.
+   - Normalizes bare domains (e.g. `example.com` → `https://example.com/`), rejects non-`http`/`https` schemes (`javascript:`, `data:`, `file:`, `blob:`, `mailto:`), and routes through the v2 Service Worker + encrypted byte tunnel `/t/<token>/...` by default (or `/p/<token>/<target-url>` when `transport=v1`). When `--remote-chromium` is enabled on the server, navigating to `accounts.google.com`, any configured `--remote-chromium-origin`, or `?mode=remote` / `?transport=remote` switches into `#remote-viewport` inside the same iframe.
 
 ### In-proxy OAuth & Hybrid Remote Chromium
 

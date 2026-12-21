@@ -15,7 +15,7 @@ import {
 
 export const metadata: Metadata = {
   title: {
-    absolute: "Wormhole — Hosted Web Proxy & Iframe Embedding API",
+    absolute: "Wormhole: Hosted Web Proxy & Iframe Embedding API",
   },
   description:
     "Wormhole is a hosted C++20 web proxy and iframe embedding API with a v2 encrypted byte tunnel, browser-side TLS and HTML/CSS/JS rewriting, custom domains, and x402 operator billing ($12 / 200 GB).",

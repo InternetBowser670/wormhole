@@ -10,7 +10,7 @@ const themeBoot = `try{var m=document.querySelector('meta[name="color-scheme"]')
 export const metadata: Metadata = {
   metadataBase: new URL(SITE_ORIGIN),
   title: {
-    default: "Wormhole — Hosted Web Proxy & Iframe API",
+    default: "Wormhole: Hosted Web Proxy & Iframe API",
     template: "%s · Wormhole",
   },
   description:
@@ -20,16 +20,16 @@ export const metadata: Metadata = {
   openGraph: {
     type: "website",
     siteName: "Wormhole",
-    title: "Wormhole — Hosted Web Proxy & Iframe API",
+    title: "Wormhole: Hosted Web Proxy & Iframe API",
     description:
-      "Hosted C++20 web proxy and iframe embedding API with server-side HTML/CSS rewriting, SSRF guard, per-user cookie jar, and byte metering.",
+      "Hosted C++20 web proxy and iframe embedding API with a v2 encrypted byte tunnel, browser-side TLS and HTML/CSS/JS rewriting, SSRF guard, per-user cookie jar, and byte metering.",
     url: SITE_ORIGIN,
   },
   twitter: {
     card: "summary",
-    title: "Wormhole — Hosted Web Proxy & Iframe API",
+    title: "Wormhole: Hosted Web Proxy & Iframe API",
     description:
-      "Hosted C++20 web proxy and iframe embedding API with server-side HTML/CSS rewriting, SSRF guard, and React <WormholeFrame>.",
+      "Hosted C++20 web proxy and iframe embedding API with a v2 encrypted byte tunnel, browser-side HTML/CSS/JS rewriting, SSRF guard, and React <WormholeFrame>.",
   },
 };
 

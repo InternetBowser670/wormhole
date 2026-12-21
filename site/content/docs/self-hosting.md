@@ -116,7 +116,7 @@ https:// {
 
 ## 4. Seed your first admin account
 
-Admin access is stored in the SQLite `admins` table — **never** as a CLI flag and never auto-granted to the first user who signs in. After starting Wormhole once so the SQLite schema is initialized, add your email (or Google subject):
+Admin access is stored in the SQLite `admins` table, **never** as a CLI flag and never auto-granted to the first user who signs in. After starting Wormhole once so the SQLite schema is initialized, add your email (or Google subject):
 
 ```bash title="Seed admin row in SQLite"
 sqlite3 /var/lib/wormhole/wormhole.sqlite \

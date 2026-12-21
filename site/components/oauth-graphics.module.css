@@ -83,7 +83,7 @@
 .chromeRouteOk {
   fill: var(--wh-chrome-ok);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   text-anchor: end;
 }
@@ -91,7 +91,7 @@
 .chromeRouteAccent {
   fill: var(--wh-chrome-accent);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   text-anchor: end;
 }
@@ -111,7 +111,7 @@
 .headerMono {
   fill: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   text-anchor: middle;
 }
@@ -135,20 +135,20 @@
 .sub {
   fill: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
 }
 
 .subCenter {
   fill: var(--muted);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   text-anchor: middle;
 }
 
 .subOkCenter {
   fill: var(--ok-ink);
   font-family: var(--font-mono);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 600;
   text-anchor: middle;
 }
@@ -156,7 +156,7 @@
 .eyebrowOk {
   fill: var(--ok-ink);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -165,7 +165,7 @@
 .eyebrowAccent {
   fill: var(--link);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
@@ -174,7 +174,7 @@
 .gateCaption {
   fill: var(--muted);
   font-family: var(--font-mono);
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.08em;
   text-anchor: middle;
@@ -209,7 +209,7 @@
 .pillText {
   fill: var(--ink);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   text-anchor: middle;
 }
@@ -217,7 +217,7 @@
 .pillTextOk {
   fill: var(--ok-ink);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   text-anchor: middle;
 }
@@ -225,7 +225,7 @@
 .pillTextAccent {
   fill: var(--link);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   text-anchor: middle;
 }
@@ -233,7 +233,7 @@
 .pillTextBad {
   fill: var(--bad-ink);
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
   text-anchor: middle;
 }

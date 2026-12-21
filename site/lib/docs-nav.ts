@@ -22,7 +22,7 @@ export const DOCS_NAV: readonly DocNavSection[] = [
       {
         slug: "index",
         href: "/docs",
-        title: "Wormhole API Documentation & v1 Overview",
+        title: "Wormhole API Documentation & v2 Overview",
         shortTitle: "Overview",
         badge: `v${VERSION}`,
       },

@@ -12,11 +12,11 @@ This guide walks through the manual setup from zero to a working embedded Wormho
 
 :::info Prerequisites
 - A Google account to sign in to the [Embedder Dashboard](/dashboard).
-- A backend server (Next.js Route Handler, Express, FastAPI, Go, etc.) — or, if you run a pure static site on GitHub Pages / Cloudflare Pages / Netlify, a single free-tier serverless function (see [Static Sites & Serverless Backends](/docs/static-sites)) — where you can safely keep `WORMHOLE_API_SECRET`.
+- A backend server (Next.js Route Handler, Express, FastAPI, Go, etc.), or, if you run a pure static site on GitHub Pages / Cloudflare Pages / Netlify, a single free-tier serverless function (see [Static Sites & Serverless Backends](/docs/static-sites)), where you can safely keep `WORMHOLE_API_SECRET`.
 - A frontend page that can render an `<iframe>` or React `<WormholeFrame />`.
 :::
 
-## Step 1 — Sign in & generate your API secret
+## Step 1: Sign in & generate your API secret
 
 1. Open the [Embedder Dashboard](/dashboard) and click **Sign in with Google**.
 2. In the **API secret** card, click **Generate API secret**.
@@ -28,12 +28,12 @@ WORMHOLE_API_SECRET=whk_replace_with_your_one_time_secret
 ```
 
 :::caution Secrets are shown once and stored hashed
-Wormhole stores only the SHA-256 hash of your API secret plus its 12-character non-secret prefix (`whk_xxxxxxxx`). If you lose the secret, click **Rotate API secret** in `/dashboard` — rotating immediately invalidates the old secret.
+Wormhole stores only the SHA-256 hash of your API secret plus its 12-character non-secret prefix (`whk_xxxxxxxx`). If you lose the secret, click **Rotate API secret** in `/dashboard`; rotating immediately invalidates the old secret.
 
 Never put `WORMHOLE_API_SECRET` in `NEXT_PUBLIC_*`, `VITE_*`, or any client-side JavaScript bundle.
 :::
 
-## Step 2 — Activate your Operator Trial or top up balance
+## Step 2: Activate your Operator Trial or top up balance
 
 New embedder accounts start with a byte balance of **`0`**.
 
@@ -43,10 +43,10 @@ New embedder accounts start with a byte balance of **`0`**.
 :::tip How budgets work
 Before every upstream fetch, Wormhole checks two budgets:
 1. The **end user's** `remainingBytes` must be `> 0`.
-2. Your **embedder's** `balance` must be `> 0` — unless an admin granted your embedder **unlimited embed** (which skips only the embedder balance check; a user at `0` is still refused with HTTP `403`).
+2. Your **embedder's** `balance` must be `> 0`, unless an admin granted your embedder **unlimited embed** (which skips only the embedder balance check; a user at `0` is still refused with HTTP `403`).
 :::
 
-## Step 3 — Create an end user (`POST /v1/users`)
+## Step 3: Create an end user (`POST /v1/users`)
 
 Each visitor or logged-in user on your site maps to a Wormhole end-user ID (`usr_...`). Create one on your backend and persist that `id` alongside your own user or session record so their server-side cookies and remaining byte budget persist across browse sessions.
 
@@ -71,7 +71,7 @@ Expected response (`201 Created`, `Cache-Control: no-store`):
 - `remainingBytes` is optional; if omitted, Wormhole defaults to `1048576` (1 MiB).
 - Every user you create appears in the **End users** summary on your `/dashboard`.
 
-## Step 4 — Mint a short-lived browse session (`POST /v1/sessions`)
+## Step 4: Mint a short-lived browse session (`POST /v1/sessions`)
 
 When a visitor opens your browse page, have your backend exchange their `usr_...` ID for a short-lived browse token (256-bit random, stored SHA-256 hashed, default TTL 1 hour / `3600` seconds, allowed range `60`–`86400`):
 
@@ -99,7 +99,7 @@ Expected response (`201 Created`, `Cache-Control: no-store`):
 
 Return **only** `iframeUrl` and `expiresAt` to your frontend (you can optionally append `&url=https%3A%2F%2Fexample.com` to pre-fill the iframe shell's address bar).
 
-## Step 5 — Render `<WormholeFrame>` in your frontend
+## Step 5: Render `<WormholeFrame>` in your frontend
 
 Pass `session.iframeUrl` straight to `<WormholeFrame>`:
 
@@ -126,7 +126,7 @@ Or copy `web/embed/WormholeFrame.tsx` directly from the Wormhole repository, the
 
 When loaded with a minted `?token=<token>`, Wormhole's iframe shell renders a live URL bar that defaults to **v2** (browser-side TLS + HTML/CSS/JS rewriter over `/t/<token>/...`, with automatic on-demand Hybrid Remote Chromium `/r/<token>/ws` for Google Accounts when `--remote-chromium` is enabled or `#google=` external-tab fallback when disabled, and automatic v1 `/p/<token>/...` fallback when Service Workers are unavailable or `?transport=v1` is passed).
 
-## Step 6 — Verify locally before shipping
+## Step 6: Verify locally before shipping
 
 Check the API health endpoint first:
 

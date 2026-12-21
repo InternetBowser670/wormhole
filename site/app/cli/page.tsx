@@ -55,12 +55,14 @@ export default function CliPage() {
             on npm, so install or run it from a repository clone. It requires
             Node.js 18 or newer with zero external npm dependencies:
           </p>
-          <pre className="code-card-pre">
-            <code>{`git clone ${GITHUB_REPO_URL}.git
+          <div className="code-card">
+            <pre className="code-card-pre">
+              <code>{`git clone ${GITHUB_REPO_URL}.git
 cd wormhole
 npm --prefix cli link
 wormhole --help`}</code>
-          </pre>
+            </pre>
+          </div>
           <p className="aside">
             You can also invoke it directly without linking via{" "}
             <code>node cli/bin/wormhole.mjs status</code>.
@@ -71,12 +73,14 @@ wormhole --help`}</code>
           <h2 id="cli-env-heading">Environment variables</h2>
           <p>
             Keep <code>WORMHOLE_API_SECRET</code> strictly on trusted servers or
-            operator shells—never embed it in client-side bundles.
+            operator shells. Never embed it in client-side bundles.
           </p>
-          <pre className="code-card-pre">
-            <code>{`export WORMHOLE_API_ORIGIN="https://wormhole-api.internetbowser.com"
+          <div className="code-card">
+            <pre className="code-card-pre">
+              <code>{`export WORMHOLE_API_ORIGIN="https://wormhole-api.internetbowser.com"
 export WORMHOLE_API_SECRET="whk_your_embedder_secret"`}</code>
-          </pre>
+            </pre>
+          </div>
         </section>
 
         <section className="section" aria-labelledby="cli-commands-heading">
@@ -117,7 +121,7 @@ wormhole lb add ubuntu@10.0.0.12 --origin https://wormhole-api.example.com --lb-
         <section className="section" aria-labelledby="cli-links-heading">
           <h2 id="cli-links-heading">Related resources</h2>
           <p className="aside">
-            Explore the{" "}
+            Read the{" "}
             <Link href="/sdk">Wormhole SDK &amp; React Embed</Link>,{" "}
             <Link href="/docs">Wormhole API Documentation</Link>,{" "}
             <a href="/openapi.json">OpenAPI 3.1 Specification</a>,{" "}

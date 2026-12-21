@@ -29,7 +29,12 @@
   color: var(--muted);
   font-size: clamp(.88rem, 1.6vw, 1.05rem);
   font-weight: 550;
-  transition: color .2s;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .markers button {
+    transition: color .2s;
+  }
 }
 
 .markers span {
@@ -107,10 +112,7 @@
   border-radius: 1.25rem;
   overflow: hidden;
   border: 1px solid var(--line);
-  background:
-    radial-gradient(circle, var(--accent-tint), transparent 68%),
-    radial-gradient(var(--line) 1px, transparent 1.1px) center / 16px 16px,
-    var(--bg-sunken);
+  background: var(--bg-sunken);
 }
 
 .art span {

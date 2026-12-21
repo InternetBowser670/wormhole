@@ -161,7 +161,11 @@ export function SessionWalkthrough() {
     const root = section.current!;
     const distance = root.offsetHeight - window.innerHeight;
     const top = root.getBoundingClientRect().top + window.scrollY;
-    window.scrollTo({ top: top + distance * (index + 0.5) / steps.length, behavior: "smooth" });
+    const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    window.scrollTo({
+      top: top + distance * (index + 0.5) / steps.length,
+      behavior: reduce ? "auto" : "smooth",
+    });
   }
 
   return (

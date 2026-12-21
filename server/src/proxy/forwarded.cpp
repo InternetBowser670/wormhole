@@ -524,7 +524,7 @@ ForwardedResult resolve_forwarded(std::string_view peer_ip, Headers& headers,
     return out;
   }
 
-  // 1. X-Forwarded-For: walk right-to-left past trusted proxy hops to the rightmost untrusted IP.
+  // Walk X-Forwarded-For right-to-left past trusted proxy hops to the rightmost untrusted IP.
   std::vector<std::string_view> xff_tokens;
   collect_csv_tokens(headers, "x-forwarded-for", xff_tokens);
   if (!xff_tokens.empty()) {
@@ -548,7 +548,6 @@ ForwardedResult resolve_forwarded(std::string_view peer_ip, Headers& headers,
     }
   }
 
-  // 2. X-Forwarded-Proto: rightmost non-empty token, strictly "http" or "https".
   std::vector<std::string_view> proto_tokens;
   collect_csv_tokens(headers, "x-forwarded-proto", proto_tokens);
   if (!proto_tokens.empty()) {
@@ -560,7 +559,6 @@ ForwardedResult resolve_forwarded(std::string_view peer_ip, Headers& headers,
     }
   }
 
-  // 3. X-Forwarded-Host: rightmost non-empty token, strictly validated host[:port].
   std::vector<std::string_view> host_tokens;
   collect_csv_tokens(headers, "x-forwarded-host", host_tokens);
   if (!host_tokens.empty()) {

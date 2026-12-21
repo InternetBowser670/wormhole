@@ -38,8 +38,12 @@
 
   function wireTopup() {
     var section = doc.getElementById("topup");
-    if (!section || !window.WormholeTopup) return;
+    if (!section) return;
     var statusEl = doc.getElementById("topup-status");
+    if (!window.WormholeTopup) {
+      if (statusEl) statusEl.textContent = "Top-up helper failed to load. Reload the page to try again.";
+      return;
+    }
     var planEl = doc.getElementById("topup-plan");
     var gbEl = doc.getElementById("topup-gb");
     var walletBtn = doc.getElementById("topup-wallet-btn");
@@ -48,8 +52,14 @@
     var csrfMeta = doc.querySelector ? doc.querySelector('meta[name="csrf"]') : null;
     var csrf = csrfMeta && csrfMeta.getAttribute ? csrfMeta.getAttribute("content") || "" : "";
 
+    function setTopupBusy(busy) {
+      if (walletBtn) walletBtn.disabled = busy;
+      if (devBtn) devBtn.disabled = busy;
+    }
+
     function runTopup(useWallet) {
-      if (statusEl) statusEl.textContent = "Requesting x402 quote and signing payment...";
+      if (statusEl) statusEl.textContent = "Requesting x402 quote and signing payment…";
+      setTopupBusy(true);
       var signer;
       try {
         signer = useWallet
@@ -57,6 +67,7 @@
           : window.WormholeTopup.createDevSigner();
       } catch (err) {
         if (statusEl) statusEl.textContent = String(err && err.message ? err.message : err);
+        setTopupBusy(false);
         return;
       }
       var plan = planEl && planEl.value === "overage" ? "overage" : "operator";
@@ -77,8 +88,16 @@
         var tx = res.paymentResponse && res.paymentResponse.transaction ? res.paymentResponse.transaction : "";
         if (balanceEl && nextBal !== null) balanceEl.textContent = "Balance: " + nextBal + " B";
         if (statusEl) {
-          statusEl.textContent = "Credited " + credited + " B (tx " + tx + ").";
+          statusEl.textContent = tx
+            ? "Credited " + credited + " B (tx " + tx + ")."
+            : "Credited " + credited + " B.";
         }
+      }).catch(function (err) {
+        if (statusEl) {
+          statusEl.textContent = "Top-up failed: " + String(err && err.message ? err.message : err);
+        }
+      }).then(function () {
+        setTopupBusy(false);
       });
     }
 

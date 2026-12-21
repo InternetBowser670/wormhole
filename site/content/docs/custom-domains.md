@@ -1,6 +1,6 @@
 ---
 title: Custom-Domain Serving
-description: "Serve Wormhole's iframe shell and proxied pages on your own domain with zero custom backend code—via a same-domain path rewrite or a verified CNAME subdomain."
+description: "Serve Wormhole's iframe shell and proxied pages on your own domain with zero custom backend code, via a same-domain path rewrite or a verified CNAME subdomain."
 eyebrow: Integration & Code
 badge: New
 ---
@@ -20,10 +20,10 @@ Mode 2 (browse.embedder.com): Isolated origin, works on pure static hosts via CN
 
 | Feature | Same-domain path rewrite (`embedder.com/<prefix>`) | Dedicated subdomain (`browse.embedder.com`) |
 | --- | --- | --- |
-| **DNS / CNAME / IP blocking resistance** | **Strongest** — visitor connects only to `embedder.com`'s existing host IP; Wormhole's hostname and IP never appear in visitor DNS or network traffic. | **Strong** when fronted by a shared-IP edge (e.g. Cloudflare for SaaS); self-hosted single-box uses Caddy on-demand TLS. |
-| **Origin isolation from your main site** | **Shared origin** — proxied pages share `embedder.com`'s origin unless isolated via iframe sandboxing. | **Isolated origin** — proxied pages stay off `embedder.com`'s origin (keep your own site cookies host-only). |
+| **DNS / CNAME / IP blocking resistance** | **Strongest**: visitor connects only to `embedder.com`'s existing host IP; Wormhole's hostname and IP never appear in visitor DNS or network traffic. | **Strong** when fronted by a shared-IP edge (e.g. Cloudflare for SaaS); self-hosted single-box uses Caddy on-demand TLS. |
+| **Origin isolation from your main site** | **Shared origin**: proxied pages share `embedder.com`'s origin unless isolated via iframe sandboxing. | **Isolated origin**: proxied pages stay off `embedder.com`'s origin (keep your own site cookies host-only). |
 | **Encoded target-URL segments** | Enabled by default (`/p/<token>/e/<base64url>`). | Optional toggle in the dashboard. |
-| **Works on pure static hosts (e.g. GitHub Pages)** | No — requires declarative reverse-proxy rewrites (Vercel, Netlify, Cloudflare, Nginx, Caddy). | **Yes** — requires only a DNS `CNAME` record. |
+| **Works on pure static hosts (e.g. GitHub Pages)** | No; requires declarative reverse-proxy rewrites (Vercel, Netlify, Cloudflare, Nginx, Caddy). | **Yes**; requires only a DNS `CNAME` record. |
 | **Host proxy limits & v2 tunnel** | Subject to host rewrite timeouts, payload caps, egress billing, and no WebSockets/v2 tunnel. | Avoids host rewrite limits; supports WebSockets and the v2 encrypted tunnel natively. |
 
 :::info Scope boundary
@@ -32,7 +32,7 @@ Custom-domain routing hides Wormhole's hostname and server IP from network, DNS,
 
 ## Mode 1: Same-domain path rewrite (`https://embedder.com/<prefix>`)
 
-Use a configurable, neutral path prefix (such as `/portal` or `/app-view` — avoid obvious names like `/proxy`) and a declarative reverse-proxy rewrite rule on your existing site host.
+Use a configurable, neutral path prefix (such as `/portal` or `/app-view`; avoid obvious names like `/proxy`) and a declarative reverse-proxy rewrite rule on your existing site host.
 
 :::caution Trade-offs for same-domain path rewrites
 - **Same-origin exposure:** Proxied documents share `embedder.com`'s origin, exposing non-`HttpOnly` cookies, `localStorage`, and same-origin APIs on `embedder.com` to scripts in proxied pages unless isolated via iframe sandboxing. Wormhole still strips all incoming `Cookie` and `Authorization` headers before every upstream fetch, so your site's credentials are never forwarded to upstream targets.
@@ -52,8 +52,8 @@ Use a configurable, neutral path prefix (such as `/portal` or `/app-view` — av
 
 Prove control of `embedder.com` using **either** method, then click **Verify now**:
 
-- **Option 1 — HTTP challenge (fastest for static/frontend hosts):** Serve the exact text `wormhole-verify=<whv_...>` at `https://embedder.com/.well-known/wormhole-verify.txt` (for example, place it at `public/.well-known/wormhole-verify.txt` and deploy).
-- **Option 2 — DNS TXT record:** Add a `TXT` record at `_wormhole-verify.embedder.com` with value `wormhole-verify=<whv_...>`.
+- Option 1, HTTP challenge (fastest for static/frontend hosts): serve the exact text `wormhole-verify=<whv_...>` at `https://embedder.com/.well-known/wormhole-verify.txt` (for example, place it at `public/.well-known/wormhole-verify.txt` and deploy).
+- Option 2, DNS TXT record: add a `TXT` record at `_wormhole-verify.embedder.com` with value `wormhole-verify=<whv_...>`.
 
 ### 3. Add a declarative rewrite rule on your host
 
@@ -113,14 +113,14 @@ embedder.com {
 
 A dedicated subdomain preserves origin isolation, works with pure static hosts (including GitHub Pages), and works natively with WebSockets, the v2 encrypted tunnel, and Hybrid Remote Chromium.
 
-A single embedder account (and single `WORMHOLE_API_SECRET`) can verify and serve **multiple CNAME subdomains** (for example `browse.mirror1.com` and `browse.mirror2.org` — up to 25 domains per account, unlimited for admins). One verified domain can be marked as the **default** for `POST /v1/sessions` calls that omit `host`, and you can select any verified subdomain per session by passing `"host"`.
+A single embedder account (and single `WORMHOLE_API_SECRET`) can verify and serve **multiple CNAME subdomains** (for example `browse.mirror1.com` and `browse.mirror2.org`, up to 25 domains per account, unlimited for admins). One verified domain can be marked as the **default** for `POST /v1/sessions` calls that omit `host`, and you can select any verified subdomain per session by passing `"host"`.
 
 ### 1. Add and verify one or more subdomains
 
 1. Sign in at `/dashboard` and open **Custom domains**.
 2. Choose **Dedicated subdomain (CNAME)** and enter a neutral subdomain (for example `browse.mirror1.com`). Leave the path prefix blank unless you also want a custom prefix.
 3. Click **Add custom domain**. Repeat for additional mirror subdomains (for example `browse.mirror2.org`).
-4. For each domain, add its DNS `TXT` record `_wormhole-verify.<host>` = `wormhole-verify=<whv_...>` (recommended — works before switching your `CNAME` so there is no TLS chicken-and-egg issue), or serve the HTTP challenge file.
+4. For each domain, add its DNS `TXT` record `_wormhole-verify.<host>` = `wormhole-verify=<whv_...>` (recommended; works before switching your `CNAME` so there is no TLS chicken-and-egg issue), or serve the HTTP challenge file.
 5. Click **Verify now** on each domain. Use **Set default** on any verified domain to control which base `POST /v1/sessions` emits when `host` is omitted.
 
 ### 2. Point DNS and terminate TLS
@@ -166,7 +166,7 @@ const session = await fetch("https://wormhole-api.internetbowser.com/v1/sessions
   body: JSON.stringify({
     userId,
     ttlSeconds: 3600,
-    host: "browse.mirror2.org", // optional — omit to use your default verified domain
+    host: "browse.mirror2.org", // optional; omit to use your default verified domain
   }),
 }).then((r) => r.json());
 
@@ -200,7 +200,7 @@ https://<public-base>/p/<token>/e/<base64url-target-url>[#fragment]
 
 Wormhole enforces strict multi-tenant host isolation at the HTTP and proxy layers:
 
-- **Per-session host binding:** Each minted session records its bound `custom_domain_host` (or empty for the primary origin). Every `/frame/?token=<token>`, `/p/<token>/*`, `/t/<token>/*`, `/r/<token>/capabilities`, and `/r/<token>/ws` request validates the incoming `Host` (or trusted `X-Forwarded-Host`) against that session's bound host. Mismatched hosts — including using a token minted for `browse.mirror1.com` on `browse.mirror2.org` or on the primary origin — are rejected with HTTP `403` before any upstream fetch or billing occurs.
+- Per-session host binding: each minted session records its bound `custom_domain_host` (or empty for the primary origin). Every `/frame/?token=<token>`, `/p/<token>/*`, `/t/<token>/*`, `/r/<token>/capabilities`, and `/r/<token>/ws` request validates the incoming `Host` (or trusted `X-Forwarded-Host`) against that session's bound host. Mismatched hosts, including using a token minted for `browse.mirror1.com` on `browse.mirror2.org` or on the primary origin, are rejected with HTTP `403` before any upstream fetch or billing occurs.
 - **Primary-origin restriction:** Custom domains serve **only** the iframe shell (`/frame/*`, `/url.js`, `/backend.js`, `/remote-client.js`, and the v2 client modules `/tunnel.js`, `/mux.js`, `/tls.js`, `/x509.js`, `/cookie-jar.js`, `/http-client.js`, `/h2-client.js`, `/proto-wasm.js`, `/ws-client.js`, `/rewriter.js`, `/js-rewriter.js`, `/js-runtime.js`, `/runtime-bundle.js`), v1 proxy routes (`/p/*`), v2 WebSocket byte-tunnel routes (`/t/*`), and Remote Chromium routes (`/r/*`), with or without the embedder's verified path prefix. Requests to `/dashboard*`, `/admin*`, `/auth/*`, `/v1/*`, `/internal/*`, `/status`, or `/` on a custom domain return HTTP `403`.
 - **Credential stripping:** Incoming `Cookie` and `Authorization` headers are always stripped before dialing any upstream target, even under same-domain path rewrites. Only the end user's per-target cookies from Wormhole's server-side cookie jar are sent upstream.
 - **Single-tenant ownership:** Once a domain is verified by one embedder, another embedder attempting to claim the same hostname receives HTTP `409 Conflict`.

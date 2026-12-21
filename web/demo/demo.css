@@ -6,7 +6,7 @@
   --ink: #1c1612;
   --muted: #52473d;
   --line: #d4c8b6;
-  --line-strong: #b7a68f;
+  --line-strong: #85745f;
   --grid: #e6dccb;
   --chrome: #231b15;
   --chrome-ink: #f3ecdf;
@@ -28,7 +28,7 @@
     --ink: #f5eee3;
     --muted: #c5b8a6;
     --line: #342c25;
-    --line-strong: #53473c;
+    --line-strong: #75685b;
     --grid: #221d18;
     --chrome: #231d17;
     --chrome-ink: #f5eee3;
@@ -49,10 +49,6 @@ body {
   min-block-size: 100dvh;
   border-block-start: 2px solid var(--accent-fill);
   background-color: var(--bg);
-  background-image:
-    linear-gradient(to right, var(--grid) 1px, transparent 1px),
-    linear-gradient(to bottom, var(--grid) 1px, transparent 1px);
-  background-size: 2.25rem 2.25rem;
   color: var(--ink);
   font-family: var(--font-sans);
   line-height: 1.55;
@@ -101,7 +97,7 @@ p {
 .nav-pill {
   display: inline-flex;
   align-items: center;
-  min-block-size: 2.4rem;
+  min-block-size: 2.75rem;
   padding: 0.35rem 1rem;
   border: 1px solid var(--line-strong);
   border-radius: 999px;
@@ -110,6 +106,7 @@ p {
   font-size: 0.9rem;
   font-weight: 600;
   text-decoration: none;
+  cursor: pointer;
 }
 
 .nav-pill:hover {
@@ -118,18 +115,20 @@ p {
   color: var(--accent-fill);
 }
 
+.nav-pill:active {
+  transform: scale(0.98);
+}
+
 .frame-mat {
-  padding: 0.45rem;
-  border: 1.5px solid color-mix(in oklab, var(--accent-fill) 36%, var(--line));
-  border-radius: 1.1rem;
-  background: var(--accent-tint);
-  box-shadow: var(--shadow);
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  border-radius: 0.9rem;
+  background: var(--bg-raised);
 }
 
 .frame-bezel {
   overflow: hidden;
-  border: 1px solid var(--chrome);
-  border-radius: 0.75rem;
+  border: 0;
   background: var(--bg-raised);
 }
 

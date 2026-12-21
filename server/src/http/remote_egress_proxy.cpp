@@ -661,12 +661,10 @@ struct RemoteEgressProxy::Impl {
       const auto now = std::chrono::steady_clock::now();
       std::vector<std::uint64_t> erase_ids;
 
-      // 1. Drain buffered reads/writes across active connections.
       bool need_immediate_pass = false;
       for (auto& [cid, c_ptr] : conns) {
         Conn& c = *c_ptr;
         if (c.phase == Conn::Phase::Tunneling && c.upstream) {
-          // Write to upstream.
           while (c.to_up_off < c.to_up.size()) {
             const std::size_t rem = c.to_up.size() - c.to_up_off;
             const int n = c.upstream->write_some(c.to_up.data() + c.to_up_off,
@@ -689,7 +687,6 @@ struct RemoteEgressProxy::Impl {
             c.upstream_write_closed = true;
           }
 
-          // Pull from upstream while room remains.
           while (!c.closing && !c.upstream_eof && (c.to_client.size() - c.to_client_off) < k_max_buf) {
             std::size_t room = k_max_buf - (c.to_client.size() - c.to_client_off);
             if (!cfg.grant.is_admin) {
@@ -723,7 +720,6 @@ struct RemoteEgressProxy::Impl {
           if (notified_exhausted) break;
         }
 
-        // Write to local Chromium client socket.
         while (c.to_client_off < c.to_client.size()) {
 #ifdef _WIN32
           constexpr int k_flags = 0;

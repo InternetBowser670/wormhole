@@ -903,7 +903,7 @@ std::string hpack_encode_headers(const proxy::Headers& headers) {
 proxy::UpstreamReply fetch_h2(H2Stream& stream, const H2Request& req) {
   proxy::UpstreamReply reply;
 
-  // 1. Write HTTP/2 client connection preface, Chromium-aligned SETTINGS, and WINDOW_UPDATE.
+  // Write HTTP/2 client connection preface, Chromium-aligned SETTINGS, and WINDOW_UPDATE.
   std::string init_wire;
   init_wire.reserve(kClientPreface.size() + 9 + 24 + 9 + 4);
   init_wire.append(kClientPreface);
@@ -930,7 +930,6 @@ proxy::UpstreamReply fetch_h2(H2Stream& stream, const H2Request& req) {
     return reply;
   }
 
-  // 2. Build canonical HTTP/2 request header list.
   const std::string method = req.method.empty() ? "GET" : ascii_upper(req.method);
   const std::string scheme = req.scheme.empty() ? "https" : ascii_lower(req.scheme);
   const std::string path = req.path_and_query.empty() ? "/" : req.path_and_query;
@@ -959,7 +958,6 @@ proxy::UpstreamReply fetch_h2(H2Stream& stream, const H2Request& req) {
     h2_headers.emplace_back("content-length", std::to_string(req.body.size()));
   }
 
-  // 3. Encode and send HEADERS (+ CONTINUATION if > 16 KiB) and optional DATA frames.
   const std::string encoded_headers = hpack_encode_headers(h2_headers);
   std::string req_wire;
   const std::size_t hdr_chunk_max = kDefaultMaxFrameSize;
@@ -1002,7 +1000,6 @@ proxy::UpstreamReply fetch_h2(H2Stream& stream, const H2Request& req) {
     return reply;
   }
 
-  // 4. Frame read loop until stream 1 terminates or errors.
   BufferedH2Reader reader(stream);
   HpackDecoder hpack(kInitialHeaderTableSize, 4096);
   std::uint32_t remote_max_frame_size = kDefaultMaxFrameSize;

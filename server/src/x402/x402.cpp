@@ -24,7 +24,7 @@ namespace {
 
 constexpr std::size_t k_max_header_bytes = 65536;
 
-// --- RAII wrappers for OpenSSL BIGNUM / EC_GROUP / EC_POINT ---
+// RAII wrappers for OpenSSL BIGNUM / EC_GROUP / EC_POINT.
 struct BnFree {
   void operator()(BIGNUM* p) const { BN_free(p); }
 };
@@ -43,7 +43,7 @@ using BnCtxPtr = std::unique_ptr<BN_CTX, BnCtxFree>;
 using EcGroupPtr = std::unique_ptr<EC_GROUP, EcGroupFree>;
 using EcPointPtr = std::unique_ptr<EC_POINT, EcPointFree>;
 
-// --- Pure C++20 Keccak-256 (original Ethereum padding 0x01) ---
+// Pure C++20 Keccak-256 (original Ethereum padding 0x01).
 constexpr std::uint64_t rotl64(std::uint64_t x, unsigned n) noexcept {
   return (x << n) | (x >> (64u - n));
 }
@@ -281,7 +281,7 @@ std::string json_quote(std::string_view text) {
   return out;
 }
 
-// --- Minimal strict RFC 8259 JSON parser ---
+// Minimal strict RFC 8259 JSON parser.
 struct Json {
   enum class Type { Null, Bool, Number, String, Array, Object };
   Type type = Type::Null;

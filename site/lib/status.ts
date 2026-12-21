@@ -110,7 +110,6 @@ function parseConfiguredBackends(primaryOrigin: string): ConfiguredBackend[] {
         if (out.length > 0) return out;
       }
     } catch {
-      // Fall through to comma-separated parser
     }
   }
 
@@ -395,7 +394,6 @@ export async function checkApiStatus(originInput?: string): Promise<ApiStatusSna
           };
         }
       } catch {
-        // fall through to standard 503 handling
       }
     }
 

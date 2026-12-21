@@ -97,9 +97,9 @@ function EmbedderRow({
   return (
     <tr>
       <th id={rowId} scope="row">
-        {row.name || "—"}
+        {row.name || "-"}
       </th>
-      <td>{row.email || "—"}</td>
+      <td>{row.email || "-"}</td>
       <td>
         <code>{row.subject}</code>
       </td>
@@ -375,7 +375,6 @@ export function AdminDirectory({
           <form
             id="unlimited-grant"
             className="dash-form"
-            aria-labelledby="unlimited-heading"
             onSubmit={(event) => {
               event.preventDefault();
               void submitSubjectGrant("1");
@@ -544,7 +543,7 @@ export function AdminDirectory({
               <tbody>
                 {users.map((row, index) => (
                   <UserRow
-                    key={`${row.id}:${row.remaining}`}
+                    key={row.id}
                     origin={origin}
                     csrf={session.csrf}
                     id={row.id}

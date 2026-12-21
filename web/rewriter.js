@@ -225,7 +225,7 @@ export function rewriteUrl(rawUrl, documentUrl, options = {}) {
   );
 }
 
-// --- CSS rewriter ---
+// CSS rewriter.
 
 function isCssIdentChar(c) {
   return isAsciiAlnumCode(c) || c === 0x5f /* _ */ || c === 0x2d /* - */ || c >= 0x80;
@@ -506,7 +506,7 @@ export function rewriteCss(cssText, documentUrlOrBase, options = {}) {
   return out;
 }
 
-// --- HTML rewriter ---
+// HTML rewriter.
 
 const NAMED_ENTITIES = new Map([
   ["amp", 0x26],

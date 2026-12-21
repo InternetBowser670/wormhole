@@ -39,7 +39,7 @@
       <h1>Browse</h1>
       <p>Enter an <code>http</code> or <code>https</code> URL to open it through Wormhole.</p>
       <form id="browse-form" novalidate>
-        <label class="sr-only" for="target-url">Target URL</label>
+        <label class="url-label" for="target-url">Target URL</label>
         <input
           id="target-url"
           name="url"
@@ -68,14 +68,14 @@
           <button type="button" id="remote-reload" aria-label="Reload">Reload</button>
         </div>
         <div class="remote-location">
-          <span id="remote-status" class="remote-status">Connecting…</span>
+          <span id="remote-status" class="remote-status" role="status" aria-live="polite">Connecting…</span>
           <span id="remote-url" class="remote-url"></span>
         </div>
         <button type="button" id="remote-return">Return to v2</button>
       </div>
       <div id="remote-banner" class="remote-banner" role="alert" hidden></div>
       <div class="remote-canvas-wrap">
-        <canvas id="remote-canvas" tabindex="0"></canvas>
+        <canvas id="remote-canvas" tabindex="0" role="img" aria-label="Remote browser viewport"></canvas>
       </div>
     </section>
     <output id="result" role="status" aria-live="polite" for="open-fixture target-url"></output>

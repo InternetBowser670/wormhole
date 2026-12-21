@@ -146,7 +146,7 @@ export function ThemeToggle() {
         event.defaultPrevented ||
         event.metaKey ||
         event.ctrlKey ||
-        event.altKey ||
+        !(event.altKey && event.shiftKey) ||
         event.repeat
       ) {
         return;
@@ -174,7 +174,7 @@ export function ThemeToggle() {
       type="button"
       className="theme-toggle-btn"
       onClick={switchWithTransition}
-      aria-label={isDark ? "Switch to light theme" : "Switch to dark theme"}
+      aria-label="Dark theme"
       aria-pressed={isDark}
       title={isDark ? "Switch to light theme (D)" : "Switch to dark theme (D)"}
     >

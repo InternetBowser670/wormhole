@@ -56,15 +56,10 @@ export function DocsContent({ html }: { html: string }) {
       const labelWrap = document.createElement("div");
       labelWrap.className = "doc-code-title-wrap";
 
-      const dot = document.createElement("span");
-      dot.className = "doc-code-dot";
-      dot.setAttribute("aria-hidden", "true");
-
       const label = document.createElement("span");
       label.className = "doc-code-label";
       label.textContent = title ? title : lang.toUpperCase();
 
-      labelWrap.appendChild(dot);
       labelWrap.appendChild(label);
 
       const right = document.createElement("div");
@@ -109,7 +104,7 @@ export function DocsContent({ html }: { html: string }) {
       wrapper.appendChild(pre);
     });
 
-    // 2. Wire up Copy prompt buttons inside :::prompt blocks
+    // Wire up Copy prompt buttons inside :::prompt blocks
     const promptButtons = root.querySelectorAll<HTMLButtonElement>('[data-copy-prompt="true"]');
     promptButtons.forEach((btn) => {
       setCopyButtonContent(btn, "Copy prompt", false);
@@ -134,15 +129,26 @@ export function DocsContent({ html }: { html: string }) {
       });
     });
 
-    // 3. Make GFM task list checkboxes interactive for local checklists
+    // Persist GFM task list checkbox toggles in localStorage per page
     const taskCheckboxes = root.querySelectorAll<HTMLInputElement>(
       '.task-list-item input[type="checkbox"]',
     );
-    taskCheckboxes.forEach((checkbox) => {
+    taskCheckboxes.forEach((checkbox, idx) => {
+      const storageKey = `wh-doc-check:${window.location.pathname}:${idx}`;
+      try {
+        const saved = window.localStorage.getItem(storageKey);
+        if (saved === "1") checkbox.checked = true;
+        else if (saved === "0") checkbox.checked = false;
+      } catch {
+      }
       checkbox.disabled = false;
       const item = checkbox.closest<HTMLElement>(".task-list-item");
       const syncItemState = () => {
         item?.classList.toggle("is-checked", checkbox.checked);
+        try {
+          window.localStorage.setItem(storageKey, checkbox.checked ? "1" : "0");
+        } catch {
+        }
       };
       syncItemState();
       checkbox.addEventListener("change", syncItemState);
@@ -151,7 +157,7 @@ export function DocsContent({ html }: { html: string }) {
       });
     });
 
-    // 4. Wire up multi-language tab groups
+    // Wire up multi-language tab groups
     const tabGroups = root.querySelectorAll<HTMLElement>('[data-doc-tabs="true"]');
     tabGroups.forEach((group) => {
       const buttons = Array.from(group.querySelectorAll<HTMLButtonElement>('[role="tab"]'));

@@ -5,7 +5,7 @@ import { VERSION } from "@/lib/release";
 export const metadata: Metadata = {
   title: "Changelog",
   description:
-    "Wormhole release history from 0.1.0 to 2.0.0: v2 encrypted byte tunnel, browser-side TLS/JS/WASM rewriting, proxied WebSockets, custom domains, and x402 billing.",
+    `Wormhole release history from 0.1.0 to ${VERSION}: v2 encrypted byte tunnel, browser-side TLS/JS/WASM rewriting, proxied WebSockets, custom domains, Hybrid Remote Chromium, and x402 billing.`,
 };
 
 export default function ChangelogPage() {

@@ -6,7 +6,7 @@
   --ink: #1c1612;
   --muted: #52473d;
   --line: #d4c8b6;
-  --line-strong: #b7a68f;
+  --line-strong: #85745f;
   --accent-fill: #9a3412;
   --accent-hover: #7f2a0e;
   --accent-ink: #fff7ed;
@@ -25,7 +25,7 @@
     --ink: #f5eee3;
     --muted: #c5b8a6;
     --line: #342c25;
-    --line-strong: #53473c;
+    --line-strong: #75685b;
     --accent-fill: #e8894f;
     --accent-hover: #f39d66;
     --accent-ink: #19100a;
@@ -108,7 +108,7 @@ a.sign-in {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-block-size: 2.65rem;
+  min-block-size: 2.75rem;
   margin: 0.5rem 0 1.25rem;
   padding: 0.45rem 1.2rem;
   border: 1px solid var(--accent-fill);
@@ -122,6 +122,10 @@ a.sign-in {
 a.sign-in:hover {
   border-color: var(--accent-hover);
   background: var(--accent-hover);
+}
+
+a.sign-in:active {
+  transform: scale(0.98);
 }
 
 #unlimited-grant {
@@ -145,10 +149,12 @@ label {
   color: var(--muted);
 }
 
-input {
+input,
+select,
+textarea {
   display: block;
   inline-size: 100%;
-  min-block-size: 2.45rem;
+  min-block-size: 2.75rem;
   margin: 0 0 0.9rem;
   padding: 0.45rem 0.75rem;
   border: 1px solid var(--line-strong);
@@ -158,13 +164,20 @@ input {
   font: 0.9rem/1.4 var(--font-mono);
 }
 
+input:disabled,
+select:disabled,
+textarea:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 button {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-block-size: 2.2rem;
+  min-block-size: 2.75rem;
   margin: 0 0.45rem 0.45rem 0;
-  padding: 0.35rem 0.9rem;
+  padding: 0.35rem 1rem;
   border: 1px solid var(--line-strong);
   border-radius: 999px;
   background: var(--bg-raised);
@@ -173,9 +186,18 @@ button {
   cursor: pointer;
 }
 
-button:hover {
+button:hover:not(:disabled) {
   border-color: var(--ink);
   background: var(--accent-tint);
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 #unlimited-grant button[value="1"] {
@@ -191,6 +213,8 @@ button:hover {
 
 button:focus-visible,
 input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
 a:focus-visible,
 .table-wrap:focus-visible {
   outline: 2.5px solid var(--focus);
@@ -269,7 +293,7 @@ a:focus-visible,
 
 .table-wrap td input {
   inline-size: 8.5rem;
-  min-block-size: 2.15rem;
+  min-block-size: 2.75rem;
   margin: 0 0 0.45rem;
   font-variant-numeric: tabular-nums;
 }
@@ -308,6 +332,7 @@ a:focus-visible,
   background: var(--bg-raised);
   font-family: var(--font-mono);
   font-size: 0.88rem;
+  overflow-wrap: anywhere;
 }
 
 #account-directory table {

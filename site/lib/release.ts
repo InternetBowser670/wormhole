@@ -14,6 +14,25 @@ export type Release = {
 
 export const releases: readonly Release[] = [
   {
+    version: "2.3.8",
+    date: "2026-12-20",
+    displayDate: "20 December 2026",
+    summary:
+      "Complete the anti-slop UI, accessibility, copywriting, and code-comment audit fixes across the site, web engine UI, docs, and server comments.",
+    notes: [
+      {
+        id: "v2-3-8-accessibility-and-contrast",
+        title: "WCAG 1.4.11 borders, focus indicators, and 44px tap targets",
+        body: "Raised --line-strong non-text border contrast above 3:1 in all dark and light themes, added :focus-within to docs search and full-contrast focus rings to the omnibox, extended :focus-visible to select/textarea/summary, raised tap targets to 44px, fixed ARIA semantics on theme toggle, tabs, search modal, diagrams, and web/frame/, added viewport and color-scheme meta tags to web/dashboard/, and added a hero ambient motion pause control with fetchPriority=\"high\" LCP image markup.",
+      },
+      {
+        id: "v2-3-8-copy-and-hygiene",
+        title: "Copy, factual alignment, DESIGN.md, and comment cleanup",
+        body: "Removed em dashes and buzzwords across site, web, docs, and README copy; aligned demo and changelog descriptions with v2.3.x; added DESIGN.md; and trimmed decorative section banners, numbered workflow narration, and redundant catch comments without altering server or rewriter behavior.",
+      },
+    ],
+  },
+  {
     version: "2.3.7",
     date: "2026-12-19",
     displayDate: "19 December 2026",
@@ -136,17 +155,17 @@ export const releases: readonly Release[] = [
     date: "2026-12-13",
     displayDate: "13 December 2026",
     summary:
-      "Add Hybrid Remote Chromium: keep normal browsing on the low-cost v2 byte tunnel while seamlessly handing off Google Accounts and configured auth origins to an isolated, SSRF-guarded Chromium viewport inside <WormholeFrame>.",
+      "Add Hybrid Remote Chromium: keep normal browsing on the low-cost v2 byte tunnel while handing off Google Accounts and configured auth origins to an isolated, SSRF-guarded Chromium viewport inside <WormholeFrame>.",
     notes: [
       {
         id: "v2-3-0-hybrid-remote-chromium",
         title: "On-demand Remote Chromium viewport inside <WormholeFrame>",
-        body: "When --remote-chromium is enabled, navigating to accounts.google.com, configured --remote-chromium-origin hosts, or explicit ?mode=remote / ?transport=remote transitions seamlessly inside the existing iframe to an isolated per-session Chromium instance streamed over GET /r/<token>/ws (subprotocol wormhole-remote-v1) and web/remote-client.js, without changing <WormholeFrame sessionUrl title>. Ordinary browsing stays on the v2 encrypted byte tunnel (/t/<token>/...), and the external-tab #google= handoff remains active whenever Remote Chromium is disabled.",
+        body: "When --remote-chromium is enabled, navigating to accounts.google.com, configured --remote-chromium-origin hosts, or explicit ?mode=remote / ?transport=remote switches inside the existing iframe to an isolated per-session Chromium instance streamed over GET /r/<token>/ws (subprotocol wormhole-remote-v1) and web/remote-client.js, without changing <WormholeFrame sessionUrl title>. Ordinary browsing stays on the v2 encrypted byte tunnel (/t/<token>/...), and the external-tab #google= handoff remains active whenever Remote Chromium is disabled.",
       },
       {
         id: "v2-3-0-two-way-cookie-handoff",
         title: "Two-way v2 cookie hydration and post-auth auto-return",
-        body: "Transitioning from v2 into Remote Chromium exports WormholeCookieJar entries into the fresh Chromium profile via CDP Network.setCookies. When authentication redirects back to a non-Google destination (outside --remote-chromium-stay-origin) or the visitor returns manually, Wormhole imports non-Google app cookies back into WormholeCookieJar—keeping Google auth cookies isolated inside Chromium—and resumes v2 browsing automatically.",
+        body: "Transitioning from v2 into Remote Chromium exports WormholeCookieJar entries into the fresh Chromium profile via CDP Network.setCookies. When authentication redirects back to a non-Google destination (outside --remote-chromium-stay-origin) or the visitor returns manually, Wormhole imports non-Google app cookies back into WormholeCookieJar, keeping Google auth cookies isolated inside Chromium, and resumes v2 browsing automatically.",
       },
       {
         id: "v2-3-0-ssrf-egress-and-metering",
@@ -618,7 +637,7 @@ export const releases: readonly Release[] = [
     date: "2026-12-06",
     displayDate: "6 December 2026",
     summary:
-      "Wormhole v2.0.0 ships the complete v2 browser engine — encrypted byte tunnel (/t/<token>/...), browser-side TLS 1.2/1.3 and cookie jar, C++20/WASM HTML/CSS/URL/JS rewriting, runtime API virtualization, proxied ws:// and wss:// WebSockets, Operator Trial, and x402 v2 billing — alongside the v1 (/p/*) fallback.",
+      "Wormhole v2.0.0 ships the complete v2 browser engine (encrypted byte tunnel /t/<token>/..., browser-side TLS 1.2/1.3 and cookie jar, C++20/WASM HTML/CSS/URL/JS rewriting, runtime API virtualization, proxied ws:// and wss:// WebSockets, Operator Trial, and x402 v2 billing) alongside the v1 (/p/*) fallback.",
     notes: [
       {
         id: "v2-0-0-ws-client",

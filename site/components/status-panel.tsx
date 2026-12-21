@@ -106,10 +106,9 @@ export function StatusPanel({ initial }: { initial: ApiStatusSnapshot }) {
         className="surface-card status-hero-card"
         data-tone={tone}
         aria-labelledby="api-health-heading"
-        aria-live="polite"
       >
         <div className="status-hero-top">
-          <div className="status-hero-main">
+          <div className="status-hero-main" aria-live="polite">
             <span className="status-pill" data-tone={tone}>
               <span className="status-dot" aria-hidden="true" />
               <span>{healthLabel(snapshot.status)}</span>
@@ -148,13 +147,13 @@ export function StatusPanel({ initial }: { initial: ApiStatusSnapshot }) {
           <div className="status-metric">
             <span className="status-metric-label">API version</span>
             <strong className="status-metric-value nums">
-              {snapshot.apiVersion ?? (snapshot.source === "fallback" ? "Not reported" : "—")}
+              {snapshot.apiVersion ?? (snapshot.source === "fallback" ? "Not reported" : "-")}
             </strong>
           </div>
           <div className="status-metric">
             <span className="status-metric-label">Response time</span>
             <strong className="status-metric-value nums">
-              {snapshot.latencyMs !== null ? `${snapshot.latencyMs} ms` : "—"}
+              {snapshot.latencyMs !== null ? `${snapshot.latencyMs} ms` : "-"}
             </strong>
           </div>
         </div>
@@ -190,7 +189,7 @@ export function StatusPanel({ initial }: { initial: ApiStatusSnapshot }) {
                   <code>{snapshot.endpoint}</code>
                 </a>
               ) : (
-                <span>—</span>
+                <span>-</span>
               )}
             </dd>
             <dt>Method</dt>
@@ -293,7 +292,7 @@ export function StatusPanel({ initial }: { initial: ApiStatusSnapshot }) {
                       <code className="status-chip">{node.apiVersion}</code>
                     ) : null}
                     <span className="status-node-latency">
-                      {node.latencyMs !== null ? `${node.latencyMs} ms` : "—"}
+                      {node.latencyMs !== null ? `${node.latencyMs} ms` : "-"}
                     </span>
                   </div>
                 </li>

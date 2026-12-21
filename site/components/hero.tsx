@@ -1,4 +1,7 @@
+"use client";
+
 import Link from "next/link";
+import { useState } from "react";
 import styles from "@/app/page.module.css";
 
 const STARS = [
@@ -177,11 +180,22 @@ const RIDGE_LAYERS = [
 }));
 
 export function Hero() {
+  const [motionPaused, setMotionPaused] = useState(false);
+
   return (
     <header>
-      <div className={styles.cover}>
+      <div className={styles.cover} data-paused={motionPaused ? "true" : undefined}>
         <div className={styles.landscape} aria-hidden="true">
           <div className={styles.sky}>
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              className={styles.skyImg}
+              src="/horizon.webp"
+              width={1440}
+              height={610}
+              alt=""
+              fetchPriority="high"
+            />
             <div className={styles.disc} />
           </div>
           <svg className={styles.stars} viewBox="0 0 1440 610" fill="none">
@@ -235,8 +249,16 @@ export function Hero() {
         </div>
         <h1 id="hero-title">
           <span className={styles.title}>Wormhole <em>v2</em></span>
-          <span className={styles.subtitle}>A hosted web proxy. Inside an iframe.</span>
+          <span className={styles.subtitle}>A hosted web proxy inside an iframe.</span>
         </h1>
+        <button
+          type="button"
+          className={styles.motionToggle}
+          aria-pressed={motionPaused}
+          onClick={() => setMotionPaused((paused) => !paused)}
+        >
+          {motionPaused ? "Play motion" : "Pause motion"}
+        </button>
       </div>
       <div className={styles.intro} data-reveal>
         <p className={styles.lead}>The visitor’s browser opens TLS to the target.</p>

@@ -960,7 +960,7 @@ bool establish_socks5_tunnel(H2Stream& stream, const EgressCandidate& cand, cons
   const bool has_auth = !cand.peer_username.empty() || !cand.peer_password.empty();
   if (cand.peer_username.size() > 255 || cand.peer_password.size() > 255) return false;
 
-  // 1. Greeting: offer no-auth (0x00) and optionally user/pass (0x02).
+  // Greeting: offer no-auth (0x00) and optionally user/pass (0x02).
   std::string greet;
   greet.push_back(0x05);
   if (has_auth) {
@@ -978,7 +978,7 @@ bool establish_socks5_tunnel(H2Stream& stream, const EgressCandidate& cand, cons
   const unsigned char chosen_method = static_cast<unsigned char>(method_reply[1]);
   if (chosen_method == 0xFF) return false;
 
-  // 2. RFC 1929 username/password authentication if selected.
+  // RFC 1929 username/password authentication if selected.
   if (chosen_method == 0x02) {
     if (!has_auth) return false;
     std::string auth;
@@ -995,7 +995,7 @@ bool establish_socks5_tunnel(H2Stream& stream, const EgressCandidate& cand, cons
     return false;
   }
 
-  // 3. CONNECT request. Use pinned IP for socks5:// when available, or hostname for socks5h://.
+  // Use pinned IP for socks5:// when available, or hostname for socks5h://.
   std::string req;
   req.push_back(0x05);  // VER
   req.push_back(0x01);  // CMD = CONNECT
@@ -1034,7 +1034,7 @@ bool establish_socks5_tunnel(H2Stream& stream, const EgressCandidate& cand, cons
   req.push_back(static_cast<char>(target.port & 0xff));
   if (!stream.write_all(req)) return false;
 
-  // 4. Read CONNECT reply: VER(1) REP(1) RSV(1) ATYP(1) BND.ADDR BND.PORT(2).
+  // CONNECT reply: VER(1) REP(1) RSV(1) ATYP(1) BND.ADDR BND.PORT(2).
   char head[4] = {};
   if (!read_exact_stream(stream, head, 4) || head[0] != 0x05) return false;
   const unsigned char rep = static_cast<unsigned char>(head[1]);

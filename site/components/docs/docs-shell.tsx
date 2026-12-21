@@ -14,7 +14,6 @@ import {
   ListIcon,
   MenuIcon,
   SearchIcon,
-  SparklesIcon,
 } from "@/components/icons";
 import type { DocNavSection, DocPage, DocSearchEntry } from "@/lib/docs";
 
@@ -35,6 +34,8 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
   const [copiedPage, setCopiedPage] = useState(false);
   const [copiedLlmsUrl, setCopiedLlmsUrl] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchModalRef = useRef<HTMLDivElement>(null);
+  const lastFocusedRef = useRef<HTMLElement | null>(null);
 
   // Reading progress indicator across article scroll
   useEffect(() => {
@@ -113,8 +114,9 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
         return;
       }
 
-      if (!inField && event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      if (!inField && (event.altKey && event.shiftKey) && event.key === "/" && !event.metaKey && !event.ctrlKey) {
         event.preventDefault();
+        lastFocusedRef.current = document.activeElement as HTMLElement | null;
         setSearchOpen(true);
         return;
       }
@@ -128,6 +130,35 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
+
+  // Trap focus inside search modal and restore trigger focus on close
+  useEffect(() => {
+    if (!searchOpen) {
+      if (lastFocusedRef.current) {
+        lastFocusedRef.current.focus();
+        lastFocusedRef.current = null;
+      }
+      return;
+    }
+    const onTrap = (event: KeyboardEvent) => {
+      if (event.key !== "Tab" || !searchModalRef.current) return;
+      const items = searchModalRef.current.querySelectorAll<HTMLElement>(
+        'a[href], button:not(:disabled), input:not(:disabled), [tabindex]:not([tabindex="-1"])',
+      );
+      if (items.length === 0) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", onTrap);
+    return () => window.removeEventListener("keydown", onTrap);
+  }, [searchOpen]);
 
   // Focus search input when modal opens
   useEffect(() => {
@@ -239,6 +270,7 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
           type="button"
           className="docs-mobile-btn"
           aria-expanded={mobileNavOpen}
+          aria-controls="docs-sidebar-nav"
           onClick={() => setMobileNavOpen((prev) => !prev)}
         >
           {mobileNavOpen ? <CloseIcon /> : <MenuIcon />}
@@ -254,11 +286,19 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
       <div className="docs-grid">
         {/* Left sidebar */}
         <aside
+          id="docs-sidebar-nav"
           className={`docs-sidebar${mobileNavOpen ? " is-open" : ""}`}
           aria-label="Documentation navigation"
         >
           <div className="docs-sidebar-inner">
-            <button type="button" className="docs-search-trigger" onClick={openSearch}>
+            <button
+              type="button"
+              className="docs-search-trigger"
+              onClick={() => {
+                lastFocusedRef.current = document.activeElement as HTMLElement | null;
+                openSearch();
+              }}
+            >
               <span className="docs-search-trigger-left">
                 <SearchIcon />
                 <span className="docs-search-label">Search docs…</span>
@@ -266,7 +306,7 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
               <kbd className="docs-kbd">Ctrl K</kbd>
             </button>
 
-            <nav className="docs-nav">
+            <nav className="docs-nav" aria-label="Documentation pages">
               {nav.map((section) => (
                 <div key={section.id} className="docs-nav-group">
                   <p className="docs-nav-heading">{section.title}</p>
@@ -428,11 +468,8 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
             )}
 
             <div className="docs-toc-cta">
-              <span className="docs-toc-cta-badge">
-                <SparklesIcon />
-                <span>Recommended</span>
-              </span>
-              <p className="docs-toc-cta-title">Fastest setup: use a coding agent</p>
+              <span className="docs-toc-cta-badge">Recommended</span>
+              <p className="docs-toc-cta-title">Use a coding agent to integrate</p>
               <p className="docs-toc-cta-copy">
                 Let Claude Code, Codex, Cursor, or Antigravity wire up your backend and{" "}
                 <code>&lt;WormholeFrame&gt;</code> in one shot.
@@ -470,7 +507,7 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
             if (event.target === event.currentTarget) setSearchOpen(false);
           }}
         >
-          <div className="docs-search-modal">
+          <div className="docs-search-modal" ref={searchModalRef}>
             <div className="docs-search-input-row">
               <span className="docs-search-input-icon" aria-hidden="true">
                 <SearchIcon />
@@ -479,6 +516,13 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
                 ref={searchInputRef}
                 type="search"
                 className="docs-search-input"
+                aria-label="Search documentation"
+                aria-controls="docs-search-listbox"
+                aria-activedescendant={
+                  searchResults[safeSelectedIndex]
+                    ? `docs-search-opt-${searchResults[safeSelectedIndex].entry.slug}`
+                    : undefined
+                }
                 placeholder="Search setup guides, API endpoints, code examples, prompts…"
                 value={query}
                 onChange={(event) => {
@@ -520,13 +564,14 @@ export function DocsShell({ page, nav, searchIndex }: DocsShellProps) {
               </button>
             </div>
 
-            <div className="docs-search-results" role="listbox">
+            <div className="docs-search-results" id="docs-search-listbox" role="listbox">
               {searchResults.length === 0 ? (
                 <p className="docs-search-empty">No matching documentation pages for “{query}”.</p>
               ) : (
                 searchResults.map(({ entry, matchedHeadings }, idx) => (
                   <button
                     key={entry.slug}
+                    id={`docs-search-opt-${entry.slug}`}
                     type="button"
                     role="option"
                     aria-selected={idx === safeSelectedIndex}

@@ -119,7 +119,7 @@ bool might_need_js_rewrite(std::string_view src) {
   return false;
 }
 
-// --- JSON validator & importmap rewriter ---
+// JSON validator and importmap rewriter.
 
 struct JsonSpan {
   std::size_t start = 0;
@@ -314,7 +314,7 @@ bool json_scan_entries_map(std::string_view s, std::size_t& i, const DocumentBas
   }
 }
 
-// --- JS Tokenizer & Scope-Aware Parser ---
+// JS tokenizer and scope-aware parser.
 
 enum class TokType : std::uint8_t {
   Eof = 0,

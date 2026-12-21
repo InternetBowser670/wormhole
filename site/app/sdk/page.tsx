@@ -29,7 +29,7 @@ export default function SdkPage() {
           <h1>Wormhole SDK &amp; React Embed</h1>
           <p className="lede">
             Render proxied websites in your application with{" "}
-            <code>&lt;WormholeFrame&gt;</code>—a minimal React/TypeScript and
+            <code>&lt;WormholeFrame&gt;</code>: a minimal React/TypeScript and
             zero-bundler DOM embed component backed by Wormhole&apos;s server-side
             session API.
           </p>
@@ -52,16 +52,18 @@ export default function SdkPage() {
           <h2 id="sdk-contract-heading">React component contract</h2>
           <p>
             <code>&lt;WormholeFrame&gt;</code> accepts only{" "}
-            <code>sessionUrl</code> and <code>title</code>, keeping API secrets
-            and billing completely out of the browser bundle.
+            <code>sessionUrl</code> and <code>title</code>, so API secrets and
+            billing stay out of the browser bundle.
           </p>
-          <pre className="code-card-pre">
-            <code>{`import { WormholeFrame } from "./WormholeFrame";
+          <div className="code-card">
+            <pre className="code-card-pre">
+              <code>{`import { WormholeFrame } from "./WormholeFrame";
 
 export function EmbeddedBrowser({ iframeUrl }: { iframeUrl: string }) {
   return ${EMBED_SNIPPET};
 }`}</code>
-          </pre>
+            </pre>
+          </div>
         </section>
 
         <section className="section" aria-labelledby="sdk-backend-heading">
@@ -100,26 +102,26 @@ const session = await sessionRes.json(); // pass session.iframeUrl to <WormholeF
           <p>
             <code>@wormhole/embed</code> is private to the repository and is not
             published on npm. Copy the file you need directly from{" "}
-            <code>web/embed/</code> or <code>web/react/</code>—Wormhole ships
+            <code>web/embed/</code> or <code>web/react/</code>. Wormhole ships
             typed React source, zero-bundler ESM + <code>.d.ts</code>{" "}
             declarations, and plain static-site DOM helpers:
           </p>
           <ul>
             <li>
-              <code>web/embed/WormholeFrame.tsx</code> — React TypeScript component
+              <code>web/embed/WormholeFrame.tsx</code>: React TypeScript component
               (<code>WormholeFrameProps</code>).
             </li>
             <li>
               <code>web/react/WormholeFrame.js</code> +{" "}
-              <code>web/react/WormholeFrame.d.ts</code> — Zero-bundler ESM module
+              <code>web/react/WormholeFrame.d.ts</code>: zero-bundler ESM module
               and TypeScript definitions.
             </li>
             <li>
-              <code>web/embed/wormhole-frame.js</code> — Vanilla DOM mount helper
+              <code>web/embed/wormhole-frame.js</code>: vanilla DOM mount helper
               for static HTML pages.
             </li>
             <li>
-              <code>web/url.js</code> — Shared <code>buildSessionProxyUrl</code>{" "}
+              <code>web/url.js</code>: shared <code>buildSessionProxyUrl</code>{" "}
               URL validator and proxy path builder.
             </li>
           </ul>

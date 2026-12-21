@@ -74,7 +74,7 @@ The meter counts upstream request bytes plus response bytes. On v2 those are cip
 ## In-proxy OAuth
 
 > [!NOTE]
-> From 2.2.21, v2 runs Google Accounts and third-party OAuth redirect and popup sign-in flows inside the embedded iframe—sharing the same Service Worker and browser-side cookie jar without opening another browser window. That sign-in is separate from the embedder dashboard's Google OAuth. The React prop stays `sessionUrl`. See [PLAN.md](PLAN.md).
+> From 2.2.21, v2 runs Google Accounts and third-party OAuth redirect and popup sign-in flows inside the embedded iframe, sharing the same Service Worker and browser-side cookie jar without opening another browser window. That sign-in is separate from the embedder dashboard's Google OAuth. The React prop stays `sessionUrl`. See [PLAN.md](PLAN.md).
 
 ## Run
 

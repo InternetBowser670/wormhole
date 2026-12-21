@@ -420,12 +420,9 @@ export function initFrame(options = {}) {
       return;
     }
     if (result) result.textContent = "";
+    if (sessionSection) sessionSection.hidden = true;
     link.href = destination;
     accounts.hidden = false;
-  }
-
-  if (googleHandoff) {
-    // Move handling below startRemoteViewport so enabled servers upgrade #google= seamlessly.
   }
 
   const explicitV2 = rawTransportParam === "v2" || rawTransportParam === "tunnel";
@@ -633,7 +630,6 @@ export function initFrame(options = {}) {
         });
         return Array.isArray(exported) ? exported : [];
       } catch {
-        // Proceed without SW cookies if SW is unavailable.
         return [];
       }
     })();
@@ -687,7 +683,6 @@ export function initFrame(options = {}) {
           try {
             doc.title = `${navTitle} | Wormhole`;
           } catch {
-            // Ignore readonly document.title mocks.
           }
         }
         const mode = !firstNavSent ? "load" : navUrl === lastNavUrl ? "update" : "push";
@@ -725,7 +720,6 @@ export function initFrame(options = {}) {
               worker: workerForImport,
             });
           } catch {
-            // Continue handoff even if cookie import fails.
           }
         }
 
@@ -917,7 +911,14 @@ export function initFrame(options = {}) {
         if (result) result.textContent = formatSessionError(call.reason);
         return;
       }
-      await navigate(call, false);
+      const goBtn = doc.querySelector("#go-button");
+      if (goBtn) goBtn.disabled = true;
+      if (result) result.textContent = "Connecting…";
+      try {
+        await navigate(call, false);
+      } finally {
+        if (goBtn) goBtn.disabled = false;
+      }
     });
   }
 

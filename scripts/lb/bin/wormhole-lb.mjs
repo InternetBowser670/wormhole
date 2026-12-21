@@ -156,7 +156,6 @@ function cmdAdd(args) {
   console.log(`==> Provisioning Wormhole backend on ${opts.target}...`);
   runCmd("bash", shArgs, { dryRun: opts.dryRun });
 
-  // Determine backend IP for LB registration
   let backendIp = opts.privateIp;
   if (!backendIp && (opts.lbHost || opts.ociLbId)) {
     if (opts.dryRun) {
@@ -274,7 +273,6 @@ async function cmdStatus(args) {
         try {
           json = await res.json();
         } catch {
-          // ignore non-json
         }
         const state =
           res.ok && json?.ok === true

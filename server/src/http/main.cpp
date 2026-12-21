@@ -66,7 +66,7 @@
 
 namespace wormhole::http {
 
-// --- Shared wire & static-file helpers (declared in http_wire.hpp) ---
+// Shared wire and static-file helpers (declared in http_wire.hpp).
 
 bool parse_i64(std::string_view text, std::int64_t& out) {
   if (text.empty()) return false;
@@ -2902,7 +2902,7 @@ int run(int argc, char** argv) {
         &remote_chromium_manager,
     };
 
-    // Optional in-process C++20 egress peer feed sync & prober (no Python runtime required).
+    // Optional in-process egress peer feed sync and prober.
     std::atomic<bool> stop_feed{false};
     std::mutex feed_mu;
     std::condition_variable feed_cv;

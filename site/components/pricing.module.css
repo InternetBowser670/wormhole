@@ -90,9 +90,9 @@
 .orbits {
   position: absolute;
   z-index: -1;
-  inline-size: 68%;
-  inset: auto -31% -22% auto;
-  opacity: .78;
+  inline-size: 62%;
+  inset: auto -33% -24% auto;
+  opacity: .42;
 }
 
 .trial,
@@ -132,7 +132,7 @@
   flex-direction: row;
   align-items: center;
   gap: var(--space);
-  background: linear-gradient(110deg, var(--accent-tint), var(--bg-raised) 52%);
+  background: var(--bg-raised);
 }
 
 .signin svg {

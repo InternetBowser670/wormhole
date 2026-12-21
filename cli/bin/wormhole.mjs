@@ -23,7 +23,6 @@ function readCliVersion() {
       return parsed.version.trim();
     }
   } catch {
-    // Fallback below
   }
   return "2.0.0";
 }

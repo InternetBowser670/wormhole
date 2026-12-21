@@ -9,7 +9,7 @@ For most projects, **agentic setup is the fastest and safest way to integrate Wo
 
 Every prompt below encodes Wormhole `{{VERSION}}`'s exact API routes, security invariants, and v2/v1 boundaries so your agent will not hallucinate endpoints, leak `whk_...` secrets into client bundles, or put operator x402 billing inside visitor-facing bundles.
 
-## How agentic setup works (60 seconds)
+## How agentic setup works
 
 ::::steps
 :::step title="Generate your API secret"
@@ -39,7 +39,7 @@ Integrate Wormhole ({{VERSION}}) into this repository.
 If you have web access, read the complete specification first: https://wormhole.internetbowser.com/llms-full.txt
 Follow the exact Wormhole contract strictly:
 - Base API origin: `WORMHOLE_API_ORIGIN` env var (default `https://wormhole-api.internetbowser.com`, strip trailing slash).
-- Embedder API secret: `WORMHOLE_API_SECRET` env var (format `whk_...`). SERVER-ONLY — never expose in client bundles, `NEXT_PUBLIC_*` / `VITE_*`, static HTML, `wrangler.toml`, logs, or git.
+- Embedder API secret: `WORMHOLE_API_SECRET` env var (format `whk_...`). Server-only: never expose in client bundles, `NEXT_PUBLIC_*` / `VITE_*`, static HTML, `wrangler.toml`, logs, or git.
 - `POST <origin>/v1/users`:
   - Headers: `Authorization: Bearer <secret>`, `Content-Type: application/json`
   - Body: `{"remainingBytes": 10485760}` (optional, non-negative integer; defaults to 1048576)
@@ -49,7 +49,7 @@ Follow the exact Wormhole contract strictly:
   - Body: `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, 60..86400)
   - Response: HTTP 201 JSON `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<public-base>/frame/?token=<token>[&enc=1]"}` (treat `iframeUrl` as opaque: if the embedder verifies a custom domain in `/dashboard`, Wormhole automatically switches `iframeUrl` to their custom subdomain or path-rewrite base without code changes)
 - `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, Service Worker, proxied WebSockets, OAuth popups, and on-demand Hybrid Remote Chromium `/r/<token>/ws` for Google Accounts when enabled or external `#google=` tab fallback when disabled; append `&transport=v1` for server-side HTML/CSS fallback).
-- Operator billing (free 10 min / 40 MB Operator Trial, then $12 / 200 GB and $0.03 / GB overage via x402 `POST /v1/topup`) is handled by the operator in `/dashboard` or server scripts—do not put payment signing in visitor UI.
+- Operator billing (free 10 min / 40 MB Operator Trial, then $12 / 200 GB and $0.03 / GB overage via x402 `POST /v1/topup`) is handled by the operator in `/dashboard` or server scripts. Do not put payment signing in visitor UI.
 
 Tasks:
 1. Inspect this repo to detect its framework/hosting model (full-stack app, separate API + SPA, or static site needing a single Cloudflare/Netlify/Vercel serverless function) and follow its existing conventions.
@@ -79,7 +79,7 @@ Wormhole contract (follow strictly):
   - Body: `{"userId":"usr_...", "ttlSeconds": 3600}` (`ttlSeconds` optional, 60..86400)
   - Response: HTTP 201 JSON `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<public-base>/frame/?token=<token>[&enc=1]"}` (treat `iframeUrl` as opaque: if the embedder verifies a custom domain in `/dashboard`, Wormhole automatically switches `iframeUrl` to their custom subdomain or path-rewrite base without code changes)
 - `iframeUrl` defaults to v2 (encrypted byte tunnel `/t/<token>/...`, browser-side TLS, HTML/CSS/JS rewriting, Service Worker, proxied WebSockets, OAuth popups, and on-demand Hybrid Remote Chromium `/r/<token>/ws` for Google Accounts when enabled or external `#google=` tab fallback when disabled; pass `?transport=v1` for server-side HTML/CSS fallback).
-- Do not put operator x402 top-up (`POST /v1/topup`) or payment signing in visitor-facing bundles—top-ups happen in `/dashboard` or backend ops.
+- Do not put operator x402 top-up (`POST /v1/topup`) or payment signing in visitor-facing bundles; top-ups happen in `/dashboard` or backend ops.
 
 Tasks:
 1. Inspect how this project stores users/sessions and environment variables.
@@ -159,9 +159,9 @@ Verified Wormhole deployment rules:
 - `--public-origin` must match the public HTTPS origin with NO trailing slash.
 - Single-host deploy (no separate Next.js site): pass `--dashboard-origin self` so `/dashboard/` is served directly by the C++ server.
 - Google OAuth credentials: set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in a root-only systemd `EnvironmentFile` (never committed to git). Do not put `${GOOGLE_CLIENT_ID}` on `ExecStart`; the server reads those variables itself. `--google-client-id` and `--google-client-secret` still override the environment when passed with real values.
-- Admin is NOT a CLI flag — after starting once so the SQLite file is initialized, seed an admin with:
+- Admin is not a CLI flag. After starting once so the SQLite file is initialized, seed an admin with:
   `sqlite3 /var/lib/wormhole/wormhole.sqlite "INSERT INTO admins (entry) VALUES ('you@example.com');"`
-- Backup copies `/var/lib/wormhole/wormhole.sqlite` (SQLite WAL — cookies live inside the `cookies` table in the same database, no separate `.jar` file) while `wormhole.service` is stopped.
+- Backup copies `/var/lib/wormhole/wormhole.sqlite` (SQLite WAL; cookies live inside the `cookies` table in the same database, no separate `.jar` file) while `wormhole.service` is stopped.
 - Optional custom-subdomain support: pass `--trust-proxy 127.0.0.1` and configure Caddy `on_demand_tls` with `ask http://127.0.0.1:8080/internal/tls-check`.
 
 Generate:
@@ -178,7 +178,7 @@ Add Wormhole ({{VERSION}}) proxied browsing to this static HTML/CSS/JS site usin
 
 Exact Wormhole contract:
 - Wormhole API origin: `WORMHOLE_API_ORIGIN` (default `https://wormhole-api.internetbowser.com`, strip trailing slash).
-- Embedder secret: `WORMHOLE_API_SECRET` (`whk_...`, stored ONLY in platform secrets — NEVER in static HTML, client JS, `wrangler.toml`, or git).
+- Embedder secret: `WORMHOLE_API_SECRET` (`whk_...`, stored only in platform secrets, never in static HTML, client JS, `wrangler.toml`, or git).
 - `POST <origin>/v1/users` with `Authorization: Bearer <secret>` and JSON `{"remainingBytes": 10485760}` -> HTTP 201 `{"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}`.
 - `POST <origin>/v1/sessions` with `Authorization: Bearer <secret>` and JSON `{"userId":"usr_...","ttlSeconds":3600}` -> HTTP 201 `{"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<origin>/frame/?token=<token>"}`.
 - Keep operator billing (`POST /v1/topup`) out of visitor UI; end users never pay.

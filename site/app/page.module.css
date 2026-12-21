@@ -37,8 +37,17 @@
 }
 
 .sky {
-  background-image: var(--horizon-sky, url("/horizon.webp"));
+  background-image: var(--horizon-sky, none);
   will-change: transform;
+}
+
+.skyImg {
+  position: absolute;
+  inset: 0;
+  inline-size: 100%;
+  block-size: 100%;
+  object-fit: cover;
+  z-index: -1;
 }
 
 .stars {
@@ -225,6 +234,45 @@
   .rippleAlt {
     animation-delay: -4.5s;
     animation-direction: reverse;
+  }
+
+  :global(:root[data-theme="light"]) .disc::before,
+  :global(:root[data-theme="light"]) .sky::after {
+    display: none;
+  }
+
+  .cover[data-paused="true"] .disc::before,
+  .cover[data-paused="true"] .sky::after,
+  .cover[data-paused="true"] .ripple {
+    animation-play-state: paused;
+  }
+}
+
+.motionToggle {
+  position: absolute;
+  inset-block-end: 0.75rem;
+  inset-inline-end: 0.75rem;
+  z-index: 3;
+  min-block-size: 2.75rem;
+  min-inline-size: 2.75rem;
+  padding: 0.35rem 0.75rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-pill);
+  background: var(--bg-raised);
+  color: var(--ink);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.motionToggle:hover {
+  border-color: var(--ink);
+  background: var(--accent-tint);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .motionToggle {
+    display: none;
   }
 }
 

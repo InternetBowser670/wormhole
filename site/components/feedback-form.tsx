@@ -21,6 +21,10 @@ export function FeedbackForm({ origin }: { origin: string }) {
       setError("Shorten your title or message. Some characters use more than one byte.");
       return;
     }
+    if (!origin) {
+      setError("The feedback service origin is not configured.");
+      return;
+    }
     setPending(true);
     try {
       const response = await fetch(`${origin}/v1/feedback`, {

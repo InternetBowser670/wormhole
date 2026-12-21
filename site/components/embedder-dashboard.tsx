@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import { GoogleSignIn } from "@/components/google-sign-in";
 import { CopyIcon, RefreshIcon } from "@/components/icons";
 import {
@@ -28,11 +28,11 @@ function buildAgentSetupPrompt(origin: string) {
 If you have web access, read the complete docs first: https://wormhole.internetbowser.com/llms-full.txt
 Follow the exact Wormhole API contract strictly:
 - API origin env var: WORMHOLE_API_ORIGIN (default ${cleanOrigin}, strip trailing slash).
-- API secret env var: WORMHOLE_API_SECRET (format whk_...). SERVER-ONLY — never expose in client bundles, NEXT_PUBLIC_* / VITE_*, static HTML, or git.
+- API secret env var: WORMHOLE_API_SECRET (format whk_...). Server-only: never expose in client bundles, NEXT_PUBLIC_* / VITE_*, static HTML, or git.
 - Create end user: POST <origin>/v1/users with Authorization: Bearer <secret> and JSON {"remainingBytes": 10485760} -> HTTP 201 {"id":"usr_...","embedderId":"...","remainingBytes":...,"consumedBytes":0}.
 - Mint browse session: POST <origin>/v1/sessions with Authorization: Bearer <secret> and JSON {"userId":"usr_...","ttlSeconds":3600} -> HTTP 201 {"token":"...","userId":"...","expiresAt":"...","expiresIn":3600,"iframeUrl":"<origin>/frame/?token=<token>","tunnelUrl":"wss://<host>/t/<token>"}.
 - By default, iframeUrl runs Wormhole v2 (encrypted byte tunnel /t/<token>/... with browser-side TLS, HTML/CSS/JS rewriting, proxied WebSockets, OAuth popups and external Google sign-in, and Service Worker; pass ?transport=v1 for server-side HTML/CSS fallback).
-- Operator billing (free 10 min / 40 MB Operator Trial, then $12 / 200 GB and $0.03 / GB overage via x402 POST /v1/topup) is managed by the site operator in /dashboard—never put payment signing or secrets in end-user bundles.
+- Operator billing (free 10 min / 40 MB Operator Trial, then $12 / 200 GB and $0.03 / GB overage via x402 POST /v1/topup) is managed by the site operator in /dashboard. Never put payment signing or secrets in end-user bundles.
 
 Tasks:
 1. Detect this repo's stack (Next.js, Express, Python, Go, or static site needing a serverless Worker/Function) and follow existing conventions.
@@ -72,7 +72,7 @@ function buildPathRewriteSnippet(origin: string, rawPrefix: string) {
   const cleanPrefix = rawPrefix.trim()
     ? (rawPrefix.trim().startsWith("/") ? rawPrefix.trim() : `/${rawPrefix.trim()}`).replace(/\/+$/, "")
     : "/portal";
-  return `// vercel.json (zero-code path rewrite — no Wormhole DNS/CNAME exposed)
+  return `// vercel.json (zero-code path rewrite, no Wormhole DNS/CNAME exposed)
 {
   "rewrites": [
     {
@@ -113,6 +113,14 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
   const [topupError, setTopupError] = useState("");
   const [topupTx, setTopupTx] = useState("");
   const [startingTrial, setStartingTrial] = useState(false);
+  const walletAvailable = useSyncExternalStore(
+    (onStoreChange) => {
+      window.addEventListener("ethereum#initialized", onStoreChange);
+      return () => window.removeEventListener("ethereum#initialized", onStoreChange);
+    },
+    () => hasBrowserWallet(),
+    () => false,
+  );
   const [trialError, setTrialError] = useState("");
   const [error, setError] = useState("");
   const [authError, setAuthError] = useState<string | null>(null);
@@ -423,7 +431,7 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
     try {
       await navigator.clipboard.writeText(buildAgentSetupPrompt(origin));
       setAgentPromptStatus(
-        "Agent prompt copied — paste it into Claude Code, Codex, Cursor, Windsurf, or Antigravity.",
+        "Agent prompt copied. Paste it into Claude Code, Codex, Cursor, Windsurf, or Antigravity.",
       );
     } catch {
       setAgentPromptStatus(
@@ -524,9 +532,9 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
               </div>
               <dl className="dash-fields">
                 <dt>Email</dt>
-                <dd id="embedder-email">{session.embedder.email || "—"}</dd>
+                <dd id="embedder-email">{session.embedder.email || "-"}</dd>
                 <dt>Name</dt>
-                <dd id="embedder-name">{session.embedder.name || "—"}</dd>
+                <dd id="embedder-name">{session.embedder.name || "-"}</dd>
                 <dt>Subject</dt>
                 <dd id="embedder-subject">
                   <code>{session.embedder.subject}</code>
@@ -677,7 +685,7 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                   </dd>
                   <dt>Payee</dt>
                   <dd>
-                    <code>{session.billing?.payTo ?? "—"}</code>
+                    <code>{session.billing?.payTo ?? "-"}</code>
                   </dd>
                   <dt>Quote credit</dt>
                   <dd className="nums">
@@ -689,6 +697,7 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                 <div className="domain-mode-tabs" role="group" aria-label="Top-up plan">
                   <button
                     type="button"
+                    aria-pressed={topupPlan === "operator"}
                     className={
                       topupPlan === "operator"
                         ? "button compact primary"
@@ -700,6 +709,7 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                   </button>
                   <button
                     type="button"
+                    aria-pressed={topupPlan === "overage"}
                     className={
                       topupPlan === "overage"
                         ? "button compact primary"
@@ -728,7 +738,7 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                   <button
                     type="button"
                     className="button primary"
-                    disabled={toppingUp || !hasBrowserWallet()}
+                    disabled={toppingUp || !walletAvailable}
                     onClick={() => void onTopup("wallet")}
                   >
                     {toppingUp
@@ -807,7 +817,15 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                   type="button"
                   className="button primary"
                   disabled={rotatingSecret}
-                  onClick={() => void onRotateSecret()}
+                  onClick={() => {
+                    if (
+                      session.embedder.hasSecret &&
+                      !window.confirm("Rotate your API secret now? The previous secret stops working immediately.")
+                    ) {
+                      return;
+                    }
+                    void onRotateSecret();
+                  }}
                 >
                   {rotatingSecret
                     ? session.embedder.hasSecret
@@ -848,7 +866,7 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                     </button>
                   </div>
                   <p className="aside">
-                    Stored hashed on the Wormhole server. Copy it now—it will not
+                    Stored hashed on the Wormhole server. Copy it now; it will not
                     be shown again after you leave or reload this page.
                   </p>
                   {copyStatus ? (
@@ -944,7 +962,7 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                     own domains with a single <code>WORMHOLE_API_SECRET</code> and
                     zero custom backend code.{" "}
                     <code>&lt;WormholeFrame sessionUrl=&#123;session.iframeUrl&#125; /&gt;</code>{" "}
-                    stays unchanged—<code>POST /v1/sessions</code> uses your default
+                    stays unchanged. <code>POST /v1/sessions</code> uses your default
                     verified domain when <code>host</code> is omitted, or pass{" "}
                     <code>&#123;&quot;userId&quot;: &quot;...&quot;, &quot;host&quot;: &quot;browse.mirror2.org&quot;&#125;</code>{" "}
                     to target a specific verified subdomain. Custom domains serve
@@ -1067,7 +1085,10 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                                 type="button"
                                 className="button compact"
                                 disabled={isVerifying || isMutating}
-                                onClick={() => void onRemoveCustomDomain(dom.host)}
+                                onClick={() => {
+                                  if (!window.confirm(`Remove custom domain ${dom.host}?`)) return;
+                                  void onRemoveCustomDomain(dom.host);
+                                }}
                               >
                                 {isMutating ? "Removing…" : "Remove"}
                               </button>
@@ -1081,6 +1102,7 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                   <div className="domain-mode-tabs" role="group" aria-label="Custom domain mode">
                     <button
                       type="button"
+                      aria-pressed={domainMode === "subdomain"}
                       className={
                         domainMode === "subdomain"
                           ? "button compact primary"
@@ -1092,6 +1114,7 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                     </button>
                     <button
                       type="button"
+                      aria-pressed={domainMode === "path_rewrite"}
                       className={
                         domainMode === "path_rewrite"
                           ? "button compact primary"
@@ -1107,7 +1130,7 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                     <div className="domain-warning-box" role="note">
                       <strong>Trade-offs for same-domain path rewrites</strong>
                       <span>
-                        Proxied documents share your site’s origin—exposing
+                        Proxied documents share your site’s origin, exposing
                         non-<code>HttpOnly</code> cookies, <code>localStorage</code>,
                         and same-origin APIs on your domain to scripts in proxied
                         pages unless isolated via iframe sandboxing. Incoming{" "}
@@ -1119,7 +1142,7 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                         timeouts, payload limits, egress billing, and lack of
                         WebSocket/v2 tunnel proxying. Pure static hosts without
                         reverse-proxy rewrites (such as GitHub Pages) cannot use
-                        path rewrites—use a dedicated subdomain instead.
+                        path rewrites; use a dedicated subdomain instead.
                       </span>
                     </div>
                   ) : (
@@ -1164,7 +1187,7 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
 
                     <label htmlFor="custom-domain-prefix-input">
                       {domainMode === "path_rewrite"
-                        ? "Neutral path prefix (required — avoid /proxy)"
+                        ? "Neutral path prefix (required; avoid /proxy)"
                         : "Optional neutral path prefix (leave blank for subdomain root)"}
                     </label>
                     <input
@@ -1187,7 +1210,7 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                       />
                       <span>
                         Encode target URLs in path segments (
-                        <code>/p/&lt;token&gt;/e/&lt;base64url&gt;</code> — hides
+                        <code>/p/&lt;token&gt;/e/&lt;base64url&gt;</code>: hides
                         cleartext target hostnames in URLs)
                       </span>
                     </label>
@@ -1205,7 +1228,10 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
                           type="button"
                           className="button"
                           disabled={savingDomain}
-                          onClick={() => void onClearCustomDomain()}
+                          onClick={() => {
+                            if (!window.confirm("Clear all configured custom domains?")) return;
+                            void onClearCustomDomain();
+                          }}
                         >
                           Clear all domains
                         </button>
@@ -1315,8 +1341,8 @@ export function EmbedderDashboard({ origin }: { origin: string }) {
               </div>
               <p className="aside">
                 {session.embedder.admin
-                  ? "Browse with DuckDuckGo (default) or Google search, unlimited tabs, a unified search & address bar, and the same server-side HTML/CSS rewriting. Saved admin accounts have no usage limits."
-                  : "Try Wormhole’s metered multi-tab browser with DuckDuckGo (default) or Google search, up to 3 concurrent tabs, a unified search & address bar, and the same server-side HTML/CSS rewriting under strict free-tier caps (5 MiB and 60 requests per 24h, 15 req/min, GET/HEAD only)."}
+                  ? "Browse with DuckDuckGo (default) or Google search, unlimited tabs, a unified search & address bar, and the v2 encrypted tunnel with browser-side HTML/CSS/JS rewriting. Saved admin accounts have no usage limits."
+                  : "Open Wormhole’s metered multi-tab browser with DuckDuckGo (default) or Google search, up to 3 concurrent tabs, a unified search & address bar, and the v2 encrypted tunnel with browser-side HTML/CSS/JS rewriting under strict free-tier caps (5 MiB and 60 requests per 24h, 15 req/min, GET/HEAD only)."}
               </p>
               <div className="actions">
                 <Link className="button primary" href="/demo">

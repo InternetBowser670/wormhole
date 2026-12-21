@@ -36,12 +36,12 @@ function HeaderBar({ pathname }: { pathname?: string }) {
       <Link className="site-version" href="/changelog" aria-label={`Version ${VERSION}, view changelog`}>
         v{VERSION}
       </Link>
-      <nav className="site-links" aria-label="Primary">
+      <nav className="site-links" aria-label="Primary navigation">
         {navigation}
       </nav>
       <ThemeToggle />
       <Link className="site-demo" href="/demo" aria-current={pathname === "/demo" ? "page" : undefined}>
-        Try demo
+        Open demo
         <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
           <path d="M3 13 13 3M4 3h9v9" fill="none" stroke="currentColor" strokeWidth="1.6" />
         </svg>
@@ -54,7 +54,7 @@ function HeaderBar({ pathname }: { pathname?: string }) {
       <nav
         id="mobile-nav"
         popover="auto"
-        aria-label="Primary"
+        aria-label="Mobile navigation"
         onClick={(event) => event.currentTarget.hidePopover()}
       >
         {navigation}

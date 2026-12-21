@@ -116,7 +116,7 @@ const pillars = [
   {
     icon: "virtual-popups" as const,
     title: "Other OAuth stays on v2",
-    body: "GitHub, Discord, and Microsoft use in-frame virtual popups sharing the same Service Worker and cookie jar.",
+    body: "Standard OAuth/IdP popups use in-frame virtual popups sharing the same Service Worker and cookie jar.",
   },
   {
     icon: "fallback-tab" as const,
@@ -148,12 +148,11 @@ export function OAuthArchitecture() {
         <h2 id="oauth-title">Google sign-in works inside the frame.</h2>
         <p className={`aside ${styles.leadCopy}`}>
           Wormhole keeps ordinary browsing fast on its v2 encrypted tunnel and spawns unmodified
-          Chromium only for Google Accounts — behind the same{" "}
+          Chromium only for Google Accounts, behind the same{" "}
           <code>&lt;WormholeFrame /&gt;</code>.
         </p>
       </div>
 
-      {/* Chapter A — Fig. 04: Dual-Path Topology */}
       <figure
         className={styles.chapter}
         data-reveal
@@ -163,7 +162,7 @@ export function OAuthArchitecture() {
           <div className={styles.titleGroup}>
             <span className={styles.badge}>System Topology</span>
             <h3 id="oauth-fig-04" className={styles.chapterTitle}>
-              Dual-path routing: v2 tunnel &amp; on-demand Chromium
+              Dual-path routing over v2 tunnel and on-demand Chromium
             </h3>
           </div>
           <span className={styles.figNum}>Fig. 04</span>
@@ -186,7 +185,6 @@ export function OAuthArchitecture() {
         </ul>
       </figure>
 
-      {/* Chapter B — Fig. 05: 5-Step Handoff Flow */}
       <figure
         className={styles.chapter}
         data-reveal
@@ -242,7 +240,6 @@ export function OAuthArchitecture() {
         </div>
       </figure>
 
-      {/* Chapter C — Fig. 06: Cookie Isolation Boundary */}
       <figure
         className={styles.chapter}
         data-reveal
@@ -302,7 +299,6 @@ export function OAuthArchitecture() {
         </div>
       </figure>
 
-      {/* Chapter D — Technical Notes & Progressive Disclosure */}
       <div className={styles.notesChapter} data-reveal>
         <ul className={styles.detailGrid}>
           {pillars.map((pillar) => (
@@ -381,7 +377,7 @@ export function OAuthArchitecture() {
 
         <footer className={styles.foot}>
           <span>
-            Same <code>&lt;WormholeFrame sessionUrl title /&gt;</code> embed contract — no client
+            Same <code>&lt;WormholeFrame sessionUrl title /&gt;</code> embed contract, with no client
             changes required.
           </span>
           <div className={styles.footLinks}>

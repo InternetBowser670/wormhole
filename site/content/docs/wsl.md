@@ -4,7 +4,7 @@ description: Install WSL 2 with Ubuntu on Windows and run the Wormhole C++20 pro
 eyebrow: Reference & Operations
 ---
 
-Wormhole's production proxy binary targets Linux (`epoll`, OpenSSL, and SQLite WAL). On Windows, running inside **WSL 2 (Ubuntu)** gives you the exact same C++20 toolchain, `Makefile` targets, and CI commands (`sh scripts/start.sh test`) used in production and GitHub Actions — without MSYS2 path issues or Windows application-control blocks.
+Wormhole's production proxy binary targets Linux (`epoll`, OpenSSL, and SQLite WAL). On Windows, running inside **WSL 2 (Ubuntu)** gives you the exact same C++20 toolchain, `Makefile` targets, and CI commands (`sh scripts/start.sh test`) used in production and GitHub Actions, without MSYS2 path issues or Windows application-control blocks.
 
 ## 1. Install WSL 2 and Ubuntu on Windows
 
@@ -89,7 +89,7 @@ make -C server/src/http -j"$(nproc)"
 
 WSL 2 forwards `localhost` / `127.0.0.1` ports automatically, so servers started inside Ubuntu open directly in your Windows browser.
 
-### Option A — Local C++ proxy demo (`127.0.0.1:8080`)
+### Option A: Local C++ proxy demo (`127.0.0.1:8080`)
 
 Start the C++20 proxy server with the built-in fixture demo:
 
@@ -99,16 +99,16 @@ sh scripts/start.sh
 
 Then open in your Windows browser:
 
-- `http://127.0.0.1:8080/status` — JSON health and version (`{"ok":true,"version":"{{VERSION}}"}`)
-- `http://127.0.0.1:8080/demo/` — static demo page
-- `http://127.0.0.1:8080/react/` — React `<WormholeFrame>` demo page
-- `http://127.0.0.1:8080/dashboard/` — single-host static dashboard
+- `http://127.0.0.1:8080/status`: JSON health and version (`{"ok":true,"version":"{{VERSION}}"}`)
+- `http://127.0.0.1:8080/demo/`: static demo page
+- `http://127.0.0.1:8080/react/`: React `<WormholeFrame>` demo page
+- `http://127.0.0.1:8080/dashboard/`: single-host static dashboard
 
-### Option B — Full stack (C++ API + Next.js site)
+### Option B: Full stack (C++ API + Next.js site)
 
 Run the C++ server in one Ubuntu terminal with `--dashboard-origin http://localhost:3000`:
 
-```bash title="Terminal 1 — C++ API server (127.0.0.1:8080)"
+```bash title="Terminal 1: C++ API server (127.0.0.1:8080)"
 ./server/src/http/wormhole \
   --demo \
   --listen 127.0.0.1:8080 \
@@ -122,7 +122,7 @@ Add `--google-client-id <id> --google-client-secret <secret>` if you want to tes
 
 In a second Ubuntu terminal, start the Next.js site pointed at your local C++ backend:
 
-```bash title="Terminal 2 — Next.js site (localhost:3000)"
+```bash title="Terminal 2: Next.js site (localhost:3000)"
 cd site
 NEXT_PUBLIC_BACKEND_ORIGIN=http://127.0.0.1:8080 npm run dev
 ```

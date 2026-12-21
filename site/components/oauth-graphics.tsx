@@ -12,7 +12,7 @@ function joinClass(base: string, extra?: string) {
 }
 
 /**
- * Fig. 04 — Dual-path system topology showing ordinary v2 byte tunnel routing
+ * Fig. 04: dual-path system topology showing ordinary v2 byte tunnel routing
  * alongside on-demand isolated Remote Chromium behind the same <WormholeFrame />.
  */
 export function DualPathTopologyGraphic({ className }: DiagramProps) {
@@ -206,7 +206,7 @@ export function DualPathTopologyGraphic({ className }: DiagramProps) {
 }
 
 /**
- * Fig. 06 — Cookie isolation boundary showing app/PKCE hydration into an
+ * Fig. 06: cookie isolation boundary showing app/PKCE hydration into an
  * ephemeral Chromium sandbox and the filter gate blocking Google auth cookies.
  */
 export function CookieBoundaryGraphic({ className }: DiagramProps) {
@@ -362,7 +362,7 @@ export function CookieBoundaryGraphic({ className }: DiagramProps) {
 }
 
 /**
- * Fig. 05 — Bespoke 64x48 geometric vignettes for each of the 5 OAuth handoff steps.
+ * Fig. 05: geometric vignettes for each of the 5 OAuth handoff steps.
  */
 export function HandoffStepIcon({
   step,
@@ -454,9 +454,7 @@ export function HandoffStepIcon({
   );
 }
 
-/**
- * Crisp 24x24 geometric outline icons for the bottom callout pillars (zero emoji).
- */
+/** Geometric outline icons for the bottom callout pillars. */
 export function FeatureCalloutIcon({
   name,
   className,

@@ -22,7 +22,7 @@ export function HomeHighlights() {
     <section className="section" aria-labelledby="highlights-title">
       <div className="home-intro" data-reveal>
         <p className="eyebrow">The proxy</p>
-        <h2 id="highlights-title">Four jobs, kept apart.</h2>
+        <h2 id="highlights-title">Four separate jobs</h2>
       </div>
       <ul className="highlight-grid" data-reveal>
         {highlights.map((item, index) => (
